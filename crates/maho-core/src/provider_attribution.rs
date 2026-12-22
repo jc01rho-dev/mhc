@@ -79,15 +79,19 @@ fn default_attribution_headers(
 }
 
 fn session_headers(model: &Model, session_id: Option<&str>) -> Option<BTreeMap<String, String>> {
-    let session_id = session_id?;
     if model.provider != "opencode"
         && model.provider != "opencode-go"
         && !matches_host(&model.base_url, OPENCODE_HOST)
     {
         return None;
     }
+    // senpi#3406: an OpenCode request without (or with an empty) session id still gets a session
+    // header, a fresh random id.
+    let session_id = session_id
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     let mut headers = BTreeMap::new();
-    headers.insert("x-opencode-session".to_owned(), session_id.to_owned());
+    headers.insert("x-opencode-session".to_owned(), session_id);
     headers.insert("x-opencode-client".to_owned(), "pi".to_owned());
     Some(headers)
 }
@@ -175,6 +179,26 @@ mod tests {
             headers.get("x-opencode-session").map(String::as_str),
             Some("s1")
         );
+    }
+
+    #[test]
+    fn an_opencode_request_without_a_session_id_gets_a_random_session_header() {
+        // senpi#3406: `sessionId || crypto.randomUUID()`.
+        for session_id in [None, Some("")] {
+            let headers = merge_provider_attribution_headers(
+                &model("opencode-go", "https://x"),
+                false,
+                session_id,
+                &[],
+            )
+            .expect("headers");
+            let id = headers.get("x-opencode-session").expect("session header");
+            assert!(uuid::Uuid::parse_str(id).is_ok(), "random session id: {id}");
+            assert_eq!(
+                headers.get("x-opencode-client").map(String::as_str),
+                Some("pi")
+            );
+        }
     }
 
     #[test]

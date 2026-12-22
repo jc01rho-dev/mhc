@@ -323,7 +323,10 @@ impl NativeLoopController {
                 will_retry: Some(true),
                 ..
             } => return Ok(()),
-            ExtensionEvent::SessionAbort
+            ExtensionEvent::SessionAbort {
+                abort_source: None | Some(AbortSource::User),
+                ..
+            }
             | ExtensionEvent::AgentEnd {
                 aborted: Some(true),
                 abort_source: Some(AbortSource::User),

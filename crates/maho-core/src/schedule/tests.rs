@@ -1,4 +1,5 @@
 use super::{Result, occurrences::*, runner_lease::*, store::*, types::*};
+use maho_ext_api::ChildPermissions;
 use std::collections::BTreeMap;
 
 fn input(every_ms: Option<u64>) -> NewScheduledJob {
@@ -9,7 +10,7 @@ fn input(every_ms: Option<u64>) -> NewScheduledJob {
         prompt: "stretch".into(),
         due_at: 1_000_000,
         every_ms,
-        permissions: JobPermissions::default(),
+        permissions: ChildPermissions::default(),
     }
 }
 struct Probes {
@@ -72,9 +73,9 @@ fn validates_wire_fields_and_utf8_size() -> Result<()> {
 #[test]
 fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let permissions = JobPermissions {
-        permission_preset: Some("read-only".into()),
-        permission: Some("bash=deny".into()),
+    let permissions = ChildPermissions {
+        preset: Some("read-only".into()),
+        rules: Some("bash=deny".into()),
         exclude_tools: vec!["computer".into()],
     };
     let job = create_scheduled_job(
@@ -95,7 +96,7 @@ fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() 
     }
     assert_eq!(
         parse_scheduled_job(raw)?.permissions,
-        JobPermissions::default()
+        ChildPermissions::default()
     );
     Ok(())
 }

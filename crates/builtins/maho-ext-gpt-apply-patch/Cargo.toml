@@ -13,7 +13,8 @@ maho-ai = { path = "../../maho-ai" }
 maho-core = { path = "../../maho-core" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
-tokio = { version = "=1.52.3", features = ["fs", "macros", "rt"] }
+maho-machine-ops = { path = "../../maho-machine-ops" }
+tokio = { version = "=1.52.3", features = ["fs", "io-util", "macros", "rt"] }
 regex = "=1.12.3"
 icu_collator = "=2.3.1"
 serde = { version = "=1.0.228", features = ["derive"] }

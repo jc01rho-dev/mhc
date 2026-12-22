@@ -5551,7 +5551,10 @@ mod new_session_tests {
         );
         let abort = rpc_session_event_record_routed(
             &session,
-            &maho_ext_api::AgentSessionEvent::SessionAbort,
+            &maho_ext_api::AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             &last,
             Some(route),
         )

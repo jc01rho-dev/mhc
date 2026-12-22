@@ -68,7 +68,7 @@ impl ServerSearchState {
 
     pub fn end(&mut self, event: &ExtensionEvent) {
         match event {
-            ExtensionEvent::SessionAbort => {
+            ExtensionEvent::SessionAbort { .. } => {
                 self.aborted = true;
                 self.pending = None;
             }
@@ -872,7 +872,10 @@ mod tests {
     #[test]
     fn cancellation_and_core_retry_suppress_continuation() {
         for event in [
-            ExtensionEvent::SessionAbort,
+            ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             ExtensionEvent::AgentEnd {
                 messages: vec![],
                 aborted: None,

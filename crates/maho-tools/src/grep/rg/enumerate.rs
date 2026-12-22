@@ -272,3 +272,74 @@ pub async fn enumerate_candidates(
     }
     Ok(ordered)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn hidden_candidates_stay_contiguously_numbered_for_resume_cursor() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for name in ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"] {
+            std::fs::write(directory.path().join(name), "needle\n").expect("write fixture");
+        }
+        let root_path = realpath(directory.path()).await.expect("realpath root");
+        let hidden = realpath(directory.path().join("f1.txt"))
+            .await
+            .expect("realpath hidden");
+        let roots = vec![Arc::new(Root {
+            path: root_path.clone(),
+            alias: root_path.clone(),
+            cwd: root_path.clone(),
+            file: false,
+        })];
+        let mut result = GrepEngineResult {
+            matches: Vec::new(),
+            file_counts: Vec::new(),
+            counts: maho_grep::GrepCounts {
+                matches: Some(0),
+                files: 0,
+                exact: true,
+            },
+            files_searched: 0,
+            files_total: None,
+            resume_after: None,
+            limit_reached: false,
+            per_file_limit_reached: false,
+            skipped_binary: 0,
+            missing_paths: Vec::new(),
+            warnings: Vec::new(),
+            timed_out: false,
+            elapsed_ms: 0.0,
+            effective_pattern: "needle".into(),
+            pattern_kind: "regex".into(),
+            regex_engine: "rust".into(),
+        };
+        let ordered = enumerate_candidates(
+            &roots,
+            &root_path,
+            &[],
+            &mut result,
+            None,
+            Instant::now() + Duration::from_secs(30),
+            &AbortSignal::default(),
+            &[],
+            |canonical, _| Ok(canonical == hidden),
+        )
+        .await
+        .expect("enumerate candidates");
+        let names: Vec<&str> = ordered.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(names, ["f0.txt", "f2.txt", "f3.txt", "f4.txt"]);
+        for candidate in &ordered {
+            assert_eq!(
+                ordered[candidate.ordinal as usize - 1].display,
+                candidate.display
+            );
+        }
+        assert_eq!(
+            ordered.last().expect("last candidate").ordinal as usize,
+            ordered.len()
+        );
+    }
+}

@@ -316,7 +316,7 @@ fn handle(
     ctx: &ExtensionContext,
 ) -> Result<EventResult, ExtensionFailure> {
     match event {
-        ExtensionEvent::SessionAbort | ExtensionEvent::Input(_) => state.cancel(),
+        ExtensionEvent::SessionAbort { .. } | ExtensionEvent::Input(_) => state.cancel(),
         ExtensionEvent::AgentEnd {
             abort_source,
             will_retry,

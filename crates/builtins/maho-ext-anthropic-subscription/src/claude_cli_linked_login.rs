@@ -7,11 +7,13 @@
 //! is true of it. The Keychain item is named from the config dir path as the owner's engine spells it, never
 //! resolved (senpi#7968), so the read and the renewal both run under that spelling, falling back to the resolved
 //! spelling only when the owner's has no item.
+use crate::claude_cli_keychain::KeychainLogin;
 use crate::claude_cli_login::{ClaudeCliLoginRead, is_account_dir};
 use crate::claude_cli_owner_refresh::{
     OwnerLoginRefreshInput, OwnerLoginRefreshTimeout, refresh_owner_login,
 };
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +23,9 @@ const LINKED_SIGN_IN_REQUIRED_ERROR: &str = "authentication_failed: claude_sign_
 const LINKED_LOGIN_MISSING_ERROR: &str = "authentication_failed: claude_linked_sign_in_missing: There's no Claude sign-in on this computer for Dori to use. Sign in to Claude, here or in OmO.";
 const LINKED_LOGIN_UNREADABLE_ERROR: &str = "authentication_failed: claude_linked_sign_in_unreadable: Dori couldn't read your Claude sign-in on this computer. Sign in to Claude for this Dori to keep going.";
 const OWNER_REFRESH_PROMPT: &str = "Reply with OK.";
+/// Leave time for SDK initialization and the first request. Usage polling still checks the actual
+/// deadline (senpi#6511).
+pub const TURN_EXPIRY_MARGIN_MS: u64 = 120_000;
 
 /// Where the owner's login was found: the file store or the Keychain (senpi `OwnerLogin.store`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +80,18 @@ pub type KeychainRead = Arc<
         + Sync,
 >;
 
+/// The rich Keychain read behind the unlinked login probe (senpi `readClaudeCliKeychain`): like [`KeychainRead`],
+/// but keeps the item modification date an engine-opaque login can be told rotated by.
+pub type KeychainLoginRead = Arc<
+    dyn Fn(
+            &Path,
+            u64,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<KeychainLogin>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The owner-run renewal (senpi's scripted `query` in tests): runs the claude CLI on the given owner config dir
 /// until it settles or the signal aborts. `None` on the boundary is the real spawn ([`run_owner_refresh`]).
 pub type OwnerRefreshRunner = Arc<
@@ -94,6 +111,7 @@ pub type OwnerRefreshRunner = Arc<
 pub struct LinkedBoundary {
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub read_keychain: KeychainRead,
+    pub read_keychain_login: KeychainLoginRead,
     pub run_refresh: Option<OwnerRefreshRunner>,
     pub owner_refresh_timeout: Duration,
     pub retry_wait: Option<crate::claude_cli_owner_refresh::LockRetryWait>,
@@ -102,11 +120,12 @@ pub struct LinkedBoundary {
 impl Default for LinkedBoundary {
     fn default() -> Self {
         let deps = crate::claude_cli_keychain::KeychainReaderDeps::default_deps();
+        let token_deps = deps.clone();
         Self {
             now: Arc::new(|| maho_ai::utils::diagnostics::now_ms().max(0) as u64),
             read_keychain: Arc::new(move |config_dir: &Path, now: u64| {
                 let config_dir = config_dir.to_path_buf();
-                let deps = deps.clone();
+                let deps = token_deps.clone();
                 Box::pin(async move {
                     crate::claude_cli_keychain::read_claude_cli_keychain_token(
                         &config_dir,
@@ -114,6 +133,14 @@ impl Default for LinkedBoundary {
                         &deps,
                     )
                     .await
+                })
+            }),
+            read_keychain_login: Arc::new(move |config_dir: &Path, now: u64| {
+                let config_dir = config_dir.to_path_buf();
+                let deps = deps.clone();
+                Box::pin(async move {
+                    crate::claude_cli_keychain::read_claude_cli_keychain(&config_dir, now, &deps)
+                        .await
                 })
             }),
             run_refresh: None,
@@ -127,13 +154,13 @@ impl Default for LinkedBoundary {
 /// Keychain never stands in for a credential file this engine rejected. Only a missing file consults the
 /// Keychain, under the owner's spelling and then the resolved one (senpi#7968); off macOS there is none.
 async fn read_owner_login(engine: &OwnerAccountDir, boundary: &LinkedBoundary) -> OwnerLogin {
-    let now = (boundary.now)();
+    let deadline = (boundary.now)().saturating_add(TURN_EXPIRY_MARGIN_MS);
     let spelled = engine
         .spellings
         .first()
         .cloned()
         .unwrap_or_else(|| engine.resolved.clone());
-    let file = crate::claude_cli_login::read_claude_cli_login(&engine.resolved, now);
+    let file = crate::claude_cli_login::read_claude_cli_login(&engine.resolved, deadline);
     if !matches!(file, ClaudeCliLoginRead::Missing) {
         return OwnerLogin {
             read: file,
@@ -143,7 +170,7 @@ async fn read_owner_login(engine: &OwnerAccountDir, boundary: &LinkedBoundary) -
     }
     let mut store = LoginStore::File;
     for config_dir in &engine.spellings {
-        let keychain = (boundary.read_keychain)(config_dir, now).await;
+        let keychain = (boundary.read_keychain)(config_dir, deadline).await;
         let Some(keychain) = keychain else {
             break;
         };
@@ -161,6 +188,97 @@ async fn read_owner_login(engine: &OwnerAccountDir, boundary: &LinkedBoundary) -
         store,
         config_dir: spelled,
     }
+}
+
+/// The verdict of re-reading a login after an authentication rejection (senpi `LoginAfterRejection`): the stored
+/// login already changed (`replaced`), only the CLI can read the current opaque store (`opaque`), or nothing
+/// suggests a different login (`unchanged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAfterRejection {
+    Replaced,
+    Opaque,
+    Unchanged,
+}
+
+/// The login an unlinked CLI slot's own directory holds (senpi `readClaudeCliLogin` plus the Keychain metadata):
+/// the file store first, then the Keychain under that one directory. Unlike [`read_owner_login`], there is no owner
+/// spelling and no renewal: a regular account reopens its own opaque store through a fresh CLI process.
+pub async fn read_cli_login(account_dir: &Path, boundary: &LinkedBoundary) -> KeychainLogin {
+    let deadline = (boundary.now)().saturating_add(TURN_EXPIRY_MARGIN_MS);
+    let file = crate::claude_cli_login::read_claude_cli_login(account_dir, deadline);
+    if !matches!(file, ClaudeCliLoginRead::Missing) {
+        return KeychainLogin {
+            read: file,
+            modified_at: None,
+        };
+    }
+    let Some(keychain) = (boundary.read_keychain_login)(account_dir, deadline).await else {
+        return KeychainLogin {
+            read: ClaudeCliLoginRead::Missing,
+            modified_at: None,
+        };
+    };
+    if matches!(keychain.read, ClaudeCliLoginRead::Missing) {
+        return KeychainLogin {
+            read: ClaudeCliLoginRead::Missing,
+            modified_at: None,
+        };
+    }
+    keychain
+}
+
+/// `claude-cli\0{dir}\0{kind}` digest of a prepared login, adding the access token for a readable one or the
+/// Keychain modification date for an opaque unreadable one (senpi `loginDigest`). A changed Keychain date therefore
+/// changes the resident credential digest and retires the CLI even though the secret itself was never read.
+pub fn login_digest(resolved: &Path, login: &KeychainLogin) -> String {
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"claude-cli\0");
+    digest.update(resolved.to_string_lossy().as_bytes());
+    digest.update(b"\0");
+    let kind = match &login.read {
+        ClaudeCliLoginRead::Token(_) => "token",
+        ClaudeCliLoginRead::Missing => "missing",
+        ClaudeCliLoginRead::Unreadable => "unreadable",
+        ClaudeCliLoginRead::Stale => "stale",
+    };
+    digest.update(kind.as_bytes());
+    if let ClaudeCliLoginRead::Token(access) = &login.read {
+        digest.update(access.as_bytes());
+    } else if matches!(login.read, ClaudeCliLoginRead::Unreadable)
+        && let Some(modified_at) = &login.modified_at
+    {
+        digest.update(modified_at.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Whether the rejected login was replaced, is opaque to this engine, or is unchanged (senpi
+/// `loginAfterRejection`). `prepared_digest` is the digest the rejected attempt was spawned with; `linked` marks a
+/// slot served by an owner token, which must supply a readable token and so never retries an opaque store.
+pub fn login_after_rejection(
+    prepared: &KeychainLogin,
+    prepared_digest: &str,
+    latest: &KeychainLogin,
+    resolved: &Path,
+    linked: bool,
+) -> LoginAfterRejection {
+    if matches!(latest.read, ClaudeCliLoginRead::Token(_))
+        && login_digest(resolved, latest) != prepared_digest
+    {
+        return LoginAfterRejection::Replaced;
+    }
+    // Only a regular (unlinked) CLI can reopen its own opaque store. A linked account runs on the owner's token
+    // and must present a readable one; its opaque login is not retried here.
+    if !linked
+        && (matches!(latest.read, ClaudeCliLoginRead::Unreadable)
+            || matches!(prepared.read, ClaudeCliLoginRead::Unreadable))
+    {
+        if latest.modified_at.is_some() && latest.modified_at != prepared.modified_at {
+            return LoginAfterRejection::Replaced;
+        }
+        return LoginAfterRejection::Opaque;
+    }
+    LoginAfterRejection::Unchanged
 }
 
 /// Why the owner's login could not be used, each told truly (senpi `linkedLoginError`). Test-only visibility:
@@ -263,7 +381,15 @@ pub async fn run_owner_refresh(
             }))
             .await?;
         while let Some(message) = handle.next().await {
-            if message?["type"] == "result" {
+            let message = message?;
+            if let Some(failure) = crate::long_context_retry::sdk_failure(&message) {
+                let detail = failure
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| failure.to_string());
+                anyhow::bail!("{detail}");
+            }
+            if message["type"] == "result" {
                 break;
             }
         }
@@ -276,6 +402,282 @@ pub async fn run_owner_refresh(
     result.and(closed)
 }
 
+/// Prepared `claude-cli` login state for a single attempt (senpi `prepareClaudeLogin`, senpi#6511).
+pub struct PreparedClaudeLogin {
+    pub spellings: Vec<PathBuf>,
+    pub account_dir: PathBuf,
+    pub prepared: KeychainLogin,
+    pub credential_digest: String,
+    pub access_token: Option<String>,
+    pub linked: bool,
+}
+
+/// Re-reads a linked slot's owner login under its stored spellings (senpi#6511).
+pub async fn read_linked_login(
+    spellings: &[PathBuf],
+    resolved: &Path,
+    boundary: &LinkedBoundary,
+) -> KeychainLogin {
+    let owner_login = read_owner_login(
+        &OwnerAccountDir {
+            spellings: spellings.to_vec(),
+            resolved: resolved.to_path_buf(),
+        },
+        boundary,
+    )
+    .await;
+    KeychainLogin {
+        read: owner_login.read,
+        modified_at: None,
+    }
+}
+
+async fn read_login_for_preparation(
+    dir: &OwnerAccountDir,
+    boundary: &LinkedBoundary,
+    linked: bool,
+) -> (OwnerLogin, KeychainLogin) {
+    if linked {
+        let owner_login = read_owner_login(dir, boundary).await;
+        let keychain_login = KeychainLogin {
+            read: owner_login.read.clone(),
+            modified_at: None,
+        };
+        (owner_login, keychain_login)
+    } else {
+        let keychain_login = read_cli_login(&dir.resolved, boundary).await;
+        let owner_login = OwnerLogin {
+            read: keychain_login.read.clone(),
+            store: LoginStore::File,
+            config_dir: dir
+                .spellings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| dir.resolved.clone()),
+        };
+        (owner_login, keychain_login)
+    }
+}
+
+/// Only Claude Code exchanges and persists the grant. Both regular and linked turns use the same owner
+/// lock and re-read the login inside it, including the spelling of the Keychain item to renew (senpi#6511).
+async fn prepare_owner_login(
+    dir: &OwnerAccountDir,
+    run: &LinkedOwnerRun,
+    boundary: &LinkedBoundary,
+    linked: bool,
+) -> anyhow::Result<(OwnerLogin, KeychainLogin)> {
+    let refresh_failure: Arc<std::sync::Mutex<Option<anyhow::Error>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_read: Arc<std::sync::Mutex<Option<(OwnerLogin, KeychainLogin)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let refreshing: Arc<std::sync::Mutex<Option<OwnerLogin>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let owned_dir = Arc::new(dir.clone());
+    let owned_boundary = boundary.clone();
+    let read_slot = Arc::clone(&latest_read);
+    let read = move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ClaudeCliLoginRead> + Send>> {
+        let dir = Arc::clone(&owned_dir);
+        let boundary = owned_boundary.clone();
+        let read_slot = Arc::clone(&read_slot);
+        Box::pin(async move {
+            let pair = read_login_for_preparation(&dir, &boundary, linked).await;
+            let kind = pair.0.read.clone();
+            *read_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pair);
+            kind
+        })
+    };
+
+    let owned_run = Arc::new(run.clone());
+    let owned_runner = boundary.run_refresh.clone();
+    let fallback_config_dir = dir
+        .spellings
+        .first()
+        .cloned()
+        .unwrap_or_else(|| dir.resolved.clone());
+    let read_for_refresh = Arc::clone(&latest_read);
+    let refreshing_slot = Arc::clone(&refreshing);
+    let recorded_failure = Arc::clone(&refresh_failure);
+    let refresh = move |signal: maho_ai::utils::abort::AbortSignal| -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+    > {
+        let current = read_for_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(owner, _)| owner.clone())
+            .unwrap_or_else(|| OwnerLogin {
+                read: ClaudeCliLoginRead::Stale,
+                store: LoginStore::File,
+                config_dir: fallback_config_dir.clone(),
+            });
+        *refreshing_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(current.clone());
+        let config_dir = current.config_dir;
+        let run = Arc::clone(&owned_run);
+        let runner = owned_runner.clone();
+        let recorded_failure = Arc::clone(&recorded_failure);
+        Box::pin(async move {
+            let ran = match &runner {
+                Some(runner) => runner(config_dir.clone(), signal.clone()).await,
+                None => run_owner_refresh(&config_dir, &run, signal.clone()).await,
+            };
+            match ran {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if error
+                        .downcast_ref::<crate::claude_cli_token_source::ClaudeCliTokenSourceLeak>()
+                        .is_some()
+                        || signal.aborted()
+                    {
+                        Err(error)
+                    } else {
+                        // The CLI may have saved the login before its model request failed.
+                        *recorded_failure
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                        Ok(())
+                    }
+                }
+            }
+        })
+    };
+
+    let input = OwnerLoginRefreshInput {
+        owner_account_dir: &dir.resolved,
+        read: &read,
+        refresh: &refresh,
+        timeout: boundary.owner_refresh_timeout,
+        signal: run.signal.as_ref(),
+        wait: boundary.retry_wait.clone(),
+    };
+
+    let renewed_kind = match refresh_owner_login(input).await {
+        Ok(read) => read,
+        Err(error) => {
+            if linked
+                && let Some(timeout) = error.downcast_ref::<OwnerLoginRefreshTimeout>()
+                && let Some(stale) = refreshing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .filter(|owner| matches!(owner.read, ClaudeCliLoginRead::Stale))
+            {
+                return Err(linked_login_error(&stale, Some(timeout.timeout)));
+            }
+            return Err(error);
+        }
+    };
+
+    let (owner_login, keychain_login) = latest_read
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_else(|| {
+            let owner_login = OwnerLogin {
+                read: renewed_kind.clone(),
+                store: LoginStore::File,
+                config_dir: dir
+                    .spellings
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| dir.resolved.clone()),
+            };
+            let keychain_login = KeychainLogin {
+                read: renewed_kind,
+                modified_at: None,
+            };
+            (owner_login, keychain_login)
+        });
+
+    if !matches!(owner_login.read, ClaudeCliLoginRead::Token(_)) {
+        let cause = refresh_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if linked {
+            let mut error = linked_login_error(&owner_login, None);
+            if let Some(cause) = cause {
+                error = error.context(cause.to_string());
+            }
+            return Err(error);
+        }
+        // After an attempted rotation, never start another CLI with the unconfirmed grant.
+        if refreshing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Err(cause.unwrap_or_else(|| {
+                anyhow::anyhow!(
+                    "Claude Code did not save a renewed login. Try again or run /login anthropic-subscription."
+                )
+            }));
+        }
+    }
+
+    Ok((owner_login, keychain_login))
+}
+
+/// A regular account only hands the CLI its directory. A linked one needs a live access token from the
+/// owner's store. Both renew a login near expiry and retire a resident process when the login changes in
+/// place (senpi#6511).
+pub async fn prepare_claude_login(
+    owner: Option<&maho_core::linked_sign_in::LinkedSignInOwner>,
+    dir_id: &str,
+    run: &LinkedOwnerRun,
+    boundary: &LinkedBoundary,
+) -> anyhow::Result<PreparedClaudeLogin> {
+    let linked = owner.is_some();
+    let dir = match owner {
+        Some(owner) => owner_account_dir(owner, dir_id)?,
+        None => OwnerAccountDir {
+            spellings: vec![run.cwd.clone()],
+            resolved: run.cwd.clone(),
+        },
+    };
+    let (owner_login, prepared_login) = if linked {
+        let initial = read_owner_login(&dir, boundary).await;
+        let pair =
+            if matches!(initial.read, ClaudeCliLoginRead::Stale) && is_account_dir(&dir.resolved) {
+                prepare_owner_login(&dir, run, boundary, true).await?
+            } else {
+                let keychain_login = KeychainLogin {
+                    read: initial.read.clone(),
+                    modified_at: None,
+                };
+                (initial, keychain_login)
+            };
+        if !matches!(pair.0.read, ClaudeCliLoginRead::Token(_)) {
+            return Err(linked_login_error(&pair.0, None));
+        }
+        pair
+    } else if is_account_dir(&dir.resolved) {
+        // Wait out a concurrent refresh even if the CLI store is opaque to the engine.
+        prepare_owner_login(&dir, run, boundary, false).await?
+    } else {
+        // An unlinked slot whose directory is missing or a link has no owner lock to take.
+        read_login_for_preparation(&dir, boundary, false).await
+    };
+    let credential_digest = login_digest(&dir.resolved, &prepared_login);
+    let access_token = match (&owner, &owner_login.read) {
+        (Some(_), ClaudeCliLoginRead::Token(access)) => Some(access.clone()),
+        _ => None,
+    };
+    Ok(PreparedClaudeLogin {
+        spellings: dir.spellings,
+        account_dir: dir.resolved,
+        prepared: prepared_login,
+        credential_digest,
+        access_token,
+        linked,
+    })
+}
+
 /// The owner's live access token for a linked `claude-cli` slot (senpi `linkedOwnerAccessToken`).
 pub async fn linked_owner_access_token(
     owner: &maho_core::linked_sign_in::LinkedSignInOwner,
@@ -283,95 +685,10 @@ pub async fn linked_owner_access_token(
     run: &LinkedOwnerRun,
     boundary: &LinkedBoundary,
 ) -> anyhow::Result<String> {
-    let engine = owner_account_dir(owner, dir_id)?;
-    let mut login = read_owner_login(&engine, boundary).await;
-    // Shared, not moved: the refresh closure must stay `Fn` because the lock retry can hold this read of the
-    // login up to twice.
-    let refresh_failure: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let recorded_failure = std::sync::Arc::clone(&refresh_failure);
-    if matches!(login.read, ClaudeCliLoginRead::Stale) && is_account_dir(&engine.resolved) {
-        let stale_login = login.clone();
-        // The two closures hand boxed futures to the lock-held refresh, which require `'static`: they own what they use.
-        let owned_engine = std::sync::Arc::new(engine.clone());
-        let owned_boundary = boundary.clone();
-        let owned_run = std::sync::Arc::new(run.clone());
-        let refresh_config_dir = stale_login.config_dir.clone();
-        let owned_runner = boundary.run_refresh.clone();
-        let read = move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ClaudeCliLoginRead> + Send>> {
-            let engine = std::sync::Arc::clone(&owned_engine);
-            let boundary = owned_boundary.clone();
-            Box::pin(async move { read_owner_login(&engine, &boundary).await.read })
-        };
-        let refresh = move |signal: maho_ai::utils::abort::AbortSignal| -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
-        > {
-            let config_dir = refresh_config_dir.clone();
-            let run = std::sync::Arc::clone(&owned_run);
-            let runner = owned_runner.clone();
-            let recorded_failure = std::sync::Arc::clone(&recorded_failure);
-            Box::pin(async move {
-                let ran = match &runner {
-                    Some(runner) => runner(config_dir.clone(), signal.clone()).await,
-                    None => run_owner_refresh(&config_dir, &run, signal.clone()).await,
-                };
-                match ran {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        if error.downcast_ref::<crate::claude_cli_token_source::ClaudeCliTokenSourceLeak>().is_some()
-                            || signal.aborted()
-                        {
-                            Err(error)
-                        } else {
-                            // The login read after the refresh decides; a failed refresh only explains a
-                            // login still stale.
-                            *recorded_failure
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-                            Ok(())
-                        }
-                    }
-                }
-            })
-        };
-        let input = OwnerLoginRefreshInput {
-            owner_account_dir: &engine.resolved,
-            read: &read,
-            refresh: &refresh,
-            timeout: boundary.owner_refresh_timeout,
-            signal: run.signal.as_ref(),
-            wait: boundary.retry_wait.clone(),
-        };
-        match refresh_owner_login(input).await {
-            Ok(read) => {
-                login = OwnerLogin {
-                    read,
-                    store: stale_login.store,
-                    config_dir: stale_login.config_dir.clone(),
-                };
-            }
-            Err(error) => {
-                if let Some(timeout) = error.downcast_ref::<OwnerLoginRefreshTimeout>() {
-                    return Err(linked_login_error(&stale_login, Some(timeout.timeout)));
-                }
-                return Err(error);
-            }
-        }
-    }
-    match &login.read {
-        ClaudeCliLoginRead::Token(access) => Ok(access.clone()),
-        _ => {
-            let mut error = linked_login_error(&login, None);
-            let cause = refresh_failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(cause) = cause {
-                error = error.context(cause.to_string());
-            }
-            Err(error)
-        }
-    }
+    let prepared = prepare_claude_login(Some(owner), dir_id, run, boundary).await?;
+    prepared
+        .access_token
+        .ok_or_else(|| anyhow::anyhow!("{LINKED_SIGN_IN_REQUIRED_ERROR}"))
 }
 
 #[cfg(all(test, unix))]
@@ -433,6 +750,7 @@ mod tests {
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let boundary = {
             let keychain = keychain.clone();
+            let keychain_login = keychain.clone();
             LinkedBoundary {
                 now: Arc::new(|| NOW),
                 read_keychain: Arc::new(move |config_dir: &Path, _now: u64| {
@@ -448,6 +766,24 @@ mod tests {
                             .get(&config_dir)
                             .cloned()
                             .or_else(|| state.read.clone())
+                    })
+                }),
+                read_keychain_login: Arc::new(move |config_dir: &Path, _now: u64| {
+                    let state = keychain_login.clone();
+                    let config_dir = config_dir.to_path_buf();
+                    Box::pin(async move {
+                        let guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let read = guard
+                            .items
+                            .get(&config_dir)
+                            .cloned()
+                            .or_else(|| guard.read.clone());
+                        read.map(|read| crate::claude_cli_keychain::KeychainLogin {
+                            read,
+                            modified_at: None,
+                        })
                     })
                 }),
                 run_refresh: None,
@@ -856,6 +1192,85 @@ mod tests {
             ),
             Err(nix::errno::Errno::ESRCH),
             "the child is killed and reaped before the refusal returns"
+        );
+    }
+
+    fn token_login(access: &str) -> KeychainLogin {
+        KeychainLogin {
+            read: ClaudeCliLoginRead::Token(access.into()),
+            modified_at: None,
+        }
+    }
+
+    fn opaque_login(modified_at: Option<&str>) -> KeychainLogin {
+        KeychainLogin {
+            read: ClaudeCliLoginRead::Unreadable,
+            modified_at: modified_at.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn login_after_rejection_matches_the_upstream_verdicts() {
+        let dir = Path::new("/tmp/accounts/0123456789abcdef0123456789abcdef");
+        // A rotated readable token is a replacement; the same token is unchanged.
+        let prepared = token_login("a");
+        let digest = login_digest(dir, &prepared);
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &token_login("b"), dir, false),
+            LoginAfterRejection::Replaced
+        );
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &token_login("a"), dir, false),
+            LoginAfterRejection::Unchanged
+        );
+        // An unlinked opaque login whose Keychain date moved is a replacement; the same date is opaque.
+        let d1 = "20261213083000";
+        let d2 = "20261213083001";
+        let opaque = opaque_login(Some(d1));
+        let opaque_digest = login_digest(dir, &opaque);
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d2)), dir, false),
+            LoginAfterRejection::Replaced
+        );
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d1)), dir, false),
+            LoginAfterRejection::Opaque
+        );
+        // A hidden date (no mdat) stays opaque rather than claiming a replacement.
+        let hidden = opaque_login(None);
+        let hidden_digest = login_digest(dir, &hidden);
+        assert_eq!(
+            login_after_rejection(&hidden, &hidden_digest, &opaque_login(None), dir, false),
+            LoginAfterRejection::Opaque
+        );
+        // A linked slot must present a readable token: its opaque login is never retried here.
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d2)), dir, true),
+            LoginAfterRejection::Unchanged
+        );
+    }
+
+    /// senpi#8604 worker fixture: a readable login re-read after a rejection is `unchanged`.
+    #[tokio::test]
+    async fn a_readable_cli_login_is_unchanged_after_rejection() {
+        let temp = tempfile::tempdir().expect("temp");
+        let dir = temp.path();
+        write_login(dir, "readable-token", NOW + 3_600_000);
+        let boundary = LinkedBoundary {
+            now: Arc::new(|| NOW),
+            ..Default::default()
+        };
+        let prepared = read_cli_login(dir, &boundary).await;
+        assert!(
+            matches!(prepared.read, ClaudeCliLoginRead::Token(_)),
+            "expected a file token, got {:?}",
+            prepared.read
+        );
+        let digest = login_digest(dir, &prepared);
+        let latest = read_cli_login(dir, &boundary).await;
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &latest, dir, false),
+            LoginAfterRejection::Unchanged
         );
     }
 }

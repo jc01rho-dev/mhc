@@ -51,7 +51,7 @@ pub async fn run_print_runtime(
     )
     .await
     .map_err(std::io::Error::other);
-    let disposed = crate::session_teardown::dispose_runtime(runtime, scope)
+    let disposed = crate::session_teardown::dispose_runtime(runtime, scope, None)
         .await
         .map_err(std::io::Error::other);
     let result = result?;
