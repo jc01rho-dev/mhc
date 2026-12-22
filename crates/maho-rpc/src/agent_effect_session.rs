@@ -3,9 +3,9 @@
 //! (senpi reads `AgentSession` directly). [`AgentEffectSession::observe`] forwards the session events the
 //! ledgers react to, narrowed to [`EffectSessionEvent`].
 //!
-//! Gaps against upstream, named where they sit: `restore_queued_input` re-queues text and images only, under a
-//! fresh `queuedId`. Tracked model selections carry their `effectId` through `ModelChanged` and
-//! `ModelChangeCancelled`, which `narrow` forwards so the ledger settles the matching `set_model` receipt.
+//! Gaps against upstream, named where they sit: restored queue entries retain their client identity and
+//! order, under a fresh `queuedId`. Tracked model selections carry their `effectId` through `ModelChanged`
+//! and `ModelChangeCancelled`, which `narrow` forwards so the ledger settles the matching `set_model` receipt.
 use crate::client_admission_record::{PreparedAdmissionInput, PreparedInputMode};
 use crate::client_admissions::{ClientAdmissions, DeliveryAdmission};
 use crate::effect_ledger::EffectLedger;
@@ -14,9 +14,7 @@ use crate::effect_session::{
     QueuedInputView, SetModelError,
 };
 use futures::future::BoxFuture;
-use maho_core::agent_session::{
-    AgentSession, AgentSessionSubscription, QueuedInputChange, QueuedInputOptions,
-};
+use maho_core::agent_session::{AgentSession, AgentSessionSubscription, QueuedInputChange};
 use maho_ext_api::{AbortSource, AgentEvent, AgentSessionEvent, InputSource};
 use serde_json::Value;
 use std::sync::Arc;
@@ -75,7 +73,7 @@ pub fn narrow(event: &AgentSessionEvent) -> Option<EffectSessionEvent> {
                 .map(|assistant| assistant.error_message.clone()),
         },
         AgentSessionEvent::AgentIdle => EffectSessionEvent::AgentIdle,
-        AgentSessionEvent::SessionAbort => EffectSessionEvent::SessionAbort,
+        AgentSessionEvent::SessionAbort { .. } => EffectSessionEvent::SessionAbort,
         AgentSessionEvent::QueueUpdate { ordered, .. } => EffectSessionEvent::QueueUpdate {
             queued_ids: ordered
                 .iter()
@@ -114,7 +112,7 @@ fn queued_change_status(change: QueuedInputChange) -> QueuedChangeStatus {
     }
 }
 
-fn abort_source_name(source: AbortSource) -> &'static str {
+pub(crate) fn abort_source_name(source: AbortSource) -> &'static str {
     match source {
         AbortSource::User => "user",
         AbortSource::System => "system",
@@ -193,8 +191,7 @@ impl EffectSession for AgentEffectSession {
     }
 
     fn streaming_client_message_id(&self) -> Option<String> {
-        // Core's streaming message carries no client identity.
-        None
+        self.session.streaming_client_message_id()
     }
 
     fn restore_queued_input(
@@ -211,22 +208,27 @@ impl EffectSession for AgentEffectSession {
                     })
                     .collect()
             });
-            let options = QueuedInputOptions {
-                source: Some(InputSource::Rpc),
-                from_prompt: true,
-                client_message_id: prepared.client_message_id,
-                ..Default::default()
-            };
-            match prepared.mode {
-                PreparedInputMode::Steer => {
-                    self.session.steer(&prepared.text, images, options).await
-                }
-                PreparedInputMode::FollowUp => {
-                    self.session
-                        .follow_up(&prepared.text, images, options)
-                        .await
-                }
-            }
+            self.session.restore_prepared_input(
+                maho_core::client_message_identity::PreparedClientInput {
+                    identity: maho_core::client_message_identity::ClientMessageIdentity {
+                        client_message_id: prepared.client_message_id,
+                        client_turn_id: prepared.client_turn_id,
+                    },
+                    text: prepared.text,
+                    images,
+                    mode: match prepared.mode {
+                        PreparedInputMode::Steer => {
+                            maho_core::client_message_identity::QueueMode::Steer
+                        }
+                        PreparedInputMode::FollowUp => {
+                            maho_core::client_message_identity::QueueMode::FollowUp
+                        }
+                    },
+                    enqueue_order: prepared.enqueue_order as u64,
+                    source: Some(InputSource::Rpc),
+                },
+            );
+            Ok(())
         })
     }
 
@@ -498,7 +500,10 @@ mod tests {
             })
         );
         assert_eq!(
-            narrow(&AgentSessionEvent::SessionAbort),
+            narrow(&AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            }),
             Some(EffectSessionEvent::SessionAbort)
         );
     }

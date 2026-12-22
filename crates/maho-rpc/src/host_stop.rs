@@ -148,6 +148,82 @@ pub async fn stop_host_with(options: StopHostOptions) -> std::io::Result<StopHos
     lock.release().map_err(std::io::Error::other)?;
     result
 }
+/// What `stop_all_hosts` did: every proven generation signalled and named, or a refusal before any signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopAllHostsOutcome {
+    StoppedAll(crate::host_stop_all::StopAllResult),
+    Refuse { reason: &'static str },
+}
+/// Hard-stops every proven live generation of the endpoint, not only the current one (senpi#8511), behind the same
+/// occupancy gate as a single hard stop. Under the ensure lock, so an ensure or handoff cannot publish a generation
+/// this stop never sees. Only `socket`, `agent_dir`, `force`, `immediate` and `timeout_ms` apply: no named, bound or
+/// drained generation.
+pub async fn stop_all_hosts(options: StopHostOptions) -> std::io::Result<StopAllHostsOutcome> {
+    let agent_dir = options
+        .agent_dir
+        .clone()
+        .unwrap_or_else(|| maho_core::config::get_agent_dir().into());
+    let paths = crate::host_daemon_paths::create_host_daemon_paths(&options.socket, &agent_dir);
+    crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
+    let retries = crate::ownership_safe_lock::LockRetries {
+        retries: u32::try_from(BOUND_STOP_LOCK_WAIT_MS / 100).unwrap_or(300),
+        ..Default::default()
+    };
+    let mut lock =
+        crate::ownership_safe_lock::acquire_ownership_safe_lock(&paths.lock_file, retries)
+            .await
+            .map_err(std::io::Error::other)?;
+    let result = stop_all_locked(&paths, &options).await;
+    lock.release().map_err(std::io::Error::other)?;
+    result
+}
+async fn stop_all_locked(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    options: &StopHostOptions,
+) -> std::io::Result<StopAllHostsOutcome> {
+    // A forced stop does not ask the host: an overloaded, busy, unavailable or auth-refusing endpoint would refuse
+    // the probe and keep every generation alive, when the force path only reads the disk records.
+    if !options.force {
+        let timeout_ms = options.timeout_ms.unwrap_or(10_000);
+        let host =
+            match crate::host_probe::probe_protocol_info_or_refusal(&options.socket, timeout_ms)
+                .await
+            {
+                Ok(host) => host,
+                Err(refusal) => {
+                    return Ok(StopAllHostsOutcome::Refuse {
+                        reason: refusal.code,
+                    });
+                }
+            };
+        let sessions = if host.is_some() {
+            crate::host_probe::probe_session_count(&options.socket, timeout_ms).await
+        } else {
+            None
+        };
+        if let Some(reason) = crate::host_stop_all::all_generations_occupancy(
+            &crate::host_generations::read_generation_rows(paths)?,
+            host.is_some(),
+            sessions,
+        ) {
+            return Ok(StopAllHostsOutcome::Refuse { reason });
+        }
+    }
+    #[cfg(unix)]
+    let signal =
+        |pid| signal_generation(pid, rustix::process::Signal::TERM).map_err(std::io::Error::from);
+    #[cfg(windows)]
+    let signal = terminate_generation;
+    #[cfg(not(any(unix, windows)))]
+    let signal = |_pid: u32| -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "stopping hosts is unsupported on this platform",
+        ))
+    };
+    crate::host_stop_all::stop_all_generations(paths, &options.socket, options.immediate, signal)
+        .map(StopAllHostsOutcome::StoppedAll)
+}
 fn generation_refusal(
     matched: crate::host_stop_generation::StopGenerationMatch,
 ) -> Option<StopHostOutcome> {
@@ -506,6 +582,32 @@ pub fn stop_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_stop_all_does_not_probe_an_unresponsive_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let options = StopHostOptions {
+            socket: socket.to_string_lossy().into_owned(),
+            agent_dir: Some(dir.path().to_path_buf()),
+            force: true,
+            timeout_ms: Some(10_000),
+            ..Default::default()
+        };
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stop_all_hosts(options))
+                .await
+                .expect("forced stop must not wait for a socket reply")
+                .unwrap();
+        assert!(matches!(outcome, StopAllHostsOutcome::StoppedAll(_)));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     #[tokio::test]
     async fn a_bound_stop_cannot_be_combined_with_drain() {
         let error = stop_host_with(StopHostOptions {

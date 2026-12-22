@@ -339,6 +339,10 @@ impl ExternalPathMatcher<'_> {
         if !is_absolute(value) || !is_absolute(pattern) {
             return false;
         }
+        // A network root is judged by its text alone; its identity is never probed (senpi#6509).
+        if crate::external_dir::network_root(value) || crate::external_dir::network_root(pattern) {
+            return false;
+        }
         let wildcard = pattern.find(['*', '?']);
         let (mut prefix, mut suffix): (String, Vec<String>) = match wildcard {
             None => (pattern.to_owned(), Vec::new()),

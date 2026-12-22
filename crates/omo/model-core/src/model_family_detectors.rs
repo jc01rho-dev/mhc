@@ -183,10 +183,14 @@ pub fn is_kimi_k31_model(model: &str) -> bool {
 #[must_use]
 pub fn is_kimi_k3_model(model: &str) -> bool {
     static K3_SUFFIX: LazyLock<Regex> = LazyLock::new(|| regex(r"k3[-.]?p?[0-9]*$"));
+    let model_name = extract_model_name(model).to_lowercase();
+    // Kimi Code serves K3 under the exact id `k3-256k`, which carries no trailing version digits.
+    if model_name == "k3-256k" {
+        return true;
+    }
     if is_kimi_k31_model(model) {
         return true;
     }
-    let model_name = extract_model_name(model).to_lowercase();
     model_name.contains("kimi-k3") || K3_SUFFIX.is_match(&model_name)
 }
 

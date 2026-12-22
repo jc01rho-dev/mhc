@@ -46,8 +46,9 @@ pub async fn close_runtime_with_grace(
     runtime: std::sync::Arc<maho_core::agent_session_runtime::AgentSessionRuntime>,
     scope: maho_ai::node::provider_scope::ProviderScope,
     grace_ms: u64,
+    cause: Option<maho_ext_api::HostShutdownCause>,
 ) -> RuntimeCloseCompletion {
-    let mut disposal = tokio::spawn(async move { dispose_runtime(&runtime, &scope).await });
+    let mut disposal = tokio::spawn(async move { dispose_runtime(&runtime, &scope, cause).await });
     match tokio::time::timeout(std::time::Duration::from_millis(grace_ms), &mut disposal).await {
         Ok(result) => RuntimeCloseCompletion::Settled(result),
         Err(_) => RuntimeCloseCompletion::Draining(disposal),
@@ -77,9 +78,10 @@ pub fn admit_session_close(
 pub async fn dispose_runtime(
     runtime: &maho_core::agent_session_runtime::AgentSessionRuntime,
     scope: &maho_ai::node::provider_scope::ProviderScope,
+    cause: Option<maho_ext_api::HostShutdownCause>,
 ) -> Result<(), maho_ai::node::provider_scope::ProviderScopeError> {
     maho_ai::node::provider_scope::run_with_provider_scope_async(scope, async {
-        runtime.session().abort().await;
+        runtime.session().abort_with_cause(cause).await;
         runtime.session().wait_for_idle().await;
         runtime.dispose().await;
     })
@@ -141,6 +143,7 @@ mod tests {
             retain_on_disconnect: true,
             reservation_key: Some("path".into()),
             writing: false,
+            close_cause: None,
         }
     }
     #[test]

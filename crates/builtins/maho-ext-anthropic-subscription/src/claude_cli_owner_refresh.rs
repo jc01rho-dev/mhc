@@ -377,11 +377,11 @@ pub async fn refresh_owner_login(
     let (guard, held) = acquire_login_refresh_lock(&lock_key, input.signal, &wait, on_lost).await?;
     let result = async {
         let current = (input.read)().await;
+        // senpi#8196 / senpi#6511: verify lock ownership before trusting the read or starting a refresh.
+        held.assert_held().map_err(anyhow::Error::from)?;
         if !matches!(current, ClaudeCliLoginRead::Stale) {
             return Ok(current);
         }
-        // senpi#8196: a loss during the read means the refresh must not start at all.
-        held.assert_held().map_err(anyhow::Error::from)?;
         let (stop, registered) = combined_stop(input.signal, &lost.signal());
         let refreshed = refresh_within(input.refresh, input.timeout, Some(stop)).await;
         if let Some((caller_listener, lost_listener)) = registered {
@@ -391,7 +391,9 @@ pub async fn refresh_owner_login(
         // A lock taken over while the refresh ran surfaces as the loss, never as the stale login read that follows.
         held.assert_held().map_err(anyhow::Error::from)?;
         refreshed?;
-        Ok((input.read)().await)
+        let renewed = (input.read)().await;
+        held.assert_held().map_err(anyhow::Error::from)?;
+        Ok(renewed)
     }
     .await;
     drop(guard);
@@ -731,5 +733,71 @@ mod tests {
             "{error}"
         );
         assert_eq!(waits.load(Ordering::SeqCst), 0, "no contention retry");
+    }
+
+    #[tokio::test]
+    async fn a_lock_lost_before_returning_a_live_login_or_during_the_final_read_refuses() {
+        let (_temp, dir) = owner_dir();
+        let lock_file = login_refresh_lock_file(&dir).expect("lock file");
+        let lock_dir = lock_dir_of(&lock_file);
+        let read_live_lost: ReadFn = Arc::new(move || {
+            let lock_dir = lock_dir.clone();
+            Box::pin(async move {
+                std::fs::remove_dir_all(&lock_dir).expect("held lock dir");
+                std::fs::create_dir(&lock_dir).expect("replacement lock dir");
+                ClaudeCliLoginRead::Token("stale-snapshot".into())
+            })
+        });
+        let noop: RefreshFn = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let error = refresh_owner_login(OwnerLoginRefreshInput {
+            owner_account_dir: &dir,
+            read: &*read_live_lost,
+            refresh: &*noop,
+            timeout: Duration::from_secs(45),
+            signal: None,
+            wait: None,
+        })
+        .await
+        .expect_err("lost lock during initial read must refuse");
+        assert!(
+            error
+                .downcast_ref::<maho_core::file_lock::FileLockLostError>()
+                .is_some(),
+            "{error}"
+        );
+
+        let (_temp2, dir2) = owner_dir();
+        let lock_dir2 = lock_dir_of(&login_refresh_lock_file(&dir2).expect("lock file"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads2 = reads.clone();
+        let read_final_lost: ReadFn = Arc::new(move || {
+            let reads = reads2.clone();
+            let lock_dir = lock_dir2.clone();
+            Box::pin(async move {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ClaudeCliLoginRead::Stale
+                } else {
+                    std::fs::remove_dir_all(&lock_dir).expect("held lock dir");
+                    std::fs::create_dir(&lock_dir).expect("replacement lock dir");
+                    ClaudeCliLoginRead::Token("renewed".into())
+                }
+            })
+        });
+        let error = refresh_owner_login(OwnerLoginRefreshInput {
+            owner_account_dir: &dir2,
+            read: &*read_final_lost,
+            refresh: &*noop,
+            timeout: Duration::from_secs(45),
+            signal: None,
+            wait: None,
+        })
+        .await
+        .expect_err("lost lock during final read must refuse");
+        assert!(
+            error
+                .downcast_ref::<maho_core::file_lock::FileLockLostError>()
+                .is_some(),
+            "{error}"
+        );
     }
 }

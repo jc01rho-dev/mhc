@@ -2335,6 +2335,7 @@ async fn context_clones_and_isolates_original_messages() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))];
     assert!(
@@ -2351,6 +2352,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))
 }
@@ -2467,6 +2469,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             content: UserContent::Text(text.into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2479,6 +2482,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 content: UserContent::Text("changed".into()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })),
             messages[1].clone(),
@@ -2525,6 +2529,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2622,6 +2627,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -3606,6 +3612,7 @@ async fn message_end_chains_same_role_replacements() {
                         content: UserContent::Text(text.into()),
                         timestamp: 1,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     }))),
                 })
@@ -3616,6 +3623,7 @@ async fn message_end_chains_same_role_replacements() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let result = runner(vec![
@@ -3632,6 +3640,7 @@ async fn message_end_chains_same_role_replacements() {
             content: UserContent::Text("two".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     );
@@ -3642,6 +3651,7 @@ async fn message_end_no_replacement_returns_none() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     assert!(
@@ -3658,6 +3668,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {
@@ -8051,6 +8062,10 @@ impl SessionManager for ForwardProbe {
         self.hit("get_entries_of_kinds");
         Vec::new()
     }
+    fn find_latest_custom_data(&self, _: &str, _: &mut CustomDataPick<'_>) -> Option<JsonValue> {
+        self.hit("find_latest_custom_data");
+        None
+    }
     fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
         self.hit("for_each_entry");
     }
@@ -8093,6 +8108,10 @@ impl SessionManager for ForwardProbe {
     ) -> (usize, Vec<SessionEntry>) {
         self.hit("get_branch_tail");
         (7, Vec::new())
+    }
+    fn get_latest_branch_entry_of_kind(&self, _: &str) -> Option<SessionEntry> {
+        self.hit("get_latest_branch_entry_of_kind");
+        None
     }
     fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
         self.hit("visit_branch_unmaterialized");
@@ -8149,6 +8168,11 @@ fn context_session_manager_forwards_every_overridable_read() {
     assert!(session.get_session_dir().is_none());
     assert!(!session.is_spawned_child());
     assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    assert!(
+        session
+            .find_latest_custom_data("x", &mut |_| None)
+            .is_none()
+    );
     session.for_each_entry(&mut |_| {});
     assert_eq!(session.build_context_messages(), Some(Vec::new()));
     assert!(session.has_entry("id"));
@@ -8162,6 +8186,11 @@ fn context_session_manager_forwards_every_overridable_read() {
     );
     assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
     assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    assert!(
+        session
+            .get_latest_branch_entry_of_kind("compaction")
+            .is_none()
+    );
     session.visit_branch_unmaterialized(&mut |_| {});
     assert!(
         session
@@ -8181,6 +8210,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "get_session_dir",
             "is_spawned_child",
             "get_entries_of_kinds",
+            "find_latest_custom_data",
             "for_each_entry",
             "build_context_messages",
             "has_entry",
@@ -8188,6 +8218,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "reduce_history_memoized",
             "get_usage_totals",
             "get_branch_tail",
+            "get_latest_branch_entry_of_kind",
             "visit_branch_unmaterialized",
             "get_context_agent_messages",
             "get_leaf_id",

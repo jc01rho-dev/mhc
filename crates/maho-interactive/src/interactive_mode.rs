@@ -13680,7 +13680,7 @@ impl InteractiveMode {
                 }
                 self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true;
             }
-            AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
+            AgentSessionEvent::SessionAbort { .. } => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
         }

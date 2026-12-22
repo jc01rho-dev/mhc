@@ -2459,6 +2459,8 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
     messages.push(AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
             client_message_id: None,
+
+            client_turn_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
             details: None,
@@ -4420,6 +4422,86 @@ async fn plain_bash_exclusion_keeps_user_bash() {
         hook_runs.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the refusal precedes the user-bash hook"
+    );
+    session.dispose().await;
+}
+
+// senpi#8554: a retained session can outlive its worktree, so an RPC client's bash is refused typed before any shell.
+#[tokio::test]
+async fn user_bash_in_a_lost_session_cwd_is_refused_typed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is gone");
+    };
+    assert!(failure.not_directory.is_none());
+    let missing = failure.missing_cwd.expect("typed as missing_cwd");
+    assert_eq!(missing.issue.session_cwd, gone);
+
+    let file = temp.path().join("file");
+    std::fs::write(&file, "not a folder").expect("write");
+    let file = file.to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&file, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is a file");
+    };
+    assert!(failure.missing_cwd.is_none());
+    let refused = failure.not_directory.expect("typed as not_directory");
+    assert_eq!(refused.issue.session_cwd, file);
+}
+
+// senpi#8554: an extension that answers the command itself may run it remotely, so the local cwd is not checked.
+#[tokio::test]
+async fn an_extension_that_answers_user_bash_skips_the_session_cwd_check() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:remote-bash>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::UserBash,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::UserBash {
+                    operations: None,
+                    result: Some(maho_tools::bash_executor::BashResult {
+                        output: "ran remotely".into(),
+                        exit_code: Some(0),
+                        cancelled: false,
+                        truncated: false,
+                        full_output_path: None,
+                    }),
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+        .map_err(|failure| failure.message);
+    assert_eq!(
+        result.map(|result| result.output),
+        Ok("ran remotely".to_owned())
     );
     session.dispose().await;
 }
@@ -8341,6 +8423,42 @@ async fn an_edit_keeps_the_input_in_its_original_place() {
     );
 }
 
+#[tokio::test]
+async fn prepared_queue_callback_precedes_insertion_and_restore_keeps_identity() {
+    let session = test_session();
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let seen = observed.clone();
+    let check = session.clone();
+    session
+        .queue_rpc_input(
+            "hello",
+            None,
+            StreamingBehavior::FollowUp,
+            QueuedInputOptions {
+                client_message_id: Some("client-1".into()),
+                client_turn_id: Some("turn-1".into()),
+                on_queued_input: Some(Arc::new(move |prepared| {
+                    assert!(check.get_queued_inputs().is_empty());
+                    *seen.lock().unwrap() = Some(prepared);
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queue");
+    let prepared = observed.lock().unwrap().take().expect("prepared");
+    assert_eq!(
+        prepared.identity.client_message_id.as_deref(),
+        Some("client-1")
+    );
+    assert_eq!(prepared.identity.client_turn_id.as_deref(), Some("turn-1"));
+    let restored = test_session();
+    restored.restore_prepared_input(prepared);
+    let queued = restored.get_queued_inputs();
+    assert_eq!(queued[0].client_message_id.as_deref(), Some("client-1"));
+    assert_eq!(queued[0].text, "hello");
+}
+
 /// senpi 1971: "tells two queued inputs with the same text apart".
 #[tokio::test]
 async fn two_queued_inputs_with_the_same_text_are_told_apart() {
@@ -8614,7 +8732,7 @@ async fn aborting_pending_input_emits_session_abort_once() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -8635,7 +8753,7 @@ async fn aborting_retry_backoff_emits_session_abort() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -8655,10 +8773,46 @@ async fn aborting_idle_compaction_emits_session_abort() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
+}
+
+// senpi#6194: a host stop interrupting idle compaction emits a system-attributed session_abort
+// carrying the host-shutdown cause, so goal/loop extensions do not treat it as a user Stop.
+#[tokio::test]
+async fn host_shutdown_abort_attributes_session_abort_to_system() {
+    let session = test_session();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        lock(&sink).push(event.clone());
+    }));
+    session.state().compaction_abort_controller =
+        Some(crate::compaction::lifecycle::CompactionAbortController::new());
+    session
+        .abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown))
+        .await;
+    let abort_events: Vec<AgentSessionEvent> = lock(&events)
+        .iter()
+        .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(abort_events.len(), 1, "exactly one session_abort");
+    match &abort_events[0] {
+        AgentSessionEvent::SessionAbort {
+            abort_source,
+            abort_cause,
+        } => {
+            assert_eq!(*abort_source, Some(maho_ext_api::AbortSource::System));
+            assert_eq!(
+                *abort_cause,
+                Some(maho_ext_api::HostShutdownCause::HostShutdown)
+            );
+        }
+        _ => unreachable!("filtered to SessionAbort"),
+    }
 }
 
 /// senpi#7985: a person's kept input runs once - however its Stop's release and the run's end race - and only for
@@ -9587,6 +9741,8 @@ fn session_stats_aggregate_over_entries() {
 fn message_fingerprint_formats_correctly() {
     let msg = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
         details: None,
@@ -16149,6 +16305,114 @@ async fn precomputed_extension_compaction_preserves_provenance_and_rejects_stale
 }
 
 #[tokio::test]
+async fn concurrent_extension_applies_of_one_revision_write_one_summary() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = test_session();
+    session.agent.set_model(test_model());
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { accepted, .. } = event {
+            lock(&captured).push(*accepted);
+        }
+    }));
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let result = maho_ext_api::CompactionResult {
+        summary: "warm summary".to_owned(),
+        first_kept_entry_id: retained["id"].as_str().expect("retained").to_owned(),
+        tokens_before: 42,
+        details: None,
+    };
+    let options = || maho_ext_api::ApplyCompactionOptions {
+        reason: maho_ext_api::CompactionReason::Extension,
+        expected_revision: Some(session.message_revision()),
+        expected_warm_anchor: None,
+        signal: None,
+    };
+    let (first, second) = tokio::join!(
+        actions.apply_compaction(result.clone(), options()),
+        actions.apply_compaction(result, options()),
+    );
+    assert_eq!(
+        first.expect("first"),
+        maho_ext_api::ApplyCompactionResult::Applied
+    );
+    assert_ne!(
+        second.expect("second"),
+        maho_ext_api::ApplyCompactionResult::Applied
+    );
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["type"] == "compaction")
+            .count(),
+        1
+    );
+    assert_eq!(*lock(&ends), [Some(true)]);
+}
+
+#[tokio::test]
+async fn executing_compaction_refuses_a_second_apply_sharing_its_controller() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = test_session();
+    session.agent.set_model(test_model());
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let _signal = actions
+        .begin_compaction(maho_ext_api::BeginCompactionOptions {
+            reason: maho_ext_api::CompactionReason::Extension,
+        })
+        .expect("feedback");
+    // Another caller already promoted the shared feedback controller into execution.
+    let controller = session
+        .state()
+        .compaction_abort_controller
+        .clone()
+        .expect("controller");
+    session.state().compaction_lifecycle.begin(
+        crate::compaction::lifecycle::BeginCompactionOperation {
+            operation_id: "executing".into(),
+            stage: crate::compaction::lifecycle::CompactionStage::Execution,
+            reason: "Extension".into(),
+            model: None,
+            started_revision: 0,
+        },
+        controller,
+    );
+    assert_eq!(session.compaction_state().status(), "running");
+    let result = actions
+        .apply_compaction(
+            maho_ext_api::CompactionResult {
+                summary: "second summary".into(),
+                first_kept_entry_id: retained["id"].as_str().expect("retained").to_owned(),
+                tokens_before: 42,
+                details: None,
+            },
+            maho_ext_api::ApplyCompactionOptions {
+                reason: maho_ext_api::CompactionReason::Extension,
+                expected_revision: Some(session.message_revision()),
+                expected_warm_anchor: None,
+                signal: None,
+            },
+        )
+        .await
+        .expect("refusal");
+    assert_eq!(result, maho_ext_api::ApplyCompactionResult::Rejected);
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .all(|entry| entry["type"] != "compaction")
+    );
+}
+
+#[tokio::test]
 async fn extension_applied_compaction_dispatches_session_compact() {
     let session = test_session();
     session.agent.set_model(test_model());
@@ -19548,6 +19812,8 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     *lock(&session.recovery_identity) = None;
     let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
         details: None,
@@ -22526,7 +22792,7 @@ async fn user_abort_joins_settling_boundary_and_is_delivered_once() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -22559,7 +22825,7 @@ async fn settled_precedes_late_user_join_abort_and_inactive_settle_is_noop() {
     let _subscription = session.subscribe(Arc::new(move |event| {
         if matches!(
             event,
-            AgentSessionEvent::AgentSettled | AgentSessionEvent::SessionAbort
+            AgentSessionEvent::AgentSettled | AgentSessionEvent::SessionAbort { .. }
         ) {
             lock(&captured).push(event.clone());
         }
@@ -22570,7 +22836,7 @@ async fn settled_precedes_late_user_join_abort_and_inactive_settle_is_noop() {
     let events = lock(&events);
     assert_eq!(events.len(), 2);
     assert!(matches!(events[0], AgentSessionEvent::AgentSettled));
-    assert!(matches!(events[1], AgentSessionEvent::SessionAbort));
+    assert!(matches!(events[1], AgentSessionEvent::SessionAbort { .. }));
 }
 
 #[tokio::test]
@@ -25371,6 +25637,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
         None,
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -25401,6 +25668,7 @@ async fn a_queued_prompt_keeps_its_details() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         Some(details.clone()),
         false,
     );
@@ -25432,6 +25700,7 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -25479,6 +25748,7 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
             Some(InputSource::Interactive),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25521,6 +25791,7 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         None,
         false,
     );
@@ -25570,6 +25841,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
         Some(InputSource::Interactive),
         None,
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
@@ -25597,6 +25869,7 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -25638,6 +25911,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             None,
             false,
         );
@@ -25690,6 +25964,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25700,6 +25975,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         None,
         true,
@@ -25746,6 +26022,7 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             ahead,
         );
     }
@@ -25780,6 +26057,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             Some(InputSource::Interactive),
             Some(id.to_string()),
             None,
+            None,
             false,
         );
     }
@@ -25796,6 +26074,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         None,
         false,
     );
@@ -26542,7 +26821,7 @@ async fn abort_cancels_prompt_stuck_in_before_agent_start_and_emits_session_abor
     let session_abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = session_abort_seen.clone();
     let _sub = session.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentSessionEvent::SessionAbort) {
+        if matches!(event, AgentSessionEvent::SessionAbort { .. }) {
             seen.store(true, Ordering::SeqCst);
         }
     }));
@@ -29945,7 +30224,7 @@ async fn an_abandoned_preflight_never_starts_its_turn_or_writes_the_transcript()
     let session_abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = session_abort_seen.clone();
     let _sub = session.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentSessionEvent::SessionAbort) {
+        if matches!(event, AgentSessionEvent::SessionAbort { .. }) {
             seen.store(true, Ordering::SeqCst);
         }
     }));
@@ -30607,6 +30886,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     session.agent.set_messages(vec![message]);
@@ -30637,6 +30917,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);

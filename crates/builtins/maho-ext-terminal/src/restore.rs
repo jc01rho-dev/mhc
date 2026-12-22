@@ -335,18 +335,6 @@ impl RestoreOutcome {
         }
     }
 }
-pub fn reapply_persisted_mute(
-    monitor: &ManifestMonitor,
-    runtime_id: &str,
-    mut pause: impl FnMut(&[String]),
-) -> RestoreOutcome {
-    if monitor.delivery_paused {
-        pause(&[runtime_id.to_owned()]);
-        RestoreOutcome::Muted
-    } else {
-        RestoreOutcome::Restored
-    }
-}
 pub async fn restore_terminal_state<E, F, Fut>(
     state: std::result::Result<Option<TerminalManifest>, E>,
     now: f64,
@@ -438,18 +426,6 @@ mod tests {
                 .last_checkpoint
                 .is_some()
         );
-        Ok(())
-    }
-    #[test]
-    fn mute_uses_fresh_runtime_id() -> Result<()> {
-        let mut monitor = parse_terminal_manifest(&raw(), "s")?.monitors.remove(0);
-        monitor.delivery_paused = true;
-        let mut seen = Vec::new();
-        assert_eq!(
-            reapply_persisted_mute(&monitor, "bash_2", |ids| seen.extend_from_slice(ids)),
-            RestoreOutcome::Muted
-        );
-        assert_eq!(seen, vec!["bash_2"]);
         Ok(())
     }
     #[tokio::test]

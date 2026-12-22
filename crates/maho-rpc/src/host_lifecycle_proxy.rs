@@ -3,9 +3,9 @@
 //! and a POSIX public connection is filtered by its `RpcPublicEndpoint` before admission. Draining peers can still
 //! probe and receive typed open refusals without a child hop.
 #[cfg(unix)]
-use crate::host_admission::HostAdmission;
+use crate::host_admission::{HopFailure, HostAdmission};
 #[cfg(unix)]
-use crate::internal_channel::connect_internal_connection;
+use crate::internal_channel::{InternalChannelError, connect_internal_connection};
 #[cfg(unix)]
 use crate::rpc_public_key::RpcPublicEndpoint;
 #[cfg(unix)]
@@ -35,20 +35,35 @@ pub struct PublicProxyOptions {
     pub spare_hop: bool,
 }
 
+/// senpi `HopFailure` from a failed internal handshake (senpi#7168): a `host_busy` answer keeps its `retry_after_ms` so
+/// the public client is told to retry instead of that the host is gone.
+#[cfg(unix)]
+fn hop_failure(error: InternalChannelError) -> HopFailure {
+    HopFailure {
+        detail: error.0.to_owned(),
+        retry_after_ms: error.retry_after_ms(),
+    }
+}
+
 /// Opens the internal side of one public client: `None` while stopping, the sealed stream when a key is set.
 #[cfg(unix)]
-async fn open_internal(options: &PublicProxyOptions) -> std::io::Result<Option<BoxedHop>> {
+async fn open_internal(options: &PublicProxyOptions) -> Result<Option<BoxedHop>, HopFailure> {
     if options.admission.stopping() {
         return Ok(None);
     }
-    let internal = tokio::net::UnixStream::connect(&options.internal_socket).await?;
+    let internal = tokio::net::UnixStream::connect(&options.internal_socket)
+        .await
+        .map_err(|error| HopFailure {
+            detail: error.to_string(),
+            retry_after_ms: None,
+        })?;
     Ok(Some(match options.internal_key {
         // The proxy forwarding a public connection passes no deadline: a host whose loop stalls still serves the
         // connections made meanwhile.
         Some(key) => Box::new(
             connect_internal_connection(internal, &key, None)
                 .await
-                .map_err(|error| std::io::Error::other(error.0))?,
+                .map_err(hop_failure)?,
         ) as BoxedHop,
         None => Box::new(internal) as BoxedHop,
     }))
@@ -112,18 +127,24 @@ pub async fn proxy_public_client_with_spare(
             .await;
         }
         // The client never reached the host: say why, on stderr once per outage and to the client on every request,
-        // instead of a bare reset (senpi#7388).
-        Err(cause) => {
-            let detail = cause.to_string();
+        // instead of a bare reset (senpi#7388). A host that answered `host_busy` is alive: its clients are told to
+        // retry, not that it is gone (senpi#7168).
+        Err(failure) => {
+            let answer = if failure.retry_after_ms.is_some() {
+                "host_busy"
+            } else {
+                "host_unavailable"
+            };
             if options.admission.hop_failed() {
                 crate::host_supervisor_log::supervisor_log(&format!(
-                    "connection to the host failed: {detail}; refusing clients with host_unavailable until it succeeds again"
+                    "connection to the host failed: {}; refusing clients with {answer} until it succeeds again",
+                    failure.detail
                 ));
             }
             crate::host_admission_proxy::proxy_with_hop_failure(
                 client,
                 options.admission.clone(),
-                detail,
+                failure,
             )
             .await;
         }

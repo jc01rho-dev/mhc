@@ -214,6 +214,7 @@ fn ensure_request(
         launch_profile_id,
         readiness_ms: DEFAULT_READINESS_MS,
         launch: None,
+        allow_downgrade: false,
     };
     let env_keys = daemon_env_keys(&process_env(), &spec.env, platform());
     Ok(EnsureRequest {
@@ -257,6 +258,7 @@ pub fn build_host_request(
             expected_generation: parsed.expected_generation.clone(),
             instance_id: parsed.instance_id.clone(),
             wait_ms: parsed.wait_ms,
+            all: parsed.all,
         }),
         HostSubcommand::Handoff => {
             let spec = resolve_launch_spec(parsed.spec_path.as_deref())?;
@@ -284,6 +286,7 @@ pub fn build_host_request(
                 launch_profile_id: String::new(),
                 readiness_ms: DEFAULT_READINESS_MS,
                 launch: None,
+                allow_downgrade: parsed.allow_downgrade,
             };
             let env_keys = daemon_env_keys(&process_env(), &spec.env, platform());
             let handover = parsed.handover.as_ref().map(|terms| {
@@ -481,6 +484,7 @@ fn decoding_handoff_options(
         launch_profile_id: String::new(),
         readiness_ms: DEFAULT_READINESS_MS,
         launch: None,
+        allow_downgrade: parsed.allow_downgrade,
     }
 }
 

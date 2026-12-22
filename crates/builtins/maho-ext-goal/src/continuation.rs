@@ -7,6 +7,11 @@ pub const GOAL_REPETITION_HASH_STREAK: usize = 3;
 /// Measured tool-less stretches that later recovered into tool use were p99 7 (omo#10280), so 8 sits just above
 /// them and still leaves the stall check (at 3) several answers.
 pub const GOAL_IDLE_REPLY_STREAK: u64 = 8;
+/// Monitor-delayed wakes in a row that fired only because a question to the user was still pending, before
+/// the goal pauses instead of waking again (#5160). Each wake waits out the question's idle window
+/// (`askUser.timeoutMinutes`), so without a bound an unanswered question re-prompted the model every window
+/// all night.
+pub const GOAL_ASK_USER_WAIT_WAKE_LIMIT: u64 = 2;
 pub const GOAL_LENGTH_RECOVERY_LIMIT: u64 = 1;
 /// Consecutive automatic continuations without progress before the goal blocks (omo#10280).
 /// Progress is a new tool effect, a changed todo state, or new human input (direct, or a
@@ -38,6 +43,8 @@ pub struct GoalContinuationInput<'a> {
     pub toolless_continuation_streak: u64,
     /// Unattended replies in a row that made no progress (#5160); see `is_idle_reply_loop`.
     pub idle_reply_streak: u64,
+    /// Monitor-delayed wakes in a row whose only live wake source was a pending ask-user question (#5160).
+    pub ask_user_wait_wakes: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
     /// The wake re-checks a provider that refused for a usage or rate limit, either on the armed
@@ -65,6 +72,7 @@ pub enum DenyReason {
     Stale,
     Repetition,
     Idle,
+    AwaitingInput,
     LengthExhausted,
     NoProgress,
     ContextOverflow,
@@ -171,8 +179,20 @@ pub fn did_agent_end_cleanly(messages: &[maho_agent::types::AgentMessage]) -> bo
         );
     !messages[index + 1..].iter().filter_map(maho_agent::types::AgentMessage::as_tool_result).any(|result| result.is_error && result.content.iter().any(|content| matches!(content, maho_ai::types::ContentBlock::Text(text) if aborted.is_match(&text.text))))
 }
+/// True when the persisted continuation stop specifically paused an unanswered question (#5160).
+pub fn is_awaiting_input_stop(goal: &Goal) -> bool {
+    goal.continuation_stopped_at.is_some()
+        && goal
+            .continuation_stopped_detail
+            .as_ref()
+            .is_some_and(|detail| detail.reason == "awaiting-input")
+}
 pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalContinuationVerdict {
     use GoalContinuationVerdict::Deny;
+    // A reloaded monitor starts with fresh counters. The saved stop lasts until input or an explicit resume (#5160).
+    if input.goal.is_some_and(is_awaiting_input_stop) {
+        return Deny(DenyReason::NotEligible);
+    }
     let active = input.goal.is_some_and(|g| g.status == GoalStatus::Active);
     if active && input.last_turn_stuck_on_context_overflow {
         return Deny(DenyReason::ContextOverflow);
@@ -209,6 +229,9 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     }
     if is_idle_reply_loop(input) {
         return Deny(DenyReason::Idle);
+    }
+    if is_unanswered_question_wait(input) {
+        return Deny(DenyReason::AwaitingInput);
     }
     let limit_wait = input.is_limit_wait();
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
@@ -258,6 +281,13 @@ fn is_idle_reply_loop(input: &GoalContinuationInput<'_>) -> bool {
         return false;
     }
     input.idle_reply_streak >= GOAL_IDLE_REPLY_STREAK
+}
+
+/// Only the person can answer a pending question: past the wake limit, waking the model again cannot move the
+/// goal (#5160).
+fn is_unanswered_question_wait(input: &GoalContinuationInput<'_>) -> bool {
+    input.path == GoalContinuationPath::MonitorDelayed
+        && input.ask_user_wait_wakes > GOAL_ASK_USER_WAIT_WAKE_LIMIT
 }
 
 /// Whether a message is a monitor notification (any source).
@@ -448,6 +478,7 @@ mod tests {
             no_progress_continuations: None,
             last_continuation_signature: None,
             continuation_stopped_at: None,
+            continuation_stopped_detail: None,
             created_at: 1,
             updated_at: 1,
             last_started_at: None,
@@ -470,6 +501,7 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             idle_reply_streak: 0,
+            ask_user_wait_wakes: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
@@ -497,6 +529,69 @@ mod tests {
             evaluate_goal_continuation(&input),
             GoalContinuationVerdict::Deny(DenyReason::Idle)
         );
+    }
+    /// senpi d43c3359ac (#5160): an awaiting-input stop stays ineligible on every path until the user resumes.
+    #[test]
+    fn keeps_an_awaiting_input_stop_ineligible_until_the_user_resumes() {
+        let paused = Goal {
+            continuation_stopped_at: Some(123),
+            continuation_stopped_detail: Some(crate::types::GoalContinuationStoppedDetail {
+                reason: "awaiting-input".into(),
+                consecutive_continuations: 2,
+                unattended_continuations: 0,
+                no_progress_continuations: 0,
+            }),
+            ..goal()
+        };
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::UserGrace,
+            GoalContinuationPath::MonitorDelayed,
+            GoalContinuationPath::SessionStart,
+            GoalContinuationPath::ProviderRecovery,
+            GoalContinuationPath::SystemRecovery,
+        ] {
+            let mut input = input(&paused);
+            input.path = path;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::NotEligible),
+                "{path:?}"
+            );
+        }
+    }
+    /// senpi a451f43b48 (#5160): a goal parked on a still-pending question gets two monitor-delayed wakes at
+    /// the question's idle deadline, and the third pauses it instead of waking the model again; no other path
+    /// is bounded by the wake count.
+    #[test]
+    fn an_unanswered_question_pauses_after_the_wake_limit_on_the_monitor_path_only() {
+        let goal = goal();
+        let mut input = input(&goal);
+        input.path = GoalContinuationPath::MonitorDelayed;
+        input.ask_user_wait_wakes = GOAL_ASK_USER_WAIT_WAKE_LIMIT;
+        assert!(matches!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Continue { .. }
+        ));
+        input.ask_user_wait_wakes += 1;
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::AwaitingInput)
+        );
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::UserGrace,
+            GoalContinuationPath::SessionStart,
+            GoalContinuationPath::SystemRecovery,
+            GoalContinuationPath::ProviderRecovery,
+        ] {
+            input.path = path;
+            assert_ne!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::AwaitingInput),
+                "{path:?}"
+            );
+        }
     }
     #[test]
     fn persisted_cap_applies_to_every_path() {
@@ -917,6 +1012,7 @@ mod tests {
         assert_eq!(GOAL_CONTINUATION_CAP, 8);
         assert_eq!(GOAL_STALL_TOOLLESS_THRESHOLD, 3);
         assert_eq!(GOAL_REPETITION_HASH_STREAK, 3);
+        assert_eq!(GOAL_ASK_USER_WAIT_WAKE_LIMIT, 2);
         assert_eq!(GOAL_LENGTH_RECOVERY_LIMIT, 1);
         assert_eq!(GOAL_NO_PROGRESS_CONTINUATION_LIMIT, 60);
         assert_eq!(GOAL_TOOL_EFFECT_WINDOW, 256);

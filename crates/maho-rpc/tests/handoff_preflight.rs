@@ -176,6 +176,123 @@ fn gated_core(
     (core, gate, calls)
 }
 
+#[tokio::test]
+async fn rpc_started_response_precedes_provider_completion_and_carries_turn_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, gate, mut calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let session_path = temp.path().join("rpc-started.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+    let input_core = core.clone();
+    let input = tokio::spawn(async move {
+        input_core.handle(Some("c"), &json!({"id":"start", "type":"prompt", "sessionId":session_id, "message":"identity", "clientMessageId":"message-1", "clientTurnId":"turn-1"}).to_string()).await
+    });
+    let response = reply_to(&mut client, "start").await;
+    assert_eq!(response["data"]["disposition"], "started");
+    assert_eq!(response["data"]["clientTurnId"], "turn-1");
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .unwrap()
+        .expect("provider entered");
+    gate.send(true).unwrap();
+    tokio::time::timeout(BOUND, input)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let raw = std::fs::read_to_string(session_path).unwrap();
+    assert!(
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["message"]["role"] == "user"
+                && entry["message"]["clientMessageId"] == "message-1"
+                && entry["message"]["clientTurnId"] == "turn-1")
+    );
+}
+
+#[tokio::test]
+async fn rpc_when_idle_start_for_both_modes_starts_and_answers_before_completion() {
+    for (kind, expected) in [("steer", "steer"), ("follow_up", "follow_up")] {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, gate, mut calls) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let session_path = temp.path().join("rpc-idle.jsonl");
+        let session_id = open_session(&core, &mut client, &session_path).await;
+        let input_core = core.clone();
+        let input = tokio::spawn(async move {
+            input_core.handle(Some("c"), &json!({"id":"start", "type":kind, "whenIdle":"start", "sessionId":session_id, "message":"start now", "clientMessageId":"idle-1", "clientTurnId":"idle-turn"}).to_string()).await
+        });
+        let response = reply_to(&mut client, "start").await;
+        assert_eq!(response["command"], expected);
+        assert_eq!(response["data"]["disposition"], "started");
+        assert_eq!(response["data"]["clientTurnId"], "idle-turn");
+        tokio::time::timeout(BOUND, calls.recv())
+            .await
+            .unwrap()
+            .expect("provider entered");
+        gate.send(true).unwrap();
+        tokio::time::timeout(BOUND, input)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let raw = std::fs::read_to_string(session_path).unwrap();
+        assert!(
+            raw.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|entry| entry["message"]["role"] == "user"
+                    && entry["message"]["clientTurnId"] == "idle-turn")
+        );
+    }
+}
+
+#[tokio::test]
+async fn rpc_queued_prompt_answers_before_active_turn_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, gate, mut calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let path = temp.path().join("rpc-queued.jsonl");
+    let session_id = open_session(&core, &mut client, &path).await;
+    let first_core = core.clone();
+    let first_session = session_id.clone();
+    let first = tokio::spawn(async move {
+        first_core
+            .handle(
+                Some("c"),
+                &json!({"id":"first","type":"prompt","sessionId":first_session,"message":"first"})
+                    .to_string(),
+            )
+            .await
+    });
+    assert_eq!(
+        reply_to(&mut client, "first").await["data"]["disposition"],
+        "started"
+    );
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .unwrap()
+        .expect("provider entered");
+    let queued_core = core.clone();
+    let queued = tokio::spawn(async move {
+        queued_core.handle(Some("c"), &json!({"id":"queued","type":"prompt","sessionId":session_id,"message":"later","streamingBehavior":"followUp","clientMessageId":"queued-1","clientTurnId":"queued-turn"}).to_string()).await
+    });
+    let response = reply_to(&mut client, "queued").await;
+    assert_eq!(response["data"]["disposition"], "queued");
+    assert_eq!(response["data"]["admission"]["state"], "queued");
+    assert_eq!(response["data"]["clientTurnId"], "queued-turn");
+    gate.send(true).unwrap();
+    tokio::time::timeout(BOUND, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(BOUND, queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Whether this host still holds the session loaded (the registry is the host's own open-session set).
 async fn loaded(core: &HostCore, session_id: &str) -> bool {
     core.registry.lock().await.get(session_id).is_some()

@@ -1242,6 +1242,30 @@ impl RpcClient {
         get_data(&response)
     }
 
+    /// senpi `attachSession` (senpi#8554): acquire a hold by identity without opening the session file or
+    /// revalidating its launch profile. Sets this client's routing session to the attached handle.
+    pub async fn attach_session(
+        &self,
+        session_id: &str,
+        durable_session_id: &str,
+    ) -> RpcClientResult<String> {
+        let data = self
+            .request_value(
+                serde_json::json!({"type": "attach_session", "sessionId": session_id, "durableSessionId": durable_session_id}),
+                false,
+            )
+            .await?;
+        let attached = data["sessionId"].as_str().unwrap_or_default().to_owned();
+        if !attached.is_empty() {
+            self.inner
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_id = Some(attached.clone());
+        }
+        Ok(attached)
+    }
+
     pub async fn close_session(&self, session_id: Option<&str>) -> RpcClientResult<()> {
         let session_id = session_id
             .map(str::to_owned)

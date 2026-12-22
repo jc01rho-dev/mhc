@@ -69,6 +69,7 @@ fn context() -> Context {
             content: UserContent::Text("hi".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         tools: None,
@@ -83,6 +84,7 @@ fn wire_context() -> Context {
             content: UserContent::Text("hello".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         tools: None,
@@ -325,6 +327,7 @@ fn request_context() -> Context {
                 )]),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::Assistant(std::sync::Arc::new(foreign_assistant_message(vec![
@@ -557,6 +560,7 @@ fn replays_a_native_devin_assistant_turn_under_its_own_response_id_and_thinking_
                 content: UserContent::Text("hi".into()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::Assistant(std::sync::Arc::new(native)),
@@ -592,6 +596,7 @@ fn carries_inline_images_on_user_prompts_and_tool_results() {
                 ]),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::ToolResult(maho_ai::types::ToolResultMessage {
@@ -1251,6 +1256,7 @@ async fn payload_hook_inspects_messages_and_tools_and_rewrites_transmitted_devin
         content: UserContent::Text("hello devin".into()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })];
     ctx.tools = Some(vec![maho_ai::types::Tool {

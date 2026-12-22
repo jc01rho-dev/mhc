@@ -38,6 +38,7 @@ fn user_message(text: &str) -> AgentMessage {
         content: UserContent::Blocks(vec![ContentBlock::text(text)]),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))
 }
@@ -359,6 +360,7 @@ fn serializes_a_conversation_for_summarization() {
             content: UserContent::Blocks(vec![ContentBlock::text("hello")]),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }),
         Message::Assistant(std::sync::Arc::new(

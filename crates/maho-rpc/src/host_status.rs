@@ -158,17 +158,34 @@ async fn read_host_status_in_key_root(
     // only spend a second budget on a hung endpoint.
     let silent_or_stopping = host.as_ref().is_none_or(|host| {
         host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Stopping)
+            || host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
     });
-    let listing = if silent_or_stopping {
-        Vec::new()
+    let (listing, snapshot_restoring) = if silent_or_stopping {
+        (Vec::new(), None)
     } else {
-        parse_session_rows(&read_session_listing(socket, include_workers, timeout_ms).await)
+        let reply = read_session_listing(socket, include_workers, timeout_ms).await;
+        (
+            parse_session_rows(&reply),
+            restoring_from_listing_reply(&reply),
+        )
     };
     let sessions = count_sessions(&listing);
     let claims = crate::host_status_rows::read_claim_rows(&paths, &generations);
     let env_keys = crate::host_daemon_env::read_daemon_env_keys(&paths)?;
     let mut report = serde_json::json!({"reachable":host.is_some()||refusal.is_some(),"refusal":refusal.as_ref().map(|refusal|serde_json::json!({"code":refusal.code,"detail":refusal.detail})),"socket":socket,"pid":current.map(|row|row.pid),"processStartTime":process_start_time,"instanceId":host.as_ref().and_then(|host|host.instance_id.as_deref()).or_else(||current.map(|row|row.instance_id.as_str())),"generation":host.as_ref().and_then(|host|host.generation).or_else(||current.map(|row|row.generation)),"engineVersion":host.as_ref().and_then(|host|host.engine_version.as_deref()).or_else(||current.and_then(|row|row.engine_version.as_deref())),"capabilities":host.as_ref().map(|host|host.capabilities.as_slice()).unwrap_or(&[]),"launchProfile":host.as_ref().and_then(|host|host.launch_profile.as_ref()),"sessions":sessions,"zombies":metrics.zombies,"rss_mb":metrics.rss_mb,"host_rss_mb":metrics.host_rss_mb,"host_footprint_mb":metrics.host_footprint_mb,"open_fds":metrics.open_fds,"env_keys":env_keys,"generations":generation_status_rows(&generations),"pointer":pointer});
-    report["lifecycle"] = host_lifecycle(host.as_ref()).into();
+    let restoring = host.as_ref().is_some_and(|host| {
+        host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Ready)
+    }) && snapshot_restoring.unwrap_or_else(|| {
+        host.as_ref()
+            .and_then(|host| host.restoring)
+            .unwrap_or(false)
+    });
+    let lifecycle_str: Option<&'static str> = if restoring {
+        Some("restoring")
+    } else {
+        host_lifecycle(host.as_ref())
+    };
+    report["lifecycle"] = lifecycle_str.into();
     report["runtimeBuildId"] = host
         .as_ref()
         .and_then(|host| host.runtime_build_id.as_deref())
@@ -233,11 +250,31 @@ pub(crate) fn generation_status_rows(
         })
         .collect()
 }
-/// The answering host's lifecycle (`ready` / `stopping`); `None` when nothing answers or it predates the field.
+/// Whether a `list_sessions` reply carries takeover-in-progress progress (senpi#8653).
+fn restoring_from_listing_reply(reply: &Value) -> Option<bool> {
+    if !reply.is_object() {
+        return None;
+    }
+    let progress = reply.get("handover");
+    let progress = progress.filter(|p| p.is_object())?;
+    let pending = progress
+        .get("pending")
+        .and_then(Value::as_f64)
+        .map(|value| value > 0.0)
+        .unwrap_or(false);
+    let predecessor_draining = progress
+        .get("predecessor_draining")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(pending || predecessor_draining)
+}
+/// The answering host's lifecycle (`ready` / `stopping` / `unresponsive`); `None` when nothing answers or it predates
+/// the field.
 fn host_lifecycle(host: Option<&HostProtocolInfo>) -> Option<&'static str> {
     host?.lifecycle.map(|lifecycle| match lifecycle {
         crate::host_protocol_info::HostLifecycle::Ready => "ready",
         crate::host_protocol_info::HostLifecycle::Stopping => "stopping",
+        crate::host_protocol_info::HostLifecycle::Unresponsive => "unresponsive",
     })
 }
 /// The registered host's start time, only when it is the very generation `current` names (same instance and pid).
@@ -253,6 +290,23 @@ pub fn process_start_time_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_restoring_uses_none_for_missing_progress() {
+        assert_eq!(restoring_from_listing_reply(&Value::Null), None);
+        assert_eq!(restoring_from_listing_reply(&serde_json::json!({})), None);
+        assert_eq!(
+            restoring_from_listing_reply(&serde_json::json!({"handover": {"pending": 1}})),
+            Some(true)
+        );
+        assert_eq!(
+            restoring_from_listing_reply(
+                &serde_json::json!({"handover": {"pending": 0, "predecessor_draining": false}})
+            ),
+            Some(false)
+        );
+    }
+
     #[test]
     fn defaults_malformed_rows_and_counts_foreign_occupancy() {
         let counts = session_counts(

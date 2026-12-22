@@ -18,9 +18,17 @@ pub fn preflight_abandoned_response(
     id: Option<&str>,
     session_id: Option<&str>,
 ) -> serde_json::Value {
+    preflight_abandoned_input_response("prompt", id, session_id)
+}
+
+pub fn preflight_abandoned_input_response(
+    command: &str,
+    id: Option<&str>,
+    session_id: Option<&str>,
+) -> serde_json::Value {
     let mut record = json!({
         "type": "response",
-        "command": "prompt",
+        "command": command,
         "success": false,
         "error": PREFLIGHT_ABANDONED_MESSAGE,
         "errorCode": crate::rpc_types::RPC_ERROR_HANDOFF_PREFLIGHT_EXPIRED,

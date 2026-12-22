@@ -212,11 +212,6 @@ fn rows() -> Vec<(&'static str, ResumeFacts, bool)> {
             facts(in_state("waiting_background")),
             true,
         ),
-        (
-            "a drain hold",
-            held_by(facts(in_state("held")), &[("host-drain", "unattended")]),
-            true,
-        ),
         ("a notice not consumed", unconsumed_notice, true),
         (
             "a held record no hold explains",
@@ -247,6 +242,12 @@ fn rows() -> Vec<(&'static str, ResumeFacts, bool)> {
         (
             "held by a close",
             held_by(facts(in_state("held")), &[("closing", "unattended")]),
+            false,
+        ),
+        // senpi#8551: a handoff drain holds every open session, idle ones too.
+        (
+            "held by a handoff drain",
+            held_by(facts(in_state("held")), &[("host-drain", "unattended")]),
             false,
         ),
         (
