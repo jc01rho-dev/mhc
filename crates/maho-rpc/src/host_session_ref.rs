@@ -16,6 +16,8 @@ pub enum ResolvedSessionRef {
     /// A `list_sessions` row.
     Live(Value),
     Parked {
+        /// The listed handle of a `dormant` row; absent for a transcript the host does not list.
+        session_id: Option<String>,
         session_path: String,
         cwd: String,
         durable_session_id: String,
@@ -34,6 +36,23 @@ struct Transcript {
 
 fn field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
     row.get(key).and_then(Value::as_str)
+}
+
+/// senpi `fromRow`: a `dormant` listing row is a park the host lists without loading, and keeps the handle
+/// it is listed under (senpi#7609, senpi#8554). A session the host lists without `dormant` is live.
+fn from_row(row: &Value) -> ResolvedSessionRef {
+    if row.get("dormant").and_then(Value::as_bool) == Some(true)
+        && let (Some(path), Some(durable)) =
+            (field(row, "sessionPath"), field(row, "durableSessionId"))
+    {
+        return ResolvedSessionRef::Parked {
+            session_id: field(row, "sessionId").map(str::to_owned),
+            session_path: path.to_owned(),
+            cwd: field(row, "cwd").unwrap_or_default().to_owned(),
+            durable_session_id: durable.to_owned(),
+        };
+    }
+    ResolvedSessionRef::Live(row.clone())
 }
 
 /// `rows` is the host's `list_sessions` listing, fetched by the caller for this resolution.
@@ -61,7 +80,7 @@ pub(crate) async fn resolve_session_ref_within(
         .iter()
         .find(|row| field(row, "sessionId") == Some(reference))
     {
-        return ResolvedSessionRef::Live(handle.clone());
+        return from_row(handle);
     }
     if is_session_id(reference)
         && let Some(by_id) = resolve_durable_id_within(reference, rows, agent_dir, limit).await
@@ -88,7 +107,7 @@ pub(crate) async fn resolve_session_ref_within(
             .find(|row| field(row, "sessionPath").is_some_and(|path| same_path(path, reference)))
     });
     if let Some(live) = live {
-        return ResolvedSessionRef::Live(live.clone());
+        return from_row(live);
     }
     let resolved = if looks_like_path(reference) {
         parked_by_path(reference)
@@ -150,7 +169,7 @@ pub(crate) async fn resolve_durable_id_within(
         return Some(ResolvedSessionRef::Ambiguous(files.into_iter().collect()));
     }
     if let Some(row) = live_rows.first() {
-        return Some(ResolvedSessionRef::Live((*row).clone()));
+        return Some(from_row(row));
     }
     transcripts.into_iter().next().map(parked)
 }
@@ -203,6 +222,7 @@ fn parked_by_path(reference: &str) -> ResolvedSessionRef {
 
 fn parked(info: Transcript) -> ResolvedSessionRef {
     ResolvedSessionRef::Parked {
+        session_id: None,
         session_path: info.path,
         cwd: info.cwd,
         durable_session_id: info.id,
@@ -285,6 +305,7 @@ mod tests {
         assert_eq!(
             resolve_session_ref(&[], ID, agent_dir.path()).await,
             ResolvedSessionRef::Parked {
+                session_id: None,
                 session_path: path.to_string_lossy().into_owned(),
                 cwd: sessions.to_string_lossy().into_owned(),
                 durable_session_id: ID.to_owned(),
@@ -331,6 +352,7 @@ mod tests {
         assert_eq!(
             resolve_session_ref(&[], ID, agent_dir.path()).await,
             ResolvedSessionRef::Parked {
+                session_id: None,
                 session_path: named.to_string_lossy().into_owned(),
                 cwd: agent_dir
                     .path()
@@ -361,6 +383,7 @@ mod tests {
         assert!(matches!(
             resolve_durable_id_within(ID, &[], agent_dir.path(), 4).await,
             Some(ResolvedSessionRef::Parked {
+                session_id: _,
                 durable_session_id: _,
                 ..
             })
@@ -391,5 +414,26 @@ mod tests {
             resolve_session_ref_within(&[], ID, agent_dir.path(), 3).await,
             ResolvedSessionRef::TooMany(detail) if detail.contains("more than 3 session files")
         ));
+    }
+
+    // senpi#8554: a dormant row is a park that keeps its listed handle; without a durable id it cannot be reopened as
+    // one, and a row without `dormant: true` is live.
+    #[test]
+    fn a_dormant_row_resolves_to_its_park_under_the_listed_handle() {
+        let row = json!({"sessionId":"h1","sessionPath":"/w/a.jsonl","durableSessionId":"d1","cwd":"/w","dormant":true});
+        assert_eq!(
+            from_row(&row),
+            ResolvedSessionRef::Parked {
+                session_id: Some("h1".into()),
+                session_path: "/w/a.jsonl".into(),
+                cwd: "/w".into(),
+                durable_session_id: "d1".into(),
+            }
+        );
+        for (key, value) in [("dormant", json!(false)), ("durableSessionId", Value::Null)] {
+            let mut live = row.clone();
+            live[key] = value;
+            assert_eq!(from_row(&live), ResolvedSessionRef::Live(live.clone()));
+        }
     }
 }

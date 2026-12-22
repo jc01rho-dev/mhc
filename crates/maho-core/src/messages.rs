@@ -1030,6 +1030,43 @@ mod tests {
     }
 
     #[test]
+    fn convert_to_llm_keeps_multiple_language_notes_in_turn_order() {
+        let output = "build output ".repeat(500);
+        let messages = vec![
+            json!({"role":"user", "content":"이 문제를 확인해줘", "timestamp":1}),
+            json!({"role":"assistant", "content":[{"type":"toolCall", "id":"a"}], "stopReason":"toolUse", "timestamp":2}),
+            json!({"role":"toolResult", "toolCallId":"a", "content":[{"type":"text", "text":output.clone()}], "timestamp":3}),
+            json!({"role":"assistant", "content":[], "stopReason":"stop", "timestamp":4}),
+            json!({"role":"user", "content":"다시 확인해줘", "timestamp":5}),
+            json!({"role":"assistant", "content":[{"type":"toolCall", "id":"b"}], "stopReason":"toolUse", "timestamp":6}),
+            json!({"role":"toolResult", "toolCallId":"b", "content":[{"type":"text", "text":output}], "timestamp":7}),
+            json!({"role":"assistant", "content":[], "stopReason":"stop", "timestamp":8}),
+        ];
+        let converted = convert_to_llm(messages);
+        let roles: Vec<_> = converted
+            .iter()
+            .map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                Some("user"),
+                Some("assistant"),
+                Some("toolResult"),
+                Some("user"),
+                Some("assistant"),
+                Some("user"),
+                Some("assistant"),
+                Some("toolResult"),
+                Some("user"),
+                Some("assistant")
+            ]
+        );
+        assert_eq!(converted[2]["toolCallId"], "a");
+        assert_eq!(converted[7]["toolCallId"], "b");
+    }
+
+    #[test]
     fn convert_to_llm_neutralizes_saved_tool_transcripts_but_keeps_user_text() {
         let leak = "[Tool Call: lookup (id: toolu_old)]\nArguments: {\"key\":\"second\"}";
         let saved = json!({

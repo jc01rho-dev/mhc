@@ -49,6 +49,9 @@ pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
 pub trait HandoverParkedStore: Send + Sync {
     /// Every park, a claimed one that a host which died mid-reopen left behind included.
     fn read(&self) -> BoxFuture<'_, Vec<HandoverParkedEntry>>;
+    /// One park, revalidated against its own file only (senpi#4791 review): a reopen rechecks just the park it is
+    /// restoring, never every other park again.
+    fn current(&self, session_path: &str) -> BoxFuture<'_, Option<HandoverParkedEntry>>;
     /// Removes the park, a claimed one included: an explicit close that lands during a reopen is never undone.
     fn clear(&self, session_path: &str) -> BoxFuture<'_, ()>;
     fn drop_if_file_gone(&self, session_path: &str) -> BoxFuture<'_, ()>;
@@ -318,6 +321,43 @@ async fn reopen_one(
         );
         return;
     }
+    // senpi#4791: an explicit close clears the park without telling this watch, and a park written again for the same
+    // path is a different park: revalidate only THIS park against its own file, so neither is reopened from the stale
+    // read (senpi#4791 review: a single recheck, not the whole list again).
+    let current = store.current(&entry.session_path).await;
+    let Some(current) = current else {
+        return;
+    };
+    if park_identity(&current) != park_identity(&entry) {
+        return;
+    }
+    // oh-my-openagent#16533: a live standalone process (a TUI) runs this session: it is that process's, not this host's
+    // to restore, and a park kept for it would be offered to every later start again. A holder read that fails keeps
+    // the park for the next pass rather than opening it blind.
+    match crate::session_held::held_by_standalone_process(
+        &entry.session_path,
+        entry.durable_session_id.as_deref(),
+        crate::session_held::no_family,
+    )
+    .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            store.clear(&entry.session_path).await;
+            eprintln!(
+                "senpi rpc successor dropped parked session {}: a live standalone process holds it",
+                entry.session_path
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "senpi rpc successor kept parked session {}: unable to inspect session holders: {error}",
+                entry.session_path
+            );
+            return;
+        }
+    }
     // senpi#7426: a session its host had put away stays parked until a client opens it.
     if !served_when_host_ended(&entry) {
         return;
@@ -536,6 +576,22 @@ mod tests {
                     }
                 }
                 parks
+            })
+        }
+        fn current(&self, session_path: &str) -> BoxFuture<'_, Option<HandoverParkedEntry>> {
+            let path = session_path.to_owned();
+            Box::pin(async move {
+                if let Some(entry) = locked(&self.entries)
+                    .iter()
+                    .find(|park| park.session_path == path)
+                    .cloned()
+                {
+                    return Some(entry);
+                }
+                locked(&self.claimed)
+                    .iter()
+                    .find(|park| park.session_path == path)
+                    .cloned()
             })
         }
         fn clear(&self, session_path: &str) -> BoxFuture<'_, ()> {

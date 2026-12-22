@@ -23,13 +23,25 @@ pub struct FactsExtractorRunner {
     pub queue: FactsQueue,
     pub failures: FactsFailureStore,
     active: AtomicBool,
+    /// The running drain's own abort (pin `activeAbort`): [`Self::cancel_active`] aborts it so the
+    /// drain stops between batches too, not only inside an in-flight child (#13319).
+    drain_abort: std::sync::Mutex<Option<FactsAbortSignal>>,
+    /// `true` while a drain holds the launch latch; [`Self::cancel_active`] waits for `false`.
+    launch_state: tokio::sync::watch::Sender<bool>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub spawner: Option<Arc<dyn crate::facts_child_spawner::FactsChildSessionSpawner>>,
 }
-struct ActiveLaunch<'a>(&'a AtomicBool);
+struct ActiveLaunch<'a>(&'a FactsExtractorRunner);
 impl Drop for ActiveLaunch<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut slot = self
+            .0
+            .drain_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+        self.0.active.store(false, Ordering::Release);
+        self.0.launch_state.send_replace(false);
     }
 }
 pub struct FactsAttemptInput<'a> {
@@ -48,6 +60,7 @@ pub type NativeFactsSandbox = Arc<
 >;
 pub struct NativeFactsAttemptOptions {
     pub resolve_model: Arc<dyn Fn() -> Result<ReflectionModelResolution, String> + Send + Sync>,
+    pub catalog: Option<Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
     pub env: std::collections::BTreeMap<String, String>,
     pub config_sources: Vec<crate::worker::model_preflight::ConfigSource>,
     pub launch: crate::worker::model_preflight::Launcher,
@@ -81,9 +94,18 @@ impl crate::facts_wiring::FactsExtractorPort for NativeFactsExtractorPort {
         let signal = signal.cloned();
         Box::pin(async move {
             runner
-                .launch_pending(signal.as_ref(), || attempt(runner.clone(), signal.clone()))
+                .launch_pending_with(signal.as_ref(), |owned| {
+                    attempt(runner.clone(), Some(owned.clone()))
+                })
                 .await
                 .map(|_| ())
+        })
+    }
+    fn cancel_active(&mut self) -> crate::facts_wiring::FactsExtractorWork {
+        let runner = self.runner.clone();
+        Box::pin(async move {
+            runner.cancel_active().await;
+            Ok(())
         })
     }
     fn reconcile_pending(
@@ -100,7 +122,9 @@ impl crate::facts_wiring::FactsExtractorPort for NativeFactsExtractorPort {
                 return Ok(());
             }
             runner
-                .launch_pending(signal.as_ref(), || attempt(runner.clone(), signal.clone()))
+                .launch_pending_with(signal.as_ref(), |owned| {
+                    attempt(runner.clone(), Some(owned.clone()))
+                })
                 .await
                 .map(|_| ())
         })
@@ -138,12 +162,12 @@ impl FactsExtractorRunner {
                         let do_not_record=memory_core::receipts::owner::SuppressionSet::load(&runner.identity.paths.runtime)?.do_not_record();
                         let mut cache=cache.lock().await;
                         let sandbox=options.sandbox.as_deref().map(|sandbox|sandbox as &(dyn Fn(crate::worker::spawn_types::FactsSpawnArgs)->Result<crate::worker::spawn_types::FactsSpawnArgs,String>+Sync));
-                        runner.execute_child(&mut cache,crate::worker::facts_child_launch::FactsChildLaunchInput{
+                        runner.execute_child_with_catalog(&mut cache,crate::worker::facts_child_launch::FactsChildLaunchInput{
                             sandbox,
                             run_id:&run_id,run_dir:&dir,payload:(&payload).into(),do_not_record:&do_not_record,oversized:false,agreements:payload.agreements.is_some(),record_limits:None,resolution:&resolution,env:&options.env,config_sources:&options.config_sources,launch:&options.launch,hard_deadline_at:chrono::Utc::now().timestamp_millis() as f64+options.deadline_ms as f64,
                             options:crate::worker::spawn_supervisor::FactsChildOptions{termination_grace_ms:options.termination_grace_ms as f64,max_output_bytes:options.max_output_bytes,supervisor_command:&options.supervisor_command,supervisor_args:&options.supervisor_args,batch_id:&batch,queued:&ledger.queued,launched_at:chrono::DateTime::parse_from_rfc3339(&ledger.started_at).map_err(|error|error.to_string())?.timestamp_millis()},
                             signal:child_signal,
-                        },&options.people,&mut |message|(options.warn)(message)).await
+                        },options.catalog.as_ref(),&options.people,&mut |message|(options.warn)(message)).await
                     }
                 },&mut warn).await
                 })
@@ -174,6 +198,8 @@ impl FactsExtractorRunner {
             queue,
             failures,
             active: AtomicBool::new(false),
+            drain_abort: std::sync::Mutex::new(None),
+            launch_state: tokio::sync::watch::Sender::new(false),
             now,
             spawner,
         }
@@ -181,23 +207,79 @@ impl FactsExtractorRunner {
     pub async fn launch_pending<F: Future<Output = Result<FactsLaunchResult, String>>>(
         &self,
         signal: Option<&FactsAbortSignal>,
-        attempt: impl FnMut() -> F,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<FactsLaunchResult, String> {
+        self.launch_pending_with(signal, move |_| attempt()).await
+    }
+    /// The drain owns its own abort (pin `launchPending`'s `AbortController`): every attempt gets
+    /// that owned signal, so [`Self::cancel_active`] stops the loop between attempts and reaches a
+    /// child that has not published yet. A caller's `signal` is forwarded into it (pin
+    /// `AbortSignal.any([signal, abort.signal])`). Without it a cancel landing after one batch
+    /// finished let the drain launch, finalize and write into a runtime tree its owner had already
+    /// released (#13319).
+    pub async fn launch_pending_with<F: Future<Output = Result<FactsLaunchResult, String>>>(
+        &self,
+        signal: Option<&FactsAbortSignal>,
+        mut attempt: impl FnMut(&FactsAbortSignal) -> F,
     ) -> Result<FactsLaunchResult, String> {
         if signal.is_some_and(FactsAbortSignal::is_aborted) {
             return Ok(FactsLaunchResult::Skipped);
         }
-        if self
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        let owned = FactsAbortSignal::new();
         {
-            return Ok(FactsLaunchResult::Active);
+            // The latch, the owned abort and the launch state publish under one lock, so a
+            // concurrent cancel either precedes this drain or sees (and aborts) it.
+            let mut slot = self
+                .drain_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self
+                .active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(FactsLaunchResult::Active);
+            }
+            *slot = Some(owned.clone());
+            self.launch_state.send_replace(true);
         }
-        let _active = ActiveLaunch(&self.active);
-        crate::facts_drain::drain_facts_launches(attempt, || {
-            signal.is_some_and(FactsAbortSignal::is_aborted)
-        })
-        .await
+        let _active = ActiveLaunch(self);
+        let drain = crate::facts_drain::drain_facts_launches(
+            || attempt(&owned),
+            || owned.is_aborted() || signal.is_some_and(FactsAbortSignal::is_aborted),
+        );
+        let Some(external) = signal else {
+            return drain.await;
+        };
+        tokio::pin!(drain);
+        let forward = external.aborted();
+        tokio::pin!(forward);
+        let mut forwarded = false;
+        loop {
+            tokio::select! {
+                result = &mut drain => break result,
+                () = &mut forward, if !forwarded => {
+                    owned.abort();
+                    forwarded = true;
+                }
+            }
+        }
+    }
+    /// Stops the running drain between batches and its in-flight child (both read the drain's
+    /// owned abort), then waits until the drain has released the launch latch (pin
+    /// `cancelActive`): nothing it launched writes after this resolves.
+    pub async fn cancel_active(&self) {
+        let mut settled = {
+            let slot = self
+                .drain_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(abort) = slot.as_ref() {
+                abort.abort();
+            }
+            self.launch_state.subscribe()
+        };
+        let _ = settled.wait_for(|active| !*active).await;
     }
     pub async fn launch_pending_once<F: Future<Output = Result<FactsLaunchResult, String>>>(
         &self,
@@ -544,6 +626,17 @@ impl FactsExtractorRunner {
         people: &memory_core::facts::person_routing::FactsPeopleRouting,
         warn: &mut (dyn FnMut(&str) + Send),
     ) -> Result<FactsLaunchResult, String> {
+        self.execute_child_with_catalog(cache, input, None, people, warn)
+            .await
+    }
+    pub async fn execute_child_with_catalog(
+        &self,
+        cache: &mut crate::worker::model_preflight::ModelPreflight,
+        input: crate::worker::facts_child_launch::FactsChildLaunchInput<'_>,
+        catalog: Option<&Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
+        people: &memory_core::facts::person_routing::FactsPeopleRouting,
+        warn: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<FactsLaunchResult, String> {
         let dir = input.run_dir;
         let run = input.run_id;
         let batch = input.options.batch_id;
@@ -558,9 +651,10 @@ impl FactsExtractorRunner {
                 .execute_child_in_process(spawner.as_ref(), input, people, &targets, warn)
                 .await;
         }
-        let child = match crate::worker::facts_child_launch::launch_facts_model_chain(
+        let child = match crate::worker::facts_child_launch::launch_facts_model_chain_with_catalog(
             cache,
             input,
+            catalog,
             |message| warn(message),
         )
         .await
@@ -670,6 +764,13 @@ impl FactsExtractorRunner {
         let signal = input.signal.clone().unwrap_or_default();
         let cancel_state = signal.flag();
 
+        // The child runs from the identity's one stable work dir, pre-created here through the
+        // EINTR-resilient fs boundary (senpi#8850).
+        let work_dir = self.identity.paths.child_work.clone();
+        if let Err(err) = memory_core::fs::create_dir_all(&work_dir) {
+            return Err(format!("failed to create facts child work dir: {err}"));
+        }
+
         let payload_path = dir.join("facts-payload.json");
         if let Err(err) = std::fs::write(&payload_path, input.payload.render()) {
             return Err(format!("failed to write facts-payload.json: {err}"));
@@ -756,6 +857,7 @@ impl FactsExtractorRunner {
         let spawn_input = crate::facts_child_spawner::FactsChildSpawnInput {
             run_id: run.to_owned(),
             run_dir: dir.to_path_buf(),
+            work_dir,
             model_candidates,
             persona,
             prompt: prompt_text,
@@ -1173,6 +1275,7 @@ mod tests {
                     missing_providers: None,
                 })
             }),
+            catalog: None,
             env: Default::default(),
             config_sources: vec![],
             launch: crate::worker::model_preflight::Launcher {
@@ -1586,6 +1689,183 @@ mod tests {
             FactsLaunchResult::Empty
         );
     }
+    fn people() -> memory_core::facts::person_routing::FactsPeopleRouting {
+        memory_core::facts::person_routing::FactsPeopleRouting {
+            enabled: true,
+            max_entries: 40,
+            max_entry_chars: 200,
+        }
+    }
+    type StartedSender = std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+    /// A port whose first attempt reports `started`, then holds until its drain signal aborts and
+    /// returns `first`; every later attempt is counted and would commit again.
+    fn held_port(
+        runner: Arc<FactsExtractorRunner>,
+        first: FactsLaunchResult,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        started: tokio::sync::oneshot::Sender<()>,
+    ) -> NativeFactsExtractorPort {
+        let started: Arc<StartedSender> = Arc::new(std::sync::Mutex::new(Some(started)));
+        NativeFactsExtractorPort {
+            runner,
+            attempt: Arc::new(move |_, signal| {
+                let call = attempts.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let first = first.clone();
+                Box::pin(async move {
+                    if call > 0 {
+                        return Ok(FactsLaunchResult::Committed {
+                            run_id: format!("facts-{call}"),
+                            sha: "bbb".into(),
+                        });
+                    }
+                    let signal = signal.ok_or("the drain attempt carries no signal")?;
+                    if let Some(started) = started.lock().unwrap().take() {
+                        started.send(()).unwrap();
+                    }
+                    signal.aborted().await;
+                    Ok(first)
+                })
+            }),
+            people: people(),
+            warn: Arc::new(|error| panic!("{error}")),
+        }
+    }
+    #[tokio::test]
+    async fn given_a_drain_whose_first_batch_just_committed_when_cancel_active_lands_before_the_next_batch_then_the_drain_launches_nothing_more_and_nothing_writes_after_cancel_resolves()
+     {
+        use crate::facts_wiring::FactsExtractorPort;
+        // given: a successful first batch would continue the drain; it settles only once the cancel
+        // has landed - the window between drain attempts the in-flight child cancel never covered.
+        let root = tempfile::tempdir().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let first = FactsLaunchResult::Committed {
+            run_id: "facts-0".into(),
+            sha: "aaa".into(),
+        };
+        let mut port = held_port(
+            Arc::new(runner(root.path())),
+            first,
+            attempts.clone(),
+            started,
+        );
+        let settled = Arc::new(AtomicBool::new(false));
+        let launch = port.launch_pending(None);
+        let launched = {
+            let settled = settled.clone();
+            async move {
+                let result = launch.await;
+                settled.store(true, Ordering::SeqCst);
+                result
+            }
+        };
+        // when
+        let cancelled = async {
+            started_rx.await.unwrap();
+            port.cancel_active().await.unwrap();
+            (
+                settled.load(Ordering::SeqCst),
+                attempts.load(Ordering::SeqCst),
+            )
+        };
+        let (result, (settled_at_cancel, attempts_at_cancel)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(launched, cancelled)
+            })
+            .await
+            .unwrap();
+        // then: one batch, the drain settled before cancel resolved and launched nothing more.
+        result.unwrap();
+        assert!(settled_at_cancel);
+        assert_eq!(attempts_at_cancel, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn given_a_test_teardown_while_a_drains_child_is_still_running_when_the_fixture_cleans_up_then_the_drain_has_settled_before_the_root_is_removed()
+     {
+        use crate::facts_wiring::FactsExtractorPort;
+        // given: a launch nobody awaits whose child never goes idle on its own; only the cancel
+        // reaches it. (The TS fixture's runner registry has no Rust counterpart: the teardown here
+        // is the cancel itself, followed by removing the root.)
+        let root = tempfile::tempdir().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let runner = Arc::new(runner(root.path()));
+        let mut port = held_port(
+            runner.clone(),
+            FactsLaunchResult::Failed {
+                run_id: "facts-0".into(),
+            },
+            attempts.clone(),
+            started,
+        );
+        let launch = tokio::spawn(port.launch_pending(None));
+        started_rx.await.unwrap();
+        // when
+        tokio::time::timeout(std::time::Duration::from_secs(5), port.cancel_active())
+            .await
+            .unwrap()
+            .unwrap();
+        // then: the latch is released before the root goes, and the launch itself has finished.
+        assert!(!runner.active.load(Ordering::SeqCst));
+        root.close().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), launch)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn a_shutdown_signal_aborting_mid_drain_reaches_the_drains_owned_signal() {
+        // The owned drain signal follows the caller's (pin `AbortSignal.any([signal, abort.signal])`).
+        let root = tempfile::tempdir().unwrap();
+        let runner = runner(root.path());
+        let external = FactsAbortSignal::new();
+        let (started, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut started = Some(started);
+        let mut calls = 0;
+        let launch = runner.launch_pending_with(Some(&external), |owned| {
+            calls += 1;
+            let owned = owned.clone();
+            let started = started.take();
+            async move {
+                if let Some(started) = started {
+                    started.send(()).unwrap();
+                }
+                owned.aborted().await;
+                Ok(FactsLaunchResult::Committed {
+                    run_id: "facts-0".into(),
+                    sha: "aaa".into(),
+                })
+            }
+        });
+        let abort = async {
+            started_rx.await.unwrap();
+            external.abort();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(launch, abort)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Ok(FactsLaunchResult::Committed { .. })));
+        assert_eq!(calls, 1);
+    }
+    #[tokio::test]
+    async fn cancel_active_without_a_running_drain_resolves_and_leaves_the_next_launch_free() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = runner(root.path());
+        runner.cancel_active().await;
+        assert_eq!(
+            runner
+                .launch_pending(None, || std::future::ready(Ok(FactsLaunchResult::Empty)))
+                .await
+                .unwrap(),
+            FactsLaunchResult::Empty
+        );
+    }
     #[tokio::test]
     async fn empty_queue_does_not_initialize_repository() {
         let root = tempfile::tempdir().unwrap();
@@ -1622,6 +1902,10 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(input.tool_allowlist, vec!["record_fact"]);
                 assert_eq!(input.custom_tools.len(), 1);
+                // senpi#8850: the child runs from the identity's stable, pre-created work dir.
+                assert!(input.work_dir.is_dir());
+                assert!(input.work_dir.ends_with("child-work"));
+                assert_ne!(input.work_dir, input.run_dir);
                 Ok(crate::facts_child_spawner::FactsChildSessionResult {
                     completed: true,
                     timed_out: false,

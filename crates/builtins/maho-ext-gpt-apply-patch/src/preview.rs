@@ -12,14 +12,30 @@ pub struct PatchFileSnapshot {
     pub binary: bool,
     pub bytes: Option<Vec<u8>>,
 }
+/// Opens through the identity guard, so a patch can neither read nor replace a device identity file (senpi#7528).
 pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, std::io::Error> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    use tokio::io::AsyncReadExt;
+    let mut file = match maho_machine_ops::open_tool_file(
+        path,
+        maho_machine_ops::ToolFileOpen::read(),
+    )
+    .await
+    {
+        Ok(file) => file,
+        Err(error) if error.code == maho_machine_ops::OpErrorCode::NotFound => {
             return Ok(PatchFileSnapshot::default());
         }
-        Err(error) => return Err(error),
+        // Keep the permission kind so a refused open still reports EACCES/EPERM to the caller.
+        Err(error) if error.code == maho_machine_ops::OpErrorCode::PermissionDenied => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                error.message,
+            ));
+        }
+        Err(error) => return Err(std::io::Error::other(error.message)),
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
     if bytes.contains(&0) {
         return Ok(PatchFileSnapshot {
             exists: true,

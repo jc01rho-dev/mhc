@@ -1,6 +1,6 @@
 use super::{
     memory_launch_preflight::{
-        MemoryLaunchPreflightInput, resolve_and_preflight_memory_launch_typed,
+        MemoryLaunchPreflightInput, resolve_and_preflight_memory_launch_typed_with_catalog,
     },
     memory_model_attempts::{
         MemoryModelAttempt, MemoryModelAttemptError, ReflectionModelCandidate,
@@ -43,6 +43,14 @@ pub async fn launch_facts_model_chain(
     input: FactsChildLaunchInput<'_>,
     warn: impl FnOnce(&str),
 ) -> Result<MemoryModelAttempt, MemoryModelAttemptError> {
+    launch_facts_model_chain_with_catalog(cache, input, None, warn).await
+}
+pub async fn launch_facts_model_chain_with_catalog(
+    cache: &mut ModelPreflight,
+    input: FactsChildLaunchInput<'_>,
+    catalog: Option<&std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
+    warn: impl FnOnce(&str),
+) -> Result<MemoryModelAttempt, MemoryModelAttemptError> {
     let ReflectionModelResolution::Resolved {
         model,
         thinking,
@@ -61,7 +69,7 @@ pub async fn launch_facts_model_chain(
             "oversized facts input does not fit the pinned model budget".into(),
         ));
     }
-    resolve_and_preflight_memory_launch_typed(
+    resolve_and_preflight_memory_launch_typed_with_catalog(
         cache,
         MemoryLaunchPreflightInput {
             first: ReflectionModelCandidate {
@@ -77,6 +85,7 @@ pub async fn launch_facts_model_chain(
             surface_name: "facts",
             now_ms: options.launched_at,
         },
+        catalog,
         warn,
         |candidate, attempt, next_attempt| async move {
             let args = prepare_facts_spawn(PrepareFactsSpawnInput {

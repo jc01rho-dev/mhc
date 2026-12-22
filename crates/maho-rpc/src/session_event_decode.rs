@@ -6,8 +6,9 @@ use serde_json::Value;
 
 use maho_ext_api::{
     AbortSource, AgentEvent, AgentSessionEvent, CompactionReason, CompactionRejectionCause,
-    ModelBudget, ModelSelectSource, QueuedInput, ServiceTier, SessionEntry, SkillInvocation,
-    StreamingBehavior, ToolHookLifecycleEvent, ToolHookName, ToolHookPhase, ToolHookStatus,
+    HostShutdownCause, ModelBudget, ModelSelectSource, QueuedInput, ServiceTier, SessionEntry,
+    SkillInvocation, StreamingBehavior, ToolHookLifecycleEvent, ToolHookName, ToolHookPhase,
+    ToolHookStatus,
 };
 
 fn get<T: DeserializeOwned>(record: &Value, key: &str) -> Option<T> {
@@ -203,7 +204,19 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
         }
         "agent_settled" => Some(E::AgentSettled),
         "agent_idle" => Some(E::AgentIdle),
-        "session_abort" => Some(E::SessionAbort),
+        "session_abort" => Some(E::SessionAbort {
+            abort_source: record
+                .get("abortSource")
+                .and_then(Value::as_str)
+                .and_then(abort_source),
+            abort_cause: record
+                .get("abortCause")
+                .and_then(|cause| cause.get("kind"))
+                .and_then(Value::as_str)
+                .and_then(|kind| {
+                    (kind == "host_shutdown").then_some(HostShutdownCause::HostShutdown)
+                }),
+        }),
         "continuation_error" => Some(E::ContinuationError {
             error_message: get(record, "errorMessage")?,
         }),
@@ -524,7 +537,14 @@ mod tests {
         let events = vec![
             AgentSessionEvent::AgentSettled,
             AgentSessionEvent::AgentIdle,
-            AgentSessionEvent::SessionAbort,
+            AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
+            AgentSessionEvent::SessionAbort {
+                abort_source: Some(AbortSource::System),
+                abort_cause: Some(HostShutdownCause::HostShutdown),
+            },
             AgentSessionEvent::ContinuationError {
                 error_message: "boom".into(),
             },

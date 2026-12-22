@@ -234,6 +234,29 @@ fn given_the_host_refuses_the_open_for_a_holder_or_a_bad_path_when_it_is_woken_t
     }
 }
 
+// omo 956dd7cd51: an open the host refuses as `host_busy` (its internal hop was busy) or `host_overloaded` is a
+// wait, not a failure, and the wake keeps the `errorData.retry_after_ms` the host named.
+#[test]
+fn given_a_busy_host_refuses_the_open_when_it_is_woken_then_the_answer_is_busy_with_its_retry_delay()
+ {
+    for code in ["host_busy", "host_overloaded"] {
+        let s = setup(always(refusal(
+            code,
+            Some(json!({ "reason": "internal_connection_busy", "retry_after_ms": 375 })),
+        )));
+        write_session_file(&s.h.sessions(), "s1", &json!({}), "--tmp-project--");
+        assert_eq!(
+            run(&s, "s1"),
+            WakeOutcome::Busy {
+                code: code.into(),
+                retry_after_ms: Some(375),
+            }
+        );
+        assert_eq!(frame_count(&s), 1);
+        assert!(s.h.store.woken().list().expect("list").is_empty());
+    }
+}
+
 #[test]
 fn given_a_transient_failure_when_it_is_woken_then_the_row_goes_back_to_requested_with_one_attempt_and_a_next_attempt_time()
  {

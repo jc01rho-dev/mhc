@@ -48,7 +48,8 @@ impl TransformedMarkdown {
             applied_width: None,
         }
     }
-    pub fn set_raw(&mut self, raw: &str) {
+    pub fn set_raw(&mut self, raw: &str, streaming: bool) {
+        self.markdown.set_streaming(streaming);
         if self.raw == raw {
             return;
         }

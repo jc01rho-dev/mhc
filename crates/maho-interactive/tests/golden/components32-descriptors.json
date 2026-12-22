@@ -191,11 +191,6 @@
         "text": ""
       },
       {
-        "kind": "thinking-label",
-        "text": "\u001b[3m\u001b[38;5;109mThought: 500ms\u001b[39m\u001b[23m",
-        "thinkingRun": 0
-      },
-      {
         "kind": "thinking-md",
         "text": "first",
         "thinkingRun": 0
@@ -246,11 +241,6 @@
       {
         "kind": "spacer",
         "text": ""
-      },
-      {
-        "kind": "thinking-label",
-        "text": "\u001b[3m\u001b[38;5;109mThought: 900ms\u001b[39m\u001b[23m",
-        "thinkingRun": 0
       },
       {
         "kind": "thinking-md",

@@ -197,7 +197,7 @@ impl FactsRecordTool {
         {
             Ok(rec) => rec,
             Err(err) => {
-                let signature = params.to_string();
+                let signature = canonical_call(params);
                 let first = self
                     .refused
                     .lock()
@@ -365,6 +365,32 @@ pub fn payload_exchanges(
         }
     }
     exchanges
+}
+
+/// A call's arguments with every object's keys sorted, so a resend that only reorders keys is the same call (#10929).
+fn canonical_call(value: &serde_json::Value) -> String {
+    sorted_value(value).to_string()
+}
+
+/// Rebuild `value` with every object's keys sorted and array order untouched. The key comparison is
+/// UTF-16 code-unit order, matching the JavaScript `<` upstream sorts with.
+fn sorted_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(entries) => {
+            let mut sorted_entries: Vec<(&String, &serde_json::Value)> = entries.iter().collect();
+            sorted_entries
+                .sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+            let sorted = sorted_entries
+                .into_iter()
+                .map(|(key, entry)| (key.clone(), sorted_value(entry)))
+                .collect();
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_value).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 fn error_result(reason: &str) -> FactsRecordToolResult {

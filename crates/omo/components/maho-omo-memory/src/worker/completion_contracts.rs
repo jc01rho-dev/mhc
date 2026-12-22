@@ -74,6 +74,10 @@ pub struct ReflectionCompletionRecord {
     pub merged_commit_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_changed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consecutive_failures: Option<usize>,
     pub delivery: CompletionDelivery,

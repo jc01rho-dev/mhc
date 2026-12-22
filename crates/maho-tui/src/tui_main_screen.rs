@@ -536,7 +536,7 @@ impl TuiMainScreen {
 
     pub fn restore_render_state(&mut self, restore_state: TuiMainScreenRenderState) {
         let mut state = self.base.state.borrow_mut();
-        state.previous_lines = restore_state
+        let restored_lines = restore_state
             .previous_lines
             .into_iter()
             .map(|line| {
@@ -547,6 +547,9 @@ impl TuiMainScreen {
                 }
             })
             .collect();
+        TuiBase::set_previous_lines(&mut state, restored_lines, 0);
+        // A frame restored from another renderer is not the one this TUI painted.
+        state.previous_lines_painted = false;
         state.previous_kitty_image_ids = Default::default();
         state.previous_width = restore_state.previous_width;
         state.previous_height = restore_state.previous_height;

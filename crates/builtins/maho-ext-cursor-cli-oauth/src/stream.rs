@@ -587,6 +587,7 @@ mod tests {
             content: maho_ai::types::UserContent::Text(text.into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })
     }

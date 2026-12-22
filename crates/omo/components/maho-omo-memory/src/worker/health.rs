@@ -25,6 +25,9 @@ pub struct HealthCounts {
 #[derive(Clone, Debug, Default)]
 pub struct ReflectionHealth {
     pub streak: usize,
+    pub all_dropped_streak: usize,
+    pub all_dropped_run_ids: Vec<String>,
+    pub streak_run_ids: Vec<String>,
     pub fingerprint: String,
     pub last_failure: Option<LastFailure>,
     pub last_success_at: Option<String>,
@@ -37,10 +40,18 @@ pub struct ReflectionHealth {
 struct HealthRecord {
     run_id: Option<String>,
     outcome: ReflectionOutcome,
+    dropped_count: usize,
     reason: Option<String>,
     detail: Option<String>,
     finished_at: String,
     delivery: Option<serde_json::Value>,
+}
+fn is_all_dropped(record: &HealthRecord) -> bool {
+    record.outcome == ReflectionOutcome::NoChanges && record.dropped_count > 0
+}
+fn is_success(record: &HealthRecord) -> bool {
+    record.outcome == ReflectionOutcome::Merged
+        || (record.outcome == ReflectionOutcome::NoChanges && !is_all_dropped(record))
 }
 fn read_health_record(bytes: &[u8]) -> Option<HealthRecord> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -51,6 +62,11 @@ fn read_health_record(bytes: &[u8]) -> Option<HealthRecord> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
         outcome: serde_json::from_value(value.get("outcome")?.clone()).ok()?,
+        dropped_count: value
+            .get("droppedCount")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
         reason: value
             .get("reason")
             .and_then(serde_json::Value::as_str)
@@ -126,12 +142,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
     }
     let failures: Vec<&HealthRecord> = records
         .iter()
-        .take_while(|record| {
-            !matches!(
-                record.outcome,
-                ReflectionOutcome::Merged | ReflectionOutcome::NoChanges
-            )
-        })
+        .take_while(|record| !is_success(record))
         .filter(|record| record.outcome == ReflectionOutcome::Failed)
         .collect();
     let stale = failures
@@ -140,6 +151,10 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
         .is_some_and(|time| now.saturating_sub(time) > REFLECTION_HEALTH_STALE_MS);
     if !stale {
         health.streak = failures.len();
+        health.streak_run_ids = failures
+            .iter()
+            .filter_map(|record| record.run_id.clone())
+            .collect();
         health.streak_since_iso = failures.last().map(|record| record.finished_at.clone());
         health.recent_failure_fingerprints = failures
             .iter()
@@ -161,6 +176,21 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
             .map(|(fingerprint, _)| fingerprint)
             .unwrap_or_default();
     }
+    if records
+        .first()
+        .and_then(|record| timestamp(&record.finished_at))
+        .is_some_and(|time| now.saturating_sub(time) <= REFLECTION_HEALTH_STALE_MS)
+    {
+        let all_dropped: Vec<&HealthRecord> = records
+            .iter()
+            .take_while(|record| is_all_dropped(record))
+            .collect();
+        health.all_dropped_streak = all_dropped.len();
+        health.all_dropped_run_ids = all_dropped
+            .iter()
+            .filter_map(|record| record.run_id.clone())
+            .collect();
+    }
     health.last_failure = records
         .iter()
         .find(|record| record.outcome == ReflectionOutcome::Failed)
@@ -171,12 +201,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
         });
     health.last_success_at = records
         .iter()
-        .find(|record| {
-            matches!(
-                record.outcome,
-                ReflectionOutcome::Merged | ReflectionOutcome::NoChanges
-            )
-        })
+        .find(|record| is_success(record))
         .map(|record| record.finished_at.clone());
     health.last_outcome = records.first().map(|record| LastOutcome {
         run_id: record.run_id.clone().unwrap_or_default(),

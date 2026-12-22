@@ -241,6 +241,112 @@ async fn test_one_record_fact_call_writes_extraction_and_finalizes_cleanly() {
     assert_eq!(extraction.lines().count(), 1);
 }
 
+/// facts-in-process-launch.test.ts (senpi#8850): "#given a facts run #when its child session is
+/// created #then it runs unpersisted from the identity's stable work dir". The native session
+/// options are not observable from here, so the run is judged by what it leaves on disk: the work
+/// dir exists apart from the run dir, and no session transcript lands in either.
+#[tokio::test]
+async fn given_a_facts_run_when_its_child_session_is_created_then_it_runs_unpersisted_from_the_identitys_stable_work_dir()
+ {
+    let fixture = create_fixture(None, vec![]);
+    fixture.provider.set_responses(vec![
+        faux_assistant_message("No durable facts to record.", Default::default()).into(),
+    ]);
+    let payload = FactsPayload {
+        agreement_event_version: Some(1),
+        version: 1,
+        identity: "agent".into(),
+        today: "2026-10-25".into(),
+        known_people: vec![],
+        primary_human: FactsPrimaryHuman {
+            slug: "human".into(),
+            aliases: vec![],
+        },
+        entries: vec![],
+        agreements: None,
+    };
+    let run_id = fixture
+        .run_dir
+        .file_name()
+        .expect("run dir name")
+        .to_string_lossy()
+        .into_owned();
+    let resolution = ReflectionModelResolution::Resolved {
+        category: "quick".into(),
+        model: "faux/faux-1".into(),
+        thinking: None,
+        source: None,
+        fallbacks: vec![],
+    };
+    let people = FactsPeopleRouting {
+        enabled: true,
+        max_entries: 40,
+        max_entry_chars: 200,
+    };
+    let supervisor_args: Vec<String> = Vec::new();
+    let input = FactsChildLaunchInput {
+        sandbox: None,
+        run_id: &run_id,
+        run_dir: &fixture.run_dir,
+        payload: (&payload).into(),
+        do_not_record: &[],
+        oversized: false,
+        agreements: false,
+        record_limits: None,
+        resolution: &resolution,
+        env: &BTreeMap::new(),
+        config_sources: &[],
+        launch: &Launcher {
+            command: "mock".into(),
+            prefix_args: vec![],
+        },
+        hard_deadline_at: memory_core::support::time::now_millis() as f64 + 900_000.0,
+        options: FactsChildOptions {
+            termination_grace_ms: 5000.0,
+            max_output_bytes: 65536,
+            supervisor_command: Path::new("mock"),
+            supervisor_args: &supervisor_args,
+            batch_id: &fixture.batch_id,
+            queued: &[],
+            launched_at: 1700000000000,
+        },
+        signal: None,
+    };
+    let mut notes = Vec::new();
+    let result = fixture
+        .runner
+        .execute_child(
+            &mut ModelPreflight::default(),
+            input,
+            &people,
+            &mut |msg: &str| notes.push(msg.to_owned()),
+        )
+        .await
+        .expect("execute child");
+    assert!(
+        !matches!(result, FactsLaunchResult::Failed { .. }),
+        "{result:?} {notes:?}"
+    );
+
+    let child_work = &fixture.runner.identity.paths.child_work;
+    assert!(child_work.is_dir(), "the stable work dir is pre-created");
+    assert_ne!(child_work, &fixture.run_dir);
+    let transcripts = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.ends_with(".jsonl")
+                    && name != "extraction.jsonl"
+                    && name != maho_omo_memory::facts_agreements::FACTS_AGREEMENTS_FILENAME
+            })
+            .collect()
+    };
+    assert_eq!(transcripts(&fixture.run_dir), Vec::<String>::new());
+    assert_eq!(transcripts(child_work), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn test_no_tool_call_yields_no_facts_not_invalid_extraction() {
     let fixture = create_fixture(None, vec![]);
@@ -769,9 +875,12 @@ async fn test_model_turn_error_stop_reason_fails_and_does_not_consume_queue() {
     // Also test spawner directly to assert spawner result is completed: false with the error message
     let spawner = fixture.runner.spawner.as_ref().expect("spawner present");
     let cancel_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The runner pre-creates the work dir before it spawns; a direct spawn does the same.
+    std::fs::create_dir_all(&fixture.runner.identity.paths.child_work).expect("child work dir");
     let direct_spawn_input = maho_omo_memory::facts_child_spawner::FactsChildSpawnInput {
         run_id: "test-direct-run".into(),
         run_dir: fixture.run_dir.clone(),
+        work_dir: fixture.runner.identity.paths.child_work.clone(),
         model_candidates: vec![ReflectionModelCandidate {
             model: "faux/faux-1".into(),
             thinking: None,

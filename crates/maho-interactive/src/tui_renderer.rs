@@ -51,9 +51,7 @@ impl InteractiveTui {
             }
             Self::Fullscreen(tui) => tui.do_render(terminal),
         }
-        let bytes = crate::components::tool_execution_cache::line_array_bytes(
-            &self.base().state.borrow().previous_lines,
-        );
+        let bytes = self.base().previous_lines_bytes();
         *FRAME_LINE_BYTES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
@@ -205,6 +203,22 @@ impl InteractiveTui {
                 }
             }
         }
+    }
+
+    /// senpi `TuiBase.setProgramStatus` through whichever renderer is active.
+    pub fn set_program_status(
+        &mut self,
+        status: Option<&maho_tui::program_status::ProgramStatus>,
+        app: Option<&str>,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+    ) {
+        self.base_mut().set_program_status(status, app, terminal);
+    }
+
+    /// senpi `nextUi.takeProgramStatusFrom(previousUi)` when the host swaps renderers.
+    pub fn take_program_status_from(&mut self, previous: &mut InteractiveTui) {
+        self.base_mut()
+            .take_program_status_from(previous.base_mut());
     }
 
     pub fn base(&self) -> &TuiBase {

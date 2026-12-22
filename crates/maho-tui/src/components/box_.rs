@@ -145,15 +145,33 @@ impl Component for Box {
             return cache.lines.clone();
         }
 
+        // PERF-DIVERGENCE(senpi box.ts): a row depends only on its child line, the width and the
+        // background, so an unchanged line at its index keeps its padded row from the last render.
+        let previous = self
+            .cache
+            .as_ref()
+            .filter(|cache| cache.width == width && cache.bg_sample == bg_sample);
+        let blank_row = if self.padding_y > 0 {
+            previous
+                .and_then(|cache| cache.lines.first())
+                .cloned()
+                .unwrap_or_else(|| self.apply_bg("", width))
+        } else {
+            String::new()
+        };
         let mut result = Vec::new();
         for _ in 0..self.padding_y {
-            result.push(self.apply_bg("", width));
+            result.push(blank_row.clone());
         }
-        for line in &child_lines {
-            result.push(self.apply_bg(line, width));
+        for (index, line) in child_lines.iter().enumerate() {
+            let kept = previous
+                .filter(|cache| cache.child_lines.get(index) == Some(line))
+                .and_then(|cache| cache.lines.get(self.padding_y + index))
+                .cloned();
+            result.push(kept.unwrap_or_else(|| self.apply_bg(line, width)));
         }
         for _ in 0..self.padding_y {
-            result.push(self.apply_bg("", width));
+            result.push(blank_row.clone());
         }
 
         self.cache = Some(RenderCache {

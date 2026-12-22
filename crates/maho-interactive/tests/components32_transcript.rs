@@ -198,3 +198,45 @@ fn tool_execution_fallback_matches_pinned_senpi_without_a_renderer() {
         );
     }
 }
+
+#[test]
+fn folds_an_answer_that_becomes_a_hidden_thinking_detail_in_place() {
+    let theme = theme();
+    let mut container = ExplorationTranscriptContainer::new(
+        ProgressiveTranscriptOptions {
+            tail_budget: 60,
+            warm_chunk_size: 100,
+            request_render: Rc::new(|| {}),
+        },
+        theme.clone(),
+    );
+    container.add_child(TranscriptChild::Tool(tool_card(
+        &theme,
+        "read",
+        "call-1",
+        serde_json::json!({ "file_path": "a.rs" }),
+        "body\n",
+    )));
+    container.add_child(TranscriptChild::Tool(tool_card(
+        &theme,
+        "read",
+        "call-2",
+        serde_json::json!({ "file_path": "b.rs" }),
+        "body\n",
+    )));
+    let detail = assistant(
+        &theme,
+        serde_json::json!({
+            "content": [{ "type": "thinking", "thinking": "weighing which file to read next" }],
+            "stopReason": "stop"
+        }),
+    );
+    container.add_child(TranscriptChild::Assistant(Rc::clone(&detail)));
+    let shown = container.render(80);
+    detail.borrow_mut().set_hide_thinking_block(true);
+    let hidden = container.render(80);
+    container.invalidate();
+    let fresh = container.render(80);
+    assert_ne!(hidden, shown);
+    assert_eq!(hidden, fresh);
+}

@@ -1734,6 +1734,7 @@ impl Lane {
                             content: maho_ai::types::UserContent::Blocks(content),
                             timestamp: started_at,
                             client_message_id: None,
+                            client_turn_id: None,
                             details: None,
                         }),
                     )]
@@ -2237,6 +2238,7 @@ impl Lane {
                         content: maho_ai::types::UserContent::Blocks(content),
                         timestamp: at,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     },
                 ))

@@ -113,6 +113,10 @@ pub fn create_live_mermaid_markdown_transformer(
         {
             return Ok(Some(markdown.to_owned()));
         }
+        // Every Mermaid block opens a backtick or tilde fence.
+        if !markdown.contains("```") && !markdown.contains("~~~") {
+            return Ok(Some(markdown.to_owned()));
+        }
         let theme = get_theme();
 
         let tokens = Lexer::new().lex(markdown);
@@ -223,6 +227,17 @@ mod tests {
             "{rendered:?}"
         );
         assert!(!rendered.contains("```mermaid"));
+        assert!(rendered.contains("After"));
+    }
+
+    #[test]
+    fn replaces_tilde_fenced_mermaid_code_blocks() {
+        let rendered = transform_mermaid(
+            "Before\n\n~~~mermaid\nflowchart LR\n  A[Start] --> B[Done]\n~~~\nAfter",
+            TransformOptions::default(),
+        );
+        assert!(rendered.contains("│ Start ├───▶│ Done │"));
+        assert!(!rendered.contains("~~~mermaid"));
         assert!(rendered.contains("After"));
     }
 

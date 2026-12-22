@@ -39,6 +39,10 @@ pub type SessionStatusCause = &'static str;
 /// `SessionStatusActor`: `client`, `agent` or `host`.
 pub type SessionStatusActor = &'static str;
 
+/// `session_closed.reason` when the last attachment left a non-retained session (senpi#8721): the handle ended, the
+/// transcript did not.
+pub const LAST_DETACH_REASON: &str = "last_detach";
+
 /// Why a session's routing handle ended; set once, from the record that sealed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionStatusTerminal {
@@ -133,7 +137,15 @@ pub fn derive_session_status(
     }
     record.insert("kind".into(), entry.kind.into());
     record.insert("cwd".into(), entry.cwd.clone().into());
-    record.insert("attachments".into(), entry.attachments.max(0).into());
+    // The cached view predates the final detach: the registry has already dropped the handle.
+    let attachments = if terminal
+        .is_some_and(|terminal| terminal.reason.as_deref() == Some(LAST_DETACH_REASON))
+    {
+        0
+    } else {
+        entry.attachments.max(0)
+    };
+    record.insert("attachments".into(), attachments.into());
     for (key, value) in [
         ("durableSessionId", &entry.durable_session_id),
         ("sessionPath", &entry.session_path),

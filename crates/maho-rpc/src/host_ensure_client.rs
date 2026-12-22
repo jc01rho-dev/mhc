@@ -33,7 +33,10 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
     HostDecisionClient {
         protocol_version: HOST_PROTOCOL_VERSION,
         required_capabilities,
-        identity: maho_core::engine_build_identity::engine_build_identity().clone(),
+        identity: options
+            .engine
+            .clone()
+            .unwrap_or_else(|| maho_core::engine_build_identity::engine_build_identity().clone()),
         // An ensure that may upgrade has to say what it would launch: the superset rule refuses to
         // hand off to a generation that would drop what the running host loads. An ensure that may
         // not upgrade declares nothing, and therefore can never be the newer candidate.

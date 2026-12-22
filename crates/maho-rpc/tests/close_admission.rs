@@ -14,6 +14,7 @@ async fn rejected_close_does_not_mutate_attachment_ownership() {
         retain_on_disconnect: false,
         reservation_key: None,
         writing: false,
+        close_cause: None,
     };
     let response =
         serde_json::json!({"type":"response","error":"x".repeat(MAX_SHARED_STDIO_QUEUE_BYTES)});
@@ -36,6 +37,7 @@ async fn admitted_close_claims_one_finalizer_and_joins_later_closes() {
         retain_on_disconnect: false,
         reservation_key: None,
         writing: false,
+        close_cause: None,
     };
     let response = serde_json::json!({"type":"response","command":"close_session","success":true});
     let (id, claim) = admit_session_close(&actor, "s", &response, &mut entry, false)
@@ -61,6 +63,7 @@ async fn failed_close_claim_releases_debt_without_sealing_the_writer() {
         retain_on_disconnect: false,
         reservation_key: None,
         writing: false,
+        close_cause: None,
     };
     let response = serde_json::json!({"type":"response","command":"close_session","success":true});
     assert!(admit_session_close(&actor, "s", &response, &mut entry, false).is_err());
@@ -85,6 +88,7 @@ async fn close_router_checks_connection_ownership_before_reserving_or_detaching(
         retain_on_disconnect: false,
         reservation_key: None,
         writing: false,
+        close_cause: None,
     };
     let response = serde_json::json!({"type":"response","command":"close_session","success":true});
     assert_eq!(

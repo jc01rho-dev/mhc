@@ -124,6 +124,20 @@ pub fn require_child_session_dir(spec: &ChildSpec) -> Result<&str, RunnerError> 
         })
 }
 
+/// A start's session: persisted under the child's own dir, or in memory for an ephemeral child
+/// (senpi#8850).
+pub fn create_child_session_manager(
+    spec: &ChildSpec,
+    session_dir: &str,
+    spawned_by: Option<crate::runners::child_ancestry::SpawnedBy>,
+) -> std::io::Result<ChildSessionManager> {
+    if spec.ephemeral_session {
+        Ok(ChildSessionManager::in_memory(&spec.cwd))
+    } else {
+        ChildSessionManager::create_with_spawned_by(&spec.cwd, session_dir, spawned_by)
+    }
+}
+
 /// Re-resolve persisted member-scoped tool names against the raw live shared tools; a
 /// duplicate, missing, or ambiguous name is a typed `tools_unavailable` failure.
 pub fn resolve_member_scoped_tool_names(
@@ -221,4 +235,48 @@ pub fn build_child_session_options(
         tools: spec.tool_allowlist.clone(),
         exclude_tools: spec.tool_denylist.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // in-process.ts / child-options.ts (senpi#8850): an ephemeral child runs on an in-memory
+    // session from its cwd; every other child keeps its persisted session under its own dir.
+    #[test]
+    fn given_an_ephemeral_child_when_its_session_is_created_then_it_runs_in_memory_from_its_cwd() {
+        let dir = tempfile::tempdir().expect("dir");
+        let session_dir = dir.path().join("sessions");
+        let spec = ChildSpec {
+            task_id: "facts-run".into(),
+            cwd: dir.path().join("child-work").to_string_lossy().into_owned(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            ephemeral_session: true,
+            ..ChildSpec::default()
+        };
+        let manager = create_child_session_manager(&spec, &session_dir.to_string_lossy(), None)
+            .expect("session");
+        assert!(!manager.is_persisted());
+        assert_eq!(manager.cwd(), spec.cwd);
+        manager
+            .append_message(&serde_json::json!({"role": "user"}))
+            .expect("append");
+        assert!(!session_dir.exists());
+    }
+
+    #[test]
+    fn given_a_regular_child_when_its_session_is_created_then_it_persists_under_its_session_dir() {
+        let dir = tempfile::tempdir().expect("dir");
+        let session_dir = dir.path().join("sessions");
+        let spec = ChildSpec {
+            task_id: "task".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            ..ChildSpec::default()
+        };
+        let manager = create_child_session_manager(&spec, &session_dir.to_string_lossy(), None)
+            .expect("session");
+        assert!(manager.is_persisted());
+        assert_eq!(manager.session_dir(), session_dir.to_string_lossy());
+    }
 }

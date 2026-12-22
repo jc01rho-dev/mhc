@@ -77,6 +77,8 @@ mod read_rpc_diagnostic;
 mod reaper_timer;
 #[path = "registry_admission.rs"]
 mod registry_admission;
+#[path = "8586_unresponsive_replacement_keeps_isolation.rs"]
+mod regressions_8586_unresponsive_replacement_keeps_isolation;
 #[path = "retirement_refusal.rs"]
 mod retirement_refusal;
 #[path = "rpc_event_stream.rs"]

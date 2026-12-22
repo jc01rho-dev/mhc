@@ -103,7 +103,95 @@ pub fn parse_ansi_rgb_foreground(ansi: &str) -> Option<[f64; 3]> {
     }
     Some([r, g, b])
 }
+#[cfg(test)]
+#[path = "working_status_shimmer_tests.rs"]
+mod shimmer_tests;
+
 pub type ShimmerStyle = dyn Fn(&str, f64) -> String;
+
+#[derive(Clone)]
+struct ShimmerPalette {
+    name: String,
+    dim_ansi: String,
+    text_ansi: String,
+    highlight: WorkingStatusRgbColor,
+    base: WorkingStatusRgbColor,
+    rest_prefix: String,
+}
+
+fn shimmer_prefix(color: WorkingStatusRgbColor) -> String {
+    format!(
+        "\x1b[1m\x1b[38;2;{};{};{}m",
+        color.r as u8, color.g as u8, color.b as u8
+    )
+}
+
+/// Last-value palette memo; each returned closure owns one frame's colors.
+#[derive(Default)]
+pub struct WorkingStatusShimmer {
+    palette: Option<ShimmerPalette>,
+}
+
+impl WorkingStatusShimmer {
+    fn palette(&mut self, name: &str, dim_ansi: String, text_ansi: String) -> &ShimmerPalette {
+        let same = self.palette.as_ref().is_some_and(|cached| {
+            cached.name == name && cached.dim_ansi == dim_ansi && cached.text_ansi == text_ansi
+        });
+        if !same {
+            let light = name.to_lowercase().contains("light");
+            let [r, g, b] = parse_ansi_rgb_foreground(&dim_ansi).unwrap_or(if light {
+                [118.; 3]
+            } else {
+                [102.; 3]
+            });
+            let highlight = WorkingStatusRgbColor { r, g, b };
+            let [r, g, b] = parse_ansi_rgb_foreground(&text_ansi).unwrap_or(if light {
+                [17.; 3]
+            } else {
+                [229., 229., 231.]
+            });
+            let base = WorkingStatusRgbColor { r, g, b };
+            self.palette = Some(ShimmerPalette {
+                name: name.to_owned(),
+                dim_ansi,
+                text_ansi,
+                highlight,
+                base,
+                rest_prefix: shimmer_prefix(blend_working_status_shimmer_rgb_color(
+                    highlight, base, 0.,
+                )),
+            });
+        }
+        self.palette.as_ref().expect("palette initialized")
+    }
+
+    pub fn frame_shimmer(&mut self, theme: &crate::theme::Theme) -> Option<Box<ShimmerStyle>> {
+        use crate::theme::{ColorMode, ThemeColor};
+        if theme.get_color_mode() != ColorMode::Truecolor {
+            // The frame formatter already provides the same stepped dim/text/bold ramp.
+            return None;
+        }
+        let palette = self
+            .palette(
+                &theme.name,
+                theme.get_fg_ansi(ThemeColor::Dim),
+                theme.get_fg_ansi(ThemeColor::Text),
+            )
+            .clone();
+        Some(Box::new(move |text, intensity| {
+            let prefix = if intensity == 0. {
+                palette.rest_prefix.clone()
+            } else {
+                shimmer_prefix(blend_working_status_shimmer_rgb_color(
+                    palette.highlight,
+                    palette.base,
+                    intensity * 0.9,
+                ))
+            };
+            format!("{prefix}{text}\x1b[39m\x1b[22m")
+        }))
+    }
+}
 pub struct WorkingStatusTextFrameStyle<'a> {
     pub base: &'a dyn Fn(&str) -> String,
     pub glow: &'a dyn Fn(&str) -> String,

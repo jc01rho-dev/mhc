@@ -91,7 +91,21 @@ pub fn session_event_record(
         }
         E::AgentSettled => json!({"type":"agent_settled"}),
         E::AgentIdle => json!({"type":"agent_idle"}),
-        E::SessionAbort => json!({"type":"session_abort"}),
+        E::SessionAbort {
+            abort_source,
+            abort_cause,
+        } => {
+            let mut record = json!({"type":"session_abort"});
+            if let Some(source) = abort_source {
+                record["abortSource"] =
+                    crate::agent_effect_session::abort_source_name(*source).into();
+            }
+            if let Some(cause) = abort_cause {
+                record["abortCause"] = serde_json::to_value(cause)
+                    .unwrap_or_else(|_| json!({"kind": "host_shutdown"}));
+            }
+            record
+        }
         E::ResumeCompactionRequired { projection, notice } => {
             json!({"type":"resume_compaction_required","projection":projection,"notice":notice})
         }
@@ -1101,6 +1115,7 @@ mod tests {
                         Ok(crate::client_admission_record::AdmissionDisposition::Started)
                     })
                 },
+                None,
             )
             .await
             .unwrap();

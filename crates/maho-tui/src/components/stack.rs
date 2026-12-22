@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::layout_node::{LayoutViewport, StackAlign, StackBasis, StackLayoutEntry};
-use crate::tui::{Component, Container};
+use crate::tui::{Component, Container, RenderedFrame};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StackEntryOptions {
@@ -90,6 +90,10 @@ impl Stack {
 impl Component for Stack {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.container.render(width)
+    }
+
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
+        self.container.render_frame(width)
     }
 
     fn handle_mouse(

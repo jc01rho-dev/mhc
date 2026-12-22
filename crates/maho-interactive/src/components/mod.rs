@@ -12,6 +12,7 @@ pub mod ask_user_question_render;
 pub mod ask_user_question_state;
 pub mod assistant_message;
 pub mod assistant_render_descriptors;
+pub mod assistant_thinking_run;
 pub mod bash_execution;
 pub mod bordered_loader;
 pub mod branch_summary_message;

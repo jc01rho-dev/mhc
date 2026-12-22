@@ -861,6 +861,7 @@ pub async fn generate_summary_with_request(
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })];
 
@@ -1325,6 +1326,7 @@ async fn generate_turn_prefix_summary(
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })];
 

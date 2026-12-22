@@ -15,17 +15,19 @@ pub const STRANDED_TEMP_MIN_AGE_MS: f64 = 24.0 * 60.0 * 60_000.0;
 
 /// Removes stranded `*.json.tmp-*` temporaries older than the age gate whose recorded owner pid is
 /// confirmed dead. A missing directory is an empty sweep; a missing file is a no-op (the unlink race
-/// is swallowed by `unlink_run_artifact`); every other error propagates.
+/// is swallowed by `unlink_run_artifact`); every other error propagates. Returns how many temporaries
+/// it had to leave in place (too young, or an owner not proven dead).
 pub fn sweep_stranded_run_temporaries(
     directory: &Path,
     now_ms: f64,
     pid_liveness: &dyn Fn(u32) -> ProcessLiveness,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
+    let mut kept = 0;
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry
@@ -51,17 +53,15 @@ pub fn sweep_stranded_run_temporaries(
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| error.to_string())?
             .as_millis() as f64;
-        if modified_ms > now_ms - STRANDED_TEMP_MIN_AGE_MS {
-            continue;
-        }
-        if let Some(pid) = owner
-            && pid_liveness(pid) != ProcessLiveness::Dead
+        if modified_ms > now_ms - STRANDED_TEMP_MIN_AGE_MS
+            || owner.is_some_and(|pid| pid_liveness(pid) != ProcessLiveness::Dead)
         {
+            kept += 1;
             continue;
         }
         unlink_run_artifact(&path).map_err(|error| error.to_string())?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// `\.json\.tmp-(?:(\d+)-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` against
@@ -145,8 +145,10 @@ mod tests {
             }
         };
 
-        sweep_stranded_run_temporaries(root.path(), 4_000_000_000_000.0, &liveness).expect("sweep");
+        let kept = sweep_stranded_run_temporaries(root.path(), 4_000_000_000_000.0, &liveness)
+            .expect("sweep");
 
+        assert_eq!(kept, 2);
         assert!(live.exists());
         assert!(unknown.exists());
     }
@@ -157,10 +159,20 @@ mod tests {
         let fresh = write(root.path(), &format!("ledger.json.tmp-4242-{UUID}"));
         let liveness = |_: u32| ProcessLiveness::Dead;
 
-        sweep_stranded_run_temporaries(root.path(), 0.0, &liveness).expect("sweep");
+        assert_eq!(
+            sweep_stranded_run_temporaries(root.path(), 0.0, &liveness).expect("sweep"),
+            1
+        );
         assert!(fresh.exists());
-        sweep_stranded_run_temporaries(&root.path().join("absent"), 4_000_000_000_000.0, &liveness)
-            .expect("absent sweep");
+        assert_eq!(
+            sweep_stranded_run_temporaries(
+                &root.path().join("absent"),
+                4_000_000_000_000.0,
+                &liveness
+            )
+            .expect("absent sweep"),
+            0
+        );
     }
 
     #[test]

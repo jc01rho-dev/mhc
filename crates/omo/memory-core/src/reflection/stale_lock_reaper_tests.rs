@@ -1393,6 +1393,7 @@ fn every_reap_action_has_its_own_stable_name() {
         StaleLockReapAction::LockTorn,
         StaleLockReapAction::TerminalRecorded,
         StaleLockReapAction::ReleaseSettled,
+        StaleLockReapAction::ReleaseShadowed,
     ]
     .iter()
     .map(|action| action.as_str())
@@ -1405,7 +1406,305 @@ fn every_reap_action_has_its_own_stable_name() {
             "ledger-unreadable",
             "lock-torn",
             "terminal-recorded",
-            "release-settled"
+            "release-settled",
+            "release-shadowed"
         ]
     );
+}
+
+// The shadowed-attempt scenarios (omo #16844, `stale-holder.scenarios.test-support.ts`): a legacy run
+// id recurred, so an earlier final hides a newer, expired ledger from the session scan.
+
+const SHADOWED_FAILURE: &str =
+    "an earlier run's final record shadows an expired attempt with no live processes";
+const OLD_EXITED: &str = "2026-10-17T00:00:00.000Z";
+const OLD_FINISHED: &str = "2026-10-17T00:00:01.000Z";
+const THIS_MACHINE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER_MACHINE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn this_machine() -> Option<String> {
+    Some(THIS_MACHINE.to_string())
+}
+
+fn child_unknown(pid: u32) -> ProcessLiveness {
+    if pid == 4202 {
+        ProcessLiveness::Unknown
+    } else {
+        ProcessLiveness::Dead
+    }
+}
+
+static THIS_MACHINE_FN: fn() -> Option<String> = this_machine;
+static CHILD_UNKNOWN: fn(u32) -> ProcessLiveness = child_unknown;
+
+fn prior_outcome(patch: Value) -> Value {
+    merged(
+        json!({
+            "version": 1,
+            "runId": RUN,
+            "attempt": 1,
+            "finishedAt": OLD_EXITED,
+            "childExit": {"code": 1, "signal": null},
+            "timedOut": false,
+        }),
+        patch,
+    )
+}
+
+fn write_outcome(fixture: &Fixture, outcome: &Value) {
+    write_json(&run_dir_of(fixture, RUN).join("outcome.json"), outcome);
+}
+
+fn write_final(fixture: &Fixture, outcome: &str, finished_at: &str) {
+    write_json(
+        &run_dir_of(fixture, RUN).join("final.json"),
+        &json!({"version": 1, "runId": RUN, "outcome": outcome, "finishedAt": finished_at}),
+    );
+}
+
+/// `priorFailure`: an attempt-2 ledger of this reservation beside an older attempt's outcome and
+/// failed final.
+fn prior_failure(fixture: &Fixture) {
+    active_lock(fixture, json!({}));
+    write_ledger(fixture, json!({"attempt": 2}));
+    write_outcome(fixture, &prior_outcome(json!({})));
+    write_final(fixture, "failed", OLD_FINISHED);
+}
+
+/// `sameReservation`: the earlier attempt failed inside this reservation, then a retry started.
+fn same_reservation(fixture: &Fixture, retry_attempt: u32) {
+    let reserved_at = iso(NOW - 10.0 * 60_000.0);
+    active_lock(fixture, json!({"reservedAt": reserved_at}));
+    write_outcome(fixture, &prior_outcome(json!({"finishedAt": reserved_at})));
+    write_final(fixture, "failed", &reserved_at);
+    write_ledger(
+        fixture,
+        json!({"startedAt": iso(NOW - 5.0 * 60_000.0), "attempt": retry_attempt}),
+    );
+}
+
+fn finalize() -> StaleLockDecision {
+    StaleLockDecision::Finalize {
+        run_id: RUN.to_string(),
+    }
+}
+
+fn shadowed_evidence(fixture: &Fixture) -> Vec<Vec<u8>> {
+    ["final.json", "outcome.json", "ledger.json"]
+        .iter()
+        .map(|name| std::fs::read(run_dir_of(fixture, RUN).join(name)).unwrap())
+        .collect()
+}
+
+// rule:shadowed-failure
+#[test]
+fn a_failed_final_from_an_older_attempt_shadows_a_newer_expired_ledger_with_no_surviving_processes()
+{
+    let fixture = fixture();
+    prior_failure(&fixture);
+
+    assert_eq!(
+        decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)),
+        reap(StaleLockReapAction::ReleaseShadowed, SHADOWED_FAILURE)
+    );
+    // The session releases it through the same check it uses for an already settled run.
+    assert!(is_settled_under_dead_launcher(
+        &fixture.reflection,
+        &probe(&ALL_DEAD, &LONG_AGO)
+    ));
+}
+
+#[test]
+fn an_older_final_of_any_outcome_shadows_a_newer_expired_ledger_the_same_way_a_failed_one_does() {
+    for outcome in ["timed_out", "merge_conflict", "merged", "no_changes"] {
+        let fixture = fixture();
+        prior_failure(&fixture);
+        write_final(&fixture, outcome, OLD_FINISHED);
+
+        assert_eq!(
+            decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)),
+            reap(StaleLockReapAction::ReleaseShadowed, SHADOWED_FAILURE),
+            "earlier outcome: {outcome}"
+        );
+    }
+}
+
+#[test]
+fn an_older_numbered_attempt_failed_during_this_reservation_before_the_expired_retry_started() {
+    let fixture = fixture();
+    same_reservation(&fixture, 2);
+
+    assert_eq!(
+        decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)),
+        reap(StaleLockReapAction::ReleaseShadowed, SHADOWED_FAILURE)
+    );
+}
+
+#[test]
+fn timestamps_alone_cannot_prove_a_retry_inside_one_reservation() {
+    let fixture = fixture();
+    same_reservation(&fixture, 1);
+
+    assert_eq!(decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)), finalize());
+}
+
+#[test]
+fn a_newer_outcome_matching_the_ledger_still_needs_session_finalization() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    write_outcome(
+        &fixture,
+        &prior_outcome(json!({
+            "attempt": 2,
+            "finishedAt": iso(NOW - 10.0 * 60_000.0),
+            "childExit": {"code": 0, "signal": null},
+        })),
+    );
+
+    assert_eq!(decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)), finalize());
+    assert!(!is_settled_under_dead_launcher(
+        &fixture.reflection,
+        &probe(&ALL_DEAD, &LONG_AGO)
+    ));
+}
+
+#[test]
+fn another_machines_failed_attempt_is_not_local_even_if_its_hostname_matches() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    active_lock(&fixture, json!({"launcherMachineId": OTHER_MACHINE}));
+    let mut on_this_machine = probe(&ALL_DEAD, &LONG_AGO);
+    on_this_machine.base.machine_id = Some(&THIS_MACHINE_FN);
+
+    assert_eq!(
+        decide(&fixture, &on_this_machine),
+        stuck(&format!(
+            "it is owned by host {HOST}, which cannot be checked from here"
+        ))
+    );
+}
+
+#[test]
+fn an_old_failure_cannot_release_a_later_supervisor_still_within_its_launch_window() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    let mut ledger = valid_ledger(RUN, json!({"attempt": 2, "launching": true}));
+    let fields = ledger.as_object_mut().unwrap();
+    fields.remove("pid");
+    fields.remove("childPid");
+    fields.insert("hardDeadlineAt".to_string(), json!(NOW + 30.0 * 60_000.0));
+    fields.insert(
+        "deadlineAt".to_string(),
+        json!(NOW + 30.0 * 60_000.0 + 100.0),
+    );
+    write_json(&run_dir_of(&fixture, RUN).join("ledger.json"), &ledger);
+
+    assert_eq!(decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)), finalize());
+}
+
+#[test]
+fn a_later_attempt_with_a_live_supervisor_cannot_be_released_on_an_old_failure() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+
+    assert_eq!(
+        decide(&fixture, &probe(&SUPERVISOR_ALIVE, &LONG_AGO)),
+        finalize()
+    );
+}
+
+#[test]
+fn a_later_attempt_whose_child_cannot_be_checked_stays_reserved() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+
+    assert_eq!(
+        decide(&fixture, &probe(&CHILD_UNKNOWN, &LONG_AGO)),
+        finalize()
+    );
+}
+
+#[test]
+fn a_live_publication_claimant_blocks_recovery_of_a_shadowed_attempt() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    write_json(
+        &run_dir_of(&fixture, RUN).join("terminal-claim.json"),
+        &json!({"claimantPid": 9191}),
+    );
+
+    assert_eq!(
+        decide(&fixture, &probe(&CLAIMANT_ALIVE, &LONG_AGO)),
+        StaleLockDecision::None
+    );
+}
+
+// `wiring-reflection-attempt.test.ts` drives doctor through `runStaleLockReaper({ runtimeDir })`, the
+// minimal settle used here. Its `/reflect` cases need the session wiring fixture the Rust port does
+// not have; the session path goes through `is_settled_under_dead_launcher`, pinned above.
+#[test]
+fn doctor_releases_a_dead_later_attempt_without_consuming_pending_work_or_replacing_an_older_final()
+{
+    // Any earlier final hides the newer ledger from the session scan, not only a failed one.
+    for earlier in ["failed", "timed_out", "merge_conflict", "no_changes"] {
+        let fixture = fixture();
+        prior_failure(&fixture);
+        write_final(&fixture, earlier, OLD_FINISHED);
+        pending_run(&fixture);
+        let before = shadowed_evidence(&fixture);
+        let queued = std::fs::read(fixture.reflection.join("pending.json")).unwrap();
+        let options = reaper(&fixture, probe(&ALL_DEAD, &LONG_AGO));
+
+        let first = run_stale_lock_reaper(&options).unwrap();
+        let second = run_stale_lock_reaper(&options).unwrap();
+
+        assert_eq!(first.action, StaleLockReaperAction::Reaped, "{earlier}");
+        assert_eq!(first.decision.run_id(), Some(RUN));
+        assert_eq!(first.pending_kept.as_deref(), Some("reflection-run-65"));
+        assert_eq!(second.action, StaleLockReaperAction::None, "{earlier}");
+        assert_eq!(
+            std::fs::read(fixture.reflection.join("pending.json")).unwrap(),
+            queued
+        );
+        assert!(!fixture.reflection.join("active.lock").exists());
+        assert_eq!(shadowed_evidence(&fixture), before);
+        assert!(!run_dir_of(&fixture, RUN).join("abandoned.json").exists());
+        assert!(receipt_events(&fixture).is_empty());
+    }
+}
+
+#[test]
+fn a_previous_failure_never_releases_a_live_launcher_on_either_surface() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    let options = reaper(&fixture, probe(&LAUNCHER_ALIVE, &LONG_AGO));
+
+    let report = run_stale_lock_reaper(&options).unwrap();
+
+    assert_eq!(
+        report.before,
+        ReflectionLockVerdict::Live {
+            run_id: RUN.to_string()
+        }
+    );
+    assert_eq!(report.action, StaleLockReaperAction::None);
+    assert!(fixture.reflection.join("active.lock").exists());
+}
+
+// `doctor-reflection-lock.test.ts`: the Rust doctor reports a reap decision through the fix lines.
+#[test]
+fn a_prior_failure_shadowing_a_dead_attempt_offers_the_available_doctor_repair() {
+    let fixture = fixture();
+    prior_failure(&fixture);
+    let mut options = reaper(&fixture, probe(&ALL_DEAD, &LONG_AGO));
+    options.dry_run = true;
+
+    let report = run_stale_lock_reaper(&options).unwrap();
+
+    assert_eq!(report.action, StaleLockReaperAction::WouldReap);
+    assert_eq!(
+        format_stale_lock_fix_lines("agent-a", &report, None),
+        vec!["WOULD FIX agent-a active.lock run reflection-run-64 (release-shadowed)".to_string()]
+    );
+    assert!(fixture.reflection.join("active.lock").exists());
 }

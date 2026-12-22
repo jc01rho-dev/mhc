@@ -9,6 +9,11 @@ pub const ENGINE_TRUST_MARKER_ENV: &str = "SENPI_ENGINE_TRUST";
 pub const ENGINE_TRUST_HOP_ENV: &str = "SENPI_ENGINE_TRUST_HOP";
 const EXTRA_CA_ENV: &str = "NODE_EXTRA_CA_CERTS";
 
+// SHA-256 of exactly "# omo-engine-trust-generation v1 user=none\n". The v1 writer appends sorted
+// certificates to that header; a fallback can still have explicit extras, and a successful
+// selection can be empty, so neither status decides whether a generation is empty.
+const EMPTY_V1_SHA256: &str = "17659cfde254958df0e225c203fb917f8d8be1c35ae9e402fecd3ee0a8912e5e";
+
 pub const ENGINE_TRUST_RESTORE_NAMES: [&str; 5] = [
     "NODE_EXTRA_CA_CERTS",
     "NODE_USE_SYSTEM_CA",
@@ -309,6 +314,11 @@ pub struct TrustArrival {
     pub marker: TrustMarkerArrival,
 }
 
+/// Keep the metadata file for verification and leases, but never send it to Bun's PEM reader.
+pub fn is_empty_generation(marker: &EngineTrustMarker) -> bool {
+    marker.user.is_none() && marker.sha256 == EMPTY_V1_SHA256
+}
+
 pub fn classify_trust_arrival(env: &BTreeMap<String, String>, platform: &str) -> TrustArrival {
     let hop = has_name(env, ENGINE_TRUST_HOP_ENV, platform);
     let marker_texts = values_of(env, ENGINE_TRUST_MARKER_ENV, platform);
@@ -331,7 +341,11 @@ pub fn classify_trust_arrival(env: &BTreeMap<String, String>, platform: &str) ->
             marker: TrustMarkerArrival::Foreign("unparseable"),
         };
     };
-    if extra_files.first().map(String::as_str) != Some(marker.file.as_str()) {
+    let extra_matches = match extra_files.first() {
+        Some(extra) => extra == &marker.file,
+        None => is_empty_generation(&marker),
+    };
+    if !extra_matches {
         return TrustArrival {
             hop,
             marker: TrustMarkerArrival::Foreign("file-mismatch"),
@@ -384,7 +398,11 @@ pub fn build_trust_launch_environment(
         set_name(&mut env, "SSL_CERT_FILE", file, platform);
         set_name(&mut env, "SSL_CERT_DIR", dir, platform);
     }
-    set_name(&mut env, EXTRA_CA_ENV, &marker.file, platform);
+    if is_empty_generation(marker) {
+        delete_name(&mut env, EXTRA_CA_ENV, platform);
+    } else {
+        set_name(&mut env, EXTRA_CA_ENV, &marker.file, platform);
+    }
     let serialized = serialize_engine_trust_marker(marker)?;
     set_name(&mut env, ENGINE_TRUST_MARKER_ENV, serialized, platform);
     if hop {
@@ -493,6 +511,23 @@ mod tests {
         }
     }
 
+    fn empty_marker() -> EngineTrustMarker {
+        let digest = "17659cfde254958df0e225c203fb917f8d8be1c35ae9e402fecd3ee0a8912e5e";
+        EngineTrustMarker {
+            file: format!("/engine-trust/{digest}.pem"),
+            sha256: digest.to_owned(),
+            ..server_marker()
+        }
+    }
+
+    fn names_like(env: &BTreeMap<String, String>, name: &str) -> Vec<String> {
+        let wanted = name.to_ascii_uppercase();
+        env.keys()
+            .filter(|key| key.to_ascii_uppercase() == wanted)
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn marker_version_1_round_trips_and_rejects_invalid_variants() {
         let server = server_marker();
@@ -511,6 +546,108 @@ mod tests {
         let mut bad = server;
         bad.defaults = None;
         assert!(serialize_engine_trust_marker(&bad).is_err());
+    }
+
+    #[test]
+    fn addresses_an_absent_extra_path_only_for_the_exact_empty_v1_generation() {
+        let empty = empty_marker();
+        let marker_text = serialize_engine_trust_marker(&empty).expect("serialize empty");
+        let env = BTreeMap::from([(ENGINE_TRUST_MARKER_ENV.to_owned(), marker_text)]);
+        let addressed = TrustMarkerArrival::Addressed(Box::new(empty.clone()));
+        assert_eq!(classify_trust_arrival(&env, "linux").marker, addressed);
+
+        let mut with_path = env.clone();
+        with_path.insert(EXTRA_CA_ENV.to_owned(), empty.file.clone());
+        assert_eq!(
+            classify_trust_arrival(&with_path, "linux").marker,
+            addressed
+        );
+
+        for other in ["", "/unrelated.pem"] {
+            let mut foreign_path = env.clone();
+            foreign_path.insert("node_extra_ca_certs".to_owned(), other.to_owned());
+            assert_eq!(
+                classify_trust_arrival(&foreign_path, "win32").marker,
+                TrustMarkerArrival::Foreign("file-mismatch")
+            );
+        }
+
+        let mut changed_user = empty.clone();
+        changed_user.user = Some("f".repeat(64));
+        let mut changed_digest = empty.clone();
+        changed_digest.sha256 = server_marker().sha256;
+        for changed in [changed_user, changed_digest] {
+            let text = serialize_engine_trust_marker(&changed).expect("serialize changed");
+            let changed_env = BTreeMap::from([(ENGINE_TRUST_MARKER_ENV.to_owned(), text)]);
+            let arrival = classify_trust_arrival(&changed_env, "linux");
+            assert!(matches!(
+                arrival.marker,
+                TrustMarkerArrival::Foreign("file-mismatch")
+            ));
+        }
+    }
+
+    #[test]
+    fn removes_all_windows_extra_paths_for_an_empty_selection_or_fallback_only() {
+        let base = BTreeMap::from([
+            ("Path".to_owned(), "C:\\Windows".to_owned()),
+            ("node_extra_ca_certs".to_owned(), "C:\\user.pem".to_owned()),
+            ("Senpi_Engine_Trust".to_owned(), "{}".to_owned()),
+            ("senpi_engine_trust_hop".to_owned(), "1".to_owned()),
+            ("node_use_system_ca".to_owned(), "1".to_owned()),
+            ("Bun_Options".to_owned(), "--use-system-ca".to_owned()),
+            ("ssl_cert_file".to_owned(), "C:\\ambient.pem".to_owned()),
+            ("SSL_CERT_DIR".to_owned(), "C:\\ambient".to_owned()),
+            (EXTRA_CA_ENV.to_owned(), "C:\\old.pem".to_owned()),
+        ]);
+
+        let empty = empty_marker();
+        let mut fallback = empty.clone();
+        fallback.automatic = "fallback".to_owned();
+        fallback.fallback_reason = Some("helper-timeout".to_owned());
+        for marker in [empty, fallback] {
+            let env = build_trust_launch_environment(
+                &base,
+                TrustLaunchOptions {
+                    marker: &marker,
+                    hop: true,
+                    platform: "win32",
+                },
+            )
+            .expect("build");
+            assert!(names_like(&env, EXTRA_CA_ENV).is_empty());
+            let defaults = marker.defaults.as_ref().expect("defaults");
+            assert_eq!(
+                env.get("SSL_CERT_FILE").map(String::as_str),
+                Some(defaults.file.as_str())
+            );
+            assert_eq!(
+                classify_trust_arrival(&env, "win32"),
+                TrustArrival {
+                    hop: true,
+                    marker: TrustMarkerArrival::Addressed(Box::new(marker.clone())),
+                }
+            );
+        }
+
+        let standalone = standalone_marker();
+        let env = build_trust_launch_environment(
+            &base,
+            TrustLaunchOptions {
+                marker: &standalone,
+                hop: false,
+                platform: "win32",
+            },
+        )
+        .expect("build standalone");
+        assert_eq!(
+            env.get(EXTRA_CA_ENV).map(String::as_str),
+            Some(standalone.file.as_str())
+        );
+        assert_eq!(
+            names_like(&env, EXTRA_CA_ENV),
+            vec![EXTRA_CA_ENV.to_owned()]
+        );
     }
 
     #[test]

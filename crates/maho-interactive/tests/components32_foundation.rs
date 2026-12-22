@@ -13,6 +13,76 @@ use std::rc::Rc;
 fn theme() -> Theme {
     Theme::builtin("dark", ColorMode::Color256).expect("builtin theme")
 }
+
+#[test]
+fn transformed_markdown_marks_in_place_updates_as_streaming() {
+    use maho_interactive::components::markdown_transform::{
+        TransformedMarkdown, get_markdown_theme,
+    };
+    use maho_tui::components::markdown::MarkdownOptions;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut markdown_theme = get_markdown_theme(&theme());
+    let observed = Arc::clone(&calls);
+    markdown_theme.highlight_code = Some(Arc::new(move |code, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        code.lines().map(str::to_owned).collect()
+    }));
+    let mut markdown = TransformedMarkdown::new(
+        "draft",
+        0,
+        0,
+        markdown_theme,
+        None,
+        MarkdownOptions::default(),
+        Rc::new(|text, _| text.to_owned()),
+    );
+    markdown.render(80);
+    markdown.set_raw("```rust\nlet x = 1;\n```", true);
+    let first = markdown.render(80);
+    markdown.invalidate();
+    assert_eq!(markdown.render(80), first);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn unchanged_markdown_can_transition_from_settled_to_streaming() {
+    use maho_interactive::components::markdown_transform::{
+        TransformedMarkdown, get_markdown_theme,
+    };
+    use maho_tui::components::markdown::MarkdownOptions;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut markdown_theme = get_markdown_theme(&theme());
+    let observed = Arc::clone(&calls);
+    markdown_theme.highlight_code = Some(Arc::new(move |code, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        code.lines().map(str::to_owned).collect()
+    }));
+    let source = "```rust\nlet x = 1;\n```";
+    let mut markdown = TransformedMarkdown::new(
+        source,
+        0,
+        0,
+        markdown_theme,
+        None,
+        MarkdownOptions::default(),
+        Rc::new(|text, _| text.to_owned()),
+    );
+    let settled = markdown.render(80);
+    markdown.set_raw(source, true);
+    assert_eq!(markdown.render(80), settled);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 fn fixture() -> Value {
     serde_json::from_str(include_str!("golden/components32-foundation.json"))
         .expect("pinned fixture")
