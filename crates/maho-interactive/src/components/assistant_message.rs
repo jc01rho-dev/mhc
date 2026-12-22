@@ -274,9 +274,10 @@ impl AssistantMessageComponent {
         let is_streaming = is_streaming.unwrap_or(self.is_streaming);
         let streaming_changed = self.is_streaming != is_streaming;
         self.is_streaming = is_streaming;
-        // senpi signs a message only for an update that passes the same object again, which a cloned
-        // `Value` never is: every update here is a new message, matched by its render inputs or by
-        // equality, so no update reads a signature and none is computed.
+        // PERF-DIVERGENCE(senpi assistant-message.ts): senpi signs a message only for an update
+        // that passes the same object again, which a cloned `Value` never is: every update here is
+        // a new message, matched by its render inputs or by equality, so no update reads a
+        // signature and none is computed. Output is identical.
         let unchanged = !streaming_changed
             && self.last_message.as_ref().is_some_and(|previous| {
                 render_inputs_match(previous, message) || previous == message
