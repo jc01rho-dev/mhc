@@ -227,7 +227,9 @@ fn register_native_tool(
                                     maho_ext_api::ToolContent::Text { text, .. } => {
                                         Some(maho_ext_api::ContentBlock::text(text))
                                     }
-                                    maho_ext_api::ToolContent::Image { .. } => None,
+                                    maho_ext_api::ToolContent::Image { .. }
+                                    | maho_ext_api::ToolContent::Audio { .. }
+                                    | maho_ext_api::ToolContent::Video { .. } => None,
                                 })
                                 .collect(),
                             details: result.details.unwrap_or(Value::Null),
@@ -255,7 +257,9 @@ fn register_native_tool(
                             maho_ext_api::ToolContent::Text { text, .. } => {
                                 Some(maho_ext_api::ContentBlock::text(text))
                             }
-                            maho_ext_api::ToolContent::Image { .. } => None,
+                            maho_ext_api::ToolContent::Image { .. }
+                            | maho_ext_api::ToolContent::Audio { .. }
+                            | maho_ext_api::ToolContent::Video { .. } => None,
                         })
                         .collect(),
                     details,

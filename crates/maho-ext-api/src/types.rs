@@ -1887,10 +1887,12 @@ pub type ProviderHeaderTransform = Arc<
         + Send
         + Sync,
 >;
+pub type ProviderPayloadTransform =
+    Arc<dyn Fn(JsonValue, Option<Model>) -> ExtensionFuture<'static, JsonValue> + Send + Sync>;
 pub struct ProviderRequestPreparation {
     pub messages: Vec<AgentMessage>,
-    pub transform_payload:
-        Arc<dyn Fn(JsonValue) -> ExtensionFuture<'static, JsonValue> + Send + Sync>,
+    /// `model` is the request's model, so a `before_provider_request` policy can judge an auxiliary call too.
+    pub transform_payload: ProviderPayloadTransform,
     pub transform_headers: ProviderHeaderTransform,
 }
 #[derive(Clone, Debug, Default)]
@@ -4061,6 +4063,9 @@ pub enum ExtensionEvent {
         /// senpi `ContextEvent.source`: a prepared projection may not advance live agent state.
         source: ContextEventSource,
     },
+    /// Fired before a provider request is sent. Can replace the payload, or refuse the request by
+    /// returning a `ProviderRequestRefusedError` failure: the request is not sent and the call fails
+    /// with that error.
     BeforeProviderRequest {
         payload: JsonValue,
         model: Option<Model>,
@@ -4981,6 +4986,9 @@ pub struct SendUserMessageOptions {
     /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
     /// (senpi#3785).
     pub ahead: bool,
+    /// Optional JSON-serializable metadata persisted on the delivered user message
+    /// (senpi#3888: an ask-user answer's origin).
+    pub details: Option<JsonValue>,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {

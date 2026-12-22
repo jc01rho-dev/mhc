@@ -220,13 +220,22 @@ pub fn summary_replay_tools(
     if api != "anthropic-messages" || snapshot_tools.is_empty() {
         return None;
     }
-    let names: std::collections::HashSet<&str> = messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::ToolResult(result) => Some(result.tool_name.as_str()),
-            _ => None,
-        })
-        .collect();
+    let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in messages {
+        match message {
+            Message::ToolResult(result) if !result.tool_name.is_empty() => {
+                names.insert(result.tool_name.as_str());
+            }
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let maho_ai::types::ContentBlock::ToolCall(call) = block {
+                        names.insert(call.name.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     Some(
         snapshot_tools
             .iter()

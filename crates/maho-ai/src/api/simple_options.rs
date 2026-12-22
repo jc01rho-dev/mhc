@@ -234,7 +234,9 @@ pub fn default_thinking_budgets() -> ThinkingBudgets {
 
 pub fn clamp_reasoning(effort: ThinkingLevel) -> Option<ThinkingLevel> {
     Some(match effort {
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => ThinkingLevel::High,
+        ThinkingLevel::Xhigh | ThinkingLevel::Max | ThinkingLevel::Persistent => {
+            ThinkingLevel::High
+        }
         other => other,
     })
 }
@@ -244,7 +246,7 @@ pub fn clamp_reasoning(effort: ThinkingLevel) -> Option<ThinkingLevel> {
 /// to "high" otherwise.
 pub fn clamp_max_for_openai(effort: ThinkingLevel, xhigh_supported: bool) -> Option<ThinkingLevel> {
     Some(match effort {
-        ThinkingLevel::Max => {
+        ThinkingLevel::Max | ThinkingLevel::Persistent => {
             if xhigh_supported {
                 ThinkingLevel::Xhigh
             } else {
@@ -261,7 +263,7 @@ fn budget_for_level(budgets: &ThinkingBudgets, level: ThinkingLevel) -> u64 {
         ThinkingLevel::Low => budgets.low,
         ThinkingLevel::Medium => budgets.medium,
         ThinkingLevel::High => budgets.high,
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => None,
+        ThinkingLevel::Xhigh | ThinkingLevel::Max | ThinkingLevel::Persistent => None,
     }
     .unwrap_or(0)
 }

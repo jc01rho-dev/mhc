@@ -221,7 +221,7 @@ pub enum ProbeFetchError {
     Transport(String),
 }
 
-fn body(response: &ProbeHttpResponse) -> Value {
+fn body(response: &ProbeHttpResponse, id: &Value) -> Value {
     if !response
         .content_type
         .as_deref()
@@ -238,7 +238,10 @@ fn body(response: &ProbeHttpResponse) -> Value {
             .collect::<Vec<_>>()
             .join("\n");
         let value = parse_json(&data);
-        if discovery_reply(&value, &Value::from(1)).is_some() || modern_error(&value).is_some() {
+        if discovery_reply(&value, id).is_some()
+            || modern_error(&value).is_some()
+            || error_reply(&value, Some(id))
+        {
             return value;
         }
     }
@@ -263,7 +266,8 @@ where
     };
     let mut version = MODERN_PROTOCOL_VERSION.to_owned();
     for attempt in 0..2 {
-        let discovery_request = probe_request(options, &version, Value::from(1));
+        let id = Value::from(1);
+        let discovery_request = probe_request(options, &version, id.clone());
         let mut headers = BTreeMap::from([
             ("Content-Type".to_owned(), "application/json".to_owned()),
             (
@@ -293,7 +297,7 @@ where
                 });
             }
         };
-        let value = body(&response);
+        let value = body(&response, &id);
         let error = modern_error(&value);
         let retry = attempt > 0;
         if response.status == 400 {
@@ -345,7 +349,7 @@ where
                 cause: None,
             });
         }
-        if let Some(discovery) = discovery_reply(&value, &Value::from(1)) {
+        if let Some(discovery) = discovery_reply(&value, &id) {
             return Ok(EraOutcome::Modern {
                 retry,
                 version,

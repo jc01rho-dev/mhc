@@ -11,7 +11,7 @@ use omo_computer_core::backend::{Refusal, Route};
 use omo_computer_core::error::EngineCode;
 
 use super::super::{Mutation, Refused, TRANSACTION_FAILED};
-use crate::intervention::{foreign_input_holds, Admission};
+use crate::intervention::{foreign_input_holds, Admission, MidSend};
 use crate::lock::LockGuard;
 use crate::Session;
 
@@ -20,7 +20,7 @@ pub(super) type PassRefused = Box<(String, Refused)>;
 
 impl Session {
     /// Takes the interaction lock and runs the last pass; answers the lock to send under.
-    /// `pausing` is the call's pause ceiling in object mode.
+    /// The glide watch covers input since the cursor report, even on a long path.
     ///
     /// # Errors
     /// The first refusing stage (`Lock`, a gate stage, `Attribution` or `Pause`), with the lock
@@ -30,8 +30,7 @@ impl Session {
         mutation: &Mutation<'_>,
         route: &Route,
         admission: &mut Admission,
-        pausing: Option<u64>,
-        object: bool,
+        (pausing, object, glide): (Option<u64>, bool, Option<MidSend>),
     ) -> Result<Option<LockGuard>, PassRefused> {
         let mut may_pause = pausing.is_some();
         loop {
@@ -47,7 +46,9 @@ impl Session {
                 return Err(Box::new((stage, self.stamp(out, object))));
             }
             // R70s(5): a foreign input inside the attribution window just before the send holds it.
-            if object && foreign_input_holds(self.backend.as_ref(), admission.pid) {
+            if glide.is_some_and(|watch| watch.intervened(self.backend.as_ref()))
+                || (object && foreign_input_holds(self.backend.as_ref(), admission.pid))
+            {
                 let out = self.stamp(Refusal::bare(EngineCode::UserIntervened).into(), object);
                 return Err(Box::new(("Attribution".to_owned(), out)));
             }

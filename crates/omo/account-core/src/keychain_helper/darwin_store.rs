@@ -65,6 +65,29 @@ impl std::fmt::Display for HelperItemNotOwned {
 
 impl std::error::Error for HelperItemNotOwned {}
 
+/// The helper's delete of `<A>` was refused while the keychain was not locked; `status` is the helper's
+/// OSStatus (upstream `HelperDeleteRefused`). A locked keychain never reaches this: its reply is
+/// `HelperError::Locked` and keeps the locked outcome.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelperDeleteRefused {
+    pub status: Option<f64>,
+}
+
+impl std::fmt::Display for HelperDeleteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(
+                f,
+                "The keychain helper's delete of the sign-in was refused ({}).",
+                status
+            ),
+            None => f.write_str("The keychain helper's delete of the sign-in was refused."),
+        }
+    }
+}
+
+impl std::error::Error for HelperDeleteRefused {}
+
 const ALL_OLD_SLOTS: [u8; OLD_SLOT_COUNT as usize] = {
     let mut out = [0_u8; OLD_SLOT_COUNT as usize];
     let mut index = 0;
@@ -355,6 +378,17 @@ impl<'a> DarwinSection<'a> {
                     NOT_OWNED_MESSAGE.to_string(),
                 )));
             }
+        } else if removed.error == Some(HelperError::Store)
+            && dedicated_store_refusal(&removed, &super::dedicated_store::account_home_directory())
+                .is_none()
+        {
+            // An unlocked store refused the delete (errSecAuthFailed, user canceled, access denied, or
+            // the helper's "store" reply): its own failure carrying the OSStatus, not the generic store
+            // read failure. A dedicated-store refusal and a locked keychain skip this branch and fall
+            // through to `failed()`, which maps them to Dedicated and Locked.
+            return Err(WriteError::DeleteRefused(HelperDeleteRefused {
+                status: removed.status,
+            }));
         } else if removed.ok != Some(true) {
             return Err(WriteError::Read(failed(&removed, "remove")));
         }
@@ -393,6 +427,7 @@ pub enum WriteError {
     Read(HelperReadError),
     OldSlotsFull(HelperOldSlotsFull),
     NotOwned(HelperItemNotOwned),
+    DeleteRefused(HelperDeleteRefused),
 }
 
 impl From<HelperReadError> for WriteError {
@@ -407,6 +442,7 @@ impl std::fmt::Display for WriteError {
             Self::Read(error) => f.write_str(&error.message),
             Self::OldSlotsFull(_) => f.write_str(OLD_SLOTS_FULL_MESSAGE),
             Self::NotOwned(error) => f.write_str(&error.0),
+            Self::DeleteRefused(error) => f.write_str(&error.to_string()),
         }
     }
 }

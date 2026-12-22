@@ -136,17 +136,29 @@ pub async fn run_look_at(
     if let Some(reason) = signal.as_ref().and_then(|signal| signal.reason()) {
         controller.abort(Some(reason));
     }
+    let user_message = build_user_message(
+        &args.args.goal,
+        &inputs,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?
+            .as_millis() as i64,
+    );
+    // The request passes `before_provider_request` like any session request, so a policy can refuse it (senpi#8465).
+    let preparation = if ctx.session_manager.extension_context_actions().is_some() {
+        Some(
+            ctx.prepare_provider_request(vec![maho_ext_api::AgentMessage::Llm(
+                maho_ai::types::Message::User(user_message.clone()),
+            )])
+            .await?,
+        )
+    } else {
+        None
+    };
     let context = maho_ai::types::Context {
         active_tool_names: None,
         system_prompt: Some(crate::prompts::LOOK_AT_SYSTEM_PROMPT.into()),
-        messages: vec![maho_ai::types::Message::User(build_user_message(
-            &args.args.goal,
-            &inputs,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?
-                .as_millis() as i64,
-        ))],
+        messages: vec![maho_ai::types::Message::User(user_message)],
         tools: None,
     };
     let mut options = maho_ai::types::SimpleStreamOptions {
@@ -156,6 +168,19 @@ pub async fn run_look_at(
     options.stream.request.cwd = Some(ctx.cwd.to_string_lossy().into_owned());
     options.stream.max_tokens = Some(4096);
     options.stream.request.signal = Some(request_signal.clone());
+    if let Some(preparation) = preparation {
+        let transform = preparation.transform_payload;
+        options.stream.request.async_on_payload =
+            Some(std::sync::Arc::new(move |payload, model, _| {
+                let transform = std::sync::Arc::clone(&transform);
+                Box::pin(async move {
+                    transform(payload, Some(model))
+                        .await
+                        .map(Some)
+                        .map_err(|error| error.message)
+                })
+            }));
+    }
     let response = async {
         let stream = stream(ctx, &resolved.model, &context, options)?;
         // Pop events so their partial-message clones are freed instead of queued until drop.
@@ -245,6 +270,7 @@ pub fn to_stream_reasoning(level: Option<ModelThinkingLevel>) -> Option<Thinking
         Some(ModelThinkingLevel::High) => Some(ThinkingLevel::High),
         Some(ModelThinkingLevel::Xhigh) => Some(ThinkingLevel::Xhigh),
         Some(ModelThinkingLevel::Max) => Some(ThinkingLevel::Max),
+        Some(ModelThinkingLevel::Persistent) => Some(ThinkingLevel::Persistent),
     }
 }
 pub fn build_user_message(
@@ -275,6 +301,7 @@ pub fn build_user_message(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp,
         client_message_id: None,
+        details: None,
     }
 }
 pub fn response_text(response: &AssistantMessage, aborted: bool) -> Result<String, String> {

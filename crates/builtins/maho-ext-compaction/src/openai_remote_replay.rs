@@ -150,18 +150,21 @@ fn session_brief_matcher(
 /// the final payload items, so the baseline must convert freeform and grammar tool calls the way the
 /// provider will (`custom_tool_call`, not `function_call`); senpi compares message fingerprints and
 /// does not need them.
+///
+/// A context message with no Responses input form returns the converter's error, which the context
+/// pipeline propagates as a hook failure.
 pub fn mark_openai_remote_replay_boundary(
     messages: Vec<Value>,
     entry_ids: impl FnOnce(&[Value]) -> Vec<Option<String>>,
     model: Option<&Model>,
     branch_entries: &[Value],
     tools: &[Tool],
-) -> (Vec<Value>, Option<OpenAiRemoteReplayBoundary>) {
+) -> Result<(Vec<Value>, Option<OpenAiRemoteReplayBoundary>), String> {
     let Some(model) = model.filter(|model| is_openai_remote_compaction_model(Some(*model))) else {
-        return (messages, None);
+        return Ok((messages, None));
     };
     let Some(remote) = latest_remote_compaction(branch_entries) else {
-        return (messages, None);
+        return Ok((messages, None));
     };
     let identity = OpenAiRemoteCompactionIdentity {
         provider: remote.details.provider.clone(),
@@ -170,7 +173,7 @@ pub fn mark_openai_remote_replay_boundary(
     if remote.details.origin.is_none()
         || !matches_openai_remote_compaction_identity(model, &identity)
     {
-        return (messages, None);
+        return Ok((messages, None));
     }
     // One id per message: a compaction entry contributes its pinned first user message beside its summary.
     let checkpoint_entries = checkpoint_context_entries(branch_entries, &remote);
@@ -188,7 +191,7 @@ pub fn mark_openai_remote_replay_boundary(
         })
         .collect();
     if checkpoint_ids.is_empty() || messages.len() < checkpoint_ids.len() {
-        return (messages, None);
+        return Ok((messages, None));
     }
     let entry_ids = entry_ids(&messages);
     if !checkpoint_ids
@@ -196,7 +199,7 @@ pub fn mark_openai_remote_replay_boundary(
         .enumerate()
         .all(|(index, id)| entry_ids.get(index).and_then(Option::as_deref) == Some(id.as_str()))
     {
-        return (messages, None);
+        return Ok((messages, None));
     }
     // The brief leaves the replaced region and leads it, after the checkpoint's system state
     // (senpi#8307). `replayed` is the checkpoint in replay order: each message's index in
@@ -270,7 +273,7 @@ pub fn mark_openai_remote_replay_boundary(
             ..replay_boundary_conversion_options(model)
         },
         &provenance,
-    );
+    )?;
     let mut expected_ordinals = Vec::new();
     let mut expected_items = Vec::new();
     let mut pinned_brief_items = Vec::new();
@@ -307,10 +310,10 @@ pub fn mark_openai_remote_replay_boundary(
         expected_items.push(item);
     }
     if expected_ordinals.is_empty() {
-        return (messages, None);
+        return Ok((messages, None));
     }
     let marked = mark(&expected_ordinals, &integrity);
-    (
+    Ok((
         marked,
         Some(OpenAiRemoteReplayBoundary {
             compaction_entry_id: remote.entry_id,
@@ -318,7 +321,7 @@ pub fn mark_openai_remote_replay_boundary(
             expected_items,
             pinned_brief_items,
         }),
-    )
+    ))
 }
 
 const MISSING_REMOTE_REPLAY_ORIGIN_REASON: &str = "missing-remote-replay-origin-provenance";
@@ -405,11 +408,11 @@ pub fn rewrite_openai_payload_with_remote_compaction(
     let pinned_brief_items = boundary
         .map(|boundary| boundary.pinned_brief_items.as_slice())
         .unwrap_or_default();
-    let checkpoint_start = if payload_input[prompt_end..].starts_with(pinned_brief_items) {
-        prompt_end + pinned_brief_items.len()
-    } else {
-        prompt_end
-    };
+    if !payload_input[prompt_end..].starts_with(pinned_brief_items) {
+        fallback(UNPROVEN_REMOTE_REPLAY_BOUNDARY_REASON);
+        return None;
+    }
+    let checkpoint_start = prompt_end + pinned_brief_items.len();
     let Some(expected) = boundary
         .map(|boundary| boundary.expected_items.as_slice())
         .filter(|expected| {
@@ -557,7 +560,8 @@ mod replay_boundary_tests {
             Some(&model()),
             &branch,
             &[],
-        );
+        )
+        .expect("convertible context");
         assert_eq!(
             boundary,
             Some(OpenAiRemoteReplayBoundary {
@@ -604,7 +608,8 @@ mod replay_boundary_tests {
             Some(&model()),
             &branch,
             &[],
-        );
+        )
+        .expect("convertible context");
         let boundary = boundary.expect("the unpinned checkpoint is still marked");
         let kept = json!({"role":"user","content":[{"type":"input_text","text":"kept"}]});
         assert_eq!(boundary.expected_ordinals, vec![0]);
@@ -673,7 +678,8 @@ mod replay_boundary_tests {
             Some(&model()),
             &branch,
             &[],
-        );
+        )
+        .expect("convertible context");
         let boundary = boundary.expect("the checkpoint is marked");
         assert_eq!(boundary.expected_ordinals, vec![0, 1]);
         assert!(boundary.pinned_brief_items.is_empty());
@@ -745,7 +751,8 @@ mod replay_boundary_tests {
                     .map(|provider| (*provider).to_owned())
                     .collect(),
                 &ConvertResponsesMessagesOptions::default(),
-            ),
+            )
+            .expect("convert responses messages"),
         );
         json!({"model":"m","input":input,"stream":true})
     }
@@ -780,6 +787,7 @@ mod replay_boundary_tests {
     fn mark_context(branch: &[Value]) -> (Vec<Value>, Option<OpenAiRemoteReplayBoundary>) {
         let (messages, entry_ids) = context(branch);
         mark_openai_remote_replay_boundary(messages, |_| entry_ids, Some(&model()), branch, &[])
+            .expect("convertible context")
     }
 
     fn sealed_boundary() -> OpenAiRemoteReplayBoundary {
@@ -848,6 +856,20 @@ mod replay_boundary_tests {
         let boundary = sealed_boundary();
         let mut payload = sealed_payload(&boundary);
         payload["input"][1]["content"][0]["text"] = json!("edited by a later context hook");
+        let (rewritten, events) = rewrite(&payload, Some(&origin()), Some(&boundary));
+        assert_eq!(rewritten, None);
+        assert_eq!(events[0]["reason"], "unproven-remote-replay-boundary");
+    }
+
+    #[test]
+    fn a_hook_deleted_brief_item_is_unproven_and_never_replaced() {
+        let boundary = sealed_boundary();
+        assert!(!boundary.pinned_brief_items.is_empty());
+        let mut payload = sealed_payload(&boundary);
+        payload["input"]
+            .as_array_mut()
+            .expect("input array")
+            .remove(1);
         let (rewritten, events) = rewrite(&payload, Some(&origin()), Some(&boundary));
         assert_eq!(rewritten, None);
         assert_eq!(events[0]["reason"], "unproven-remote-replay-boundary");
@@ -972,6 +994,7 @@ mod replay_boundary_tests {
             &branch,
             &tools,
         )
+        .expect("convertible context")
         .1
         .expect("sealed boundary");
         assert_eq!(boundary.expected_ordinals, vec![0, 1, 2, 3]);
@@ -1003,6 +1026,7 @@ mod replay_boundary_tests {
             &branch,
             &[],
         )
+        .expect("convertible context")
         .1
         .expect("sealed boundary");
         let events = std::cell::RefCell::new(Vec::new());
@@ -1092,7 +1116,7 @@ mod replay_boundary_tests {
                 &branch,
                 &[]
             ),
-            (messages, None)
+            Ok((messages, None))
         );
     }
 
@@ -1112,11 +1136,11 @@ mod replay_boundary_tests {
                 &branch,
                 &[]
             ),
-            (messages.clone(), None)
+            Ok((messages.clone(), None))
         );
         assert_eq!(
             mark_openai_remote_replay_boundary(messages.clone(), unread, None, &branch, &[]),
-            (messages.clone(), None)
+            Ok((messages.clone(), None))
         );
         let local_branch = &branch[..2];
         assert_eq!(
@@ -1127,7 +1151,7 @@ mod replay_boundary_tests {
                 local_branch,
                 &[]
             ),
-            (messages.clone(), None)
+            Ok((messages.clone(), None))
         );
         let reads = std::cell::Cell::new(0);
         let boundary = mark_openai_remote_replay_boundary(
@@ -1141,20 +1165,24 @@ mod replay_boundary_tests {
             &branch,
             &[],
         )
+        .expect("convertible context")
         .1;
         assert_eq!(reads.get(), 1);
         assert_eq!(boundary, Some(sealed_boundary()));
     }
 
-    /// The replay boundary `build_compaction_context` reports for a native request of `model`.
-    fn pipeline_boundary(
+    /// What `build_compaction_context` reports for a native request of `model`.
+    fn pipeline_output(
         messages: &[Value],
         entry_ids: &dyn Fn() -> Vec<Option<String>>,
         model: &Model,
         branch: &[Value],
         window: u64,
         latch: &mut crate::emergency_prune::EmergencyPruneLatch,
-    ) -> Option<OpenAiRemoteReplayBoundary> {
+    ) -> Result<
+        crate::context_pipeline::CompactionContextOutput,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         crate::context_pipeline::build_compaction_context(
             crate::context_pipeline::CompactionContextInput {
                 messages: std::borrow::Cow::Borrowed(messages),
@@ -1180,8 +1208,20 @@ mod replay_boundary_tests {
                 now: 0,
             },
         )
-        .expect("valid context")
-        .replay_boundary
+    }
+
+    /// The replay boundary `build_compaction_context` reports for a native request of `model`.
+    fn pipeline_boundary(
+        messages: &[Value],
+        entry_ids: &dyn Fn() -> Vec<Option<String>>,
+        model: &Model,
+        branch: &[Value],
+        window: u64,
+        latch: &mut crate::emergency_prune::EmergencyPruneLatch,
+    ) -> Option<OpenAiRemoteReplayBoundary> {
+        pipeline_output(messages, entry_ids, model, branch, window, latch)
+            .expect("valid context")
+            .replay_boundary
     }
 
     #[test]
@@ -1209,6 +1249,7 @@ mod replay_boundary_tests {
             &branch,
             &[],
         )
+        .expect("convertible context")
         .1;
         assert!(eager.is_some());
         // An engaged latch keeps pruning above 85% of the window; below 95% nothing is dropped.
@@ -1233,5 +1274,33 @@ mod replay_boundary_tests {
             assert_eq!(reads.get(), 1);
             assert_eq!(latch.engaged, engaged);
         }
+    }
+
+    #[test]
+    fn an_unconvertible_block_fails_the_context_pipeline_instead_of_panicking() {
+        let mut branch = branch();
+        // Responses input has no form for a thinking block in user content.
+        branch[3]["message"]["content"] = json!([{"type":"thinking","thinking":"private"}]);
+        let (messages, entry_ids) = context(&branch);
+        let error = mark_openai_remote_replay_boundary(
+            messages.clone(),
+            |_| entry_ids.clone(),
+            Some(&model()),
+            &branch,
+            &[],
+        )
+        .expect_err("the sealed conversion rejects the block");
+        let mut latch = crate::emergency_prune::EmergencyPruneLatch::default();
+        let Err(hook_error) = pipeline_output(
+            &messages,
+            &|| entry_ids.clone(),
+            &model(),
+            &branch,
+            100_000,
+            &mut latch,
+        ) else {
+            panic!("the context pipeline accepted an unconvertible block");
+        };
+        assert_eq!(hook_error.to_string(), error);
     }
 }

@@ -16,7 +16,14 @@ pub fn network_root_on(path: &str, windows: bool) -> bool {
     }
     let bytes = path.as_bytes();
     let separator = |byte: u8| byte == b'/' || byte == b'\\';
-    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+    if bytes.len() >= 8
+        && separator(bytes[0])
+        && separator(bytes[1])
+        && matches!(bytes[2], b'?' | b'.')
+        && separator(bytes[3])
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && separator(bytes[7])
+    {
         return true;
     }
     bytes.len() >= 2
@@ -588,6 +595,10 @@ mod tests {
             r"\\host\share",
             r"\\?\UNC\host\share",
             r"\\?\unc\host\share",
+            r"\\.\UNC\host\share",
+            "//?/UNC/host/share",
+            "//./UNC/host/share",
+            r"\\?\UNC/host/share",
             "//h",
         ] {
             assert!(network_root_on(root, true), "{root}");

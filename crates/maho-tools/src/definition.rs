@@ -155,6 +155,16 @@ pub enum ToolContent {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Video {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 impl ToolContent {
     pub fn text(text: impl Into<String>) -> Self {

@@ -318,7 +318,10 @@ mod tests {
     fn a_model_config_cause_yields_no_scope() {
         let mut message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
         message.error_message = Some("unknown model".into());
-        message.error_cause = Some(AssistantErrorCause::ModelConfig { model: "m".into() });
+        message.error_cause = Some(AssistantErrorCause::ModelConfig {
+            model: "m".into(),
+            pool_empty: None,
+        });
         assert!(usage_limit_scope(&message).is_none());
         assert_eq!(describe_usage_limit_message(&message), message);
     }

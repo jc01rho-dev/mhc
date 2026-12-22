@@ -99,32 +99,45 @@ pub fn validate_agreement_source(
             Ok(())
         };
     };
-    let found = payload
+    let matched = payload
         .get("entries")
         .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.get("sessionId").and_then(Value::as_str) == Some(source.session_id.as_str())
-                    && entry
-                        .get("entries")
-                        .and_then(Value::as_array)
-                        .is_some_and(|messages| {
-                            messages.iter().any(|message| {
-                                message.get("kind").and_then(Value::as_str) == Some("user")
-                                    && message.get("source_message_id").and_then(Value::as_str)
-                                        == Some(source.message_id.as_str())
-                            })
+        .and_then(|entries| {
+            entries.iter().find_map(|entry| {
+                if entry.get("sessionId").and_then(Value::as_str)
+                    != Some(source.session_id.as_str())
+                {
+                    return None;
+                }
+                entry
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .and_then(|messages| {
+                        messages.iter().find(|message| {
+                            message.get("kind").and_then(Value::as_str) == Some("user")
+                                && message.get("source_message_id").and_then(Value::as_str)
+                                    == Some(source.message_id.as_str())
                         })
+                    })
             })
         });
-    if found {
-        Ok(())
-    } else {
-        Err(invalid(
+    let Some(message) = matched else {
+        return Err(invalid(
             index,
             "source must identify a user message in the extraction payload, not lead context",
-        ))
+        ));
+    };
+    if message
+        .get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !super::source_filter::is_agreement_eligible_user_text(text))
+    {
+        return Err(invalid(
+            index,
+            "source identifies gateway control, observation, or delegated task text, not a direct human correction",
+        ));
     }
+    Ok(())
 }
 
 fn parse_source(

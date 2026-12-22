@@ -384,6 +384,9 @@ mod filesystem_tests {
             registry.resume(Some(&["watch_1".to_owned()])),
             vec![("watch_1".to_owned(), 0)]
         );
+        let resumed = registry.snapshot();
+        assert_eq!(resumed[0].fire_count, Some(1));
+        assert!(resumed[0].last_fired_at_ms.is_some());
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
             .await
             .expect("deferred line")

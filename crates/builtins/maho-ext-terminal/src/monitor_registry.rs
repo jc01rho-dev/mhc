@@ -213,6 +213,7 @@ fn now_ms() -> f64 {
 /// What one blocking file check pass reports to its watch task: the events to emit, whether the
 /// watch settled (and with which summary), and a deferred restore notice delivered this pass.
 struct FileCheckPass {
+    deferred_event: Option<MonitorEvent>,
     events: Vec<MonitorEvent>,
     settled: bool,
     summary: Option<String>,
@@ -673,6 +674,7 @@ impl MonitorRegistry {
                 let Ok(pass) = tokio::task::spawn_blocking(move || {
                     let mut summary = None;
                     let mut delivered = false;
+                    let mut deferred_event = None;
                     let mut on_delivered = None;
                     let mut file = blocking.lock().expect("file monitor");
                     let events: Vec<MonitorEvent> = if let Some(error) = watcher_error {
@@ -694,11 +696,10 @@ impl MonitorRegistry {
                     } else {
                         // Upstream `#checkFile`: a deferred restore notice runs first, once the
                         // record is live, unpaused and unparked, before this pass checks the file.
-                        let mut events = Vec::new();
                         if let Some(deferred) = file.deferred_restore.take() {
                             delivered = true;
                             on_delivered = deferred.on_delivered;
-                            events.push(MonitorEvent::Line {
+                            deferred_event = Some(MonitorEvent::Line {
                                 id: file.id.clone(),
                                 description: file.description.clone(),
                                 line: deferred.line,
@@ -706,17 +707,17 @@ impl MonitorRegistry {
                             });
                         }
                         match file.check() {
-                            Ok(more) => events.extend(more),
+                            Ok(more) => more,
                             Err(error) => {
                                 summary = Some(format!("watcher error: {error}"));
-                                events.extend(
-                                    file.stop(summary.as_deref().unwrap_or("watcher error")),
-                                );
+                                file.stop(summary.as_deref().unwrap_or("watcher error"))
+                                    .into_iter()
+                                    .collect()
                             }
                         }
-                        events
                     };
                     FileCheckPass {
+                        deferred_event,
                         events,
                         settled: file.settled,
                         summary,
@@ -753,11 +754,14 @@ impl MonitorRegistry {
                     }
                 }
                 publish_snapshot(&records, &snapshots, &rpc_slot, &transitions);
-                for event in pass.events {
+                if let Some(event) = pass.deferred_event {
                     emit(event);
                 }
                 if let Some(done) = pass.on_delivered {
                     done();
+                }
+                for event in pass.events {
+                    emit(event);
                 }
                 if pass.settled {
                     return;
@@ -1014,9 +1018,13 @@ impl MonitorRegistry {
                 .chain(self.rpc.keys())
                 .collect()
         });
+        struct FileResumeDelivery {
+            deferred_event: Option<MonitorEvent>,
+            on_delivered: Option<crate::file_monitor_record::OnDelivered>,
+            check_events: Vec<MonitorEvent>,
+        }
         let mut resumed = vec![];
-        let mut pending_events = vec![];
-        let mut pending_callbacks: Vec<crate::file_monitor_record::OnDelivered> = vec![];
+        let mut pending_file_deliveries: Vec<FileResumeDelivery> = vec![];
         for id in ids {
             if let Some(dropped) = records.get_mut(&id).and_then(CommandMonitor::resume) {
                 resumed.push((id, dropped));
@@ -1027,34 +1035,43 @@ impl MonitorRegistry {
                 continue;
             }
             if let Some((file, _)) = self.files.get(&id) {
-                let (events, settled, deferred, on_delivered) = {
+                let (deferred_event, on_delivered, check_events, settled, deferred) = {
                     let mut file = file.lock().expect("file monitor");
                     if !file.paused || file.settled {
                         continue;
                     }
                     file.paused = false;
-                    // Upstream `#checkFile` on resume: a deferred restore notice goes out before
-                    // the check events, and its checkpoint callback runs after delivery.
-                    let mut events = Vec::new();
+                    // Upstream `#checkFile` on resume: while parked, leave both the deferred
+                    // restore notice and file check for unpark; otherwise deliver the deferred
+                    // notice and run its checkpoint callback before any fresh check events.
+                    let mut deferred_event = None;
                     let mut on_delivered = None;
-                    if !*self.parked.borrow()
-                        && let Some(deferred_restore) = file.deferred_restore.take()
-                    {
-                        events.push(MonitorEvent::Line {
-                            id: file.id.clone(),
-                            description: file.description.clone(),
-                            line: deferred_restore.line,
-                            human_input: false,
+                    let mut check_events = Vec::new();
+                    let mut deferred = false;
+                    if !*self.parked.borrow() {
+                        if let Some(deferred_restore) = file.deferred_restore.take() {
+                            deferred = true;
+                            deferred_event = Some(MonitorEvent::Line {
+                                id: file.id.clone(),
+                                description: file.description.clone(),
+                                line: deferred_restore.line,
+                                human_input: false,
+                            });
+                            on_delivered = deferred_restore.on_delivered;
+                        }
+                        check_events = file.check().unwrap_or_else(|error| {
+                            file.stop(&format!("watcher error: {error}"))
+                                .into_iter()
+                                .collect()
                         });
-                        on_delivered = deferred_restore.on_delivered;
                     }
-                    let check_events = file.check().unwrap_or_else(|error| {
-                        file.stop(&format!("watcher error: {error}"))
-                            .into_iter()
-                            .collect()
-                    });
-                    events.extend(check_events);
-                    (events, file.settled, on_delivered.is_some(), on_delivered)
+                    (
+                        deferred_event,
+                        on_delivered,
+                        check_events,
+                        file.settled,
+                        deferred,
+                    )
                 };
                 let mut snapshots = self.file_snapshots.lock().expect("file snapshots");
                 if settled {
@@ -1070,19 +1087,25 @@ impl MonitorRegistry {
                     }
                 }
                 resumed.push((id, 0));
-                pending_events.extend(events);
-                if let Some(done) = on_delivered {
-                    pending_callbacks.push(done);
-                }
+                pending_file_deliveries.push(FileResumeDelivery {
+                    deferred_event,
+                    on_delivered,
+                    check_events,
+                });
             }
         }
         drop(records);
         self.publish_state();
-        for event in pending_events {
-            (self.emit)(event);
-        }
-        for done in pending_callbacks {
-            done();
+        for delivery in pending_file_deliveries {
+            if let Some(event) = delivery.deferred_event {
+                (self.emit)(event);
+            }
+            if let Some(done) = delivery.on_delivered {
+                done();
+            }
+            for event in delivery.check_events {
+                (self.emit)(event);
+            }
         }
         resumed
     }

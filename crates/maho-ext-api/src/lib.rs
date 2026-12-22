@@ -9,6 +9,7 @@ pub mod mcp_wire;
 pub mod offload;
 pub mod private_dir;
 pub mod process_env;
+pub mod provider_request_refusal;
 pub mod rpc_remote_source;
 pub mod run_background_jobs;
 pub use run_background_jobs::*;
@@ -31,6 +32,7 @@ pub use blocking_question_registry::{
 pub use maho_tools::secret_output_redactor::{RedactedStream, SecretOutputRedactor};
 pub use maho_tui::utils::wrap_text_with_ansi as notice_wrap_text;
 pub use offload::*;
+pub use provider_request_refusal::*;
 pub use rpc_remote_source::*;
 pub use types::*;
 pub use user_facing_error::{

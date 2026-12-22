@@ -33,6 +33,34 @@ fn event_type(event: &AssistantMessageEvent) -> &'static str {
     }
 }
 
+fn delta_frames(deltas: &[serde_json::Value], finish_reason: &str) -> Vec<serde_json::Value> {
+    let mut frames: Vec<serde_json::Value> = deltas
+        .iter()
+        .map(|delta| {
+            json!({
+                "id": "chatcmpl-recorded",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": null }],
+            })
+        })
+        .collect();
+    frames.push(json!({
+        "id": "chatcmpl-recorded",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
+    }));
+    frames
+}
+
+async fn serve_deltas(deltas: Vec<serde_json::Value>, finish_reason: &str) -> RawServer {
+    let frames = delta_frames(&deltas, finish_reason);
+    RawServer::start(raw_handler(move |mut stream, _request| {
+        let frames = frames.clone();
+        async move {
+            write_sse(&mut stream, &frames, None).await;
+        }
+    }))
+    .await
+}
+
 #[tokio::test]
 async fn keeps_an_actively_streaming_response_alive_beyond_the_request_establishment_timeout() {
     let server = RawServer::start(raw_handler(|mut stream, _request| async move {
@@ -232,22 +260,21 @@ async fn surfaces_an_sse_error_frame_instead_of_a_missing_finish_reason() {
 
 #[tokio::test]
 async fn ends_each_content_block_before_starting_the_next_block_type() {
-    let server = RawServer::start(raw_handler(|mut stream, _request| async move {
-        let frames = vec![
-            json!({ "id": "chatcmpl-content-order", "choices": [{ "index": 0, "delta": { "reasoning_content": "thought" }, "finish_reason": null }] }),
-            json!({ "id": "chatcmpl-content-order", "choices": [{ "index": 0, "delta": { "content": "answer" }, "finish_reason": null }] }),
+    let server = serve_deltas(
+        vec![
+            json!({ "reasoning_content": "thought" }),
+            json!({ "content": "answer" }),
             json!({
-                "id": "chatcmpl-content-order",
-                "choices": [{
+                "tool_calls": [{
                     "index": 0,
-                    "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "type": "function", "function": { "name": "echo", "arguments": "{\"text\":\"ok\"}" } }] },
-                    "finish_reason": null,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "echo", "arguments": "{\"text\":\"ok\"}" },
                 }],
             }),
-            json!({ "id": "chatcmpl-content-order", "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
-        ];
-        let _ = write_sse(&mut stream, &frames, None).await;
-    }))
+        ],
+        "tool_calls",
+    )
     .await;
 
     let echo = tool(
@@ -349,5 +376,154 @@ async fn an_abort_mid_body_ends_the_turn_and_closes_the_provider_connection() {
         .await
         .expect("the provider saw the client hang up in time")
         .expect("the held handler ran");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn takes_a_deltas_thinking_from_its_first_non_empty_reasoning_field() {
+    let cases: Vec<(&str, Vec<serde_json::Value>, &str)> = vec![
+        (
+            "duplicated reasoning_content and reasoning",
+            vec![
+                json!({ "reasoning_content": "Plan", "reasoning": "Plan" }),
+                json!({ "reasoning_content": " it", "reasoning": " it" }),
+            ],
+            "reasoning_content",
+        ),
+        (
+            "reasoning beside reasoning_text",
+            vec![
+                json!({ "reasoning": "Plan", "reasoning_text": "other" }),
+                json!({ "reasoning": " it", "reasoning_text": "other" }),
+            ],
+            "reasoning",
+        ),
+        (
+            "reasoning_text alone",
+            vec![
+                json!({ "reasoning_text": "Plan" }),
+                json!({ "reasoning_text": " it" }),
+            ],
+            "reasoning_text",
+        ),
+        (
+            "an empty reasoning_content beside reasoning",
+            vec![json!({ "reasoning_content": "", "reasoning": "Plan it" })],
+            "reasoning",
+        ),
+    ];
+    for (label, deltas, field) in cases {
+        let server = serve_deltas(deltas, "stop").await;
+        let mut options: SimpleStreamOptions = simple_options("test");
+        options.stream.request.max_retries = Some(0);
+        let message = finish(&run_simple(
+            &lifecycle_model(&server.base_url),
+            &lifecycle_context(),
+            options,
+            None,
+        ))
+        .await;
+        assert_eq!(message.content.len(), 1, "{label}: {message:?}");
+        match &message.content[0] {
+            ContentBlock::Thinking(thinking) => {
+                assert_eq!(thinking.thinking, "Plan it", "{label}");
+                assert_eq!(
+                    thinking.thinking_signature.as_deref(),
+                    Some(field),
+                    "{label}"
+                );
+            }
+            other => panic!("{label}: expected a thinking block, got {other:?}"),
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn publishes_each_tool_argument_chunks_parsed_prefix_with_its_delta_event() {
+    // Upstream checks the live shared partial from a provider-event hook before each chunk is
+    // read; Rust events carry their own partial snapshot, so each chunk's snapshot is asserted.
+    // The surrogate pair is split between chunks as a whole emoji: a `str` cannot hold half of it.
+    let argument_chunks = [
+        "{\"pa",
+        "th\":\"/repo/a",
+        ".ts\",\"edits\":[{\"old\":\"x\\",
+        "\"y\",\"new\":\"한",
+        "😀\"}],\"dry\":tr",
+        "ue}",
+    ];
+    let deltas: Vec<serde_json::Value> = argument_chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let call = if index == 0 {
+                json!({
+                    "index": 0,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "edit", "arguments": chunk },
+                })
+            } else {
+                json!({ "index": 0, "function": { "arguments": chunk } })
+            };
+            json!({ "tool_calls": [call] })
+        })
+        .collect();
+    let server = serve_deltas(deltas, "tool_calls").await;
+    let edit = tool(
+        "edit",
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+        }),
+    );
+    let mut options: SimpleStreamOptions = simple_options("test");
+    options.stream.request.max_retries = Some(0);
+    let response = run_simple(
+        &lifecycle_model(&server.base_url),
+        &context(vec![user_message("Edit the file")], Some(vec![edit])),
+        options,
+        None,
+    );
+
+    let mut arguments_by_delta: Vec<serde_json::Value> = Vec::new();
+    for event in events(&response).await {
+        if let AssistantMessageEvent::ToolcallDelta {
+            content_index,
+            partial,
+            ..
+        } = &event
+        {
+            let Some(ContentBlock::ToolCall(block)) = partial.content.get(*content_index) else {
+                panic!("tool delta without a tool call block: {event:?}");
+            };
+            arguments_by_delta.push(serde_json::Value::Object(block.arguments.clone()));
+        }
+    }
+    let complete = json!({
+        "path": "/repo/a.ts",
+        "edits": [{ "old": "x\"y", "new": "한😀" }],
+        "dry": true,
+    });
+    let expected = vec![
+        json!({}),
+        json!({ "path": "/repo/a" }),
+        json!({ "path": "/repo/a.ts", "edits": [{ "old": "x" }] }),
+        json!({ "path": "/repo/a.ts", "edits": [{ "old": "x\"y", "new": "한" }] }),
+        complete.clone(),
+        complete.clone(),
+    ];
+    assert_eq!(arguments_by_delta, expected);
+
+    let message = finish(&response).await;
+    assert_eq!(message.content.len(), 1);
+    match &message.content[0] {
+        ContentBlock::ToolCall(call) => {
+            assert_eq!(call.name, "edit");
+            assert_eq!(serde_json::Value::Object(call.arguments.clone()), complete);
+        }
+        other => panic!("expected a tool call block, got {other:?}"),
+    }
     server.shutdown();
 }

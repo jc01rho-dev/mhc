@@ -88,7 +88,7 @@ pub async fn read_video(path: &Path, signal: &AbortSignal) -> Result<ToolResult,
                 path.file_name().unwrap_or_default().to_string_lossy(),
                 stats.len()
             )),
-            ToolContent::Image {
+            ToolContent::Video {
                 data,
                 mime_type: mime.into(),
             },

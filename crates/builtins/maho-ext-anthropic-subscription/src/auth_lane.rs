@@ -45,8 +45,8 @@ pub struct PreparedSlot {
     pub verify_initialization: bool,
     /// senpi `laneFor`: `claude-cli` for a claude CLI account, else the pool's lane.
     pub lane: TokenInjection,
-    /// senpi `PreparedSlot.loginAfterRejection`: the post-rejection login probe for an unlinked CLI slot; `None`
-    /// for token, linked-owner and connection-probe slots.
+    /// senpi `PreparedSlot.loginAfterRejection`: the post-rejection login probe for unlinked and
+    /// linked-owner CLI slots; `None` for token and connection-probe slots.
     pub login_probe: Option<LoginProbe>,
 }
 

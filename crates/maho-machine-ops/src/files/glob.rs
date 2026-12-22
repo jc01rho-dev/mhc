@@ -3,16 +3,20 @@
 //! `fd` binary and `.gitignore` is not read. The walk never enters an identity directory (senpi#7528).
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::identity_access::{IdentitySnapshot, is_symlink_loop_error};
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
+use crate::files::identity_access::{
+    IdentitySnapshot, canonicalize_answered, is_symlink_loop_error,
+};
 use crate::files::identity_walk::{identity_walk, walked};
-use crate::policy::filesystem::canonicalize_filesystem_path;
-use crate::types::{GlobEntry, GlobResult};
+use crate::files::smallest::Smallest;
+use crate::types::{GlobEntry, GlobOrder, GlobResult};
 
 const DEFAULT_LIMIT: usize = 1000;
 pub(crate) const WALK_SKIP: [&str; 2] = [".git", "node_modules"];
@@ -84,6 +88,65 @@ pub fn glob_to_regex(glob: &str) -> Result<Regex, MachineOpError> {
     })
 }
 
+/// Where the matches go: walk order stops at the limit; sorted order keeps the `limit` smallest of every visible
+/// match and counts the rest.
+enum Collector {
+    Walk {
+        entries: Vec<GlobEntry>,
+        limit: usize,
+    },
+    Sorted {
+        pick: Smallest<OsString>,
+        limit: usize,
+    },
+}
+
+impl Collector {
+    fn new(limit: usize, order: GlobOrder) -> Self {
+        match order {
+            GlobOrder::Walk => Self::Walk {
+                entries: Vec::new(),
+                limit,
+            },
+            GlobOrder::Sorted => Self::Sorted {
+                pick: Smallest::new(limit),
+                limit,
+            },
+        }
+    }
+
+    fn full(&self) -> bool {
+        matches!(self, Self::Walk { entries, limit } if entries.len() >= *limit)
+    }
+
+    fn add(&mut self, path: PathBuf) {
+        match self {
+            Self::Walk { entries, .. } => entries.push(GlobEntry { path }),
+            Self::Sorted { pick, .. } => pick.offer(path.into_os_string()),
+        }
+    }
+
+    fn result(self) -> GlobResult {
+        match self {
+            Self::Walk { entries, limit } => {
+                let truncated = entries.len() >= limit;
+                GlobResult { entries, truncated }
+            }
+            Self::Sorted { pick, limit } => {
+                let truncated = pick.seen() > limit;
+                let entries = pick
+                    .into_sorted()
+                    .into_iter()
+                    .map(|path| GlobEntry {
+                        path: PathBuf::from(path),
+                    })
+                    .collect();
+                GlobResult { entries, truncated }
+            }
+        }
+    }
+}
+
 fn relative_slash_path(base: &Path, full: &Path) -> String {
     let relative = full.strip_prefix(base).unwrap_or(full);
     relative
@@ -96,7 +159,7 @@ fn relative_slash_path(base: &Path, full: &Path) -> String {
 /// Walk `search_path` breadth first and collect entries whose name (pattern without `/`) or
 /// `/`-separated relative path matches `pattern`. Skips `.git` and `node_modules`, does not follow
 /// symlinked directories, never enters a privacy-protected folder below `search_path` (senpi#7562) or an
-/// identity directory (senpi#7528), and stops at `limit` (default 1000).
+/// identity directory (senpi#7528), and stops at `limit` (default 1000) in walk order.
 pub async fn local_glob(
     pattern: &str,
     search_path: &Path,
@@ -109,38 +172,97 @@ pub async fn local_glob(
         limit,
         signal,
         &crate::files::privacy_protected::current_privacy_protected_dirs(),
+        GlobOrder::Walk,
     )
     .await
 }
 
-/// [`local_glob`] under an explicit protected-folder set, so a test never depends on the host's own home.
+/// [`local_glob`] under an explicit protected-folder set, so a test never depends on the host's own home, and
+/// in an explicit order: [`GlobOrder::Sorted`] reads every visible match and answers the `limit` smallest
+/// paths, the same in any walk order (omo-relay-daemon#1508).
 pub async fn local_glob_guarded(
     pattern: &str,
     search_path: &Path,
     limit: Option<usize>,
     signal: &CancellationToken,
     protected: &crate::files::privacy_protected::ProtectedDirs,
+    order: GlobOrder,
 ) -> Result<GlobResult, MachineOpError> {
+    local_glob_guarded_with_deadline(
+        pattern,
+        search_path,
+        limit,
+        signal,
+        protected,
+        order,
+        FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+}
+
+/// [`local_glob_guarded`] with an explicit filesystem answer deadline.
+pub(crate) async fn local_glob_guarded_with_deadline(
+    pattern: &str,
+    search_path: &Path,
+    limit: Option<usize>,
+    signal: &CancellationToken,
+    protected: &crate::files::privacy_protected::ProtectedDirs,
+    order: GlobOrder,
+    deadline_ms: u64,
+) -> Result<GlobResult, MachineOpError> {
+    if signal.is_cancelled() {
+        return Err(MachineOpError::aborted());
+    }
     let guard = crate::files::privacy_protected::walk_guard(search_path, protected);
     let effective_limit = limit.unwrap_or(DEFAULT_LIMIT);
     let matcher = glob_to_regex(pattern.strip_prefix("./").unwrap_or(pattern))?;
     let match_basename = !pattern.contains('/');
-    let mut entries: Vec<GlobEntry> = Vec::new();
+    let mut out = Collector::new(effective_limit, order);
     let mut pending = VecDeque::from([search_path.to_path_buf()]);
     let walk = identity_walk(search_path).await?;
-    let snapshot = IdentitySnapshot::load().await?;
-    tokio::fs::metadata(search_path).await?;
-    'walk: while entries.len() < effective_limit {
+    let snapshot = IdentitySnapshot::load_with_signal(Some(signal), deadline_ms).await?;
+    filesystem_answer_ms(
+        tokio::fs::metadata(search_path),
+        search_path,
+        Some(signal),
+        deadline_ms,
+    )
+    .await?;
+    'walk: while !out.full() {
         let Some(dir) = pending.pop_front() else {
             break;
         };
         if signal.is_cancelled() {
             return Err(MachineOpError::aborted());
         }
-        let Ok(mut read_dir) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(dirent)) = read_dir.next_entry().await {
+        let mut read_dir =
+            match filesystem_answer_ms(tokio::fs::read_dir(&dir), &dir, Some(signal), deadline_ms)
+                .await
+            {
+                Ok(read_dir) => read_dir,
+                Err(error)
+                    if error.is_filesystem_not_answering()
+                        || error.code == OpErrorCode::Aborted =>
+                {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            };
+        loop {
+            let dirent =
+                match filesystem_answer_ms(read_dir.next_entry(), &dir, Some(signal), deadline_ms)
+                    .await
+                {
+                    Ok(Some(dirent)) => dirent,
+                    Ok(None) => break,
+                    Err(error)
+                        if error.is_filesystem_not_answering()
+                            || error.code == OpErrorCode::Aborted =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => break,
+                };
             let name = dirent.file_name();
             if name.to_str().is_some_and(|text| WALK_SKIP.contains(&text)) {
                 continue;
@@ -149,14 +271,31 @@ pub async fn local_glob_guarded(
             if walk.hidden(&walked(&walk.start, search_path, &full)) {
                 continue;
             }
-            let Ok(kind) = dirent.file_type().await else {
-                continue;
-            };
+            let kind =
+                match filesystem_answer_ms(dirent.file_type(), &full, Some(signal), deadline_ms)
+                    .await
+                {
+                    Ok(kind) => kind,
+                    Err(error)
+                        if error.is_filesystem_not_answering()
+                            || error.code == OpErrorCode::Aborted =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
+                };
             let mut symlink_loop = false;
             if kind.is_symlink() {
-                match canonicalize_filesystem_path(&full).await {
+                match canonicalize_answered(&full, Some(signal), deadline_ms).await {
                     Ok(target) if walk.hidden(&target) => continue,
                     Ok(_) => {}
+                    Err(error)
+                        if error.is_filesystem_not_answering()
+                            || error.code == OpErrorCode::PolicyDenied
+                            || error.code == OpErrorCode::Aborted =>
+                    {
+                        return Err(error);
+                    }
                     Err(error) if is_symlink_loop_error(&error) => {
                         symlink_loop = true;
                     }
@@ -170,15 +309,24 @@ pub async fn local_glob_guarded(
             };
             if matcher.is_match(&candidate) {
                 if !symlink_loop {
-                    match snapshot.check_path(&full).await {
+                    match snapshot
+                        .check_path_with_signal(&full, Some(signal), deadline_ms)
+                        .await
+                    {
                         Ok(()) => {}
                         Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error)
+                            if error.is_filesystem_not_answering()
+                                || error.code == OpErrorCode::Aborted =>
+                        {
+                            return Err(error);
+                        }
                         Err(error) if is_symlink_loop_error(&error) => {}
                         Err(_) => continue,
                     }
                 }
-                entries.push(GlobEntry { path: full.clone() });
-                if entries.len() >= effective_limit {
+                out.add(full.clone());
+                if out.full() {
                     break 'walk;
                 }
             }
@@ -187,8 +335,7 @@ pub async fn local_glob_guarded(
             }
         }
     }
-    let truncated = entries.len() >= effective_limit;
-    Ok(GlobResult { entries, truncated })
+    Ok(out.result())
 }
 
 #[cfg(test)]

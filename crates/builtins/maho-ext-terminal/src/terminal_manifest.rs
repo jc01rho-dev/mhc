@@ -635,12 +635,12 @@ impl TerminalManifestWriter {
         )
     }
     fn absorb_pending(&mut self) {
-        for (id, checkpoint) in std::mem::take(&mut self.pending) {
+        for (id, checkpoint) in self.take_pending_file_sink() {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.last_checkpoint = Some(checkpoint);
             }
         }
-        for (id, checkpoint) in self.take_pending_file_sink() {
+        for (id, checkpoint) in std::mem::take(&mut self.pending) {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.last_checkpoint = Some(checkpoint);
             }
@@ -1689,5 +1689,124 @@ mod debounce_tests {
             state.monitors[0].last_checkpoint.as_ref().unwrap().size,
             2.0
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parked_resume_holds_file_checks_until_unpark_and_preserves_deferred_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("late.txt");
+        std::fs::write(&path, b"v1").expect("write v1");
+        let mut writer = TerminalManifestWriter::new(dir.path(), "s");
+        writer
+            .record_register(
+                MonitorRegistration {
+                    monitor_id: "mon_parked".to_owned(),
+                    spec: MonitorSpec::File {
+                        description: "watch".to_owned(),
+                        path: "late.txt".to_owned(),
+                        event: FileEvent::Modify,
+                        timeout_ms: 300_000.0,
+                        cwd: dir.path().to_string_lossy().into_owned(),
+                        approved_parent: None,
+                        persistent: true,
+                    },
+                },
+                10.0,
+            )
+            .await;
+        writer
+            .entries
+            .get_mut("mon_parked")
+            .expect("entry")
+            .delivery_paused = true;
+        let v1 = crate::durable_file::file_checkpoint(&path).expect("v1 checkpoint");
+        writer.schedule_checkpoint("mon_parked", v1);
+        writer.record_shutdown(20.0).await;
+        std::fs::write(&path, b"v2-detached").expect("write v2");
+
+        let mut restored = TerminalManifestWriter::new(dir.path(), "s");
+        let mut manager = crate::manager::TerminalManager::default();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sender.send(event).expect("send event");
+        });
+        let digest = restored
+            .restore_live(&mut manager, &mut registry, 30.0)
+            .await;
+        assert_eq!(digest.muted, 1, "{digest:?}");
+        let id = registry.snapshot()[0].id.clone();
+
+        registry.park();
+        std::fs::write(&path, b"v3-while-parked-change").expect("write v3");
+        assert_eq!(
+            registry.resume(Some(std::slice::from_ref(&id))),
+            vec![(id.clone(), 0)]
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "resume while parked must not emit deferred or check events"
+        );
+
+        registry.unpark();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("first notice")
+            .expect("event");
+        assert!(
+            matches!(&first, crate::monitor_registry::MonitorEvent::Line { line, .. }
+                if line == "changed while detached: modified late.txt"),
+            "deferred restore must precede live check events: {first:?}"
+        );
+        registry.dispose();
+        manager.teardown().expect("teardown");
+    }
+
+    #[tokio::test]
+    async fn absorb_pending_keeps_live_checkpoint_over_older_restored_file_sink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut writer = TerminalManifestWriter::new(dir.path(), "s");
+        writer
+            .record_register(
+                MonitorRegistration {
+                    monitor_id: "mon_order".to_owned(),
+                    spec: MonitorSpec::File {
+                        description: "watch".to_owned(),
+                        path: "f.txt".to_owned(),
+                        event: FileEvent::Modify,
+                        timeout_ms: 300_000.0,
+                        cwd: dir.path().to_string_lossy().into_owned(),
+                        approved_parent: None,
+                        persistent: true,
+                    },
+                },
+                10.0,
+            )
+            .await;
+        let older = TerminalManifestCheckpoint {
+            dev: 1.0,
+            ino: 1.0,
+            size: 10.0,
+            mtime_ms: 100.0,
+            digest: "old".to_owned(),
+            present: true,
+        };
+        let newer = TerminalManifestCheckpoint {
+            dev: 1.0,
+            ino: 1.0,
+            size: 20.0,
+            mtime_ms: 200.0,
+            digest: "new".to_owned(),
+            present: true,
+        };
+        writer.schedule_checkpoint("mon_order", newer.clone());
+        writer.file_checkpoint_sink()("mon_order", older);
+        writer.flush(30.0).await;
+        let persisted = crate::restore::parse_terminal_manifest(
+            &writer.store.read().await.expect("read").expect("manifest"),
+            "s",
+        )
+        .expect("parse");
+        assert_eq!(persisted.monitors[0].last_checkpoint, Some(newer));
     }
 }

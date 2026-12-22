@@ -933,7 +933,9 @@ fn bound(mut result: ToolResult, declared: &OutputLimits) -> (ToolResult, Trunca
         .iter()
         .filter_map(|b| match b {
             ToolContent::Text { text } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect::<String>();
     let lines: Vec<_> = text.split('\n').collect();
@@ -975,7 +977,9 @@ fn bound(mut result: ToolResult, declared: &OutputLimits) -> (ToolResult, Trunca
             .into_iter()
             .enumerate()
             .filter_map(|(i, b)| match b {
-                ToolContent::Image { .. } => Some(b),
+                ToolContent::Image { .. }
+                | ToolContent::Audio { .. }
+                | ToolContent::Video { .. } => Some(b),
                 ToolContent::Text { .. } => {
                     (Some(i) == text_index).then(|| ToolContent::Text { text: text.clone() })
                 }

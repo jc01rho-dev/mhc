@@ -956,3 +956,105 @@ async fn available_cached_defaults_to_our_repository_endpoint() {
         "9999.12.31"
     );
 }
+
+#[test]
+fn release_lookup_token_prefers_gh_token_and_ignores_empty_values() {
+    let lookup = |pairs: &[(&str, &str)]| {
+        let env: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        release_lookup_token(&env)
+    };
+    assert_eq!(
+        lookup(&[("GH_TOKEN", "gh-test-token")]).as_deref(),
+        Some("gh-test-token")
+    );
+    assert_eq!(
+        lookup(&[("GITHUB_TOKEN", "github-test-token")]).as_deref(),
+        Some("github-test-token")
+    );
+    assert_eq!(
+        lookup(&[
+            ("GH_TOKEN", "gh-test-token"),
+            ("GITHUB_TOKEN", "github-test-token"),
+        ])
+        .as_deref(),
+        Some("gh-test-token")
+    );
+    assert_eq!(
+        lookup(&[("GH_TOKEN", ""), ("GITHUB_TOKEN", "github-test-token")]).as_deref(),
+        Some("github-test-token")
+    );
+    assert_eq!(lookup(&[]), None);
+    assert_eq!(lookup(&[("GH_TOKEN", ""), ("GITHUB_TOKEN", "")]), None);
+}
+
+async fn start_auth_capturing_release_server(
+    payload: String,
+    status: &'static str,
+) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://127.0.0.1:{}/releases/latest", addr.port());
+    let handle = tokio::spawn(async move {
+        let mut captured = String::new();
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.expect("request headers");
+                request.push(byte[0]);
+            }
+            captured = String::from_utf8_lossy(&request).to_lowercase();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+        captured
+    });
+    (url, handle)
+}
+
+#[tokio::test]
+async fn latest_lookup_sends_bearer_token_only_when_a_token_is_configured() {
+    let asset = own_asset("linux-x86_64");
+    let checksum = format!("{asset}.sha256");
+    let release_json = serde_json::json!({
+        "tag_name": "v2026.10.20.1",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": asset,
+                "browser_download_url": format!("http://127.0.0.1:8999/download/{asset}")
+            },
+            {
+                "name": checksum,
+                "browser_download_url": format!("http://127.0.0.1:8999/download/{checksum}")
+            }
+        ]
+    })
+    .to_string();
+
+    let (url, server) = start_auth_capturing_release_server(release_json.clone(), "200 OK").await;
+    latest_from_endpoint_with_token(Some(&url), Some("linux-x86_64"), Some("gh-test-token"))
+        .await
+        .expect("authenticated lookup");
+    let head = server.await.expect("server join");
+    assert!(
+        head.contains("authorization: bearer gh-test-token"),
+        "{head}"
+    );
+
+    let (url, server) = start_auth_capturing_release_server(release_json, "200 OK").await;
+    latest_from_endpoint_with_token(Some(&url), Some("linux-x86_64"), None)
+        .await
+        .expect("anonymous lookup");
+    let head = server.await.expect("server join");
+    assert!(!head.contains("authorization:"), "{head}");
+}

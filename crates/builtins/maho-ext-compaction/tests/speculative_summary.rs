@@ -963,3 +963,36 @@ async fn completions_summary_omits_tools_and_caps_thinking_across_empty_stop_ret
     assert_eq!(calls[0].extra["reasoningEffort"], json!("low"));
     assert!(!calls[1].extra.contains_key("reasoningEffort"));
 }
+
+#[test]
+fn summary_replay_tools_collects_assistant_tool_calls_even_without_tool_result_names() {
+    let read = read_tool();
+    let mut unused = read_tool();
+    unused.name = "unused".into();
+    let messages: Vec<maho_ai::types::Message> = vec![
+        serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "toolCall", "id": "c1", "name": "read", "arguments": {}}],
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "toolUse",
+            "timestamp": 1
+        }))
+        .expect("assistant message"),
+        serde_json::from_value(json!({
+            "role": "toolResult",
+            "toolCallId": "c1",
+            "toolName": "",
+            "content": [{"type": "text", "text": "ok"}],
+            "isError": false,
+            "timestamp": 2
+        }))
+        .expect("tool result"),
+    ];
+    let replay = summary_replay_tools(&[read, unused], "anthropic-messages", &messages)
+        .expect("anthropic replay tools");
+    let names: Vec<&str> = replay.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, vec!["read"]);
+}

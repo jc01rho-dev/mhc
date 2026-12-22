@@ -112,6 +112,22 @@ fn split_nul(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn escape_rg_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '[' | ']' | '*' | '?' | '{' | '}' | '!' => {
+                escaped.push('[');
+                escaped.push(ch);
+                escaped.push(']');
+            }
+            '\\' => escaped.push('/'),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn enumerate_candidates(
     roots: &[Arc<Root>],
@@ -121,6 +137,8 @@ pub async fn enumerate_candidates(
     budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
+    excluded_directories: &[PathBuf],
+    hides: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
     let platform = platform();
     let budget = budget.unwrap_or_else(|| argv_budget(platform));
@@ -133,6 +151,16 @@ pub async fn enumerate_candidates(
                 .map(str::to_owned)
                 .to_vec();
             args.extend(walk.iter().cloned());
+            // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
+            for dir in excluded_directories {
+                if let Ok(rel) = dir.strip_prefix(&root.path)
+                    && !rel.as_os_str().is_empty()
+                {
+                    let escaped = escape_rg_glob(&rel.to_string_lossy());
+                    args.extend(["-g".into(), format!("!{escaped}")]);
+                    args.extend(["-g".into(), format!("!{escaped}/**")]);
+                }
+            }
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
             split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
         };
@@ -155,6 +183,10 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
+            // Drop protected identity files and their hard-link aliases before rg ever reads them (senpi#7528).
+            if hides(&canonical, &metadata).map_err(io_error)? {
+                continue;
+            }
             let inner = relative_path(&absolute, &root.path);
             let alias = if inner.is_empty() {
                 root.alias.clone()
@@ -188,8 +220,8 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    // Explicit files share one scan per batch; a directory root keeps its own anchored walk.
-    let mut nul_scan: Vec<String> = [
+    // Scan only the already-filtered candidates so rg never opens a hidden identity file or alias (senpi#7528).
+    let nul_scan: Vec<String> = [
         "-a",
         "-l",
         "--null",
@@ -198,46 +230,31 @@ pub async fn enumerate_candidates(
         "--encoding",
         "none",
         "--no-mmap",
+        "-e",
+        "\\x00",
+        "--",
     ]
     .map(str::to_owned)
     .to_vec();
-    nul_scan.extend(walk.iter().cloned());
-    nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
     let room = room_after(&nul_scan, budget, platform);
-    let files: Vec<&Arc<Root>> = roots.iter().filter(|root| root.file).collect();
-    let mut scans: Vec<(PathBuf, Vec<String>)> = pack_argv(
-        files,
-        |root| argv_cost(&root.path.to_string_lossy(), platform),
+    let enumerated: Vec<&Candidate> = candidates.values().collect();
+    // Scan the entire file, including NULs after rg's first search buffer.
+    for batch in pack_argv(
+        enumerated,
+        |candidate| argv_cost(&candidate.absolute.to_string_lossy(), platform),
         room,
-    )
-    .into_iter()
-    .map(|batch| {
-        (
-            batch[0].cwd.clone(),
+    ) {
+        check(deadline, signal)?;
+        let scan_cwd = &batch[0].root.cwd;
+        let mut args = nul_scan.clone();
+        args.extend(
             batch
                 .iter()
-                .map(|root| root.path.to_string_lossy().into_owned())
-                .collect(),
-        )
-    })
-    .collect();
-    scans.extend(roots.iter().filter(|root| !root.file).map(|root| {
-        (
-            root.cwd.clone(),
-            vec![root.path.to_string_lossy().into_owned()],
-        )
-    }));
-    // Scan the entire file, including NULs after rg's first search buffer.
-    for (scan_cwd, paths) in scans {
-        let mut args = nul_scan.clone();
-        args.extend(paths);
-        let output = run(&args, &scan_cwd, None, deadline, signal).await?;
+                .map(|candidate| candidate.absolute.to_string_lossy().into_owned()),
+        );
+        let output = run(&args, scan_cwd, None, deadline, signal).await?;
         for path in split_nul(&output) {
-            binary_paths.insert(
-                realpath(resolve(&scan_cwd, &path))
-                    .await
-                    .map_err(io_error)?,
-            );
+            binary_paths.insert(realpath(resolve(scan_cwd, &path)).await.map_err(io_error)?);
         }
     }
     result.skipped_binary = u32::try_from(
@@ -254,4 +271,75 @@ pub async fn enumerate_candidates(
         candidate.binary = binary_paths.contains(&candidate.canonical);
     }
     Ok(ordered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn hidden_candidates_stay_contiguously_numbered_for_resume_cursor() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for name in ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"] {
+            std::fs::write(directory.path().join(name), "needle\n").expect("write fixture");
+        }
+        let root_path = realpath(directory.path()).await.expect("realpath root");
+        let hidden = realpath(directory.path().join("f1.txt"))
+            .await
+            .expect("realpath hidden");
+        let roots = vec![Arc::new(Root {
+            path: root_path.clone(),
+            alias: PathBuf::new(),
+            cwd: root_path.clone(),
+            file: false,
+        })];
+        let mut result = GrepEngineResult {
+            matches: Vec::new(),
+            file_counts: Vec::new(),
+            counts: maho_grep::GrepCounts {
+                matches: Some(0),
+                files: 0,
+                exact: true,
+            },
+            files_searched: 0,
+            files_total: None,
+            resume_after: None,
+            limit_reached: false,
+            per_file_limit_reached: false,
+            skipped_binary: 0,
+            missing_paths: Vec::new(),
+            warnings: Vec::new(),
+            timed_out: false,
+            elapsed_ms: 0.0,
+            effective_pattern: "needle".into(),
+            pattern_kind: "regex".into(),
+            regex_engine: "rust".into(),
+        };
+        let ordered = enumerate_candidates(
+            &roots,
+            &root_path,
+            &[],
+            &mut result,
+            None,
+            Instant::now() + Duration::from_secs(30),
+            &AbortSignal::default(),
+            &[],
+            |canonical, _| Ok(canonical == hidden),
+        )
+        .await
+        .expect("enumerate candidates");
+        let names: Vec<&str> = ordered.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(names, ["f0.txt", "f2.txt", "f3.txt", "f4.txt"]);
+        for candidate in &ordered {
+            assert_eq!(
+                ordered[candidate.ordinal as usize - 1].display,
+                candidate.display
+            );
+        }
+        assert_eq!(
+            ordered.last().expect("last candidate").ordinal as usize,
+            ordered.len()
+        );
+    }
 }

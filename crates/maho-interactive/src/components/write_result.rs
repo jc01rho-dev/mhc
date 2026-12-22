@@ -13,7 +13,9 @@ pub fn format_write_result(result: &ToolResult, is_error: bool, theme: &Theme) -
         .iter()
         .filter_map(|content| match content {
             ToolContent::Text { text, .. } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");

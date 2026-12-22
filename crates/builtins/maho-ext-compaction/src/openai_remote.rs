@@ -166,9 +166,11 @@ pub async fn run_remote_compaction(
         }
     }
     let body = match options.provider_request {
-        Some(prepared) => (prepared.transform_payload)(options.request.body.clone())
-            .await
-            .map_err(|error| error.to_string())?,
+        Some(prepared) => {
+            (prepared.transform_payload)(options.request.body.clone(), Some(options.model.clone()))
+                .await
+                .map_err(|error| error.to_string())?
+        }
         None => options.request.body.clone(),
     };
     if !is_openai_compact_body(&body) {

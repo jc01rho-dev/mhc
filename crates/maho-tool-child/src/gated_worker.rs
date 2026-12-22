@@ -18,7 +18,7 @@ use crate::barrier_clock::BarrierClock;
 use crate::gated_bun::{GatedBun, install_gated_bun};
 use crate::gated_child_process::{GatedChildProcess, SharedClient, create_gated_child_process};
 use crate::gated_modules::{NestedWorkerRefusedError, refused_worker};
-use crate::launch_env_names::{ProcessEnv, tool_child_reentry};
+use crate::launch_env_names::{ProcessEnv, tool_child_job, tool_child_reentry};
 use crate::launch_gate::LaunchGate;
 use crate::test_controls::{TestSwitch, read_test_controls};
 use crate::worker_launch::{WorkerLaunchClient, WorkerLaunchClientOptions, WorkerLaunchMessage};
@@ -30,6 +30,8 @@ pub struct GatedWorkerData {
     pub job_id: String,
     /// The tool child's re-entry command: scrubbed from every environment, so it travels in the worker data.
     pub reentry: Option<String>,
+    /// Windows: the generation's job name, for the launch shim's job mode; scrubbed likewise.
+    pub job_name: Option<String>,
 }
 
 /// What `install_worker_barrier` gives a worker: the client and every gated launch API built on it.
@@ -69,8 +71,22 @@ pub fn install_worker_barrier(
     )));
     let win32 = cfg!(windows);
     WorkerBarrier {
-        child_process: create_gated_child_process(Arc::clone(&client), win32),
-        bun: install_gated_bun(Arc::clone(&client), !win32),
+        child_process: create_gated_child_process(
+            Arc::clone(&client),
+            win32,
+            crate::shim_launch::ShimConfig {
+                reentry: data.reentry.clone(),
+                job_name: data.job_name.clone(),
+            },
+        ),
+        bun: install_gated_bun(
+            Arc::clone(&client),
+            !win32,
+            crate::shim_launch::ShimConfig {
+                reentry: data.reentry.clone(),
+                job_name: data.job_name.clone(),
+            },
+        ),
         client,
         job_id,
     }
@@ -135,6 +151,7 @@ where
         barrier_clock,
         job_id: job_id.to_string(),
         reentry: tool_child_reentry(),
+        job_name: tool_child_job(),
     };
     let (post_tx, mut post_rx) = mpsc::unbounded_channel::<WorkerLaunchMessage>();
     tokio::spawn(async move {
@@ -272,7 +289,11 @@ mod tests {
         let clock = BarrierClock::create(4).expect("clock");
         let worker = start_gated_worker_with(route, clock, "j1", env, |barrier| async move {
             // Windows mode (job containment) on every OS, as the upstream fixture does.
-            let win32 = create_gated_child_process(Arc::clone(&barrier.client), true);
+            let win32 = create_gated_child_process(
+                Arc::clone(&barrier.client),
+                true,
+                crate::shim_launch::ShimConfig::default(),
+            );
             let options = SpawnOptions {
                 stdio: [StdioKind::Ignore; 3],
                 detached: Some(false),

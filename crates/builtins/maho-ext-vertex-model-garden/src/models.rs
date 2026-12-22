@@ -126,7 +126,7 @@ mod tests {
         );
         for model in models {
             let map = model.thinking_level_map.expect("map");
-            assert_eq!(map.len(), 7);
+            assert_eq!(map.len(), 8);
             assert_eq!(map[&ModelThinkingLevel::Off].as_deref(), Some("off"));
             assert_eq!(map[&ModelThinkingLevel::Medium].as_deref(), Some("on"));
             assert!(map[&ModelThinkingLevel::Low].is_none());

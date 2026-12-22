@@ -58,19 +58,19 @@ impl ToolCallFormat {
 }
 
 /// The parser that recovered a tool call from assistant prose: one of the advertised text tool
-/// formats, or the Google replay recovery, which is only recognized on output and never advertised
+/// formats, or the replay recovery, which is only recognized on output and never advertised
 /// as a tool format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecoveryProtocol {
     Format(ToolCallFormat),
-    GoogleReplay,
+    Replay,
 }
 
 impl RecoveryProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
             RecoveryProtocol::Format(format) => format.as_str(),
-            RecoveryProtocol::GoogleReplay => "google-replay",
+            RecoveryProtocol::Replay => "replay",
         }
     }
 }

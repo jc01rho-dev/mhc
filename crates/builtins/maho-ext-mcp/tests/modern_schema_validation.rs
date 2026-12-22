@@ -895,3 +895,64 @@ fn bounds_schema_depth_and_isolates_identical_schema_identifiers() {
         [true, false, false, true]
     );
 }
+
+/// catalog-cache-age.test.ts (D-45): "treats a modern catalog as stale once its tools/list ttlMs has passed".
+/// A modern list result's `ttlMs` bounds its freshness, so a server may rely on TTL without list_changed. The
+/// port has no `cachedCatalogNeedsRefresh` of its own (age is checked by `get_valid_cached_server`), so the
+/// same rule is asserted through the shared `mcp_lists_past_ttl` the cache hints feed.
+#[tokio::test]
+async fn treats_a_modern_catalog_as_stale_once_its_tools_list_ttl_has_passed() {
+    let peer = connect(
+        vec![],
+        Some(vec![
+            json!({"name": "fixture", "inputSchema": {"type": "object"}}),
+        ]),
+    )
+    .await;
+    let catalog = collect_server_catalog_for_cache(&peer.connection, TIMEOUT, "ttl-config")
+        .await
+        .expect("collectServerCatalogForCache");
+    // The fixture lists no ttlMs, so nothing expires.
+    assert!(!maho_ext_mcp::list_cache_hints::mcp_lists_past_ttl(
+        &catalog,
+        &maho_ext_mcp::list_cache_hints::MCP_LIST_KINDS,
+        f64::MAX
+    ));
+    let mut catalog = catalog;
+    catalog.list_cache_hints = maho_ext_mcp::list_cache_hints::normalize_list_cache_hints(Some(
+        &json!({"tools": {"receivedAt": catalog.fetched_at, "ttlMs": 1000}}),
+    ));
+    assert!(!maho_ext_mcp::list_cache_hints::mcp_lists_past_ttl(
+        &catalog,
+        &maho_ext_mcp::list_cache_hints::MCP_LIST_KINDS,
+        catalog.fetched_at + 999.0
+    ));
+    assert!(maho_ext_mcp::list_cache_hints::mcp_lists_past_ttl(
+        &catalog,
+        &maho_ext_mcp::list_cache_hints::MCP_LIST_KINDS,
+        catalog.fetched_at + 1001.0
+    ));
+    // The cache validity check enforces the same TTL: past the tools/list ttlMs the persisted catalog
+    // is no longer valid even inside its seven-day age bound.
+    let mut cache = maho_ext_mcp::catalog_cache::McpCatalogCacheFile::default();
+    cache.servers.insert("fixture".to_owned(), catalog.clone());
+    assert!(
+        maho_ext_mcp::catalog_cache::get_valid_cached_server(
+            &cache,
+            "fixture",
+            "ttl-config",
+            catalog.fetched_at + 999.0
+        )
+        .is_some()
+    );
+    assert!(
+        maho_ext_mcp::catalog_cache::get_valid_cached_server(
+            &cache,
+            "fixture",
+            "ttl-config",
+            catalog.fetched_at + 1001.0
+        )
+        .is_none()
+    );
+    peer.close().await;
+}
