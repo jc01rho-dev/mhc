@@ -13,6 +13,10 @@ static RATE_LIMITED: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid rate limit regex")
 });
 
+pub(crate) fn is_rate_limited(error: &str) -> bool {
+    RATE_LIMITED.is_match(error)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryWaitKind {
@@ -45,7 +49,7 @@ pub fn next_retry_wait(
             error_message,
         } => {
             let error: String = error_message.chars().take(ERROR_CHARS).collect();
-            let kind = if RATE_LIMITED.is_match(error_message) {
+            let kind = if is_rate_limited(error_message) {
                 RetryWaitKind::RateLimit
             } else {
                 RetryWaitKind::Retry
