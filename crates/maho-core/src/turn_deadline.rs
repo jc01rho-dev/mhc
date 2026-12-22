@@ -617,10 +617,10 @@ mod tests {
     impl DeadlineSessionOwner for FakeSession {
         fn record_deadline_stop(&self, _deadline: &TurnDeadline) -> Result<(), String> {
             self.records.fetch_add(1, Ordering::SeqCst);
-            if let Ok(hook) = self.on_record.lock() {
-                if let Some(hook) = hook.as_ref() {
-                    hook();
-                }
+            if let Ok(hook) = self.on_record.lock()
+                && let Some(hook) = hook.as_ref()
+            {
+                hook();
             }
             self.recorded.notify_one();
             Ok(())
