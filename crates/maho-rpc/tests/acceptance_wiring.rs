@@ -264,6 +264,7 @@ async fn an_installed_session_replaced_in_place_seals_its_held_model_switch() {
             maho_rpc::effect_record::EffectActor {
                 connection_id: "c".into(),
             },
+            None,
         )
         .await
         .expect("begun");

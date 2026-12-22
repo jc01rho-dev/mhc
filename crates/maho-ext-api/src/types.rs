@@ -8151,6 +8151,8 @@ pub enum AgentSessionEvent {
         model: Model,
         thinking_level: ThinkingLevel,
         source: ModelSelectSource,
+        /// The durable effect id of the RPC selection that caused this change, if any (senpi#8714).
+        effect_id: Option<String>,
     },
     ModelChangeRejected {
         model: Model,
@@ -8167,6 +8169,12 @@ pub enum AgentSessionEvent {
         model: Model,
         budget: ModelBudget,
         notice: String,
+    },
+    /// A held model switch could not land or was superseded (senpi#8714).
+    ModelChangeCancelled {
+        effect_id: Option<String>,
+        reason: String,
+        detail: Option<String>,
     },
     ServiceTierChanged {
         tier: Option<ServiceTier>,

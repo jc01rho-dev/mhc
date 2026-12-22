@@ -252,8 +252,13 @@ pub fn session_event_record(
             model,
             thinking_level,
             source,
+            effect_id,
         } => {
-            json!({"type":"model_changed","model":model,"thinkingLevel":thinking_level,"source":match source{maho_ext_api::ModelSelectSource::Set=>"set",maho_ext_api::ModelSelectSource::Cycle=>"cycle",maho_ext_api::ModelSelectSource::Restore=>"restore",maho_ext_api::ModelSelectSource::Fallback=>"fallback",maho_ext_api::ModelSelectSource::FallbackRevert=>"fallback_revert"}})
+            let mut value = json!({"type":"model_changed","model":model,"thinkingLevel":thinking_level,"source":match source{maho_ext_api::ModelSelectSource::Set=>"set",maho_ext_api::ModelSelectSource::Cycle=>"cycle",maho_ext_api::ModelSelectSource::Restore=>"restore",maho_ext_api::ModelSelectSource::Fallback=>"fallback",maho_ext_api::ModelSelectSource::FallbackRevert=>"fallback_revert"}});
+            if let Some(effect_id) = effect_id {
+                value["effectId"] = json!(effect_id);
+            }
+            value
         }
         E::ModelChangePending {
             model,
@@ -264,6 +269,20 @@ pub fn session_event_record(
             record["type"] = "model_change_pending".into();
             record["model"] = json!(model);
             record["notice"] = json!(notice);
+            record
+        }
+        E::ModelChangeCancelled {
+            effect_id,
+            reason,
+            detail,
+        } => {
+            let mut record = json!({"type":"model_change_cancelled","reason":reason});
+            if let Some(effect_id) = effect_id {
+                record["effectId"] = json!(effect_id);
+            }
+            if let Some(detail) = detail {
+                record["detail"] = json!(detail);
+            }
             record
         }
         E::ModelChangeRejected {
