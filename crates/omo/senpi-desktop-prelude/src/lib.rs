@@ -4,8 +4,10 @@
 //! and model documentation for the senpi computer tool.
 
 pub mod assets;
+pub mod v3;
 
 pub use assets::{prelude_assets, PreludeAssets, ASSETS_JSON_RAW};
+pub use v3::{ComputerV3PreludeAssets, V3_COMPUTER_PY, V3_FUNCTIONS_JS};
 
 /// Every method a `computer` call chain may name: the union of the protocol's desktop, window, and element tier
 /// tables. The facades emit nothing else.

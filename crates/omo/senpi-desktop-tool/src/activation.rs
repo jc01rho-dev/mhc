@@ -119,6 +119,11 @@ impl ComputerHandle {
         Ok(())
     }
 
+    /// Whether the user's stop is latched, from host memory (starts no engine).
+    pub fn stop_latched(&self) -> bool {
+        self.service.latched_stop()
+    }
+
     pub async fn dispose(&self) -> Result<(), DesktopError> {
         self.close().await
     }

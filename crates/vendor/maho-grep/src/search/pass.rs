@@ -94,25 +94,15 @@ pub fn search_guarded(
 ) -> Result<GrepResult, GrepError> {
     let identities: Vec<PathBuf> = identities.iter().map(PathBuf::from).collect();
     let directories: Vec<PathBuf> = excluded_directories.iter().map(PathBuf::from).collect();
-    search_with_identity_policy(options, cancel, &identities, &directories, false)
+    search_filtered(options, cancel, &identities, &directories)
 }
 
-/// Search a parent tree while omitting identity files discovered beneath it.
+/// `search_guarded` for paths that need not be UTF-8.
 pub fn search_filtered(
     options: &GrepOptions,
     cancel: &CancelToken,
     identities: &[PathBuf],
     excluded_directories: &[PathBuf],
-) -> Result<GrepResult, GrepError> {
-    search_with_identity_policy(options, cancel, identities, excluded_directories, true)
-}
-
-fn search_with_identity_policy(
-    options: &GrepOptions,
-    cancel: &CancelToken,
-    identities: &[PathBuf],
-    excluded_directories: &[PathBuf],
-    skip_identities: bool,
 ) -> Result<GrepResult, GrepError> {
     let start = Instant::now();
     if cancel.is_aborted() {
@@ -121,11 +111,9 @@ fn search_with_identity_policy(
     let regex = matcher::compile(options)?;
     let identities = Identities::new(identities);
     let mut candidates = walk::collect(options, cancel, excluded_directories)?;
-    if skip_identities {
-        candidates
-            .files
-            .retain(|candidate| !identities.is_identity(&candidate.path));
-    }
+    candidates
+        .files
+        .retain(|candidate| !identities.is_identity(&candidate.path));
     let mut result = GrepResult::empty(options);
     result.missing_paths = candidates.missing;
     result.warnings = candidates.warnings;

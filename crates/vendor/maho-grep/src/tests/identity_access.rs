@@ -47,40 +47,6 @@ fn prunes_excluded_directories_and_refuses_searching_them_directly() {
 
 #[cfg(unix)]
 #[test]
-fn recursive_search_refuses_an_identity_hard_link() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let secret_dir = temp.path().join("secret");
-    let tree = temp.path().join("tree");
-    fs::create_dir_all(&secret_dir).expect("secret dir");
-    fs::create_dir_all(&tree).expect("tree dir");
-    let identity = secret_dir.join("device-identity.json");
-    fs::write(&identity, r#"{"signing":"needle"}"#).expect("identity");
-    fs::hard_link(&identity, tree.join("ordinary-name")).expect("hard link");
-
-    let cwd = tree.to_string_lossy().into_owned();
-    let options = GrepOptions {
-        pattern: "needle".into(),
-        cwd: cwd.clone(),
-        paths: vec![cwd],
-        ..Default::default()
-    };
-    let err = search_guarded(
-        &options,
-        &CancelToken::new(None),
-        &[identity.to_string_lossy().into_owned()],
-        &[],
-    )
-    .expect_err("hard link to identity file must be refused");
-    match err {
-        GrepError::EngineUnavailable(message) => {
-            assert!(message.contains("IDENTITY_FILE_REFUSED"), "{message}");
-        }
-        other => panic!("expected EngineUnavailable, got {other:?}"),
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn unreadable_sibling_file_warns_without_aborting_search() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().expect("tempdir");

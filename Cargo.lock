@@ -5678,6 +5678,8 @@ version = "0.0.0"
 dependencies = [
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "uiautomation",
+ "windows 0.62.2",
 ]
 
 [[package]]

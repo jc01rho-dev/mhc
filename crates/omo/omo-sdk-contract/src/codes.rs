@@ -28,6 +28,14 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         },
     ),
     (
+        "held_by_device_service",
+        CodeEntry {
+            namespaces: &["account"],
+            next_action: "This computer's device service holds the device; sign in from the OmO desktop app to share it, never forget it here.",
+            retires_with: None,
+        },
+    ),
+    (
         "device_limit",
         CodeEntry {
             namespaces: &["account"],
@@ -626,6 +634,15 @@ pub fn held_code(code: &str) -> Option<&'static HeldCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_by_device_service_is_registered_for_account() {
+        // #13858: the code belongs to the account namespace and is registered, not held (mhc has no separate exit/surfaces table).
+        let entry = code_entry("held_by_device_service").expect("held_by_device_service");
+        assert!(entry.namespaces.contains(&"account"));
+        assert!(held_code("held_by_device_service").is_none());
+        assert!(crate::OMO_SDK_CODES.contains(&"held_by_device_service"));
+    }
 
     #[test]
     fn device_unavailable_replaces_the_retired_host_code() {

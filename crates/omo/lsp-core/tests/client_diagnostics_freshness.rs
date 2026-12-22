@@ -32,6 +32,13 @@ fn transient_kind(result: &lsp_core::LspDiagnosticsResult) -> Option<&'static st
     result.transient_error.as_ref().map(|error| error.kind)
 }
 
+fn unconfirmed_kind(result: &lsp_core::LspDiagnosticsResult) -> Option<&'static str> {
+    result
+        .unconfirmed
+        .as_ref()
+        .map(|unconfirmed| unconfirmed.kind)
+}
+
 async fn change_and_await_barrier(context: &WorkspaceEditTestContext, content: &str) {
     std::fs::write(&context.source, content).expect("write");
     context
@@ -116,18 +123,15 @@ async fn pre_generation_versionless_publish_is_ignored_for_newer_version() {
         .expect("diagnostics");
 
     // #9271: a push-only server may skip republishing an unchanged result after an edit, so its
-    // silence is not a failure. The answer is its last published diagnostics, flagged unconfirmed.
+    // silence answers with its last publish, flagged unconfirmed for the current edit.
     assert_eq!(result.items, vec![diagnostic("pre-generation-versionless")]);
-    assert_eq!(
-        result.unconfirmed.as_ref().map(|entry| entry.kind),
-        Some("not_republished")
-    );
+    assert_eq!(unconfirmed_kind(&result), Some("not_republished"));
     assert_eq!(transient_kind(&result), None);
     context.stop().await;
 }
 
 #[tokio::test]
-async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
+async fn stale_publish_is_returned_unconfirmed_and_future_publish_never_satisfies() {
     for (version, label, content) in [
         (1, "stale", "const stale = 1;\n"),
         (3, "future", "const future = 1;\n"),
@@ -153,14 +157,12 @@ async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
             .await
             .expect("diagnostics");
 
-        if version == 1 {
-            assert_eq!(result.items, vec![diagnostic(label)], "{label}");
-            assert_eq!(
-                result.unconfirmed.as_ref().map(|entry| entry.kind),
-                Some("not_republished"),
-                "{label}"
-            );
-            assert_eq!(transient_kind(&result), None, "{label}");
+        // #9271: an earlier publish is the answer, flagged unconfirmed; a future-version
+        // publish never satisfies this version and stays a freshness timeout.
+        if label == "stale" {
+            assert_eq!(result.items, vec![diagnostic("stale")]);
+            assert_eq!(unconfirmed_kind(&result), Some("not_republished"));
+            assert_eq!(transient_kind(&result), None);
         } else {
             assert_eq!(result.items, vec![], "{label}");
             assert_eq!(
@@ -168,7 +170,7 @@ async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
                 Some("freshness_timeout"),
                 "{label}"
             );
-            assert_eq!(result.unconfirmed, None, "{label}");
+            assert_eq!(unconfirmed_kind(&result), None, "{label}");
         }
         context.stop().await;
     }
