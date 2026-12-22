@@ -127,11 +127,15 @@ mod tests {
     use crate::components::ask_user_question_state::{
         Question, QuestionDraft, QuestionOption, QuestionRequest,
     };
+    use crate::components::progressive_transcript_container::{
+        ProgressiveTranscriptContainer, ProgressiveTranscriptOptions,
+    };
     use crate::theme::{ColorMode, Theme};
     use maho_test_support::vterm::VirtualTerminal;
     use maho_tui::components::text::Text;
     use maho_tui::layout::{LayoutBox, render_layout_frame};
     use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
+    use maho_tui::tui::{RenderedFrame, ScrollbackReplayHold, TuiBase, publish_stable_rows};
     use maho_tui::tui_alt_screen::TuiAltScreen;
 
     const COLUMNS: u16 = 28;
@@ -157,13 +161,17 @@ mod tests {
 
     struct TestTerminal {
         vt: VirtualTerminal,
+        scrollback_clears: usize,
     }
 
     impl TestTerminal {
         fn new(columns: u16, rows: u16) -> Self {
             let mut vt = VirtualTerminal::new(columns, rows);
             vt.start();
-            Self { vt }
+            Self {
+                vt,
+                scrollback_clears: 0,
+            }
         }
     }
 
@@ -174,6 +182,7 @@ mod tests {
         }
         fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
         fn write(&mut self, data: &str) {
+            self.scrollback_clears += data.matches("\x1b[3J").count();
             self.vt.write(data);
         }
         fn columns(&self) -> u16 {
@@ -343,6 +352,129 @@ mod tests {
                 !line.trim_end().ends_with('…'),
                 "a reachable row was truncated: {line:?}"
             );
+        }
+    }
+
+    struct PublishedTranscript {
+        settled: Vec<String>,
+        streamed: usize,
+    }
+
+    impl Component for PublishedTranscript {
+        fn render(&mut self, width: usize) -> Vec<String> {
+            self.render_frame(width).into_lines()
+        }
+
+        fn render_frame(&mut self, _width: usize) -> RenderedFrame {
+            let mut lines = self.settled.clone();
+            lines.push(format!("patch: {} lines", self.streamed));
+            for line in self.streamed.saturating_sub(8)..self.streamed {
+                lines.push(format!("+ line {line}"));
+                for part in 0..line % 3 {
+                    lines.push(format!("  wrap {line}.{part}"));
+                }
+            }
+            publish_stable_rows(lines, &self.settled, 0)
+        }
+    }
+
+    fn published_transcript_fixture(
+        tail_budget: usize,
+        max_size: Option<usize>,
+    ) -> (TuiBase, TestTerminal, Rc<RefCell<PublishedTranscript>>) {
+        let source = Rc::new(RefCell::new(PublishedTranscript {
+            settled: (0..20).map(|index| format!("settled {index}")).collect(),
+            streamed: 20,
+        }));
+        let mut document = ProgressiveTranscriptContainer::new(ProgressiveTranscriptOptions {
+            tail_budget,
+            warm_chunk_size: 100,
+            request_render: Rc::new(|| {}),
+        });
+        document.add_child(Rc::new(RefCell::new(Text::with_padding("history", 0, 0))));
+        document.add_child(source.clone());
+        let document: Rc<RefCell<dyn Component>> = Rc::new(RefCell::new(document));
+        let scroll: Rc<RefCell<dyn Component>> = ScrollView::new(
+            document,
+            ScrollViewOptions {
+                scrollbar: ScrollViewScrollbar::Always,
+                ..Default::default()
+            },
+        );
+        let root = VStack::new(
+            vec![
+                StackChild::Component(empty()),
+                StackChild::Entry {
+                    component: scroll,
+                    options: StackEntryOptions {
+                        max_size,
+                        ..Default::default()
+                    },
+                },
+                StackChild::Component(empty()),
+            ],
+            StackOptions {
+                gap: 1,
+                ..Default::default()
+            },
+        );
+        let mut terminal = TestTerminal::new(COLUMNS, ROWS);
+        let mut base = TuiBase::new();
+        base.set_mux_detector(Box::new(|| false));
+        base.add_child(Rc::new(RefCell::new(root)));
+        base.prepare_start();
+        base.after_terminal_start(&mut terminal);
+        base.do_render(&mut terminal);
+        base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
+        (base, terminal, source)
+    }
+
+    #[test]
+    fn published_streaming_tail_survives_progressive_scroll_and_stack_without_replay() {
+        for tail_budget in [1, 60] {
+            let (mut base, mut terminal, source) = published_transcript_fixture(tail_budget, None);
+            for streamed in 21..=23 {
+                source.borrow_mut().streamed = streamed;
+                base.do_render(&mut terminal);
+            }
+            base.handle_terminal_input("x", false);
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 0, "tail budget {tail_budget}");
+            base.set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+            base.handle_terminal_input("x", false);
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 1, "catch-up at turn end");
+        }
+    }
+
+    #[test]
+    fn published_settled_change_survives_progressive_scroll_and_stack_and_replays() {
+        for tail_budget in [1, 60] {
+            let (mut base, mut terminal, source) = published_transcript_fixture(tail_budget, None);
+            // Like Ctrl+O expanding a finished card above the viewport: a settled row gains a line.
+            source
+                .borrow_mut()
+                .settled
+                .insert(3, "settled 2 detail".to_owned());
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 0, "held before input");
+            base.handle_terminal_input("x", false);
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 1, "tail budget {tail_budget}");
+        }
+    }
+
+    #[test]
+    fn truncated_published_frame_falls_back_to_replaying_on_input() {
+        for tail_budget in [1, 60] {
+            let (mut base, mut terminal, source) =
+                published_transcript_fixture(tail_budget, Some(30));
+            source.borrow_mut().streamed = 21;
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 0, "held before input");
+            base.handle_terminal_input("x", false);
+            base.do_render(&mut terminal);
+            assert_eq!(terminal.scrollback_clears, 1, "tail budget {tail_budget}");
         }
     }
 
