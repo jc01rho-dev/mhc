@@ -38,6 +38,8 @@ enum Command {
         oneshot::Sender<Result<Value, String>>,
         // senpi#8167: the `%load` path this cell runs, remembered for loss notices when it succeeds.
         Option<String>,
+        // senpi#8614: the requesting model's environment, applied when the cell starts.
+        Option<SessionEnvironment>,
     ),
     Cancel(String, String, oneshot::Sender<bool>),
     Reply(Value),
@@ -389,6 +391,7 @@ impl JavaScriptKernel {
         let started = input.on_started.take();
         let host = input.host_executor.take();
         let loaded_path = input.loaded_path.take();
+        let model_env = input.model_env.take();
         let loader = self.loader.clone();
         let prepare = Box::new(move || {
             let (code, source) =
@@ -420,6 +423,7 @@ impl JavaScriptKernel {
                 host,
                 sender,
                 loaded_path,
+                model_env,
             ))
             .map_err(|_| ProcessError::Closed)?;
         receiver
@@ -811,7 +815,11 @@ async fn run_actor(
                         .timeout_ms
                         .filter(|ms| *ms > 0)
                         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
-                    json!({"type":"run","cellId":run.input.cell_id,"code":run.input.code,"timeoutMs":run.input.timeout_ms})
+                    let mut message = json!({"type":"run","cellId":run.input.cell_id,"code":run.input.code,"timeoutMs":run.input.timeout_ms});
+                    if let Some(model_env) = &run.model_env {
+                        message["modelEnv"] = json!(model_env);
+                    }
+                    message
                 };
                 let posted=async {
                     let names=(options.names)().map_err(ProcessError::Startup)?;
@@ -851,10 +859,11 @@ async fn run_actor(
                 continue;
             },
             command=commands.recv()=>match command {
-                Some(Command::Run(input,message,started,prepare,host,response,loaded_path))=>{
+                Some(Command::Run(input,message,started,prepare,host,response,loaded_path,model_env))=>{
                     let mut result=runs.enqueue_prepared(input,started,message,Some(prepare));
                     runs.set_last_host(host);
                     runs.set_last_loaded_path(loaded_path);
+                    runs.set_last_model_env(model_env);
                     tokio::spawn(async move {let outcome=result.wait_for(Option::is_some).await.map(|value|value.as_ref().expect("run outcome").clone()).unwrap_or_else(|_|Err("JavaScript kernel is closed".into()));let _=response.send(outcome);});
                 }
                 Some(Command::Cancel(id,reason,response))=>{let _=response.send(runs.remove(&id,&reason));}
@@ -1037,6 +1046,57 @@ mod tests {
         kernel.close().await.expect("close");
         assert_eq!(refused["kernelState"], "not-run");
         assert_eq!(after["valueRepr"], "true");
+    }
+
+    async fn model_keys(
+        kernel: &JavaScriptKernel,
+        cell_id: &str,
+        model_env: Option<SessionEnvironment>,
+    ) -> Value {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            kernel.run_eval(crate::tool::types::EvalKernelRunInput {
+                model_env,
+                cell_id: cell_id.into(),
+                code: "[process.env.PI_PROVIDER, process.env.PI_MODEL, process.env.PI_REASONING_LEVEL, process.getBuiltinModule('node:child_process').execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.PI_MODEL))'], { encoding: 'utf8' })].map(String).join('|')".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("bounded cell")
+        .expect("cell result");
+        assert_eq!(result["ok"], true, "{result}");
+        result["valueRepr"].clone()
+    }
+
+    // senpi#8614: each cell applies the requesting model's environment on a warm kernel, children
+    // inherit it, an absent level is removed, and a cell without one leaves the last values alone.
+    #[tokio::test]
+    async fn each_cell_applies_its_model_environment() {
+        let kernel =
+            JavaScriptKernel::start(Path::new(env!("CARGO_MANIFEST_DIR")), "model-env", 4, None)
+                .await
+                .expect("kernel");
+        let env = crate::kernels::session_env::model_environment_from;
+        let first = model_keys(
+            &kernel,
+            "first",
+            Some(env(Some(("beta", "next")), Some("high"))),
+        )
+        .await;
+        let warm = model_keys(&kernel, "warm", Some(env(Some(("gamma", "last")), None))).await;
+        let provider_only = model_keys(
+            &kernel,
+            "provider-only",
+            Some(env(Some(("delta", "last")), None)),
+        )
+        .await;
+        let untouched = model_keys(&kernel, "untouched", None).await;
+        kernel.close().await.expect("close");
+        assert_eq!(first, json!("\"beta|next|high|next\""));
+        assert_eq!(warm, json!("\"gamma|last|undefined|last\""));
+        assert_eq!(provider_only, json!("\"delta|last|undefined|last\""));
+        assert_eq!(untouched, provider_only);
     }
 
     #[test]

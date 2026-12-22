@@ -1,145 +1,317 @@
-//! Integration tests for evidence retention config resolution and session-start sweep logging
-//! (omo #10799, up:bd0d4c7524, 1e03245586).
+//! Session-start evidence retention through the `ulw-loop` SessionStart hook (#10799).
+//!
+//! Port of the `omo-senpi` `evidence-retention` component tests, the Codex
+//! `evidence-retention-hook` tests, and the `ulw-loop` sweep tests' home/config cases: the hook
+//! reads `evidence.retention_days` from the project/user config, sweeps `<cwd>/.omo/evidence/`,
+//! skips on an unreadable config, and never sweeps a directory that is or contains the home.
 
-use crate::support::{RecordingLogger, logger_entries};
-use filetime::FileTime;
-use maho_ext_api::ComponentLogger;
-use maho_omo_ulw_loop::evidence_retention::{
-    DEFAULT_RETENTION_DAYS, retention_days, sweep_project_with,
-};
-use omo_config_core::{LoadOmoConfigOptions, OmoConfigEnv, load_omo_config};
-use std::path::Path;
+use crate::support;
+use maho_ext_api::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-const DAY: Duration = Duration::from_secs(86_400);
+const DAY_SECS: u64 = 86_400;
 
-fn load_project(config: Option<&str>) -> omo_config_core::LoadOmoConfigResult {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().canonicalize().expect("canonical");
-    let project = home.join("project");
-    std::fs::create_dir_all(project.join(".omo")).expect("mkdir");
-    if let Some(text) = config {
-        std::fs::write(project.join(".omo/omo.jsonc"), text).expect("config");
+struct Workspace {
+    _sandbox: tempfile::TempDir,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+fn workspace() -> Workspace {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let root = sandbox.path().canonicalize().expect("canonical sandbox");
+    let home = root.join("home");
+    let project = root.join("project");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(project.join(".omo/evidence")).expect("project evidence");
+    Workspace {
+        _sandbox: sandbox,
+        home,
+        project,
     }
-    let mut env = OmoConfigEnv::new();
-    env.insert("HOME".into(), home.to_string_lossy().into_owned());
-    load_omo_config(&LoadOmoConfigOptions {
-        cwd: Some(project.to_string_lossy().into_owned()),
-        env: Some(env),
-        ..Default::default()
-    })
 }
 
-fn age(path: &Path, now: SystemTime, days: u64) {
-    let at = FileTime::from_system_time(now - DAY * u32::try_from(days).expect("days"));
-    filetime::set_file_mtime(path, at).expect("set mtime");
+fn evidence_folder(cwd: &Path, name: &str, age_days: u64) -> PathBuf {
+    let dir = cwd.join(".omo/evidence").join(name);
+    std::fs::create_dir_all(&dir).expect("evidence folder");
+    let file = dir.join("capture.txt");
+    std::fs::write(&file, "x\n").expect("capture");
+    let at = SystemTime::now() - Duration::from_secs(age_days * DAY_SECS);
+    let at = filetime::FileTime::from_system_time(at);
+    filetime::set_file_mtime(&file, at).expect("file mtime");
+    filetime::set_file_mtime(&dir, at).expect("dir mtime");
+    dir
 }
 
-#[test]
-fn retention_days_defaults_to_thirty_and_reads_the_evidence_section() {
-    assert_eq!(
-        retention_days(&load_project(None)),
-        Ok(DEFAULT_RETENTION_DAYS)
-    );
-    assert_eq!(
-        retention_days(&load_project(Some(
-            r#"{"evidence": {"retention_days": 7}}"#
-        ))),
-        Ok(7)
-    );
-    assert_eq!(
-        retention_days(&load_project(Some(
-            r#"{"evidence": {"retention_days": 0}}"#
-        ))),
-        Ok(0)
-    );
+fn env(home: &Path) -> BTreeMap<String, String> {
+    let home = home.to_string_lossy().into_owned();
+    BTreeMap::from([
+        ("HOME".to_string(), home.clone()),
+        ("USERPROFILE".to_string(), home),
+    ])
 }
 
-#[test]
-fn retention_days_refuses_a_config_that_did_not_load_instead_of_using_the_default() {
-    let parse_error = load_project(Some(r#"{"evidence": {"retention_days": 7"#));
-    assert!(retention_days(&parse_error).is_err());
-
-    let invalid_value = load_project(Some(r#"{"evidence": {"retention_days": -1}}"#));
-    assert!(retention_days(&invalid_value).is_err());
+fn write_project_config(cwd: &Path, text: &str) {
+    std::fs::create_dir_all(cwd.join(".omo")).expect("project .omo");
+    std::fs::write(cwd.join(".omo/omo.jsonc"), text).expect("project config");
 }
 
-#[test]
-fn sweep_project_skips_and_warns_when_config_is_unreadable() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().canonicalize().expect("canonical");
-    let project = home.join("project");
-    let old = project.join(".omo/evidence/20250101-expired");
-    std::fs::create_dir_all(&old).expect("mkdir");
-    let now = SystemTime::now();
-    std::fs::write(old.join("log.txt"), "old\n").expect("write");
-    age(&old.join("log.txt"), now, 400);
-    age(&old, now, 400);
-    std::fs::write(
-        project.join(".omo/omo.jsonc"),
-        r#"{"evidence": {"retention_days": 0}, "task":"#,
-    )
-    .expect("broken config");
+async fn start_session(
+    cwd: &Path,
+    evidence_env: BTreeMap<String, String>,
+    logger: &Arc<support::RecordingLogger>,
+) {
+    start_session_with_sizes_only(cwd, evidence_env, logger, false).await;
+}
 
-    let mut env = OmoConfigEnv::new();
-    env.insert("HOME".into(), home.to_string_lossy().into_owned());
-    let logger = Arc::new(RecordingLogger::default());
-    let outcome = sweep_project_with(
-        &project,
-        &env,
-        Some(home.clone()),
-        now,
-        Some(logger.as_ref() as &dyn ComponentLogger),
+async fn start_session_with_sizes_only(
+    cwd: &Path,
+    evidence_env: BTreeMap<String, String>,
+    logger: &Arc<support::RecordingLogger>,
+    sizes_only: bool,
+) {
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("loop", cwd.to_path_buf(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
     );
+    let component_logger: Arc<dyn ComponentLogger> = logger.clone();
+    maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: Some(evidence_env),
+        read_status: Some(Arc::new(|_| {
+            Box::pin(async {
+                maho_omo_ulw_loop::omo_command::CommandResult {
+                    code: 0,
+                    stdout: r#"{"ok":true,"plan":{"goals":[]}}"#.into(),
+                }
+            })
+        })),
+        logger: Some(component_logger.clone()),
+    }
+    .register(&mut api);
+    let mut ctx = support::context();
+    ctx.cwd = cwd.to_path_buf();
+    ctx.logger = Some(component_logger);
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    api.registered.handlers[&EventKind::SessionStart][0](&mut event, &ctx)
+        .await
+        .expect("session start");
+}
 
-    assert!(outcome.is_none());
-    assert!(old.exists());
-    let entries = logger_entries(&logger);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, "warn");
+#[tokio::test]
+async fn deferred_macrotask_waits_for_callback_and_offloads_sweep() {
+    struct SignalingLogger {
+        tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl ComponentLogger for SignalingLogger {
+        fn info(&self, _message: &str, _details: Option<&serde_json::Value>) {
+            if let Some(tx) = self.tx.lock().expect("tx").take() {
+                let _ = tx.send(());
+            }
+        }
+        fn warn(&self, _message: &str, _details: Option<&serde_json::Value>) {}
+        fn error(&self, _message: &str, _details: Option<&serde_json::Value>) {}
+    }
+
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 400);
+    let recent = evidence_folder(&workspace.project, "recent", 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let component_logger: Arc<dyn ComponentLogger> = Arc::new(SignalingLogger {
+        tx: std::sync::Mutex::new(Some(tx)),
+    });
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("loop", workspace.project.clone(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: Some(env(&workspace.home)),
+        read_status: Some(Arc::new(|_| {
+            Box::pin(async {
+                maho_omo_ulw_loop::omo_command::CommandResult {
+                    code: 0,
+                    stdout: r#"{"ok":true,"plan":{"goals":[]}}"#.into(),
+                }
+            })
+        })),
+        logger: Some(component_logger.clone()),
+    }
+    .register(&mut api);
+    type DeferredTask = Box<dyn FnOnce() + Send + 'static>;
+    let deferred: Arc<std::sync::Mutex<Vec<DeferredTask>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&deferred);
+    let mut ctx = support::context();
+    ctx.cwd = workspace.project.clone();
+    ctx.logger = Some(component_logger);
+    ctx.defer_macrotask = Some(Arc::new(move |task| {
+        capture.lock().expect("deferred").push(task);
+    }));
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    api.registered.handlers[&EventKind::SessionStart][0](&mut event, &ctx)
+        .await
+        .expect("session start");
+
     assert!(
-        entries[0]
-            .1
-            .starts_with("evidence retention skipped: configuration unreadable:"),
-        "{:?}",
-        entries[0]
+        expired.exists(),
+        "sweep must stay deferred until the macrotask fires"
+    );
+    let tasks: Vec<_> = deferred.lock().expect("deferred").drain(..).collect();
+    assert_eq!(tasks.len(), 1);
+    for task in tasks {
+        task();
+    }
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .expect("wait join")
+        .expect("deferred sweep finishes within bound");
+    assert!(!expired.exists());
+    assert!(recent.exists());
+}
+
+#[tokio::test]
+async fn sizes_only_session_start_keeps_expired_evidence() {
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.project, "expired", 400);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session_with_sizes_only(&workspace.project, env(&workspace.home), &logger, true).await;
+
+    assert!(expired.exists());
+}
+
+#[tokio::test]
+async fn default_retention_removes_expired_evidence_and_keeps_recent() {
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 400);
+    let recent = evidence_folder(&workspace.project, "recent", 1);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session(&workspace.project, env(&workspace.home), &logger).await;
+
+    assert!(!expired.exists());
+    assert!(recent.exists());
+    assert_eq!(
+        support::logger_entries(&logger),
+        vec![(
+            "info".to_string(),
+            "evidence retention removed expired folders".to_string(),
+            Some(serde_json::json!({
+                "retentionDays": 30,
+                "removed": [".omo/evidence/20250101-expired"],
+            })),
+        )]
     );
 }
 
-#[test]
-fn sweep_project_removes_expired_folders_and_logs_info() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().canonicalize().expect("canonical");
-    let project = home.join("project");
-    let old = project.join(".omo/evidence/20250101-expired");
-    std::fs::create_dir_all(&old).expect("mkdir");
-    let now = SystemTime::now();
-    std::fs::write(old.join("log.txt"), "old\n").expect("write");
-    age(&old.join("log.txt"), now, 40);
-    age(&old, now, 40);
-    std::fs::write(
-        project.join(".omo/omo.jsonc"),
-        r#"{"evidence": {"retention_days": 14}}"#,
-    )
-    .expect("config");
+#[tokio::test]
+async fn project_config_retention_days_governs_the_sweep() {
+    let workspace = workspace();
+    write_project_config(&workspace.project, r#"{"evidence":{"retention_days":7}}"#);
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 10);
+    let recent = evidence_folder(&workspace.project, "recent", 1);
+    let logger = Arc::new(support::RecordingLogger::default());
 
-    let mut env = OmoConfigEnv::new();
-    env.insert("HOME".into(), home.to_string_lossy().into_owned());
-    let logger = Arc::new(RecordingLogger::default());
-    let outcome = sweep_project_with(
-        &project,
-        &env,
-        Some(home.clone()),
-        now,
-        Some(logger.as_ref() as &dyn ComponentLogger),
-    )
-    .expect("swept");
+    start_session(&workspace.project, env(&workspace.home), &logger).await;
 
-    assert!(!old.exists());
-    assert_eq!(outcome.removed, [".omo/evidence/20250101-expired"]);
-    let entries = logger_entries(&logger);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, "info");
-    assert_eq!(entries[0].1, "evidence retention removed expired folders");
+    assert!(!expired.exists());
+    assert!(recent.exists());
+    assert_eq!(
+        support::logger_entries(&logger),
+        vec![(
+            "info".to_string(),
+            "evidence retention removed expired folders".to_string(),
+            Some(serde_json::json!({
+                "retentionDays": 7,
+                "removed": [".omo/evidence/20250101-expired"],
+            })),
+        )]
+    );
+}
+
+#[tokio::test]
+async fn retention_days_zero_keeps_evidence_and_logs_nothing() {
+    let workspace = workspace();
+    write_project_config(&workspace.project, r#"{"evidence":{"retention_days":0}}"#);
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 400);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session(&workspace.project, env(&workspace.home), &logger).await;
+
+    assert!(expired.exists());
+    assert!(support::logger_entries(&logger).is_empty());
+}
+
+async fn assert_unreadable_config_skips_the_sweep(workspace: &Workspace, config_path_needle: &str) {
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 400);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session(&workspace.project, env(&workspace.home), &logger).await;
+
+    assert!(expired.exists());
+    let entries = support::logger_entries(&logger);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let (level, message, details) = &entries[0];
+    assert_eq!(level, "warn");
+    assert!(
+        message.starts_with("evidence retention skipped: configuration unreadable"),
+        "{message}"
+    );
+    assert!(message.contains(config_path_needle), "{message}");
+    assert_eq!(*details, None);
+}
+
+#[tokio::test]
+async fn unparseable_project_config_skips_the_sweep() {
+    let workspace = workspace();
+    write_project_config(
+        &workspace.project,
+        r#"{"evidence":{"retention_days":0},"task":"#,
+    );
+    assert_unreadable_config_skips_the_sweep(&workspace, ".omo/omo.jsonc").await;
+}
+
+#[tokio::test]
+async fn invalid_project_retention_value_skips_the_sweep() {
+    let workspace = workspace();
+    write_project_config(&workspace.project, r#"{"evidence":{"retention_days":-1}}"#);
+    assert_unreadable_config_skips_the_sweep(&workspace, ".omo/omo.jsonc").await;
+}
+
+#[tokio::test]
+async fn unreadable_user_config_skips_the_sweep() {
+    let workspace = workspace();
+    let unreadable = workspace.home.join(".omo/omo.jsonc");
+    std::fs::create_dir_all(&unreadable).expect("unreadable user config dir");
+    assert_unreadable_config_skips_the_sweep(&workspace, "omo.jsonc").await;
+}
+
+#[tokio::test]
+async fn session_start_in_the_home_directory_leaves_home_evidence_untouched() {
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.home, "20250101-expired", 400);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session(&workspace.home, env(&workspace.home), &logger).await;
+
+    assert!(expired.exists());
+    assert!(support::logger_entries(&logger).is_empty());
 }

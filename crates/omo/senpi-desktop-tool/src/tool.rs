@@ -20,6 +20,9 @@ use crate::params::{CallStep, ComputerToolParams, DEFAULT_TIMEOUT_SECONDS, parse
 use crate::session::{ComputerHostContext, run_snapshot};
 use crate::tool_definition::computer_tool_definition;
 
+/// Refusal of `close` while the user's stop is latched; the engine session stays open.
+pub const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the desktop engine session stays open. Only the user can lift the stop (with /computer resume); wait for them.";
+
 #[derive(Clone)]
 pub struct ComputerToolDeps {
     pub handle: Arc<ComputerHandle>,
@@ -278,6 +281,9 @@ pub fn create_computer_tool(deps: ComputerToolDeps) -> ToolDefinition {
                     run_with_permission_catch(capabilities, &handle).await
                 }
                 ComputerToolParams::Close => {
+                    if handle.stop_latched() {
+                        return Err(ToolError::Message(CLOSE_WHILE_STOPPED.into()));
+                    }
                     handle
                         .close()
                         .await

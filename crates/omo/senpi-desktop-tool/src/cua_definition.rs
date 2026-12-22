@@ -6,13 +6,13 @@ use maho_tools::definition::{
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::cua_actions::is_read_only_actions;
+use crate::cua_actions::{MAX_BATCH_STEPS, MAX_WAIT_MS, is_read_only_actions};
 use crate::permission::COMPUTER_PERMISSION;
 
 pub const COMPUTER_ACTIONS_TOOL_NAME: &str = "computer_actions";
 
 pub const CUA_DESCRIPTION: &[&str] = &[
-    "Drive the user's real desktop with OpenAI computer-use actions (experimental): screenshot, click, double_click, move, drag, scroll, type, keypress, wait, or a batch of them.",
+    "Drive the user's real desktop with OpenAI computer-use actions (experimental): screenshot, click, double_click, move, drag, scroll, type, keypress, wait (`ms`, at most 30000), or a batch of up to 50 of them.",
     "x,y are pixels of the latest screenshot. A batch stops at the first failed action; an in-batch screenshot becomes the frame for the actions after it.",
     "Pass only the fields the chosen action takes (each field's description names its actions); anything else is refused with COMPUTER_INVALID_ARGUMENTS before any input.",
     "Errors carry COMPUTER_* codes with a recovery hint. COMPUTER_SUSPENDED or COMPUTER_SUPERVISOR_NOT_LIVE means the user stopped you: stop and wait.",
@@ -59,13 +59,14 @@ pub fn computer_actions_params_schema() -> serde_json::Value {
                         "scroll_y": { "type": "number", "description": "scroll (required): vertical scroll distance in pixels on every OS (one wheel notch is about 40 px); positive moves the view toward the end of the content (down)" },
                         "text": { "type": "string", "description": "type (required): text to type" },
                         "keys": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "keypress (required): keys pressed together" },
-                        "ms": { "type": "integer", "minimum": 0, "description": "wait (required): milliseconds" },
+                        "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait (required): milliseconds" },
                         "timeout": { "type": "number", "exclusiveMinimum": 0, "description": "Maximum time in seconds for this action." },
                         "include_screenshot": { "type": "boolean", "description": "Capture a screenshot after the action." }
                     },
                     "additionalProperties": false
                 },
                 "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS,
                 "description": "batch (required): actions to execute in order"
             },
             "x": { "type": "number", "description": "click, double_click, move, drag (start), scroll (required): x pixel" },
@@ -77,7 +78,7 @@ pub fn computer_actions_params_schema() -> serde_json::Value {
             "scroll_y": { "type": "number", "description": "scroll (required): vertical scroll distance in pixels on every OS (one wheel notch is about 40 px); positive moves the view toward the end of the content (down)" },
             "text": { "type": "string", "description": "type (required): text to type" },
             "keys": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "keypress (required): keys pressed together" },
-            "ms": { "type": "integer", "minimum": 0, "description": "wait (required): milliseconds" },
+            "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait (required): milliseconds" },
             "timeout": { "type": "number", "exclusiveMinimum": 0, "description": "Maximum time in seconds for this action." },
             "include_screenshot": { "type": "boolean", "description": "Capture a screenshot after the action." }
         },
