@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::image_stub::{
     delete_kitty_image, extract_kitty_image_ids, extract_kitty_image_rows, get_capabilities,
@@ -298,6 +298,11 @@ pub fn retarget_mouse_event(
 pub trait Component {
     /// Render the component to lines for the given viewport width.
     fn render(&mut self, width: usize) -> Vec<String>;
+
+    /// Render a frame with optional settled-row metadata belonging to these exact lines.
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
+        RenderedFrame::new(self.render(width))
+    }
 
     /// Handler for keyboard input when the component has focus.
     fn handle_input(&mut self, _data: &str) {}
@@ -694,26 +699,30 @@ impl Container {
 
 impl Component for Container {
     fn render(&mut self, width: usize) -> Vec<String> {
-        let mut lines = Vec::new();
+        self.render_frame(width).into_lines()
+    }
+
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
+        let mut frame = RenderedFrame::new(Vec::new());
         let mut mouse_children = Vec::with_capacity(self.children.len());
         for child in &self.children {
             let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                child.borrow_mut().render(width)
+                child.borrow_mut().render_frame(width)
             }));
-            let child_lines = match rendered {
-                Ok(child_lines) => child_lines,
+            let child_frame = match rendered {
+                Ok(child_frame) => child_frame,
                 Err(error) => {
                     log_render_error_once(child, error.as_ref());
                     let component_name = component_render_error_name(child);
                     // Focus ownership stays unchanged; render containment must not steal or clear focus implicitly.
-                    vec![format!("[render error: {component_name}]")]
+                    RenderedFrame::new(vec![format!("[render error: {component_name}]")])
                 }
             };
-            mouse_children.push((Rc::clone(child), child_lines.len()));
-            lines.extend(child_lines);
+            mouse_children.push((Rc::clone(child), child_frame.lines.len()));
+            frame.append_child(child_frame, child);
         }
         self.mouse_layout = Some((width, mouse_children));
-        lines
+        frame
     }
 
     fn handle_input(&mut self, _data: &str) {}
@@ -1055,7 +1064,9 @@ pub struct TuiBaseState {
     /// senpi `#releaseHoldOnInput`: drop the hold at the next key press.
     release_hold_on_input: bool,
     /// senpi `#scrollbackStale`: a held frame left rows above the viewport stale.
-    scrollback_stale: bool,
+    scrollback_stale: ScrollbackStale,
+    /// Settled-row metadata belonging to the previous rendered frame.
+    held_stable_rows: Vec<HeldStableRows>,
     /// senpi `#scrollbackCatchUpPending`: the next render performs one catch-up replay.
     scrollback_catchup_pending: bool,
 }
@@ -1066,6 +1077,165 @@ pub enum ScrollbackReplayHold {
     Off,
     On,
     UntilInput,
+}
+
+/// senpi `#scrollbackStale`: `None` when no held rows are stale, `Live` when only rows below the
+/// last published settled range changed, `Settled` when settled rows (or all rows, when nothing was
+/// published) changed. (#2836, e07bfbad0e)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbackStale {
+    None,
+    Live,
+    Settled,
+}
+
+#[derive(Clone)]
+struct HeldStableRows {
+    component_start: usize,
+    stable_start: usize,
+    stable_end: usize,
+    component_end: usize,
+    component: Option<Weak<RefCell<dyn Component>>>,
+}
+
+/// A component's rendered lines and the settled rows published for those lines.
+/// Moving or discarding this value moves or discards its metadata as well.
+pub struct RenderedFrame {
+    lines: Vec<String>,
+    stable_rows: Vec<HeldStableRows>,
+}
+
+impl RenderedFrame {
+    pub fn new(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            stable_rows: Vec::new(),
+        }
+    }
+
+    pub fn into_lines(self) -> Vec<String> {
+        self.lines
+    }
+
+    /// Append a child frame, retaining its row offsets and component identity.
+    pub fn append_child(&mut self, mut child_frame: Self, child: &Rc<RefCell<dyn Component>>) {
+        let offset = self.lines.len();
+        for rows in &mut child_frame.stable_rows {
+            rows.component_start += offset;
+            rows.stable_start += offset;
+            rows.stable_end += offset;
+            rows.component_end += offset;
+            if rows.component.is_none() {
+                rows.component = Some(Rc::downgrade(child));
+            }
+        }
+        self.lines.extend(child_frame.lines);
+        self.stable_rows.extend(child_frame.stable_rows);
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.lines.len() {
+            self.lines.truncate(len);
+            self.stable_rows.clear();
+        }
+    }
+
+    pub(crate) fn append_empty_lines(&mut self, count: usize) {
+        self.lines
+            .resize_with(self.lines.len() + count, String::new);
+    }
+
+    pub(crate) fn append_column(&mut self) {
+        for line in &mut self.lines {
+            line.push(' ');
+        }
+    }
+}
+
+/// Publish settled rows together with the exact output that contains them. Invalid ranges or
+/// mismatched lines are treated as unpublished, so the renderer falls back to a safe replay.
+pub fn publish_stable_rows(output: Vec<String>, stable: &[String], start: usize) -> RenderedFrame {
+    let mut frame = RenderedFrame::new(output);
+    if !stable.is_empty()
+        && let Some(end) = start.checked_add(stable.len())
+        && frame.lines.get(start..end) == Some(stable)
+    {
+        frame.stable_rows.push(HeldStableRows {
+            component_start: 0,
+            stable_start: start,
+            stable_end: end,
+            component_end: frame.lines.len(),
+            component: None,
+        });
+    }
+    frame
+}
+
+/// Commit metadata only after the corresponding frame has finished rendering normally.
+struct RenderedFrameGuard {
+    state: Rc<RefCell<TuiBaseState>>,
+    stable_rows: Vec<HeldStableRows>,
+}
+
+impl Drop for RenderedFrameGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let mut state = self.state.borrow_mut();
+            if !state.stopped {
+                state.held_stable_rows = std::mem::take(&mut self.stable_rows);
+            }
+        }
+    }
+}
+
+fn held_change_is_live(
+    previous: &[HeldStableRows],
+    current: &[HeldStableRows],
+    first_changed: usize,
+    previous_lines: &[String],
+    current_lines: &[String],
+    previous_viewport_top: usize,
+    height: usize,
+) -> bool {
+    let current_viewport_top = if current_lines.len() < previous_lines.len() {
+        current_lines.len().saturating_sub(height)
+    } else if current_lines.len() > previous_lines.len() {
+        previous_viewport_top
+            .saturating_add(current_lines.len() - previous_lines.len())
+            .min(current_lines.len().saturating_sub(height))
+    } else {
+        previous_viewport_top
+    };
+    previous.iter().any(|old| {
+        let Some(component) = old.component.as_ref() else {
+            return false;
+        };
+        let same_component = |rows: &&HeldStableRows| {
+            rows.component
+                .as_ref()
+                .is_some_and(|candidate| Weak::ptr_eq(component, candidate))
+        };
+        if previous.iter().filter(same_component).count() != 1 {
+            return false;
+        }
+        let mut matching = current.iter().filter(same_component);
+        let Some(next) = matching.next() else {
+            return false;
+        };
+        let previous_tail =
+            previous_lines.get(old.component_end..previous_viewport_top.max(old.component_end));
+        let current_tail =
+            current_lines.get(next.component_end..current_viewport_top.max(next.component_end));
+        matching.next().is_none()
+            && old.component_start == next.component_start
+            && first_changed >= old.stable_end
+            && first_changed < old.component_end.max(next.component_end)
+            && matches!((previous_tail, current_tail), (Some(old), Some(next)) if old == next)
+    })
 }
 
 /// Input that the terminal sends on its own rather than the user typing: mouse reports,
@@ -1214,7 +1384,8 @@ impl Default for TuiBaseState {
             pending_cursor_query: None,
             hold_scrollback_replay: false,
             release_hold_on_input: false,
-            scrollback_stale: false,
+            scrollback_stale: ScrollbackStale::None,
+            held_stable_rows: Vec::new(),
             scrollback_catchup_pending: false,
         }
     }
@@ -1827,6 +1998,7 @@ impl TuiBase {
         {
             let mut state = self.state.borrow_mut();
             state.stopped = true;
+            state.held_stable_rows.clear();
             state.render_requested = false;
             state.input_render_pending = false;
             state.render_due_at_ms = None;
@@ -2836,7 +3008,8 @@ impl TuiBase {
         let mut state = self.state.borrow_mut();
         // The hold itself belongs to the turn; a stop()/start() handover for an external editor
         // or a suspend mid-turn must not drop it (#2836 review).
-        state.scrollback_stale = false;
+        state.scrollback_stale = ScrollbackStale::None;
+        state.held_stable_rows.clear();
         state.scrollback_catchup_pending = false;
         state.previous_lines.clear();
         state.previous_lines_bytes = 0;
@@ -2873,10 +3046,10 @@ impl TuiBase {
     pub fn catch_up_scrollback(&mut self) {
         let pending = {
             let mut state = self.state.borrow_mut();
-            if !state.scrollback_stale {
+            if state.scrollback_stale == ScrollbackStale::None {
                 false
             } else {
-                state.scrollback_stale = false;
+                state.scrollback_stale = ScrollbackStale::None;
                 state.scrollback_catchup_pending = true;
                 true
             }
@@ -2900,9 +3073,16 @@ impl TuiBase {
                 state.hold_scrollback_replay = false;
             }
         }
-        self.catch_up_scrollback();
+        // Rows still streaming change again with the next frame: replaying the whole scrollback for them on every key
+        // typed during a turn was doriterm#3866's replay storm. The first key after the turn catches up everything.
+        let (hold, stale) = {
+            let state = self.state.borrow();
+            (state.hold_scrollback_replay, state.scrollback_stale)
+        };
+        if !hold || stale == ScrollbackStale::Settled {
+            self.catch_up_scrollback();
+        }
     }
-
     /// Force the next render to repaint from a clean slate (senpi's `resetForcedRenderState`).
     /// senpi's first step, the renderer's `resetRenderState()` override, is deferred through
     /// `reset_render_state_pending`: there is no virtual dispatch from `TuiBase` back onto
@@ -2911,9 +3091,10 @@ impl TuiBase {
         let mut state = self.state.borrow_mut();
         if state.scrollback_catchup_pending {
             // The pending catch-up is dropped, but its rows are still stale (#2836).
-            state.scrollback_stale = true;
+            state.scrollback_stale = ScrollbackStale::Settled;
         }
         state.scrollback_catchup_pending = false;
+        state.held_stable_rows.clear();
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
         state.previous_lines_bytes = 0;
@@ -3660,12 +3841,22 @@ impl TuiBase {
         let mut viewport_top = prev_viewport_top;
         let mut hardware_cursor_row = self.state.borrow().hardware_cursor_row;
 
-        let mut new_lines = self.container.render(width);
+        let RenderedFrame {
+            lines: mut new_lines,
+            mut stable_rows,
+        } = self.container.render_frame(width);
         if !self.state.borrow().overlay_stack.is_empty() {
+            stable_rows.clear();
             new_lines = self.composite_overlays(new_lines, terminal.columns(), terminal.rows());
         }
-
         let cursor_pos = self.extract_cursor_position(&mut new_lines, height);
+        if let Some((row, _)) = cursor_pos {
+            stable_rows.retain(|rows| row < rows.stable_start || row >= rows.stable_end);
+        }
+        let rendered_frame = RenderedFrameGuard {
+            state: Rc::clone(&self.state),
+            stable_rows,
+        };
         let raw_lines = std::mem::take(&mut new_lines);
 
         let preserve_mux_scrollback = self.should_preserve_mux_scrollback();
@@ -3706,7 +3897,7 @@ impl TuiBase {
                 // A resize frame takes its own path below; if that path does not rewrite the
                 // scrollback, the rows are still stale and the next key press catches up.
                 if !preserve_mux_scrollback {
-                    self.state.borrow_mut().scrollback_stale = true;
+                    self.state.borrow_mut().scrollback_stale = ScrollbackStale::Settled;
                 }
             }
         }
@@ -3882,6 +4073,24 @@ impl TuiBase {
         };
         let append_start =
             appended_lines && first_changed == previous_lines_len && first_changed > 0;
+        if first_changed < prev_viewport_top && !preserve_mux_scrollback {
+            let mut state = self.state.borrow_mut();
+            if state.hold_scrollback_replay && state.scrollback_stale != ScrollbackStale::Settled {
+                state.scrollback_stale = if held_change_is_live(
+                    &state.held_stable_rows,
+                    &rendered_frame.stable_rows,
+                    first_changed,
+                    &state.previous_raw_lines,
+                    &raw_lines,
+                    prev_viewport_top,
+                    height,
+                ) {
+                    ScrollbackStale::Live
+                } else {
+                    ScrollbackStale::Settled
+                };
+            }
+        }
         let insert_scroll_plan = self.create_viewport_insert_scroll_plan(
             &new_lines,
             prev_viewport_top,
@@ -4366,7 +4575,7 @@ impl TuiBase {
         prev_viewport_top: usize,
         hardware_cursor_row: usize,
     ) {
-        self.state.borrow_mut().scrollback_stale = false;
+        self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
         let mut buffer = FRAME_BEGIN.to_string();
         let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
         buffer += &Self::delete_kitty_images(previous_kitty_ids);
@@ -4490,7 +4699,6 @@ impl TuiBase {
 
         let kitty_image_ids = Self::collect_kitty_image_ids(new_lines);
         let mut state = self.state.borrow_mut();
-        state.scrollback_stale = true;
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = new_lines.len();
         state.previous_viewport_top = (last_row + 1).saturating_sub(height);
@@ -4929,7 +5137,7 @@ impl TuiBase {
         if clear {
             if clear_scrollback {
                 // A full clear rewrites the scrollback, so no held rows are left stale (#2836).
-                self.state.borrow_mut().scrollback_stale = false;
+                self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
             }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
             buffer += &Self::delete_kitty_images(previous_kitty_ids);

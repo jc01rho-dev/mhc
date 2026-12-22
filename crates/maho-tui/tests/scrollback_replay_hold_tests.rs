@@ -7,10 +7,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use maho_tui::components::text::Text;
-use maho_tui::tui::{Container, ScrollbackReplayHold, TuiBase};
+use maho_tui::tui::{
+    Component, Container, RenderedFrame, ScrollbackReplayHold, TuiBase, publish_stable_rows,
+};
 
 use crate::common::CountingTerminal;
-use crate::regression_3669_tests::ScrollBuffer;
+use crate::regression_3669_tests::{ScrollBuffer, buffer_rows};
 
 /// A streamed table whose column width grows with each row, so every earlier row re-renders wider.
 fn growing_table(rows: usize) -> String {
@@ -73,6 +75,110 @@ impl Fixture {
 
     fn stream(&mut self, rows: usize, terminal: &mut CountingTerminal) {
         self.live.borrow_mut().set_text(growing_table(rows));
+        self.base.do_render(terminal);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Valid,
+    Missing,
+    Discarded,
+    Empty,
+    Invalid,
+}
+
+struct PublishedTranscript {
+    settled: Vec<String>,
+    streamed: usize,
+    publication: Publication,
+    prefix: bool,
+}
+
+impl PublishedTranscript {
+    fn new(publication: Publication) -> Self {
+        Self {
+            settled: (0..20).map(|index| format!("settled {index}")).collect(),
+            streamed: 0,
+            publication,
+            prefix: false,
+        }
+    }
+}
+
+impl Component for PublishedTranscript {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.prefix {
+            lines.push("component prefix".to_owned());
+        }
+        lines.extend(self.settled.iter().cloned());
+        lines.push(format!("patch: {} lines", self.streamed));
+        for line in self.streamed.saturating_sub(8)..self.streamed {
+            lines.push(format!("+ line {line}"));
+            for part in 0..line % 3 {
+                lines.push(format!("  wrap {line}.{part}"));
+            }
+        }
+        lines
+    }
+
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
+        let lines = self.render(width);
+        let start = if self.prefix { 1 } else { 0 };
+        match self.publication {
+            Publication::Valid => publish_stable_rows(lines, &self.settled, start),
+            Publication::Missing => RenderedFrame::new(lines),
+            Publication::Discarded => {
+                drop(publish_stable_rows(lines.clone(), &self.settled, start));
+                RenderedFrame::new(lines)
+            }
+            Publication::Empty => publish_stable_rows(lines, &[], start),
+            Publication::Invalid => publish_stable_rows(lines, &["different".to_owned()], 0),
+        }
+    }
+}
+
+struct PublishedFixture {
+    base: TuiBase,
+    transcript: Rc<RefCell<PublishedTranscript>>,
+    editor: Rc<RefCell<Text>>,
+}
+
+impl PublishedFixture {
+    fn new(publication: Publication, terminal: &mut CountingTerminal) -> Self {
+        let mut base = TuiBase::new();
+        base.set_mux_detector(Box::new(|| false));
+        base.add_child(Rc::new(RefCell::new(Text::with_padding(
+            "header".to_owned(),
+            0,
+            0,
+        ))));
+        let mut published = PublishedTranscript::new(publication);
+        published.prefix = true;
+        let transcript = Rc::new(RefCell::new(published));
+        let mut nested = Container::new();
+        nested.add_child(transcript.clone());
+        base.add_child(Rc::new(RefCell::new(nested)));
+        let editor = Rc::new(RefCell::new(Text::with_padding(
+            "> editor".to_owned(),
+            0,
+            0,
+        )));
+        base.add_child(editor.clone());
+        base.prepare_start();
+        base.after_terminal_start(terminal);
+        base.do_render(terminal);
+        base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
+        Self {
+            base,
+            transcript,
+            editor,
+        }
+    }
+
+    fn stream(&mut self, lines: usize, terminal: &mut CountingTerminal) {
+        self.transcript.borrow_mut().streamed = lines;
         self.base.do_render(terminal);
     }
 }
@@ -250,6 +356,251 @@ fn counts_legacy_alt_bracket_keys_as_keys() {
         fixture.base.do_render(&mut terminal);
         assert_eq!(terminal.scrollback_clears, 1, "catch-up on {key:?}");
     }
+}
+
+#[test]
+fn live_rows_do_not_replay_on_keys_until_hold_is_released() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture
+            .editor
+            .borrow_mut()
+            .set_text(format!("> typed {lines}"));
+        fixture.stream(lines, &mut terminal);
+        if lines % 3 == 0 {
+            fixture.base.handle_terminal_input("x", false);
+            fixture.base.do_render(&mut terminal);
+        }
+    }
+    assert_eq!(terminal.scrollback_clears, 0);
+    assert!(
+        !buffer_rows(&terminal)
+            .iter()
+            .any(|row| row == "patch: 30 lines")
+    );
+
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    fixture.base.handle_terminal_input("a", false);
+    fixture.base.do_render(&mut terminal);
+    let rows = buffer_rows(&terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(
+        rows.iter().filter(|row| *row == "patch: 30 lines").count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.starts_with("settled "))
+            .count(),
+        20
+    );
+    fixture.base.handle_terminal_input("b", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+}
+
+#[test]
+fn settled_change_stays_stale_after_a_later_live_change() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=25 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture.transcript.borrow_mut().settled[2] = "settled 2 updated".to_owned();
+    fixture.base.do_render(&mut terminal);
+    fixture.stream(26, &mut terminal);
+    assert_eq!(terminal.scrollback_clears, 0);
+
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    assert!(
+        buffer_rows(&terminal)
+            .iter()
+            .any(|row| row == "settled 2 updated")
+    );
+}
+
+#[test]
+fn expanding_settled_rows_replays_on_the_next_key() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=20 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture
+        .transcript
+        .borrow_mut()
+        .settled
+        .insert(3, "settled 2 detail".to_owned());
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 0);
+
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    assert!(
+        buffer_rows(&terminal)
+            .iter()
+            .any(|row| row == "settled 2 detail")
+    );
+}
+
+#[test]
+fn missing_discarded_empty_and_invalid_publications_do_not_leak_between_instances() {
+    let mut first_terminal = CountingTerminal::new(60, 12);
+    let mut first = PublishedFixture::new(Publication::Valid, &mut first_terminal);
+    for lines in 1..=30 {
+        first.stream(lines, &mut first_terminal);
+    }
+
+    for publication in [
+        Publication::Missing,
+        Publication::Discarded,
+        Publication::Empty,
+        Publication::Invalid,
+    ] {
+        let mut terminal = CountingTerminal::new(60, 12);
+        let mut fixture = PublishedFixture::new(publication, &mut terminal);
+        for lines in 1..=30 {
+            fixture.stream(lines, &mut terminal);
+        }
+        fixture.base.handle_terminal_input("x", false);
+        fixture.base.do_render(&mut terminal);
+        assert_eq!(terminal.scrollback_clears, 1);
+        fixture.base.begin_stop(&mut terminal);
+        fixture.base.reset_for_stop();
+    }
+
+    first.base.handle_terminal_input("x", false);
+    first.base.do_render(&mut first_terminal);
+    assert_eq!(first_terminal.scrollback_clears, 0);
+}
+
+#[test]
+fn publication_from_an_earlier_frame_is_not_reused() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture.transcript.borrow_mut().publication = Publication::Missing;
+    fixture.stream(31, &mut terminal);
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+}
+
+#[test]
+fn another_components_publication_cannot_classify_unpublished_rows_as_live() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut base = TuiBase::new();
+    base.set_mux_detector(Box::new(|| false));
+    base.add_child(Rc::new(RefCell::new(PublishedTranscript::new(
+        Publication::Valid,
+    ))));
+    let unpublished = Rc::new(RefCell::new(PublishedTranscript::new(Publication::Missing)));
+    base.add_child(unpublished.clone());
+    base.add_child(Rc::new(RefCell::new(Text::with_padding(
+        "> editor".to_owned(),
+        0,
+        0,
+    ))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    base.do_render(&mut terminal);
+    base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
+    for lines in 1..=30 {
+        unpublished.borrow_mut().streamed = lines;
+        base.do_render(&mut terminal);
+    }
+    base.handle_terminal_input("x", false);
+    base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+}
+
+#[test]
+fn explicit_catch_up_replays_live_rows_once_without_releasing_hold() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture.base.catch_up_scrollback();
+    fixture.base.do_render(&mut terminal);
+    fixture.base.catch_up_scrollback();
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    fixture.stream(31, &mut terminal);
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+}
+
+#[test]
+fn resize_replays_stale_rows_then_keeps_new_live_changes_held() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture.stream(lines, &mut terminal);
+    }
+    terminal.columns = 61;
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    fixture.stream(31, &mut terminal);
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    fixture.base.handle_terminal_input("a", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 2);
+}
+
+#[test]
+fn resize_with_a_pending_catch_up_replays_only_once() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    fixture.base.handle_terminal_input("a", false);
+    terminal.columns = 61;
+    fixture.base.do_render(&mut terminal);
+    fixture.base.handle_terminal_input("b", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
+}
+
+#[test]
+fn stopping_and_restarting_discards_stale_frame_metadata() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = PublishedFixture::new(Publication::Valid, &mut terminal);
+    for lines in 1..=30 {
+        fixture.stream(lines, &mut terminal);
+    }
+    fixture.base.begin_stop(&mut terminal);
+    fixture.base.reset_for_stop();
+    fixture.transcript.borrow_mut().publication = Publication::Missing;
+    fixture.base.prepare_start();
+    fixture.base.after_terminal_start(&mut terminal);
+    fixture.base.do_render(&mut terminal);
+    fixture.base.handle_terminal_input("x", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 0);
+
+    fixture.stream(31, &mut terminal);
+    fixture.base.handle_terminal_input("y", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1);
 }
 
 /// Non-hold grow/shrink, upstream's observable: growing replays the scrollback

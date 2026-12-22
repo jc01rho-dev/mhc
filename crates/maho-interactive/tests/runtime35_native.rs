@@ -1839,15 +1839,47 @@ async fn compaction_and_retry_events_mount_status_indicators() {
     );
 }
 
-/// senpi#2897: a retried failure stays quiet even though its text says OAuth. The upstream case's
-/// `message_end` ownership and expanded-details assertions are not ported: the fork has no
-/// `message_end` provider-error classification path (senpi#1874/#6012) and `set_tools_expanded`
-/// does not reach provider notices.
+fn oauth_refresh_failure_message(with_diagnostic: bool) -> maho_agent::types::AgentMessage {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    use maho_ai::types::{AssistantMessageDiagnostic, ContentBlock, Message, StopReason};
+    let mut message = faux_assistant_message(
+        Vec::<ContentBlock>::new(),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("OAuth refresh failed for fixture".into()),
+            timestamp: Some(0),
+            ..Default::default()
+        },
+    );
+    if with_diagnostic {
+        message.diagnostics = Some(vec![AssistantMessageDiagnostic {
+            kind: maho_ai::utils::retry::OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC.into(),
+            timestamp: 0,
+            error: None,
+            details: None,
+        }]);
+    }
+    maho_agent::types::AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(message)))
+}
+
+/// senpi#2897: a transient OAuth refresh failure belongs to the quiet retry episode.
 #[tokio::test]
 async fn retried_oauth_wording_stays_quiet_until_the_episode_succeeds() {
+    use maho_agent::types::AgentEvent;
     use maho_ext_api::AgentSessionEvent;
     use maho_tui::{tui::Component, utils::strip_terminal_sequences};
     let (mut mode, _directory) = native_mode();
+    let message = oauth_refresh_failure_message(true);
+    mode.handle_event(&AgentEvent::MessageStart {
+        message: message.clone(),
+        streaming: None,
+    });
+    mode.handle_event(&AgentEvent::MessageEnd { message });
+    let end_frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        !end_frame.contains("OAuth refresh failed for fixture"),
+        "{end_frame}"
+    );
     mode.handle_session_event(&AgentSessionEvent::AutoRetryStart {
         attempt: 1,
         max_attempts: 3,
@@ -1863,6 +1895,16 @@ async fn retried_oauth_wording_stays_quiet_until_the_episode_succeeds() {
         retry_frame.contains("Retrying (1/3)"),
         "the retry status indicator is mounted: {retry_frame}"
     );
+    mode.set_tools_expanded(true);
+    let expanded_frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert_eq!(
+        expanded_frame
+            .matches("OAuth refresh failed for fixture")
+            .count(),
+        1,
+        "{expanded_frame}"
+    );
+    mode.set_tools_expanded(false);
     mode.handle_session_event(&AgentSessionEvent::AutoRetryEnd {
         success: true,
         attempt: 1,
@@ -1876,6 +1918,43 @@ async fn retried_oauth_wording_stays_quiet_until_the_episode_succeeds() {
     assert!(
         !recovered_frame.contains("could not complete the request"),
         "a successful retry appends no final failure: {recovered_frame}"
+    );
+}
+
+#[test]
+fn unmarked_oauth_failure_remains_visible_in_the_assistant_message() {
+    use maho_agent::types::AgentEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    let message = oauth_refresh_failure_message(false);
+    mode.handle_event(&AgentEvent::MessageStart {
+        message: message.clone(),
+        streaming: None,
+    });
+    mode.handle_event(&AgentEvent::MessageEnd { message });
+    let frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        frame.contains("OAuth refresh failed for fixture"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn replayed_oauth_refresh_failure_keeps_details_expandable() {
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.add_history_message(&oauth_refresh_failure_message(true));
+    let collapsed = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        !collapsed.contains("OAuth refresh failed for fixture"),
+        "{collapsed}"
+    );
+    mode.set_tools_expanded(true);
+    let expanded = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert_eq!(
+        expanded.matches("OAuth refresh failed for fixture").count(),
+        1,
+        "{expanded}"
     );
 }
 

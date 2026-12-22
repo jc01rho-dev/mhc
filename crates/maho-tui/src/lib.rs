@@ -54,6 +54,7 @@ pub mod tmux_focus; // todo 6
 pub mod tmux_image_capability; // todo 9
 pub mod tmux_image_probe; // todo 9
 pub mod tui; // todo 7
+pub use tui::publish_stable_rows;
 pub mod tui_alt_screen; // todo 7
 pub mod tui_main_screen; // todo 7
 pub mod ui_intervals;

@@ -9,6 +9,12 @@ static NON_NETWORK: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     )
     .ok()
 });
+static OUT_OF_CREDIT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)credit[- ]balance|insufficient[_ -]quota|purchase credits|credits[-_ ]required|credits are required|out of credits?\b",
+    )
+    .unwrap_or_else(|error| panic!("invalid out-of-credit pattern: {error}"))
+});
 static NETWORK: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     regex::Regex::new(
         r"(?i)network error|service unavailable|connection (?:error|lost|reset)|fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|overloaded",
@@ -164,6 +170,104 @@ pub fn is_network_provider_message(message: &Value) -> bool {
         Some("error" | "aborted")
     ) && is_network_provider_error(message.get("errorMessage").and_then(Value::as_str), false)
 }
+
+fn excluded_from_turn_retry(
+    message: &maho_ai::types::AssistantMessage,
+    context_window: u64,
+) -> bool {
+    message
+        .error_message
+        .as_deref()
+        .is_some_and(|error| error.starts_with(TURN_RETRY_SUPPRESSION_PREFIX))
+        || message.failure_source == Some(maho_ai::types::AssistantFailureSource::Local)
+        || maho_core::retry_fallback::model_config_error::is_model_config_failure(message)
+        || maho_ai::utils::overflow::is_context_overflow(message, Some(context_window))
+}
+
+/// Whether a failed assistant row belongs to the quiet provider-error episode.
+pub(crate) fn is_retryable_provider_message(
+    message: &maho_ai::types::AssistantMessage,
+    context_window: u64,
+) -> bool {
+    use maho_ai::types::{StopReason, UsageLimitScope};
+    use maho_ai::utils::retry::{
+        OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC, is_provider_timeout_error,
+        is_retryable_assistant_error,
+    };
+
+    if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+        || excluded_from_turn_retry(message, context_window)
+    {
+        return false;
+    }
+    if is_network_provider_error(message.error_message.as_deref(), false) {
+        return true;
+    }
+
+    let Some(classified) =
+        maho_core::retry_fallback::classification_text::fallback_classification_text(
+            message.error_message.as_deref(),
+        )
+        .filter(|text| !text.is_empty())
+    else {
+        return false;
+    };
+    let normalized = if message.error_message.as_deref() == Some(classified.as_ref()) {
+        None
+    } else {
+        let mut normalized = message.clone();
+        normalized.error_message = Some(classified.into_owned());
+        Some(normalized)
+    };
+    let failure = normalized.as_ref().unwrap_or(message);
+    if excluded_from_turn_retry(failure, context_window)
+        || maho_ai::utils::stop_details::is_classifier_refusal(failure)
+    {
+        return false;
+    }
+    let retryable = if failure.stop_reason == StopReason::Aborted {
+        is_provider_timeout_error(failure)
+    } else {
+        is_retryable_assistant_error(failure)
+    };
+    if !retryable {
+        return false;
+    }
+    if message.diagnostics.as_ref().is_some_and(|diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC)
+    }) {
+        return true;
+    }
+    if !is_retryable_provider_error(message.error_message.as_deref()) {
+        return false;
+    }
+    let usage_limit =
+        maho_core::retry_fallback::usage_limit::usage_limit_scope(message).or_else(|| {
+            maho_core::retry_fallback::usage_limit::usage_limit_scope_text(
+                message.error_message.as_deref(),
+            )
+        });
+    if usage_limit == Some(UsageLimitScope::Account)
+        || (usage_limit == Some(UsageLimitScope::Model)
+            && message
+                .error_message
+                .as_deref()
+                .is_some_and(|error| OUT_OF_CREDIT.is_match(error)))
+    {
+        return false;
+    }
+    maho_ai::utils::provider_failure_description::describe_provider_failure_for_user(
+        message.error_message.as_deref(),
+        &maho_ai::utils::retry::ProviderStallDescriptionOptions {
+            model: Some(format!("{}/{}", message.provider, message.model)),
+            ..Default::default()
+        },
+    )
+    .is_none()
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFailureNotice {
     pub details: Vec<String>,
@@ -248,6 +352,11 @@ impl ProviderErrorPresentation {
         self.record(raw, expanded);
         self.hide_summary();
     }
+    pub fn set_expanded(&mut self, expanded: bool) {
+        for notice in &mut self.notices {
+            notice.expanded = expanded;
+        }
+    }
     fn hide_summary(&mut self) {
         if let Some(i) = self.current {
             self.notices[i].summary = None;
@@ -299,6 +408,96 @@ impl ProviderErrorPresentation {
 #[cfg(test)]
 mod retry_episode_tests {
     use super::*;
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    use maho_ai::types::{
+        AbortSource, AssistantErrorCause, AssistantFailureSource, AssistantMessage,
+        AssistantMessageDiagnostic, AssistantStopDetails, ContentBlock, StopReason,
+    };
+
+    fn oauth_refresh_failure() -> AssistantMessage {
+        let mut message = faux_assistant_message(
+            Vec::<ContentBlock>::new(),
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("OAuth refresh failed for fixture".into()),
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        );
+        message.diagnostics = Some(vec![AssistantMessageDiagnostic {
+            kind: maho_ai::utils::retry::OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC.into(),
+            timestamp: 0,
+            error: None,
+            details: None,
+        }]);
+        message
+    }
+
+    #[test]
+    fn oauth_refresh_diagnostic_claims_the_row_but_hard_auth_does_not() {
+        let mut message = oauth_refresh_failure();
+        assert!(is_retryable_provider_message(&message, 128_000));
+        message.diagnostics = None;
+        assert!(!is_retryable_provider_message(&message, 128_000));
+    }
+
+    #[test]
+    fn ordinary_transient_errors_are_owned_but_hard_auth_is_not() {
+        let mut message = oauth_refresh_failure();
+        message.diagnostics = None;
+        message.error_message = Some("429 Too Many Requests".into());
+        assert!(is_retryable_provider_message(&message, 128_000));
+        message.error_message = Some("fetch failed".into());
+        assert!(is_retryable_provider_message(&message, 128_000));
+        message.error_message = Some("invalid api key".into());
+        assert!(!is_retryable_provider_message(&message, 128_000));
+        message.error_message = Some("500 credit balance exhausted".into());
+        assert!(!is_retryable_provider_message(&message, 128_000));
+        message.error_cause = Some(AssistantErrorCause::UsageLimit {
+            scope: maho_ai::types::UsageLimitScope::Model,
+        });
+        message.error_message = Some("500 out of credit".into());
+        assert!(!is_retryable_provider_message(&message, 128_000));
+    }
+
+    #[test]
+    fn oauth_refresh_diagnostic_respects_turn_retry_exclusions() {
+        let message = oauth_refresh_failure();
+        let mut excluded = message.clone();
+        excluded.failure_source = Some(AssistantFailureSource::Local);
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message.clone();
+        excluded.error_cause = Some(AssistantErrorCause::ModelConfig {
+            model: "fixture".into(),
+        });
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message.clone();
+        excluded.error_message = Some(format!(
+            "{TURN_RETRY_SUPPRESSION_PREFIX}OAuth refresh failed"
+        ));
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message.clone();
+        excluded.error_message = Some("OAuth refresh failed: context length exceeded".into());
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message.clone();
+        excluded.stop_details = Some(AssistantStopDetails::Sensitive);
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message.clone();
+        excluded.error_message = None;
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+
+        excluded = message;
+        excluded.stop_reason = StopReason::Aborted;
+        assert!(!is_retryable_provider_message(&excluded, 128_000));
+        excluded.abort_source = Some(AbortSource::Provider);
+        assert!(is_retryable_provider_message(&excluded, 128_000));
+    }
+
     #[test]
     fn retry_lifecycle_distinguishes_transient_clear_from_episode_end() {
         let mut state = ProviderErrorPresentation::new();
@@ -316,6 +515,18 @@ mod retry_episode_tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("after 2 retries (network error)"))
         );
+    }
+
+    #[test]
+    fn a_cleared_retry_cannot_be_finished_by_a_late_idle_event() {
+        let mut state = ProviderErrorPresentation::new();
+        state.retrying("fixture error", false);
+        state.clear();
+        state.finish(None, None);
+        assert!(!state.has_active_retry());
+        assert!(!state.awaiting_retry_finish());
+        assert!(state.notices[0].summary.is_none());
+        assert_eq!(state.notices[0].details, ["fixture error"]);
     }
 
     #[test]
