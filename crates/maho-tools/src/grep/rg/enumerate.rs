@@ -290,7 +290,7 @@ mod tests {
             .expect("realpath hidden");
         let roots = vec![Arc::new(Root {
             path: root_path.clone(),
-            alias: PathBuf::new(),
+            alias: root_path.clone(),
             cwd: root_path.clone(),
             file: false,
         })];
