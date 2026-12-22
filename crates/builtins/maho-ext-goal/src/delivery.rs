@@ -2068,19 +2068,17 @@ mod tests {
         let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
             std::sync::Arc::new(assistant),
         ));
-        // A predicted retry defers the report: the host has not decided yet.
-        runtime
-            .event(
-                &ExtensionEvent::AgentEnd {
-                    messages: vec![message],
-                    aborted: Some(false),
-                    abort_source: None,
-                    will_retry: Some(true),
-                },
-                &context,
-            )
-            .await
-            .unwrap();
+        // A predicted retry defers the report: the host has not decided yet. The goal extension
+        // drives the runtime and then the delivery for one event, so the test does too. No goal is
+        // passed, so this end queues no continuation of its own.
+        let end = ExtensionEvent::AgentEnd {
+            messages: vec![message],
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(true),
+        };
+        runtime.event(&end, &context).await.unwrap();
+        owner.event(&end, &context, None).await.unwrap();
         assert!(
             owner.pending_report.lock().unwrap().is_some(),
             "a predicted retry defers the report"

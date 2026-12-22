@@ -105,8 +105,10 @@ pub fn collect_turn_end_liveness_input(
         ended_by: match continuation {
             None => classify_turn_end(event),
             Some(_) => {
+                // Classify as a settled end even for a decided retry: a retry flag would hide
+                // the provider error the run ended on (senpi#3900).
                 let mut classified = event.clone();
-                classified.will_retry = will_retry;
+                classified.will_retry = false;
                 classify_turn_end(&classified)
             }
         },

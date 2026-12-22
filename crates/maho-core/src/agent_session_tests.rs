@@ -31745,7 +31745,7 @@ mod retry_cancellation_queue {
     #[tokio::test]
     async fn a_retry_continuation_reports_retry_and_a_queued_start_reports_queued() {
         let (session, _requests) =
-            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 1);
         let observed = observe_continuations(&session).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
