@@ -799,3 +799,159 @@ async fn a_model_override_keeps_a_model_the_user_picked_meanwhile() {
     );
     assert_eq!(harness.current_model_id().as_deref(), Some("first"));
 }
+
+// Restored from the inline test module (moved here when the tests were split out).
+#[test]
+fn native_resources_load_project_overrides_without_opencode_discovery() -> std::io::Result<()> {
+    // Given
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let claude = home.join(".claude");
+    let cwd = root.path().join("project");
+    for path in [
+        claude.join("commands"),
+        cwd.join(".claude/commands"),
+        cwd.join(".claude/skills/example"),
+        cwd.join(".opencode/commands"),
+    ] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(claude.join("commands/shared.md"), "user")?;
+    std::fs::write(
+        cwd.join(".claude/commands/shared.md"),
+        "---\nargument-hint: file\n---\nproject",
+    )?;
+    std::fs::write(cwd.join(".opencode/commands/ignored.md"), "ignored")?;
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"local":{"command":"native","args":["serve"]}}}"#,
+    )?;
+    // When
+    let resources = NativeClaudeResources::load(&cwd, &home, &claude)?;
+    // Then
+    assert_eq!(resources.commands.len(), 1);
+    assert_eq!(
+        resources.commands["shared"].argument_hint.as_deref(),
+        Some("file")
+    );
+    assert_eq!(resources.skill_paths, vec![cwd.join(".claude/skills")]);
+    let declaration = mcp_declaration(resources.mcp_servers["local"].clone());
+    assert_eq!(declaration.command.as_deref(), Some("native"));
+    assert_eq!(declaration.args, Some(vec!["serve".into()]));
+    Ok(())
+}
+
+#[test]
+fn remote_mcp_keeps_native_oauth_and_disabled_state() {
+    // Given
+    let config = compat::McpServerConfig::Remote {
+        url: "https://example.test/mcp".into(),
+        headers: Some(BTreeMap::from([("X-Test".into(), "value".into())])),
+        oauth: Some(compat::McpOAuthConfig {
+            client_id: Some("native".into()),
+            scopes: Some(vec!["read".into()]),
+        }),
+        enabled: false,
+    };
+    // When
+    let declaration = mcp_declaration(config);
+    // Then
+    assert_eq!(declaration.transport, Some(McpTransport::Http));
+    assert_eq!(declaration.enabled, Some(false));
+    let oauth = declaration.oauth.expect("OAuth declaration");
+    assert_eq!(oauth.client_id.as_deref(), Some("native"));
+    assert_eq!(oauth.scopes, Some(vec!["read".into()]));
+}
+
+#[test]
+fn loaded_commands_and_mcps_reach_the_native_host_registration() {
+    // Given
+    let resources = NativeClaudeResources {
+        commands: BTreeMap::from([(
+            "demo:run".into(),
+            compat::CommandDefinition {
+                argument_hint: Some("path".into()),
+                template: "$ARGUMENTS".into(),
+                ..Default::default()
+            },
+        )]),
+        mcp_servers: BTreeMap::from([(
+            "demo:mcp".into(),
+            compat::McpServerConfig::Local {
+                command: vec!["native".into(), "serve".into()],
+                environment: None,
+                enabled: true,
+            },
+        )]),
+        skill_paths: Vec::new(),
+        notes: Vec::new(),
+        debug_log: None,
+        overrides: ModelOverrides::default(),
+    };
+    let mut api = ExtensionApi::new(
+        maho_ext_api::LoadedExtension::new(
+            "compat-test",
+            PathBuf::from("/repo"),
+            Default::default(),
+        ),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    // When
+    resources.register(&mut api);
+    // Then
+    assert_eq!(api.registered.commands.len(), 1);
+    assert_eq!(api.registered.commands[0].name, "demo:run");
+    assert_eq!(
+        api.registered.commands[0].argument_hint.as_deref(),
+        Some("path")
+    );
+    assert_eq!(api.registered.mcp_servers.len(), 1);
+    assert_eq!(
+        api.registered.mcp_servers[0].config.command.as_deref(),
+        Some("native")
+    );
+}
+
+#[test]
+fn installed_plugin_commands_skills_and_mcps_enter_native_resources() -> std::io::Result<()> {
+    // Given
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let claude = home.join(".claude");
+    let cwd = root.path().join("project");
+    let plugin = root.path().join("plugin");
+    for path in [
+        claude.join("plugins"),
+        cwd.clone(),
+        plugin.join("commands"),
+        plugin.join("skills/check"),
+    ] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(
+        claude.join("plugins/installed_plugins.json"),
+        serde_json::json!({
+            "version":1,"plugins":{"demo@test":{"installPath":plugin,"scope":"user","version":"1"}}
+        })
+        .to_string(),
+    )?;
+    std::fs::write(plugin.join("commands/run.md"), "Run")?;
+    std::fs::write(
+        plugin.join("skills/check/SKILL.md"),
+        "---\nname: check\ndescription: Check\n---\nCheck",
+    )?;
+    std::fs::write(
+        plugin.join(".mcp.json"),
+        r#"{"mcpServers":{"local":{"command":"native"}}}"#,
+    )?;
+    // When
+    let resources = NativeClaudeResources::load(&cwd, &home, &claude)?;
+    // Then
+    assert!(resources.commands.contains_key("demo:run"));
+    assert!(resources.commands.contains_key("demo:check"));
+    assert_eq!(resources.skill_paths, vec![plugin.join("skills")]);
+    assert_eq!(resources.mcp_servers.len(), 1);
+    Ok(())
+}
