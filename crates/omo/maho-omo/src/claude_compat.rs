@@ -139,7 +139,7 @@ impl NativeClaudeResources {
                             // independently and the execution is only awaited once.
                             let signal = context.signal.clone();
                             let watcher_controller = controller.clone();
-                            let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+                            let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
                             let watcher = signal.map(|signal| {
                                 tokio::spawn(async move {
                                     signal.cancelled().await;
