@@ -1008,80 +1008,6 @@ impl Agent {
         released
     }
 
-    /// Terminalize a run its abort could not end (senpi#8804): something the loop awaits ignores the abort signal,
-    /// so the run would otherwise hold the agent forever. The aborted terminal events go out under a fresh run
-    /// context, then the agent is free; any later event the abandoned loop emits is dropped, and queued input
-    /// stays queued. Returns false when no run is active.
-    pub async fn abandon_run(&self, reason: maho_ai::utils::abort::AbortReason) -> bool {
-        let terminal_controller = AbortController::new();
-        let abandoned_controller = {
-            let mut slot = lock(&self.inner.active_run);
-            let Some(abandoned) = slot.take() else {
-                return false;
-            };
-            let released = std::mem::take(&mut *lock(&abandoned.listener_waits)).len();
-            if released > 0 {
-                abandoned
-                    .listener_release
-                    .send_modify(|generation| *generation = generation.wrapping_add(1));
-            }
-            let ActiveRun {
-                completion,
-                abort_controller: abandoned_controller,
-                ..
-            } = abandoned;
-            *slot = Some(ActiveRun {
-                completion,
-                abort_controller: terminal_controller.clone(),
-                suppress_queued_message_drain: true,
-                listener_waits: Arc::new(Mutex::new(HashSet::new())),
-                retired_listeners: Arc::new(Mutex::new(HashMap::new())),
-                listener_failure: Arc::new(Mutex::new(None)),
-                listener_release: tokio::sync::watch::Sender::new(0),
-            });
-            abandoned_controller
-        };
-        if !abandoned_controller.signal().aborted() {
-            abandoned_controller.abort(Some(reason.clone()));
-        }
-        self.emit_aborted_run_failure(&reason.message).await;
-        self.finish_run_if_active(&terminal_controller.signal());
-        true
-    }
-
-    /// The aborted terminal sequence for [`Agent::abandon_run`]: an aborted stop carrying `message`.
-    async fn emit_aborted_run_failure(&self, message: &str) {
-        let config = self.create_loop_config(PromptRunOptions::default());
-        let failure_message =
-            crate::assistant_terminal_state::create_terminal_failure_assistant_message(
-                &config.model,
-                maho_ai::types::StopReason::Aborted,
-                &crate::assistant_terminal_state::AgentStreamError::Other {
-                    message: message.to_owned(),
-                },
-                None,
-            );
-        let failure = AgentMessage::Llm(Message::Assistant(Arc::new(failure_message)));
-        self.process_events(AgentEvent::MessageStart {
-            message: failure.clone(),
-            streaming: None,
-        })
-        .await;
-        self.process_events(AgentEvent::MessageEnd {
-            message: failure.clone(),
-        })
-        .await;
-        self.process_events(AgentEvent::TurnEnd {
-            message: failure.clone(),
-            tool_results: Vec::new(),
-        })
-        .await;
-        self.process_events(AgentEvent::AgentEnd {
-            messages: vec![failure],
-        })
-        .await;
-    }
-
     /// Whether `subscription` still has a call a run stopped waiting on, or events queued behind it
     /// (senpi#4054).
     pub fn has_detached_listener_work(&self, subscription: &AgentSubscription) -> bool {
@@ -1820,28 +1746,6 @@ impl Agent {
                 .await;
         }
 
-        if !self.is_active_run(&run_signal) {
-            guard.finished = true;
-            return Ok(());
-        }
-
-        // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
-        // entries are written even when that run's provider request fails too (omo#14428). A
-        // suppressed drain only hands this run's post-run decision to its owner (a retry, a
-        // compaction, agent_before_settle); the mark affects only the next run, so it holds either way.
-        let follow_ups_parked = !run_signal.aborted()
-            && lock(&self.inner.follow_up_queue).has_items()
-            && lock(&self.inner.state)
-                .messages()
-                .last()
-                .and_then(|last| last.as_assistant())
-                .is_some_and(|assistant| {
-                    assistant.stop_reason == maho_ai::types::StopReason::Error
-                });
-        self.inner
-            .follow_ups_parked
-            .store(follow_ups_parked, Ordering::SeqCst);
-
         guard.finished = true;
         Ok(())
     }
@@ -1982,12 +1886,6 @@ impl Agent {
         *active_run = None;
     }
 
-    fn is_active_run(&self, run_signal: &AbortSignal) -> bool {
-        lock(&self.inner.active_run)
-            .as_ref()
-            .is_some_and(|run| run.abort_controller.signal().same_signal(run_signal))
-    }
-
     /// Reduce internal state for a loop event, then await listeners.
     ///
     /// `agent_end` only means no further loop events will be emitted. The run is
@@ -1996,24 +1894,6 @@ impl Agent {
     async fn process_events(&self, event: AgentEvent) {
         self.process_captured_events(maho_ai::utils::assistant_capture::Captured::bare(event))
             .await;
-    }
-
-    /// `emitRunEvent`: a loop event reaches listeners only while its own run is the active one, so an abandoned loop's
-    /// late events are dropped (senpi#8804).
-    async fn emit_run_event(
-        &self,
-        captured: maho_ai::utils::assistant_capture::Captured<AgentEvent>,
-        run_signal: Option<&AbortSignal>,
-    ) {
-        if let Some(run_signal) = run_signal {
-            let accepted = lock(&self.inner.active_run)
-                .as_ref()
-                .is_some_and(|run| run.abort_controller.signal().same_signal(run_signal));
-            if !accepted {
-                return;
-            }
-        }
-        self.process_captured_events(captured).await;
     }
 
     /// `processEvents` for an event that may carry its assistant capture; only the internal

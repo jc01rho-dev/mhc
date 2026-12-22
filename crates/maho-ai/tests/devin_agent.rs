@@ -1251,6 +1251,7 @@ async fn payload_hook_inspects_messages_and_tools_and_rewrites_transmitted_devin
         content: UserContent::Text("hello devin".into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     })];
     ctx.tools = Some(vec![maho_ai::types::Tool {
         name: "read".into(),
