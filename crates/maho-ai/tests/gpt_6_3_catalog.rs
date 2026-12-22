@@ -36,7 +36,7 @@ fn the_gpt_6_3_astra_effort_ladder_runs_low_to_max_and_off_clamps_to_low() {
     let model = builtin("openai", "gpt-6.3-astra");
     assert_eq!(
         get_supported_thinking_levels(&model),
-        vec![L::Low, L::Medium, L::High, L::Xhigh, L::Max]
+        vec![L::Low, L::Medium, L::High, L::Xhigh, L::Max, L::Persistent]
     );
     assert_eq!(clamp_thinking_level(&model, L::Minimal), L::Low);
     assert_eq!(clamp_thinking_level(&model, L::Off), L::Low);
@@ -64,10 +64,31 @@ fn custom_gpt_6_3_astra_without_a_catalog_map_still_infers_the_full_ladder() {
         assert!(supports_max(&model), "{id}");
         assert_eq!(
             get_supported_thinking_levels(&model),
-            vec![L::Low, L::Medium, L::High, L::Xhigh, L::Max],
+            vec![L::Low, L::Medium, L::High, L::Xhigh, L::Max, L::Persistent],
             "{id}"
         );
     }
+}
+
+#[test]
+fn persistent_is_not_offered_on_subscription_or_azure_routes() {
+    for provider in ["chatgpt-subscription", "azure-openai-responses"] {
+        let model = builtin(provider, "gpt-6.3-astra");
+        assert!(
+            !get_supported_thinking_levels(&model).contains(&L::Persistent),
+            "{provider}"
+        );
+    }
+}
+
+#[test]
+fn explicit_persistent_mapping_can_disable_the_inferred_level() {
+    let mut model = builtin("openai", "gpt-6.3-astra");
+    model
+        .thinking_level_map
+        .get_or_insert_with(Default::default)
+        .insert(L::Persistent, None);
+    assert!(!get_supported_thinking_levels(&model).contains(&L::Persistent));
 }
 
 #[test]

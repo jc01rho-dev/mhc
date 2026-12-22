@@ -52,6 +52,7 @@ fn user(text: &str) -> AgentMessage {
         timestamp: 1_700_000_000_000,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))
 }
 
@@ -698,6 +699,22 @@ fn substitutes_command_arguments() {
         substitute_args(content, &["hello world".to_string(), "test".to_string()]),
         "hello world test hello world test"
     );
+}
+
+// senpi#8542: arguments are user text; `$`-sequences and placeholder names in them are inserted literally.
+#[test]
+fn inserts_an_argument_containing_dollar_sequences_literally_in_every_placeholder() {
+    for arg in ["$&", "$'", "$`", "$$", "$1", "$@", "$ARGUMENTS", "${@:1}"] {
+        let template = PromptTemplate {
+            name: "one".to_string(),
+            description: None,
+            content: "[$1] [${@:1}] [$@] [$ARGUMENTS]".to_string(),
+        };
+        assert_eq!(
+            format_prompt_template_invocation(&template, &[arg.to_string()]),
+            format!("[{arg}] [{arg}] [{arg}] [{arg}]")
+        );
+    }
 }
 
 #[test]

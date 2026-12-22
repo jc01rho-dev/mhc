@@ -33,6 +33,7 @@ fn seed_cache(
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("write the seeded mcp catalog");

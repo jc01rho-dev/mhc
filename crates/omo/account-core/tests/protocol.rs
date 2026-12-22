@@ -577,6 +577,7 @@ fn a_refusal_is_guided_by_its_code_and_by_the_status_only_for_an_unknown_code() 
         ("account_deleted", 410, RefusalGuidance::AccountDeleted),
         ("forbidden", 403, RefusalGuidance::AccountRefused),
         ("entitlement_required", 403, RefusalGuidance::AccountRefused),
+        ("terms_not_accepted", 403, RefusalGuidance::AcceptTerms),
         ("no_such_code", 401, RefusalGuidance::SignInAgain),
         ("no_such_code", 429, RefusalGuidance::Wait),
         ("no_such_code", 502, RefusalGuidance::ServiceTrouble),

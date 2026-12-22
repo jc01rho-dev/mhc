@@ -115,7 +115,12 @@ impl<T> LockedStore<T> for LockedStoreView<'_, T> {
 }
 
 fn write_answer(answer: Result<(), WriteError>) -> Result<(), KeychainError> {
-    answer.map_err(|error| KeychainError::Store(error.to_string()))
+    answer.map_err(|error| match error {
+        WriteError::DeleteRefused(refused) => {
+            KeychainError::DeleteRefused(refused.to_string(), refused.status)
+        }
+        other => KeychainError::Store(other.to_string()),
+    })
 }
 
 /// Adapts the helper's locked view to the store's value type; every error is mapped once and the shared

@@ -989,6 +989,7 @@ fn thinking_to_model_level(level: ThinkingLevel) -> ModelThinkingLevel {
         ThinkingLevel::High => ModelThinkingLevel::High,
         ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
         ThinkingLevel::Max => ModelThinkingLevel::Max,
+        ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
     }
 }
 
@@ -1662,6 +1663,7 @@ mod tests {
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             })),
             AgentMessage::Custom(CustomAgentMessage::Custom(CustomMessage {
                 role: "custom".into(),
@@ -1762,6 +1764,7 @@ mod tests {
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))];
         let context = created
             .session

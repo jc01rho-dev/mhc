@@ -101,21 +101,75 @@ impl HandoffClient for LocalApiClient {
     }
 }
 
-fn classify_connect_failure(error: &LocalApiError) -> &'static str {
-    if is_service_not_running(error) {
-        "dead_endpoint"
-    } else if error.is("refused") || error.is("server_proof_invalid") {
-        "refused"
-    } else if error.is("insecure_state_dir") {
-        "unreadable"
-    } else if error.is("handshake_timeout") || error.is("request_timeout") {
-        "timed_out"
-    } else {
-        "failed"
+/// Why a connection to the device service's endpoint failed (omo#14471 `ConnectFailure`): the
+/// typed cause handed to the on-failure channel instead of being flattened into "not running".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectFailure {
+    DeadEndpoint,
+    Refused,
+    Unreadable,
+    TimedOut,
+    Failed,
+}
+
+impl ConnectFailure {
+    /// The machine code upstream `hand-device-keys.ts` pairs with each cause.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::DeadEndpoint => "dead_endpoint",
+            Self::Refused => "refused",
+            Self::Unreadable => "unreadable",
+            Self::TimedOut => "timed_out",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The human phrase upstream `NOT_HANDED` pairs with each cause.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Self::DeadEndpoint => "the device service is not running",
+            Self::Refused => "the device service refused this client",
+            Self::Unreadable => {
+                "the device service's state files are missing or not readable as you"
+            }
+            Self::TimedOut => "the device service did not answer in time",
+            Self::Failed => "the device service could not be reached",
+        }
     }
 }
 
-pub async fn connect_or_not_running<C, F, Fut>(connect: F, log: Option<&LineSink>) -> Option<C>
+fn classify_connect_failure(error: &LocalApiError) -> ConnectFailure {
+    if is_service_not_running(error) {
+        ConnectFailure::DeadEndpoint
+    } else if error.is("refused") || error.is("server_proof_invalid") {
+        ConnectFailure::Refused
+    } else if error.is("insecure_state_dir") {
+        ConnectFailure::Unreadable
+    } else if error.is("handshake_timeout") || error.is("request_timeout") {
+        ConnectFailure::TimedOut
+    } else {
+        ConnectFailure::Failed
+    }
+}
+
+/// omo#14471: the line a failed key hand-over leaves for the person. It names the reason (a typed
+/// connect cause, or the service's own error) and the step that clears it. The fork's equivalent of
+/// upstream's `omo remote enable` is `mhc remote enable`, and its CLI is `mhc`, not `omo`.
+fn not_handed_line(reason: &str) -> String {
+    format!(
+        "OmO device service: this sign-in did not reach it, so remote sessions stay signed out on this device: {reason}. Run `mhc remote enable`, then start mhc once to hand the sign-in over."
+    )
+}
+
+/// omo#14471: the typed connect cause and its detail, for a caller that reports them to the person
+/// instead of the generic "treated as not running" log line.
+pub type OnConnectFailure = Arc<dyn Fn(ConnectFailure, &str) + Send + Sync>;
+
+pub async fn connect_or_not_running<C, F, Fut>(
+    connect: F,
+    log: Option<&LineSink>,
+    on_failure: Option<&OnConnectFailure>,
+) -> Option<C>
 where
     C: HandoffClient,
     F: FnOnce() -> Fut,
@@ -125,9 +179,14 @@ where
         Ok(client) => Some(client),
         Err(error) => {
             let cause = classify_connect_failure(&error);
-            if let Some(log) = log {
+            // omo#14471: a caller that reports the failure to the person gets the typed cause via
+            // this channel; the generic "treated as not running" line stays for callers without one.
+            if let Some(on_failure) = on_failure {
+                on_failure(cause, &error.reason);
+            } else if let Some(log) = log {
                 log(&format!(
-                    "OmO device service: {cause}, treated as not running ({}).",
+                    "OmO device service: {}, treated as not running ({}).",
+                    cause.code(),
                     error.reason
                 ));
             }
@@ -147,6 +206,7 @@ pub async fn hand_device_keys<C, F, Fut>(
     credential: &HeldDeviceCredential,
     when: HandWhen,
     log: Option<&LineSink>,
+    on_failure: Option<&OnConnectFailure>,
 ) -> Result<HandOutcome, LocalApiError>
 where
     C: HandoffClient,
@@ -156,7 +216,7 @@ where
     if !device_service_endpoint_path(state_dir).exists() {
         return Ok(HandOutcome::NotRunning);
     }
-    let Some(service) = connect_or_not_running(connect, log).await else {
+    let Some(service) = connect_or_not_running(connect, log, on_failure).await else {
         return Ok(HandOutcome::NotRunning);
     };
     let result = async {
@@ -184,7 +244,7 @@ where
     if !device_service_endpoint_path(state_dir).exists() {
         return Ok(());
     }
-    let Some(service) = connect_or_not_running(connect, log).await else {
+    let Some(service) = connect_or_not_running(connect, log, None).await else {
         return Ok(());
     };
     let result = service.forget().await;
@@ -287,14 +347,11 @@ impl DeviceServiceHandoff for CliDeviceServiceHandoff {
                 None => match (self.fetch_account)(&self.api, &credentials.access_token).await {
                     Ok(account) if !account.is_empty() => account,
                     Ok(_) => {
-                        self.report(
-                            "handing this sign-in to it",
-                            "the account read named no account",
-                        );
+                        (self.log)(&not_handed_line("the account read named no account"));
                         return;
                     }
                     Err(error) => {
-                        self.report("handing this sign-in to it", &error);
+                        (self.log)(&not_handed_line(&error));
                         return;
                     }
                 },
@@ -306,16 +363,26 @@ impl DeviceServiceHandoff for CliDeviceServiceHandoff {
                 account,
             };
             let connect = Arc::clone(&self.connect);
+            // omo#14471 row 1: a connect failure is not flattened into "not running"; the typed
+            // cause comes back through this channel and is logged as the remediation line.
+            let sink = Arc::clone(&self.log);
+            let on_failure: OnConnectFailure = Arc::new(move |cause, detail| {
+                let reason = format!("{} ({}: {})", cause.phrase(), cause.code(), detail);
+                sink(&not_handed_line(&reason));
+            });
             if let Err(error) = hand_device_keys(
                 &self.state_dir,
                 move || connect(),
                 &held,
                 HandWhen::Always,
                 Some(&self.log),
+                Some(&on_failure),
             )
             .await
             {
-                self.report("handing this sign-in to it", &error.reason);
+                // omo#14471 row 10: a refused device.adopt or failed hand-off RPC reports the same
+                // line, with the service's own reason and the step that clears it.
+                (self.log)(&not_handed_line(&error.reason));
             }
         })
     }
@@ -345,7 +412,7 @@ impl DeviceServiceHandoff for CliDeviceServiceHandoff {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(line.to_owned());
             });
             let connect = Arc::clone(&self.connect);
-            let service = connect_or_not_running(move || connect(), Some(&capture)).await;
+            let service = connect_or_not_running(move || connect(), Some(&capture), None).await;
             let Some(service) = service else {
                 let reason = failure
                     .lock()

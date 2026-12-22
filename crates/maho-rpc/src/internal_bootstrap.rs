@@ -1,21 +1,31 @@
-//! The engine's stdin key bootstrap (senpi `internal-bootstrap.ts`, senpi#3795): a supervised POSIX host reads the
-//! 32-byte memory-only internal key its supervisor wrote once to stdin, then replaces fd 0 with /dev/null so no
-//! descendant inherits the key pipe. A launcher that keeps stdin open without sending the key would leave the read
-//! blocked forever, so a separate thread enforces the 2 s bound and SIGKILLs the process when it expires.
+//! The engine's internal key bootstrap (senpi `internal-bootstrap.ts`, senpi#3795, senpi#4839): a supervised POSIX
+//! host reads the 32-byte memory-only internal key its supervisor wrote once to the inherited descriptor
+//! `SENPI_RPC_INTERNAL_KEY_FD` names, then closes that descriptor so no descendant inherits the key pipe. The host
+//! never reads, closes or replaces fd 0. A launcher that keeps the descriptor open without sending the key would
+//! leave the read blocked forever, so a separate thread enforces the 2 s bound and SIGKILLs the process when it
+//! expires.
 //!
-//! It must run before anything else touches stdin. The CLI entry calls `init_internal_host_bootstrap` and removes
-//! `SENPI_RPC_INTERNAL_KEY_STDIN` from the process environment (descendants must never bootstrap again); this crate
-//! cannot write the process environment.
+//! It must run before anything can spawn a descendant that would inherit the key descriptor. The CLI entry calls
+//! `init_internal_host_bootstrap` and removes `SENPI_RPC_INTERNAL_KEY_FD` from the process environment (descendants
+//! must never bootstrap again); this crate cannot write the process environment.
+#[cfg(unix)]
+use crate::host_supervisor_log::install_supervised_host_log_prefix_with;
+#[cfg(unix)]
+use crate::host_supervisor_log::write_stderr_line;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const INTERNAL_KEY_STDIN_ENV: &str = "SENPI_RPC_INTERNAL_KEY_STDIN";
+pub const INTERNAL_KEY_FD_ENV: &str = "SENPI_RPC_INTERNAL_KEY_FD";
 pub const INTERNAL_KEY_DEADLINE_MS: u64 = 2000;
+/// Lowest descriptor allowed for the inherited internal key pipe: strictly above stdio (`0..=2`),
+/// `HOST_CHILD_WATCH_FD` (`3`), and `MCP_PRESENTER_BOOTSTRAP_FD` (`4`, which the presenter
+/// `/bin/sh` wrapper rebinds at `exec` time).
+pub const INTERNAL_KEY_MIN_FD: i32 = crate::mcp_presenter_bootstrap::MCP_PRESENTER_BOOTSTRAP_FD + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalHostBootstrap {
     pub key: [u8; 32],
-    /// The reopened stdin (macOS lifetime binding); `None` when the reopen is unavailable (Linux socketpair stdin).
+    /// The reopened key descriptor (lifetime binding); `None` when the reopen is unavailable (a Linux socketpair).
     pub lifetime_fd: Option<i32>,
 }
 
@@ -26,19 +36,22 @@ pub struct InternalBootstrapError(pub String);
 /// Arms the deadline on its own thread; the returned closure reports the read finished.
 #[cfg(unix)]
 fn arm_key_deadline() -> impl FnOnce() {
-    arm_key_deadline_after(
+    let (done, watcher) = arm_key_deadline_after(
         std::time::Duration::from_millis(INTERNAL_KEY_DEADLINE_MS),
         || {
-            eprintln!(
+            write_stderr_line(&format!(
                 "senpi rpc host: internal_key_unavailable: no key within {INTERNAL_KEY_DEADLINE_MS}ms"
-            );
+            ));
             let _ = rustix::process::kill_process(
                 rustix::process::getpid(),
                 rustix::process::Signal::KILL,
             );
         },
-    )
-    .0
+    );
+    move || {
+        done();
+        let _ = watcher.join();
+    }
 }
 
 /// The deadline watcher with its bound and expiry action injected; also returns the watcher thread.
@@ -92,13 +105,30 @@ fn bootstrap(
     env: &HashMap<String, String>,
 ) -> Result<Option<InternalHostBootstrap>, InternalBootstrapError> {
     use std::os::fd::IntoRawFd;
-    if env.get(INTERNAL_KEY_STDIN_ENV).map(String::as_str) != Some("1") {
+    let Some(named) = env.get(INTERNAL_KEY_FD_ENV) else {
         return Ok(None);
+    };
+    // senpi#8515: this process's first stderr lines are written here, into its generation's shared log.
+    install_supervised_host_log_prefix_with(env);
+    // The descriptor the supervisor named: an inherited fd strictly above stdio (0..=2),
+    // HOST_CHILD_WATCH_FD (3), and MCP_PRESENTER_BOOTSTRAP_FD (4).
+    let fd = (!named.is_empty() && named.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| named.parse::<i32>().ok())
+        .flatten()
+        .filter(|fd| *fd >= INTERNAL_KEY_MIN_FD)
+        .ok_or_else(|| {
+            InternalBootstrapError("internal_key_unavailable: invalid key descriptor".into())
+        })?;
+    if !descriptor_is_open(fd) {
+        return Err(InternalBootstrapError(
+            "internal_key_unavailable: invalid key descriptor".into(),
+        ));
     }
+    let key_fd = adopt_key_descriptor(fd);
     let read_finished = arm_key_deadline();
     let mut lifetime_fd = None;
     let read = read_key(
-        |buffer| rustix::io::read(rustix::stdio::stdin(), buffer),
+        |buffer| rustix::io::read(&key_fd, buffer),
         std::time::Instant::now,
         || std::thread::sleep(std::time::Duration::from_millis(5)),
     );
@@ -107,29 +137,45 @@ fn bootstrap(
         Err(error) => ([0u8; 32], Some(error)),
     };
     if failure.is_none() {
-        // close-on-exec: descendants inherit only the restored /dev/null, never this lifetime fd.
-        match std::fs::File::open("/dev/fd/0") {
+        // close-on-exec: no descendant inherits this lifetime fd.
+        match std::fs::File::open(format!("/dev/fd/{}", fd)) {
             Ok(file) => lifetime_fd = Some(file.into_raw_fd()),
-            // Linux socketpair stdin returns ENXIO. Every reopen failure has the same safe fallback.
-            Err(_) => eprintln!(
-                "senpi rpc host: stdin lifetime reopen unavailable; using supervisor identity poll"
+            // A Linux socketpair returns ENXIO. Every reopen failure has the same safe fallback.
+            Err(_) => write_stderr_line(
+                "senpi rpc host: key pipe lifetime reopen unavailable; using supervisor identity poll",
             ),
         }
     }
     read_finished();
-    // Runs on success and failure alike: descendants must inherit /dev/null, never the key pipe. Fatal by design:
-    // a host whose fd 0 is not /dev/null would hand the key pipe to every descendant.
-    let restored = std::fs::File::open("/dev/null")
-        .and_then(|null| rustix::stdio::dup2_stdin(&null).map_err(std::io::Error::from));
-    if restored.is_err() {
-        return Err(InternalBootstrapError(
-            "internal_key_unavailable: cannot restore stdin".into(),
-        ));
-    }
+    // Runs on success and failure alike, so no descendant inherits the key pipe. The key never travels on fd 0, which
+    // this process never closes or replaces: nothing has to win a descriptor back (senpi#4839).
+    drop(key_fd);
     if let Some(failure) = failure {
         return Err(failure);
     }
     Ok(Some(InternalHostBootstrap { key, lifetime_fd }))
+}
+
+/// Whether `fd` is an open descriptor: `fcntl(F_GETFD)` answers `-1`/EBADF for a closed number, so a stale
+/// `SENPI_RPC_INTERNAL_KEY_FD` is refused before anything adopts or closes a descriptor it does not own.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn descriptor_is_open(fd: i32) -> bool {
+    // SAFETY: `fcntl(F_GETFD)` takes no pointers and only reports whether `fd` is open (`-1`/EBADF otherwise).
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags != -1
+}
+
+/// Takes ownership of the key descriptor the supervisor named, so dropping it closes it exactly once.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn adopt_key_descriptor(fd: i32) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the supervisor hands this process the read end of its key pipe at `fd`
+    // (`INTERNAL_KEY_MIN_FD` or above, clear of stdio and fixed bootstrap slots) and nothing else
+    // in the process knows that number; the bootstrap runs before anything can open, close or
+    // inherit it, and the returned owner is the only one that ever closes it.
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
 }
 
 #[cfg(not(unix))]
@@ -162,10 +208,71 @@ pub fn get_internal_host_bootstrap() -> Option<&'static InternalHostBootstrap> {
 mod tests {
     use super::*;
     #[test]
-    fn a_host_without_the_stdin_marker_does_not_bootstrap() {
+    fn a_host_without_the_key_descriptor_does_not_bootstrap() {
         assert_eq!(bootstrap(&HashMap::new()), Ok(None));
-        let env = HashMap::from([(INTERNAL_KEY_STDIN_ENV.to_owned(), "0".to_owned())]);
-        assert_eq!(bootstrap(&env), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_key_descriptor_above_the_minimum_is_rejected() {
+        // A number past any open-descriptor table: `fcntl(F_GETFD)` answers EBADF, so the bootstrap
+        // refuses before adopting (and closing) a descriptor it does not own.
+        let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), "2000000000".to_owned())]);
+        assert_eq!(
+            bootstrap(&env),
+            Err(InternalBootstrapError(
+                "internal_key_unavailable: invalid key descriptor".into()
+            ))
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_key_descriptor_is_rejected() {
+        for named in ["", "0", "2", "3", "4", "-1", "+5", "five"] {
+            let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), named.to_owned())]);
+            assert_eq!(
+                bootstrap(&env),
+                Err(InternalBootstrapError(
+                    "internal_key_unavailable: invalid key descriptor".into()
+                )),
+                "{named}"
+            );
+        }
+    }
+
+    /// senpi#4839: the key is read from the descriptor the supervisor names, which the bootstrap then closes, while
+    /// fd 0 stays exactly what it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_key_is_read_from_the_named_descriptor_and_stdin_is_left_alone() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (read_end, write_end) = rustix::pipe::pipe().unwrap();
+        let read_end = if read_end.as_raw_fd() < INTERNAL_KEY_MIN_FD {
+            rustix::io::fcntl_dupfd_cloexec(&read_end, INTERNAL_KEY_MIN_FD).unwrap()
+        } else {
+            read_end
+        };
+        let key = [7u8; 32];
+        std::io::Write::write_all(&mut std::fs::File::from(write_end), &key).unwrap();
+        let stdin = std::fs::read_link("/proc/self/fd/0").ok();
+        let raw_fd = read_end.into_raw_fd();
+        let before = std::fs::read_link(format!("/proc/self/fd/{raw_fd}")).ok();
+        assert!(
+            before.is_some(),
+            "key descriptor {raw_fd} must exist before bootstrap"
+        );
+        let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), raw_fd.to_string())]);
+        let bootstrapped = bootstrap(&env).unwrap().expect("a keyed host bootstraps");
+        assert_eq!(bootstrapped.key, key);
+        assert_eq!(std::fs::read_link("/proc/self/fd/0").ok(), stdin);
+        assert_ne!(
+            std::fs::read_link(format!("/proc/self/fd/{raw_fd}")).ok(),
+            before,
+            "key descriptor {raw_fd} must be closed after bootstrap"
+        );
+        if let Some(lifetime_fd) = bootstrapped.lifetime_fd {
+            drop(adopt_key_descriptor(lifetime_fd));
+        }
     }
 
     /// A scripted stdin on a fake clock: each step advances the clock, then reads that many 7 bytes (or fails).

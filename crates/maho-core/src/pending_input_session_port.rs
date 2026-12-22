@@ -503,6 +503,7 @@ pub(crate) mod test_support {
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     }
 
@@ -514,6 +515,7 @@ pub(crate) mod test_support {
             timestamp: 1,
             client_message_id: Some(client_message_id.to_owned()),
             client_turn_id: None,
+            details: None,
         }))
     }
 

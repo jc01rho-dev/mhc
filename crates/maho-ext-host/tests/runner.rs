@@ -2270,6 +2270,7 @@ async fn context_clones_and_isolates_original_messages() {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))];
     assert!(
         runner(vec![extension("a", EventKind::Context, handler)])
@@ -2286,6 +2287,7 @@ fn user(text: &str) -> AgentMessage {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))
 }
 fn context_with_mutation_option(
@@ -2402,6 +2404,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     };
     let replace: ExtensionHandler = Arc::new(move |event, _| {
@@ -2414,6 +2417,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             })),
             messages[1].clone(),
         ];
@@ -2460,6 +2464,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             timestamp,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -2557,6 +2562,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             timestamp,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -3541,6 +3547,7 @@ async fn message_end_chains_same_role_replacements() {
                         timestamp: 1,
                         client_message_id: None,
                         client_turn_id: None,
+                        details: None,
                     }))),
                 })
             })
@@ -3551,6 +3558,7 @@ async fn message_end_chains_same_role_replacements() {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }));
     let result = runner(vec![
         extension("a", EventKind::MessageEnd, handler("one")),
@@ -3567,6 +3575,7 @@ async fn message_end_chains_same_role_replacements() {
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     );
 }
@@ -3577,6 +3586,7 @@ async fn message_end_no_replacement_returns_none() {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }));
     assert!(
         runner(vec![extension("a", EventKind::MessageEnd, none())])
@@ -3593,6 +3603,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {

@@ -48,6 +48,7 @@ fn thinking_level(level: ModelThinkingLevel) -> ThinkingLevel {
         ModelThinkingLevel::High => ThinkingLevel::High,
         ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
         ModelThinkingLevel::Max => ThinkingLevel::Max,
+        ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
         ModelThinkingLevel::Off => unreachable!("off is not a ThinkingLevel"),
     }
 }

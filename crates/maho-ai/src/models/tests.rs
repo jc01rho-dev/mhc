@@ -255,7 +255,15 @@ fn thinking_levels_match_senpi() {
     let opus = builtin("anthropic", "claude-opus-4-8");
     assert_eq!(
         get_supported_thinking_levels(&opus),
-        ModelThinkingLevel::ALL.to_vec()
+        vec![
+            L::Off,
+            L::Minimal,
+            L::Low,
+            L::Medium,
+            L::High,
+            L::Xhigh,
+            L::Max
+        ]
     );
     assert_eq!(clamp_thinking_level(&opus, L::Max), L::Max);
     let astra = builtin("openai", "gpt-6-astra");

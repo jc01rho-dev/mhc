@@ -4,6 +4,7 @@
 //! `McpService` holds exactly one binding, so the target is the service's own registration, passed in as one
 //! `McpToolsRefreshTarget`.
 use crate::{
+    catalog_cache::CacheError,
     config_schema::ResolvedMcpConfig,
     connection::{ServerConnectionState, ServerConnectionToolsChangedCause},
     errors::McpError,
@@ -126,22 +127,48 @@ pub async fn refresh_mcp_tools_on_list_changed(
     if connect_only && scope.startup_owns_registration {
         return Ok(());
     }
-    let registered_catalog = entry.lock().await.cached_catalog.clone();
-    if let Some(shared) = &scope.shared {
-        let refreshed = shared.catalog().await?;
-        if !owns_catalog() {
-            return Ok(());
-        }
-        entry.lock().await.cached_catalog = Some(refreshed);
-    }
+    let (registered_catalog, config_hash, agent_dir) = {
+        let entry = entry.lock().await;
+        (
+            entry.cached_catalog.clone(),
+            entry.config_hash.clone(),
+            entry.agent_dir.clone(),
+        )
+    };
     let timeout = std::time::Duration::from_secs_f64(
         server
             .request_timeout_ms
             .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
             / 1000.0,
     );
-    let catalog =
-        crate::catalog::collect_tool_catalog(&name, connection.client()?, timeout).await?;
+    // A shared lease's catalog may be memoized; a private refresh collects the live catalog once and reuses its
+    // tools response below instead of listing the server again (senpi 3abc4713e6). A connect-only refresh of a
+    // private connection collects only when a session's registration turns out stale.
+    let refreshed = match &scope.shared {
+        Some(shared) => Some(shared.catalog().await?),
+        None if connect_only => None,
+        None => Some(
+            crate::catalog_cache::collect_server_catalog_for_cache_in(
+                &connection,
+                timeout,
+                &config_hash,
+                agent_dir.as_deref(),
+            )
+            .await?,
+        ),
+    };
+    if !owns_catalog() {
+        return Ok(());
+    }
+    let catalog = match (&scope.shared, &refreshed) {
+        (None, Some(refreshed)) => crate::catalog::listed_tool_catalog(
+            &name,
+            &refreshed.tools,
+            connection.client()?,
+            timeout,
+        ),
+        _ => crate::catalog::collect_tool_catalog(&name, connection.client()?, timeout).await?,
+    };
     if !owns_catalog() {
         return Ok(());
     }
@@ -167,40 +194,50 @@ pub async fn refresh_mcp_tools_on_list_changed(
         },
     };
     let diff = diff_mcp_tool_names(&known_names, &new_names);
-    let cached = entry.lock().await.cached_catalog.clone();
-    let identity = crate::catalog::mcp_registration_identity(&catalog, cached.as_ref());
+    let identity = crate::catalog::mcp_registration_identity(
+        &catalog,
+        refreshed.as_ref().or(registered_catalog.as_ref()),
+    );
     let stale = targets
         .into_iter()
         .filter(|target| {
             !connect_only || target.registered_identity.as_deref() != Some(identity.as_str())
         })
         .collect::<Vec<_>>();
+    if scope.shared.is_some()
+        && let Some(refreshed) = &refreshed
+    {
+        entry.lock().await.cached_catalog = Some(refreshed.clone());
+    }
+    // Persisting the live catalog is best effort: a failed write is reported after registration, never before it
+    // (senpi#2875).
+    let mut persistence_failure: Option<CacheError> = None;
     if !stale.is_empty() {
         // Registration reads the entry's cached catalog. A shared lease refreshed it above; nothing else
         // refreshes a non-shared connection's catalog after its startup connect (#2188).
         if scope.shared.is_none() {
-            let (config_hash, agent_dir) = {
-                let entry = entry.lock().await;
-                (entry.config_hash.clone(), entry.agent_dir.clone())
+            let next = match refreshed {
+                Some(next) => next,
+                None => {
+                    crate::catalog_cache::collect_server_catalog_for_cache_in(
+                        &connection,
+                        timeout,
+                        &config_hash,
+                        agent_dir.as_deref(),
+                    )
+                    .await?
+                }
             };
-            let refreshed = crate::catalog_cache::collect_server_catalog_for_cache_in(
-                &connection,
-                timeout,
-                &config_hash,
-                agent_dir.as_deref(),
-            )
-            .await?;
             if !owns_catalog() {
                 return Ok(());
             }
-            entry.lock().await.cached_catalog = Some(refreshed.clone());
+            entry.lock().await.cached_catalog = Some(next.clone());
             if let Some(agent_dir) = &agent_dir
                 && owns_catalog()
+                && let Err(error) =
+                    crate::catalog_cache::write_mcp_cached_server(agent_dir, &name, next)
             {
-                crate::catalog_cache::write_mcp_cached_server(agent_dir, &name, refreshed)
-                    .map_err(|error| {
-                        McpError::new(crate::errors::McpErrorKind::Connect, error.to_string())
-                    })?;
+                persistence_failure = Some(error);
             }
         }
         if !owns_catalog() {
@@ -255,5 +292,14 @@ pub async fn refresh_mcp_tools_on_list_changed(
     let mut entry = entry.lock().await;
     entry.known_tool_names = Some(new_names);
     entry.last_list_changed_delta = Some(format_mcp_list_changed_delta(&diff));
+    drop(entry);
+    if let Some(error) = persistence_failure {
+        return Err(McpError::new(
+            crate::errors::McpErrorKind::Connect,
+            format!(
+                "MCP {name} catalog cache write failed; the refreshed tools are registered: {error}"
+            ),
+        ));
+    }
     Ok(())
 }

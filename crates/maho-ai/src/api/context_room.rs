@@ -91,6 +91,7 @@ mod tests {
                 timestamp: 0,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             })],
             tools: None,
         }

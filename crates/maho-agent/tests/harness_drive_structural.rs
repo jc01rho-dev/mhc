@@ -15,6 +15,7 @@ fn compaction_preparation_round_trips_the_pinned_first_user_message() {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }));
     let preparation = CompactionPreparation {
         messages_to_summarize: vec![],

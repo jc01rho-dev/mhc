@@ -363,6 +363,12 @@ pub fn convert_messages(
                                 text_part(sanitize_surrogates(&text.text).into_owned())
                             }
                             crate::types::ContentBlock::Image(image) => image_part(image),
+                            crate::types::ContentBlock::Audio(audio) => {
+                                inline_data_part(Some(&audio.mime_type), Some(&audio.data))
+                            }
+                            crate::types::ContentBlock::Video(video) => {
+                                inline_data_part(Some(&video.mime_type), Some(&video.data))
+                            }
                             // The TS union is `(TextContent | ImageContent)[]`; the else branch reads
                             // `item.mimeType`/`item.data`, which JSON drops when undefined.
                             _ => inline_data_part(None, None),
@@ -478,7 +484,9 @@ pub fn convert_messages(
                             parts.push(part);
                         }
                         crate::types::ContentBlock::ProviderNative(_) => {}
-                        crate::types::ContentBlock::Image(_) => {}
+                        crate::types::ContentBlock::Image(_)
+                        | crate::types::ContentBlock::Audio(_)
+                        | crate::types::ContentBlock::Video(_) => {}
                     }
                 }
 
@@ -1627,6 +1635,7 @@ mod tests {
                     timestamp: 0,
                     client_message_id: None,
                     client_turn_id: None,
+                    details: None,
                 }),
                 Message::Assistant(std::sync::Arc::new(assistant.clone())),
                 result.clone(),

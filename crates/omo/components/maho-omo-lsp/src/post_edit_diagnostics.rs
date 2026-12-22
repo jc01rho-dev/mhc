@@ -154,7 +154,9 @@ mod tests {
         .unwrap();
         let feedback = match r.content.unwrap().last().expect("feedback") {
             ToolContent::Text { text, .. } => text.clone(),
-            ToolContent::Image { .. } => panic!("expected text feedback"),
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                panic!("expected text feedback")
+            }
         };
         assert!(feedback.contains(message), "{feedback}");
         assert!(!feedback.contains("please fix"), "{feedback}");

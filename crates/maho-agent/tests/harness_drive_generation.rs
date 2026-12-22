@@ -211,6 +211,7 @@ async fn fixture_with_storage(
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             },
         )),
     );
@@ -1376,6 +1377,7 @@ async fn before_run_injected_messages_are_committed_and_published() {
                             timestamp: 2,
                             client_message_id: None,
                             client_turn_id: None,
+                            details: None,
                         })
                         .into(),
                     ],

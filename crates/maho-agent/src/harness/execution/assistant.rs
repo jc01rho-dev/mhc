@@ -483,6 +483,7 @@ mod execution_assistant_tests {
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }))
     }
 

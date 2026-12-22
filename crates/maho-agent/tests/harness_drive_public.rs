@@ -164,6 +164,7 @@ fn user(content: &str, timestamp: i64) -> maho_agent::types::AgentMessage {
         timestamp,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))
 }
 

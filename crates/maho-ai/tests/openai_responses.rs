@@ -177,6 +177,7 @@ fn user_message(text: &str) -> Message {
         timestamp: 0,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     })
 }
 
@@ -196,6 +197,7 @@ fn convert(model: &Model, context: &Context) -> Vec<Value> {
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn tool_call(id: &str, name: &str, arguments: Value) -> ContentBlock {
@@ -862,7 +864,8 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
         ))]),
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &options,
-    );
+    )
+    .expect("convert");
     assert_eq!(
         items_of(&same_model, "function_call")[0]["namespace"].as_str(),
         Some("dynamic_tools")
@@ -891,7 +894,8 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
             ))]),
             &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
             &options,
-        );
+        )
+        .expect("convert");
         let function_call = items_of(&replayed, "function_call");
         let custom_tool_call = items_of(&replayed, "custom_tool_call");
         assert_eq!(function_call.len(), 1);
@@ -1330,7 +1334,8 @@ fn custom_tool_namespaces_round_trip_from_output_item_done() {
         &context_with(vec![Message::Assistant(std::sync::Arc::new(message))]),
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &convert_options,
-    );
+    )
+    .expect("convert");
     let replayed = items_of(&input, "custom_tool_call");
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0]["id"].as_str(), Some("ctc_test"));
@@ -1716,7 +1721,8 @@ fn replay_reasoning(model: &Model, message: AssistantMessage) -> Value {
         &context,
         &allowed(&["azure-openai-responses"]),
         &ConvertResponsesMessagesOptions::default(),
-    );
+    )
+    .expect("convert");
     items_of(&input, "reasoning")
         .first()
         .map(|item| (*item).clone())
@@ -2116,6 +2122,7 @@ fn responses_message_conversion_keeps_the_system_role_and_image_inputs() {
         timestamp: 0,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     })]);
 
     let input = convert(&model, &context);
@@ -2703,6 +2710,7 @@ fn convert_plain(model: &Model, messages: Vec<Message>) -> Vec<Value> {
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn configuration_update(effort: &str, timestamp: i64) -> Message {
@@ -2711,6 +2719,15 @@ fn configuration_update(effort: &str, timestamp: i64) -> Message {
         effort: effort.to_owned(),
         timestamp,
     })
+}
+
+#[test]
+fn persistent_configuration_update_uses_wire_mapping_and_omits_unsupported_value() {
+    let astra = builtin("openai", "gpt-6.3-astra");
+    let ordinary = builtin("openai", "gpt-6-astra");
+    let input = convert_plain(&astra, vec![configuration_update("persistent", 1)]);
+    assert_eq!(input[0]["reasoning"]["effort"], json!("disabled"));
+    assert!(convert_plain(&ordinary, vec![configuration_update("persistent", 1)]).is_empty());
 }
 
 #[test]
@@ -2729,6 +2746,7 @@ fn configuration_updates_place_the_update_immediately_before_the_next_user_messa
             timestamp: 3,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         }),
     ];
 
@@ -3439,6 +3457,25 @@ fn thinking_context() -> Context {
     }
 }
 
+// senpi#8834: the local level must not leak into the Responses request.
+#[tokio::test]
+async fn thinking_matrix_sends_persistent_as_disabled_for_gpt_6_3_astra() {
+    for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
+        let model = builtin("openai", id);
+        let simple = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::Persistent),
+            ..simple_options()
+        };
+
+        let payload = capture_simple_payload(&model, &thinking_context(), simple).await;
+        assert_eq!(
+            payload["reasoning"]["effort"],
+            json!("disabled"),
+            "{id}: {payload}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn thinking_matrix_preserves_explicit_gpt_5_6_max_effort_mapping() {
     let model = builtin("openai", "gpt-5.6-sol");
@@ -3990,6 +4027,7 @@ fn responses_convert(
         &allowed(&["openai"]),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn assert_custom_patch_replay(items: &[Value], model_id: &str) {

@@ -3,9 +3,9 @@
 use crate::models::{CreateProviderOptions, Provider, ProviderApi, create_provider};
 use crate::types::{
     AbortSource, AssistantMessage, AssistantMessageEvent, AssistantStopDetails, ContentBlock,
-    Context, DeferredFetchOptions, DeferredHandle, DoneReason, ErrorReason, ImageContent, Message,
-    Model, ProviderStreams, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
-    ThinkingContent, ToolCall, Usage, UsageCost, UserContent,
+    Context, DeferredFetchOptions, DeferredHandle, DoneReason, ErrorReason, Message, Model,
+    ProviderStreams, SimpleStreamOptions, StopReason, StreamOptions, TextContent, ThinkingContent,
+    ToolCall, Usage, UsageCost, UserContent,
 };
 use crate::utils::diagnostics::now_ms;
 use crate::utils::event_stream::{
@@ -288,13 +288,7 @@ fn content_to_text(content: &UserContent) -> String {
         UserContent::Text(text) => text.clone(),
         UserContent::Blocks(blocks) => blocks
             .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => text.text.clone(),
-                ContentBlock::Image(ImageContent { mime_type, data }) => {
-                    format!("[image:{mime_type}:{}]", data.len())
-                }
-                other => other.type_name().to_owned(),
-            })
+            .map(crate::utils::text::block_to_log_text)
             .collect::<Vec<String>>()
             .join("\n"),
     }
@@ -313,6 +307,12 @@ fn assistant_content_to_text(content: &[ContentBlock]) -> String {
             ContentBlock::Image(image) => {
                 format!("[image:{}:{}]", image.mime_type, image.data.len())
             }
+            ContentBlock::Audio(audio) => {
+                format!("[audio:{}:{}]", audio.mime_type, audio.data.len())
+            }
+            ContentBlock::Video(video) => {
+                format!("[video:{}:{}]", video.mime_type, video.data.len())
+            }
         })
         .collect::<Vec<String>>()
         .join("\n")
@@ -321,13 +321,7 @@ fn assistant_content_to_text(content: &[ContentBlock]) -> String {
 fn tool_result_to_text(message: &crate::types::ToolResultMessage) -> String {
     let mut parts = vec![message.tool_name.clone()];
     for block in &message.content {
-        parts.push(match block {
-            ContentBlock::Text(text) => text.text.clone(),
-            ContentBlock::Image(ImageContent { mime_type, data }) => {
-                format!("[image:{mime_type}:{}]", data.len())
-            }
-            other => other.type_name().to_owned(),
-        });
+        parts.push(crate::utils::text::block_to_log_text(block));
     }
     parts.join("\n")
 }
@@ -698,7 +692,7 @@ async fn stream_with_deltas(
                 });
             }
             ContentBlock::ProviderNative(_) => {}
-            ContentBlock::Image(_) => {}
+            ContentBlock::Image(_) | ContentBlock::Audio(_) | ContentBlock::Video(_) => {}
             ContentBlock::ToolCall(call) => {
                 partial.content.push(ContentBlock::ToolCall(ToolCall {
                     id: call.id.clone(),

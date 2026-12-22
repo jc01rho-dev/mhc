@@ -293,6 +293,7 @@ pub async fn finish_run_boundary(
                     timestamp: super::retry::now_ms(),
                     client_message_id: None,
                     client_turn_id: None,
+                    details: None,
                 };
                 let entry = NewEntry::message(
                     &id,

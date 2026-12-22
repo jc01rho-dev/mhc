@@ -23,6 +23,7 @@ fn message(text: &str) -> AgentMessage {
         timestamp: 1,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))
 }
 

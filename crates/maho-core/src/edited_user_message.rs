@@ -106,6 +106,7 @@ pub fn build_edited_user_message(
         timestamp: chrono::Utc::now().timestamp_millis(),
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     })
 }
 

@@ -463,4 +463,55 @@ mod core_tests {
         let refused = parse_host_launch_spec("{").expect_err("invalid");
         assert!(HOST_LAUNCH_SPEC_REFUSALS.contains(&refused.reason));
     }
+    #[test]
+    fn core_no_extensions_parses_validates_and_forwards_the_flag() {
+        let omitted = parse_host_launch_spec(
+            r#"{"spec_version":1,"core":{"session_runtime":"in-process","multi_session":true,"extensions":[]}}"#,
+        )
+        .expect("omitted");
+        assert!(!omitted.no_extensions);
+        assert!(!omitted.core().no_extensions);
+
+        let enabled = parse_host_launch_spec(
+            r#"{"spec_version":1,"core":{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":true}}"#,
+        )
+        .expect("true");
+        assert!(enabled.no_extensions);
+        assert!(enabled.core().no_extensions);
+
+        for bad in ["false", r#""yes""#, "1", "null"] {
+            let doc = format!(
+                r#"{{"spec_version":1,"core":{{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":{bad}}}}}"#
+            );
+            assert_eq!(
+                parse_host_launch_spec(&doc).expect_err(bad).reason,
+                "launch_spec_invalid"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("isolated.json");
+        {
+            use std::io::Write;
+            let mut options = fs::OpenOptions::new();
+            options.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&path).expect("open");
+            write!(
+                file,
+                r#"{{"spec_version":1,"core":{{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":true}}}}"#
+            )
+            .expect("write");
+        }
+        assert_eq!(
+            load_host_launch_spec(&path, "linux")
+                .expect("load")
+                .host_args,
+            vec!["--session-runtime", "in-process", "--no-extensions"]
+        );
+    }
 }

@@ -258,6 +258,7 @@ fn user(id: &str, parent: Option<String>) -> NewEntry {
             timestamp: 2,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         })
         .into(),
     )
@@ -631,6 +632,7 @@ async fn returns_snapshot_before_plus_buffered_events_when_watch_wins_the_lane_l
                         timestamp: 2,
                         client_message_id: None,
                         client_turn_id: None,
+                        details: None,
                     },
                 )),
                 &append_context,

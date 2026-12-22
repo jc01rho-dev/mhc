@@ -198,6 +198,7 @@ fn atomic_cache_write_round_trips_catalog() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     write_mcp_cached_server(root.path(), "fx", server.clone()).unwrap();
     assert_eq!(read_mcp_catalog_cache(root.path()).servers["fx"], server);

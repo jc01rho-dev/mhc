@@ -79,6 +79,7 @@ fn user_entry(id: &str, content: &str) -> NewEntry {
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             },
         )),
     )

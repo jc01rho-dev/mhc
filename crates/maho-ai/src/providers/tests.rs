@@ -34,6 +34,7 @@ fn user_message(text: &str) -> Message {
         timestamp: 0,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     })
 }
 

@@ -669,12 +669,14 @@ pub fn prompt_disposition_name(disposition: PromptDisposition) -> &'static str {
 pub enum QueuedInputDisposition {
     Handled,
     Queued,
+    Started,
 }
 impl QueuedInputDisposition {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Handled => "handled",
             Self::Queued => "queued",
+            Self::Started => "started",
         }
     }
 }
@@ -1682,8 +1684,13 @@ impl RpcClient {
         message: &str,
         images: Option<Value>,
         enqueue_order: Option<f64>,
+        when_idle: Option<&str>,
     ) -> RpcClientResult<()> {
-        self.fire_and_forget(serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order}), true).await
+        let mut payload = serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        if let Some(when_idle) = when_idle {
+            payload["whenIdle"] = when_idle.into();
+        }
+        self.fire_and_forget(payload, true).await
     }
     /// senpi `steer`: waits for the host's answer and returns the queued input's disposition (`Handled`
     /// from an older host that omits it). `steer` above stays fire-and-forget for the interactive proxy.
@@ -1692,14 +1699,15 @@ impl RpcClient {
         message: &str,
         images: Option<Value>,
         enqueue_order: Option<f64>,
+        when_idle: Option<&str>,
     ) -> RpcClientResult<QueuedInputDisposition> {
-        let data = self
-            .request_value(
-                serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order}),
-                true,
-            )
-            .await?;
+        let mut payload = serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        if let Some(when_idle) = when_idle {
+            payload["whenIdle"] = when_idle.into();
+        }
+        let data = self.request_value(payload, true).await?;
         Ok(match data.get("disposition").and_then(Value::as_str) {
+            Some("started") => QueuedInputDisposition::Started,
             Some("queued") => QueuedInputDisposition::Queued,
             _ => QueuedInputDisposition::Handled,
         })
@@ -1789,6 +1797,60 @@ impl RpcClient {
     pub async fn set_model(&self, provider: &str, model_id: &str) -> RpcClientResult<Value> {
         self.request_value(
             serde_json::json!({"type": "set_model", "provider": provider, "modelId": model_id}),
+            true,
+        )
+        .await
+    }
+
+    pub async fn supports_session_model_apply(&self) -> RpcClientResult<bool> {
+        match self
+            .request_value(serde_json::json!({"type": "get_protocol_info"}), false)
+            .await
+        {
+            Ok(info) => Ok(info
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| {
+                    caps.iter()
+                        .any(|v| v == crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY)
+                })),
+            Err(RpcClientError::Command(err))
+                if err.error_code.as_deref() == Some("unknown_command")
+                    || err.message.contains("Unknown command") =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn apply_session_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+        effect_id: &str,
+        settings_revision: &str,
+        expected_durable_session_id: &str,
+    ) -> RpcClientResult<Value> {
+        if !self.supports_session_model_apply().await? {
+            return Err(crate::rpc_client::RpcClientError::Command(
+                RpcCommandError {
+                    message: "Tracked model selection requires an engine update".into(),
+                    error_code: Some("update_required".into()),
+                    error_data: None,
+                },
+            ));
+        }
+        self.request_value(
+            serde_json::json!({
+                "type": "set_model",
+                "scope": "session",
+                "provider": provider,
+                "modelId": model_id,
+                "effectId": effect_id,
+                "settingsRevision": settings_revision,
+                "expectedDurableSessionId": expected_durable_session_id,
+            }),
             true,
         )
         .await
@@ -3495,7 +3557,7 @@ mod tests {
         assert_eq!(busy.error_code(), Some("streaming"));
         assert_eq!(
             client
-                .steer_with_disposition("steer", None, None)
+                .steer_with_disposition("steer", None, None, None)
                 .await
                 .unwrap(),
             QueuedInputDisposition::Queued
@@ -3599,5 +3661,66 @@ mod tests {
                 serde_json::json!("detach_connection")
             ]
         );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_session_model_checks_capability_and_propagates_transport_errors() {
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let flag = mode.clone();
+        let (client, seen) = scripted_host(move |command| match command["type"].as_str() {
+            Some("get_protocol_info") => match flag.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => serde_json::json!({"success":true,"data":{"capabilities":[]}}),
+                1 => {
+                    serde_json::json!({"success":false,"error":"Unknown command: get_protocol_info","errorCode":"unknown_command"})
+                }
+                _ => {
+                    serde_json::json!({"success":true,"data":{"capabilities":[crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY]}})
+                }
+            },
+            Some("set_model") => {
+                serde_json::json!({"success":true,"data":{"effectId":"e-1","state":"done"}})
+            }
+            _ => serde_json::json!({"success":true}),
+        });
+        // Missing capability -> update_required.
+        let missing = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert_eq!(missing.error_code(), Some("update_required"));
+        // Old host unknown_command -> update_required.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let unknown_cmd = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_cmd.error_code(), Some("update_required"));
+        // Capable host -> forwards tracked set_model.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let applied = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap();
+        assert_eq!(applied["state"], "done");
+        {
+            let commands = seen.lock().unwrap();
+            let last = commands.last().expect("set_model recorded");
+            assert_eq!(last["type"], "set_model");
+            assert_eq!(last["scope"], "session");
+            assert_eq!(last["effectId"], "e-1");
+            assert_eq!(last["settingsRevision"], "r-1");
+            assert_eq!(last["expectedDurableSessionId"], "d-1");
+        }
+        // Disconnected/stopped client -> propagates transport error, never update_required.
+        client.stop().await;
+        let gone = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert!(
+            gone.is_transport_gone(),
+            "expected transport error, got {gone:?}"
+        );
+        assert_ne!(gone.error_code(), Some("update_required"));
     }
 }

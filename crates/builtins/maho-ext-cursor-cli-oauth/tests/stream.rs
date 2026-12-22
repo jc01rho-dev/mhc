@@ -315,6 +315,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             })],
             ..Default::default()
         },
@@ -423,6 +424,7 @@ signal.pause()
             timestamp: 1,
             client_message_id: None,
             client_turn_id: None,
+            details: None,
         })],
         ..Default::default()
     };

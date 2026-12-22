@@ -40,6 +40,8 @@ pub mod health;
 pub mod host_registry;
 #[path = "http_retry.rs"]
 pub mod http_retry;
+#[path = "http_unauthenticated_connect.rs"]
+pub mod http_unauthenticated_connect;
 #[path = "idle.rs"]
 pub mod idle;
 #[path = "index.rs"]
@@ -106,6 +108,8 @@ pub mod service_register;
 pub mod service_skill_sse;
 #[path = "service_snapshot.rs"]
 pub mod service_snapshot;
+#[path = "session_config.rs"]
+pub mod session_config;
 #[path = "session_exposure.rs"]
 pub mod session_exposure;
 #[path = "shared_connection.rs"]
@@ -124,6 +128,8 @@ pub mod tier_b;
 pub mod tool_hook_targets;
 #[path = "transport.rs"]
 pub mod transport;
+#[path = "worker_host_sharing.rs"]
+pub mod worker_host_sharing;
 #[path = "wrap.rs"]
 pub mod wrap;
 

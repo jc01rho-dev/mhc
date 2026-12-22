@@ -254,7 +254,7 @@ pub fn build_request_body(
             },
             ..ConvertResponsesMessagesOptions::default()
         },
-    );
+    )?;
 
     let mut body = Map::new();
     body.insert(String::from("model"), json!(model.id));
@@ -1346,6 +1346,7 @@ async fn process_web_socket_stream(
                         ..ConvertResponsesMessagesOptions::default()
                     },
                 )
+                .expect("convert responses messages")
                 .into_iter()
                 .filter(|item| {
                     !matches!(
@@ -2432,6 +2433,7 @@ pub fn stream_simple(
                 ModelThinkingLevel::High => ThinkingLevel::High,
                 ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
                 ModelThinkingLevel::Max => ThinkingLevel::Max,
+                ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
             };
             clamp_max_for_openai(thinking, supports_xhigh(model))
                 .map(|level| ModelThinkingLevel::from(level).as_str().to_owned())

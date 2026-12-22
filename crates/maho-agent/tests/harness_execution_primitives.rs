@@ -27,6 +27,7 @@ fn user(content: &str, timestamp: i64) -> AgentMessage {
         timestamp,
         client_message_id: None,
         client_turn_id: None,
+        details: None,
     }))
 }
 

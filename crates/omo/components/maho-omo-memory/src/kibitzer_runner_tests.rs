@@ -511,6 +511,7 @@ fn given_a_live_turn_when_only_non_start_observations_arrive_then_no_charge_unti
                     timestamp: 0,
                     client_message_id: None,
                     client_turn_id: None,
+                    details: None,
                 }),
             )),
         },

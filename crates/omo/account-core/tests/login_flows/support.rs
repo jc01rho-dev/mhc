@@ -147,6 +147,7 @@ pub fn device_options(clock: &Arc<Clock>) -> DeviceLoginOptions {
         replace_device: None,
         replacing: None,
         machine_digest: None,
+        minted: None,
         now: Some(Arc::new(move || reading.now())),
         sleep: Some(Arc::new(move |ms: u64| sleeping.sleep(ms))),
     }
@@ -226,6 +227,7 @@ pub struct TestSession {
     address: String,
     signal: Option<AbortSignal>,
     saved: Mutex<Vec<Credentials>>,
+    save_error: Mutex<Option<String>>,
 }
 
 impl TestSession {
@@ -234,6 +236,7 @@ impl TestSession {
             address: api.address(),
             signal: None,
             saved: Mutex::new(Vec::new()),
+            save_error: Mutex::new(None),
         }
     }
 
@@ -246,6 +249,10 @@ impl TestSession {
 
     pub fn saved(&self) -> Vec<Credentials> {
         locked(&self.saved).clone()
+    }
+
+    pub fn fail_save(&self, message: &str) {
+        *locked(&self.save_error) = Some(message.to_string());
     }
 
     fn send(
@@ -289,6 +296,13 @@ impl TestSession {
         match call {
             ApiCall::Get => self.send(path, "GET", None, &[]),
             ApiCall::Post(request) => self.send(path, "POST", Some(&request.body), &[]),
+            ApiCall::Delete { headers } => {
+                let header_refs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                self.send(path, "DELETE", None, &header_refs)
+            }
         }
     }
 }
@@ -396,6 +410,9 @@ impl LoginSession for TestSession {
     }
 
     async fn save(&self, credentials: &Credentials) -> Result<(), LoginError> {
+        if let Some(message) = locked(&self.save_error).clone() {
+            return Err(Box::new(SignInError::new(message, false)));
+        }
         locked(&self.saved).push(credentials.clone());
         Ok(())
     }

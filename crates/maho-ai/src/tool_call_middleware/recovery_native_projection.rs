@@ -53,12 +53,7 @@ pub struct RecoveryNativeProjection {
 impl RecoveryNativeProjection {
     pub fn new(stream: AssistantMessageEventStream, protocol: impl Into<RecoveryProtocol>) -> Self {
         let protocol = protocol.into();
-        let recovered_id_prefix = match protocol {
-            // A replay recovery runs once per turn, so a random prefix keeps a recovered call from
-            // colliding with the copied transcript it was read out of.
-            RecoveryProtocol::GoogleReplay => format!("recovered-{}-", uuid::Uuid::new_v4()),
-            RecoveryProtocol::Format(format) => format!("recovered-{}-", format.as_str()),
-        };
+        let recovered_id_prefix = format!("recovered-{}-", protocol.as_str());
         Self {
             stream,
             ranges_by_inner_index: HashMap::new(),
@@ -262,6 +257,40 @@ impl RecoveryNativeProjection {
         true
     }
 
+    /// A server switch demotes the abandoned calls to providerNative blocks in place.
+    pub fn has_completed_replacement(
+        &self,
+        source: &AssistantMessage,
+        boundary: Option<usize>,
+    ) -> bool {
+        let Some(boundary) = boundary else {
+            return false;
+        };
+        // An adapter can omit an unfinished block from its error snapshot. Cross-check
+        // both directions so a partial batch can never look like a completed one.
+        for (index, lifecycle) in &self.native_lifecycle_by_inner_index {
+            if *index > boundary
+                && (*lifecycle != NativeLifecycle::Ended
+                    || !matches!(source.content.get(*index), Some(ContentBlock::ToolCall(_))))
+            {
+                return false;
+            }
+        }
+        let mut completed = false;
+        for (index, block) in source.content.iter().enumerate() {
+            if !matches!(block, ContentBlock::ToolCall(_)) {
+                continue;
+            }
+            if index <= boundary
+                || self.native_lifecycle_by_inner_index.get(&index) != Some(&NativeLifecycle::Ended)
+            {
+                return false;
+            }
+            completed = true;
+        }
+        completed
+    }
+
     pub fn project_native_end(
         &mut self,
         message: &mut AssistantMessage,
@@ -296,12 +325,13 @@ impl RecoveryNativeProjection {
     pub fn assign_recovered_ids(
         &mut self,
         events: Vec<StreamParserEvent>,
+        protocol: RecoveryProtocol,
     ) -> Vec<StreamParserEvent> {
         events
             .into_iter()
             .map(|event| match event {
                 StreamParserEvent::ToolcallStart { index, name, .. } => {
-                    let id = self.allocate_recovered_id();
+                    let id = self.allocate_recovered_id(protocol);
                     self.recovered_id_by_parser_index.insert(index, id.clone());
                     StreamParserEvent::ToolcallStart { index, name, id }
                 }
@@ -388,9 +418,16 @@ impl RecoveryNativeProjection {
         true
     }
 
-    fn allocate_recovered_id(&mut self) -> String {
+    fn allocate_recovered_id(&mut self, protocol: RecoveryProtocol) -> String {
         loop {
-            let id = format!("{}{}", self.recovered_id_prefix, self.next_recovered_id);
+            let id = match protocol {
+                RecoveryProtocol::Replay => {
+                    format!("recovered-{}", uuid::Uuid::new_v4())
+                }
+                RecoveryProtocol::Format(_) => {
+                    format!("{}{}", self.recovered_id_prefix, self.next_recovered_id)
+                }
+            };
             self.next_recovered_id += 1;
             if self.reserved_ids.contains(&id) {
                 continue;
@@ -490,7 +527,7 @@ mod tests {
                 error_message: None,
             },
         ];
-        let assigned = projection.assign_recovered_ids(events);
+        let assigned = projection.assign_recovered_ids(events, ToolCallFormat::Antml.into());
         let StreamParserEvent::ToolcallStart { id: start_id, .. } = &assigned[0] else {
             panic!("expected start")
         };

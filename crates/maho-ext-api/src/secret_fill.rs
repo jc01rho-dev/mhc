@@ -912,7 +912,7 @@ impl FilledSecretScrub {
                         .as_deref()
                         .map(|signature| self.text(signature));
                 }
-                ContentBlock::Image(_) => {}
+                ContentBlock::Image(_) | ContentBlock::Audio(_) | ContentBlock::Video(_) => {}
                 ContentBlock::ToolCall(call) => {
                     call.id = self.text(&call.id);
                     call.name = self.text(&call.name);
@@ -1639,6 +1639,7 @@ mod tests {
                     timestamp: 0,
                     client_message_id: None,
                     client_turn_id: None,
+                    details: None,
                 },
             )),
             tool_results: vec![maho_ai::types::ToolResultMessage {

@@ -114,6 +114,16 @@ pub enum DirectTools {
     All(bool),
     Patterns(Vec<String>),
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpSharingScope {
+    /// Every session may lease the same transport.
+    #[default]
+    Host,
+    /// Only sessions that work in the same directory may pool; the transport reads that directory.
+    Directory,
+    /// A session-derived input: the declaration stays private even when resolved values match.
+    Session,
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerConfigWire {
@@ -125,8 +135,11 @@ pub struct ServerConfigWire {
     pub skill_timeout_explicit: bool,
     #[serde(skip)]
     pub project_authority: Option<crate::project_skill_policy::ProjectPolicyHandle>,
+    /// The narrowest sharing scope an interpolation provenance gives this declaration (sharing-policy.ts
+    /// `sessionDependent`): `host` pools with everyone, `directory` only inside one working directory and
+    /// `session` never. An `http` server is always `host`.
     #[serde(skip)]
-    pub session_dependent: bool,
+    pub sharing_scope: McpSharingScope,
     /// The declared configuration references of `headers.*`, `env.*` and `args[]`, keyed by that field path
     /// (`headers.X`, `env.X`, `args.N`). The slot itself holds an empty placeholder until a connection generation
     /// resolves it.
@@ -221,7 +234,7 @@ impl From<&maho_ext_api::McpServerDeclaration> for ServerConfigWire {
             skill_sse: false,
             skill_timeout_explicit: false,
             project_authority: None,
-            session_dependent: false,
+            sharing_scope: McpSharingScope::Host,
             references: BTreeMap::new(),
             transport: value.transport.map(|v| match v {
                 McpTransport::Stdio => Transport::Stdio,
@@ -341,6 +354,8 @@ pub enum McpServerSource {
     Project,
     Skill,
     Extension,
+    /// The session's `--mcp-config` file: held in memory for that session only, never written.
+    Flag,
 }
 impl std::fmt::Display for McpServerSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -350,6 +365,7 @@ impl std::fmt::Display for McpServerSource {
             Self::Project => "project",
             Self::Skill => "skill",
             Self::Extension => "extension",
+            Self::Flag => "flag",
         })
     }
 }

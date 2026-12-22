@@ -464,6 +464,7 @@ async fn stream_fixture(format: &str, input: &str, stop_reason: StopReason) -> A
                 timestamp: 0,
                 client_message_id: None,
                 client_turn_id: None,
+                details: None,
             })],
             tools: Some(fixture_tools()),
             active_tool_names: None,

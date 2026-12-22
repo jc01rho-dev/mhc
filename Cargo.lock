@@ -3708,6 +3708,7 @@ dependencies = [
  "maho-isolation",
  "maho-lsp",
  "maho-lsp-daemon",
+ "maho-machine-ops",
  "maho-mcp-builtins",
  "maho-memory",
  "maho-memory-core",
@@ -3942,6 +3943,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]
@@ -6372,6 +6374,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "windows-sys 0.61.2",
 ]

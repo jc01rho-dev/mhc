@@ -274,6 +274,19 @@ pub async fn ensure_outcome(
     let mut startup = Vec::new();
     let mut presenter_enrollment = None;
     let (pid, reused) = match ensured {
+        crate::host_ensure::EnsuredHost::Refused("profile_isolation_unmet") => {
+            let error = crate::host_decision::HostEnsureRefusedError::new(
+                socket,
+                crate::host_decision::HostRefusalReason::ProfileIsolationUnmet,
+                before.as_ref(),
+            );
+            return Ok(refusal(false, before.as_ref(), {
+                let mut body = ensure_refusal_body(socket, &error);
+                body.insert("detail".into(), error.detail().into());
+                body.insert("startup".into(), startup_answer(&timer, &[]));
+                body
+            }));
+        }
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
                 false,
