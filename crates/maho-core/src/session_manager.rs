@@ -2536,7 +2536,7 @@ impl SessionManager {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
                 let result = self.rewrite_vanished_file(&session_file);
-                if result.is_err_and(|error| !is_replace_committed(&error)) {
+                if result.as_ref().is_err_and(|error| !is_replace_committed(error)) {
                     self.first_unpersisted_entry = Some(start);
                 }
                 return result;
@@ -2582,7 +2582,7 @@ impl SessionManager {
                         // The rewrite below takes the same non-reentrant transcript lock itself; release ours first.
                         drop(lock);
                         let result = self.rewrite_vanished_file(&session_file);
-                        if result.is_err_and(|error| !is_replace_committed(&error)) {
+                        if result.as_ref().is_err_and(|error| !is_replace_committed(error)) {
                             self.first_unpersisted_entry = Some(index);
                         }
                         return result;
