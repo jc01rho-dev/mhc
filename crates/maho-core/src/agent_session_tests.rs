@@ -2461,6 +2461,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
             client_message_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
+            details: None,
         },
     )));
     assert_eq!(
@@ -3575,6 +3576,31 @@ async fn held_input_is_prepared_but_not_consumed_before_settlement() {
 }
 
 #[tokio::test]
+async fn held_input_restores_audio_and_video_blocks() {
+    let session = test_session();
+    let media = json!([
+        {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+        {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+    ]);
+    session
+        .hold_input(json!({"inputId":"held-media","revision":0,"text":"inspect","media":media}))
+        .expect("hold");
+    let (messages, ids) = session.take_held_input_messages().await.expect("prepare");
+    assert_eq!(ids, ["held-media"]);
+    assert_eq!(messages.len(), 1);
+    let message = session_message_to_value(&messages[0]).expect("message");
+    assert_eq!(message["content"][0]["text"], "inspect");
+    assert_eq!(
+        message["content"][1],
+        json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        message["content"][2],
+        json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
+}
+
+#[tokio::test]
 async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     let session = test_session();
     let custom = |custom_type: &str| {
@@ -3590,7 +3616,7 @@ async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     // Layout built by `prompt`: held inputs, then the prompt, then consumed next-turn messages.
     let mut messages = vec![
         custom("held"),
-        make_user_message("prompt", None, None),
+        make_user_message("prompt", None, None, None),
         custom("consumed"),
     ];
     session
@@ -4353,7 +4379,7 @@ fn idle_release_tokenizes_spilled_runtime_strings_and_the_next_read_rehydrates_t
     let large = "x".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
     store.spill_resident();
@@ -4388,7 +4414,7 @@ fn idle_release_keeps_runtime_strings_when_nothing_was_spilled() {
     let large = "y".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     session.release_idle_runtime_messages();
     assert_eq!(raw_first_user_text(&session), large);
 }
@@ -4398,7 +4424,7 @@ fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
     session.agent.set_model(test_model());
     session
         .agent
-        .set_messages(vec![make_user_message(large, None, None)]);
+        .set_messages(vec![make_user_message(large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(large);
     store.spill_resident();
@@ -4511,9 +4537,12 @@ fn a_downswitch_subtracts_the_prompt_and_tools_prefix_of_the_cloned_state() {
     session
         .agent
         .set_tools(vec![test_tool("read"), test_tool("write")]);
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"d".repeat(40 * 1024), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"d".repeat(40 * 1024),
+        None,
+        None,
+        None,
+    )]);
     let mut target = test_model();
     target.id = "half".to_owned();
     target.context_window = 64_000;
@@ -4664,7 +4693,7 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
     }))
     .expect("image user");
     vec![
-        make_user_message("start", None, None),
+        make_user_message("start", None, None, None),
         excluded_bash(1),
         usage_assistant("toolUse", 900, Some("kept")),
         tool_result("kept", "kept output"),
@@ -4674,11 +4703,11 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
         usage_assistant("stop", 0, None),
         usage_assistant("aborted", 7_000, Some("kept")),
         tool_result("kept", "second kept output"),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
         usage_assistant("stop", 1_200, None),
         tool_result("orphan", "no call declared this"),
         excluded_bash(4),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
     ]
 }
 
@@ -4747,7 +4776,7 @@ fn the_in_place_final_admission_measure_matches_the_full_measure() {
     messages.push(image_custom_message(&"aGVsbG8=".repeat(250)));
     let extra = vec![
         image_custom_message(&"aGVsbG8=".repeat(300)),
-        make_user_message("queued steering", None, None),
+        make_user_message("queued steering", None, None, None),
     ];
     let none: &[AgentMessage] = &[];
     // Every prefix: no usage yet, usage last, failed turns before and after the newest usage.
@@ -4802,11 +4831,11 @@ fn the_in_place_final_admission_measure_hydrates_a_tokenized_transcript_like_the
     // An image before the newest usage is measured but not estimated.
     messages.push(image_custom_message(&"aGVsbG8=".repeat(5 * 1024)));
     messages.push(usage_assistant("stop", 2_000, None));
-    messages.push(make_user_message(&large, None, None));
+    messages.push(make_user_message(&large, None, None, None));
     session.agent.set_messages(messages);
     let extra = vec![
         image_custom_message(&"aGVsbG8=".repeat(300)),
-        make_user_message("queued", None, None),
+        make_user_message("queued", None, None, None),
     ];
     let untokenized = session
         .final_admission_estimate(&extra, false)
@@ -4998,16 +5027,16 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
     session
         .agent
-        .set_messages(vec![make_user_message("only", None, None)]);
+        .set_messages(vec![make_user_message("only", None, None, None)]);
     assert_eq!(session.last_runtime_assistant(), None);
     assert_eq!(scan(&session), None);
 
     for stop_reason in ["stop", "aborted", "error"] {
         session.agent.set_messages(vec![
-            make_user_message("q", None, None),
+            make_user_message("q", None, None, None),
             assistant("first", "stop", 1),
             assistant("last", stop_reason, 2),
-            make_user_message("tail", None, None),
+            make_user_message("tail", None, None, None),
         ]);
         let latest = session.last_runtime_assistant().expect("an assistant");
         assert_eq!(Some(&latest), scan(&session).as_ref(), "{stop_reason}");
@@ -5017,9 +5046,9 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let large = "r".repeat(40 * 1024);
     let spilled = assistant(&large, "error", 3);
     session.agent.set_messages(vec![
-        make_user_message("q", None, None),
+        make_user_message("q", None, None, None),
         spilled.clone(),
-        make_user_message("tail", None, None),
+        make_user_message("tail", None, None, None),
     ]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
@@ -5179,7 +5208,7 @@ async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanw
         *slot.borrow_mut() = Some(Box::new(move || {
             writer
                 .agent
-                .set_messages(vec![make_user_message("moved on", None, None)]);
+                .set_messages(vec![make_user_message("moved on", None, None, None)]);
         }));
     });
 
@@ -5255,8 +5284,8 @@ fn idle_release_installs_nothing_once_a_run_started_or_a_park_moved_the_generati
         let session = session_with_a_spilled_transcript(&dir, &large);
         // A string only the tokenized copy carries into the store.
         session.agent.set_messages(vec![
-            make_user_message(&large, None, None),
-            make_user_message(&"j".repeat(40 * 1024), None, None),
+            make_user_message(&large, None, None, None),
+            make_user_message(&"j".repeat(40 * 1024), None, None, None),
         ]);
         let store = session.with_session_manager(|manager| manager.resident_store().clone());
         let at_install = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -5528,8 +5557,8 @@ fn idle_release_writes_blobs_outside_the_session_manager_lock() {
     store.externalize_string(&resident);
     let fresh = "v".repeat(40 * 1024);
     session.agent.set_messages(vec![
-        make_user_message(&large, None, None),
-        make_user_message(&fresh, None, None),
+        make_user_message(&large, None, None, None),
+        make_user_message(&fresh, None, None, None),
     ]);
     let expected = [
         (resident_token(&resident), resident.clone()),
@@ -5574,8 +5603,8 @@ fn a_second_idle_release_writes_no_blob_and_hydrates_the_same_transcript() {
     let session = session_with_a_spilled_transcript(&dir, &large);
     let fresh = "e".repeat(40 * 1024);
     session.agent.set_messages(vec![
-        make_user_message(&large, None, None),
-        make_user_message(&fresh, None, None),
+        make_user_message(&large, None, None, None),
+        make_user_message(&fresh, None, None, None),
     ]);
     let original = raw_user_texts(&session);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
@@ -6880,6 +6909,97 @@ async fn extension_user_message_text_blocks_are_separated_by_newlines() {
     assert_eq!(text, "first\nsecond");
 }
 
+#[tokio::test]
+async fn extension_user_message_details_are_delivered_on_the_user_message() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+            && let Some(maho_ai::types::Message::User(user)) = message.try_as_llm()
+        {
+            let _ = sender.send(user.details.clone());
+        }
+    }));
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "req-1"});
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Text("engine answer".into()),
+            maho_ext_api::SendUserMessageOptions {
+                deliver_as: Some(maho_ext_api::StreamingBehavior::FollowUp),
+                details: Some(details.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("bounded delivery")
+        .expect("delivered message");
+    assert_eq!(delivered, Some(details));
+}
+
+#[tokio::test]
+async fn extension_user_message_delivers_audio_and_video() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+        {
+            let _ = sender.send(serde_json::to_value(message).expect("user message"));
+        }
+    }));
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Blocks(vec![
+                maho_ext_api::ToolContent::text("inspect"),
+                maho_ext_api::ToolContent::Audio {
+                    data: "AQID".into(),
+                    mime_type: "audio/wav".into(),
+                },
+                maho_ext_api::ToolContent::Video {
+                    data: "BAUG".into(),
+                    mime_type: "video/mp4".into(),
+                },
+            ]),
+            Default::default(),
+        )
+        .unwrap();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("user message arrives")
+        .expect("event channel");
+    assert_eq!(
+        message["content"],
+        serde_json::json!([
+            {"type":"text","text":"inspect"},
+            {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+            {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+        ])
+    );
+}
+
 #[test]
 fn extension_append_entry_publishes_saved_entry_without_changing_messages() {
     use maho_ext_api::ExtensionActions;
@@ -7015,8 +7135,8 @@ async fn compaction_preparation_details_are_scoped_to_the_hook() {
             first_kept_entry_id: "kept".into(),
             previous_summary: None,
         },
-        source_messages: Some(vec![make_user_message("prefix", None, None)]),
-        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None)]),
+        source_messages: Some(vec![make_user_message("prefix", None, None, None)]),
+        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None, None)]),
         is_split_turn: true,
         file_ops: maho_ext_api::CompactionFileOperations {
             read: vec!["file".into()],
@@ -8241,7 +8361,7 @@ async fn queued_user_start_updates_queue_before_message_event() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::MessageStart {
-                message: make_user_message("queued", None, None),
+                message: make_user_message("queued", None, None, None),
                 streaming: None,
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -9251,6 +9371,7 @@ fn message_fingerprint_formats_correctly() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
+        details: None,
     }));
     assert_eq!(
         message_fingerprint(Some(&msg)),
@@ -9589,6 +9710,7 @@ async fn next_turn_asides_stay_out_of_history_until_admitted() {
         session
             .enforce_final_provider_admission(&[make_user_message(
                 &"x".repeat(600_000),
+                None,
                 None,
                 None
             )])
@@ -11652,6 +11774,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
                         data: "aW1hZ2Uy".into(),
                         mime_type: "image/jpeg".into(),
                     },
+                    maho_ext_api::ToolContent::Audio {
+                        data: "AQID".into(),
+                        mime_type: "audio/wav".into(),
+                    },
+                    maho_ext_api::ToolContent::Video {
+                        data: "BAUG".into(),
+                        mime_type: "video/mp4".into(),
+                    },
                 ]),
                 Default::default(),
             )
@@ -11699,6 +11829,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
     assert_eq!(value["content"][2]["data"], "aW1hZ2Uy");
     assert_eq!(value["content"][1]["mimeType"], "image/png");
     assert_eq!(value["content"][2]["mimeType"], "image/jpeg");
+    assert_eq!(
+        value["content"][3],
+        serde_json::json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        value["content"][4],
+        serde_json::json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
     assert!(!session.agent.has_queued_messages());
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
@@ -13332,7 +13470,7 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::TurnEnd {
-                message: make_user_message("turn", None, None),
+                message: make_user_message("turn", None, None, None),
                 tool_results: Vec::new(),
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -13352,8 +13490,8 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
 async fn replacement_is_retained_in_later_turn_events() {
     // Given an earlier message_end replacement and a later turn_end carrying the original.
     let session = test_session();
-    let original = make_user_message("original", None, None);
-    let replacement = make_user_message("replacement", None, None);
+    let original = make_user_message("original", None, None, None);
+    let replacement = make_user_message("replacement", None, None, None);
     session
         .state()
         .message_replacements
@@ -16864,7 +17002,7 @@ async fn late_queued_input_requires_final_admission_without_consuming_queue() {
             serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
         )]))
     });
-    let additions = [make_user_message("small prompt", None, None)];
+    let additions = [make_user_message("small prompt", None, None, None)];
     session
         .enforce_final_provider_admission(&additions)
         .await
@@ -17396,7 +17534,8 @@ async fn compaction_preserves_only_its_matching_hook_diagnostic() {
                 .expect("diagnostic");
                 if replace_prefix {
                     let mut messages = captured.messages();
-                    messages[0] = make_user_message("revision-neutral replacement", None, None);
+                    messages[0] =
+                        make_user_message("revision-neutral replacement", None, None, None);
                     captured.agent.set_messages(messages);
                 }
                 let result = maho_ext_api::CompactionResult {
@@ -19193,6 +19332,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
+        details: None,
     }));
     assert!(
         session
@@ -19572,6 +19712,7 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
     failed.error_cause = Some(maho_ai::types::AssistantErrorCause::ModelConfig {
         model: failed.model.clone(),
+        pool_empty: None,
     });
     let session = retry_session(Vec::new(), 3);
     session.with_session_manager_mut(|manager| {
@@ -22053,9 +22194,12 @@ async fn oversized_transcript_holds_repairable_switch_without_durable_change() {
             serde_json::json!({"keepRecentTokens": 8000}),
         )]))
     });
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"x".repeat(200_000),
+        None,
+        None,
+        None,
+    )]);
     let mut model = test_model();
     model.id = "smaller".to_owned();
     model.context_window = 64_000;
@@ -22084,6 +22228,7 @@ async fn equal_window_switch_accounts_for_smaller_usable_context() {
     let available = budget.context_window - budget.required_tokens;
     session.agent.set_messages(vec![make_user_message(
         &"x".repeat((available * 4 - 8_000) as usize),
+        None,
         None,
         None,
     )]);
@@ -22375,7 +22520,7 @@ async fn new_session_clears_context_and_changes_identity() {
     let id = session.session_id();
     session
         .agent
-        .set_messages(vec![make_user_message("old", None, None)]);
+        .set_messages(vec![make_user_message("old", None, None, None)]);
     assert!(session.new_session(None).await.expect("new"));
     assert_ne!(session.session_id(), id);
     assert!(session.messages().is_empty());
@@ -24682,10 +24827,12 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     session.queue_expanded_input(
         "hello".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -24702,6 +24849,33 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_prompt_keeps_its_details() {
+    // senpi#3888: the metadata stamped on a queued user message (an ask-user answer's origin) has to survive
+    // queueing, both on the queue record's message and through the paths that later hand it out.
+    let session = test_session();
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "q-1"});
+    session.queue_expanded_input(
+        "hello".to_string(),
+        None,
+        Vec::new(),
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Interactive),
+        Some("sl:C1:1.2".to_string()),
+        Some(details.clone()),
+        false,
+    );
+    let queued = session.state().queued_messages.clone();
+    assert_eq!(queued.len(), 1, "the prompt is queued");
+    match queued[0].1.try_as_llm() {
+        Some(maho_ai::types::Message::User(user)) => {
+            assert_eq!(user.details, Some(details))
+        }
+        other => panic!("expected a user message, got {other:?}"),
+    }
+}
+
 /// senpi#4064 (ledger row 110): when queued image-only inputs arrive out of order, the delivered one leaves by
 /// identity, not by the first empty text. The state-level twin of
 /// test/suite/regressions/issue-3588-multi-block-queued-input-leaves-queue.test.ts.
@@ -24716,9 +24890,11 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
         session.queue_expanded_input(
             String::new(),
             Some(vec![image(data)]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -24759,9 +24935,11 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -24800,10 +24978,12 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
     session.queue_expanded_input(
         String::new(),
         Some(vec![image.clone()]),
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         false,
     );
     let queued_id = session.get_queued_inputs()[0].queued_id.clone();
@@ -24846,14 +25026,16 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
     session.queue_expanded_input(
         "queued".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
-    let stray = make_user_message("queued", None, Some("never-queued".to_string()));
+    let stray = make_user_message("queued", None, Some("never-queued".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&stray, "queued");
 
@@ -24873,9 +25055,11 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
                 data: data.to_owned(),
                 mime_type: "image/png".to_owned(),
             }]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -24911,10 +25095,12 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             false,
         );
     }
@@ -24923,7 +25109,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         .iter()
         .map(|input| input.queued_id.clone())
         .collect();
-    let delivered = make_user_message("same", None, Some("late-1".to_string()));
+    let delivered = make_user_message("same", None, Some("late-1".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&delivered, "same");
 
@@ -24960,9 +25146,11 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
+            None,
             None,
             false,
         );
@@ -24970,9 +25158,11 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
     session.queue_expanded_input(
         "answer".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         true,
     );
@@ -25012,9 +25202,11 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
+            None,
             None,
             ahead,
         );
@@ -25044,10 +25236,12 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         session.queue_expanded_input(
             "same".to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            None,
             false,
         );
     }
@@ -25059,10 +25253,12 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     session.queue_expanded_input(
         "only".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         false,
     );
     assert_eq!(
@@ -29425,7 +29621,7 @@ fn queue_once_on_agent_start(
             AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
         ) && !queued.swap(true, Ordering::SeqCst)
         {
-            agent.follow_up(make_user_message(text, None, None));
+            agent.follow_up(make_user_message(text, None, None, None));
         }
     }))
 }
@@ -29589,6 +29785,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -29618,6 +29815,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {

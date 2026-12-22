@@ -219,7 +219,9 @@ fn format_edit_result(
             .iter()
             .filter_map(|content| match content {
                 maho_tools::definition::ToolContent::Text { text, .. } => Some(text.clone()),
-                maho_tools::definition::ToolContent::Image { .. } => None,
+                maho_tools::definition::ToolContent::Image { .. }
+                | maho_tools::definition::ToolContent::Audio { .. }
+                | maho_tools::definition::ToolContent::Video { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");

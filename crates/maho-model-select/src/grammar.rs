@@ -1,7 +1,16 @@
 //! Model reference grammar and reasoning helpers (spec model-selection §2).
 
 /// Reasoning levels in increasing order (`auto` is separate).
-pub const LEVEL_ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const LEVEL_ORDER: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 fn level_of(token: &str) -> Option<&'static str> {
     let lower = token.trim().to_ascii_lowercase();

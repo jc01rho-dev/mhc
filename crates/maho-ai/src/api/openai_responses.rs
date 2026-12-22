@@ -44,9 +44,10 @@ use crate::models::{
 use crate::openai_responses_compat::SessionAffinityFormat;
 use crate::openai_responses_compat::uses_siwc;
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, CacheRetention, Context, ErrorReason, Model,
-    ModelThinkingLevel, ProviderEnv, ProviderHeaders, ProviderResponse, ServiceTierPreference,
-    SimpleStreamOptions, StopReason, StreamOptions, ThinkingLevel, Transport, Usage,
+    AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context, ErrorReason,
+    InputModality, Message, Model, ModelThinkingLevel, ProviderEnv, ProviderHeaders,
+    ProviderResponse, ServiceTierPreference, SimpleStreamOptions, StopReason, StreamOptions,
+    ThinkingLevel, Transport, Usage, UserContent,
 };
 use crate::utils::abort::AbortSignal;
 use crate::utils::deferred_tools::split_deferred_tools;
@@ -236,6 +237,16 @@ async fn prime_responses_body(
     prime_responses_body_with_provenance(body, &Arc::default(), "", false).await
 }
 
+/// Model output or a terminal event. The lifecycle events a stream sends before any output and a
+/// gateway's own keepalive frames (any type outside the `response.` namespace) carry neither
+/// (senpi#8636, `responsesEventHasContent`).
+fn responses_event_has_content(kind: &str) -> bool {
+    match kind {
+        "response.created" | "response.queued" | "response.in_progress" => false,
+        _ => kind.starts_with("response."),
+    }
+}
+
 async fn prime_responses_body_with_provenance(
     mut body: ResponsesBody,
     provenance: &ResponsesFailureSlot,
@@ -311,12 +322,7 @@ async fn prime_responses_body_with_provenance(
                         },
                     );
                 }
-                if kind.starts_with("response.output_")
-                    || kind.starts_with("response.content_")
-                    || kind.starts_with("response.reasoning")
-                    || kind.starts_with("response.function_call")
-                    || kind.starts_with("response.custom_tool_call")
-                {
+                if responses_event_has_content(kind) {
                     return Ok(
                         Box::pin(futures::stream::iter(buffered).chain(body)) as ResponsesBody
                     );
@@ -791,6 +797,208 @@ pub fn build_responses_headers(
     header_map
 }
 
+struct ResponsesUploadPart {
+    name: &'static str,
+    filename: Option<String>,
+    content_type: Option<String>,
+    value: Vec<u8>,
+}
+
+fn encode_responses_upload(boundary: &str, parts: &[ResponsesUploadPart]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        match &part.filename {
+            Some(filename) => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{filename}\"\r\n",
+                        part.name
+                    )
+                    .as_bytes(),
+                );
+                if let Some(content_type) = &part.content_type {
+                    body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+                }
+            }
+            None => body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{}\"\r\n", part.name).as_bytes(),
+            ),
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.value);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// `uploadVideos`: upload every video block to the OpenAI Files API before message conversion.
+async fn upload_videos(
+    client: &reqwest::Client,
+    model: &Model,
+    messages: &[Message],
+    options: &StreamOptions,
+    headers: &reqwest::header::HeaderMap,
+    base_url: &str,
+) -> Result<BTreeMap<String, String>, ResponsesApiError> {
+    use base64::Engine as _;
+    let mut files = BTreeMap::new();
+    if !model.input.contains(&InputModality::Video) {
+        return Ok(files);
+    }
+    let files_url = format!("{}/files", base_url.trim_end_matches('/'));
+    let timeout_ms = options.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    for message in messages {
+        let content = match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(_) => continue,
+                UserContent::Blocks(blocks) => blocks,
+            },
+            Message::ToolResult(result) => &result.content,
+            _ => continue,
+        };
+        for block in content {
+            let (data, mime_type) = match block {
+                ContentBlock::Video(video) => (&video.data, &video.mime_type),
+                ContentBlock::Image(image)
+                    if crate::types::is_video_mime_type(&image.mime_type) =>
+                {
+                    (&image.data, &image.mime_type)
+                }
+                _ => continue,
+            };
+            if files.contains_key(data) {
+                continue;
+            }
+            if options
+                .request
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::aborted)
+            {
+                return Err(ResponsesApiError::Message(String::from(
+                    "Request was aborted",
+                )));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|error| {
+                    ResponsesApiError::Message(format!("Invalid video base64 payload: {error}"))
+                })?;
+            reqwest::header::HeaderValue::from_str(mime_type).map_err(|error| {
+                ResponsesApiError::Message(format!("Invalid video content type: {error}"))
+            })?;
+            let extension = if mime_type == "video/quicktime" {
+                "mov".to_owned()
+            } else {
+                mime_type
+                    .split('/')
+                    .nth(1)
+                    .filter(|value| {
+                        !value.is_empty()
+                            && value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b".+-_".contains(&byte))
+                    })
+                    .unwrap_or("mp4")
+                    .to_owned()
+            };
+            let boundary = format!("maho-ai-{}", uuid::Uuid::new_v4());
+            let mut upload_headers = headers.clone();
+            upload_headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_str(&format!(
+                    "multipart/form-data; boundary={boundary}"
+                ))
+                .map_err(|error| ResponsesApiError::Message(error.to_string()))?,
+            );
+            let body = encode_responses_upload(
+                &boundary,
+                &[
+                    ResponsesUploadPart {
+                        name: "purpose",
+                        filename: None,
+                        content_type: None,
+                        value: b"user_data".to_vec(),
+                    },
+                    ResponsesUploadPart {
+                        name: "expires_after[anchor]",
+                        filename: None,
+                        content_type: None,
+                        value: b"created_at".to_vec(),
+                    },
+                    ResponsesUploadPart {
+                        name: "expires_after[seconds]",
+                        filename: None,
+                        content_type: None,
+                        value: b"3600".to_vec(),
+                    },
+                    ResponsesUploadPart {
+                        name: "file",
+                        filename: Some(format!("video.{extension}")),
+                        content_type: Some(mime_type.clone()),
+                        value: bytes,
+                    },
+                ],
+            );
+            let request = client
+                .post(&files_url)
+                .headers(upload_headers.clone())
+                .body(body);
+            let send = async {
+                let response = request.send().await.map_err(responses_transport_error)?;
+                let status = response.status();
+                let headers = response.headers().clone();
+                let body = response.text().await.map_err(responses_transport_error)?;
+                Ok::<_, ResponsesApiError>((status, headers, body))
+            };
+            let bounded = tokio::time::timeout(Duration::from_millis(timeout_ms), send);
+            let response = match options.request.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    () = signal.cancelled() => return Err(ResponsesApiError::Message(String::from("Request was aborted"))),
+                    response = bounded => response,
+                },
+                None => bounded.await,
+            }
+            .map_err(|_| ResponsesApiError::Message(String::from("Request timed out.")))??;
+            let (status, response_headers, response_body) = response;
+            if !status.is_success() {
+                return Err(ResponsesApiError::HttpWithHeaders {
+                    status_code: status.as_u16(),
+                    body: response_body,
+                    headers: response_headers,
+                });
+            }
+            if options
+                .request
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::aborted)
+            {
+                return Err(ResponsesApiError::Message(String::from(
+                    "Request was aborted",
+                )));
+            }
+            let parsed: Value = serde_json::from_str(&response_body).map_err(|error| {
+                ResponsesApiError::Message(format!("Invalid Files API response: {error}"))
+            })?;
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ResponsesApiError::Message(String::from(
+                        "Files API response did not include an id",
+                    ))
+                })?
+                .to_owned();
+            files.insert(data.clone(), id);
+        }
+    }
+    Ok(files)
+}
+
 /// `buildParams`.
 pub fn build_params(
     model: &Model,
@@ -798,6 +1006,24 @@ pub fn build_params(
     options: &StreamOptions,
     compat: &ResponsesCompat,
     grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<Map<String, Value>, String> {
+    build_params_with_media(
+        model,
+        context,
+        options,
+        compat,
+        grammar_tool_input_properties,
+        None,
+    )
+}
+
+fn build_params_with_media(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    compat: &ResponsesCompat,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+    video_files: Option<&BTreeMap<String, String>>,
 ) -> Result<Map<String, Value>, String> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
         context,
@@ -885,9 +1111,10 @@ pub fn build_params(
                 supports_openai_grammar_tools: Some(compat.supports_openai_grammar_tools),
                 ..ConvertResponsesToolsOptions::default()
             },
+            video_files: video_files.cloned(),
             ..ConvertResponsesMessagesOptions::default()
         },
-    );
+    )?;
 
     let cache_retention = resolve_cache_retention(
         options.cache_retention.or(model.cache_retention),
@@ -998,6 +1225,16 @@ pub fn build_params(
         options.extra_body.as_ref(),
         &OPENAI_RESPONSES_RESERVED_BODY_KEYS,
     );
+    if video_files.is_some_and(|files| !files.is_empty()) {
+        // The hosted video_read tool pairs with the uploaded file references.
+        let mut tools = params
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        tools.push(json!({ "type": "video_read", "execution": "server" }));
+        params.insert("tools".into(), Value::Array(tools));
+    }
     for sampling_params in [
         model.sampling_params.as_ref(),
         options.sampling_params.as_ref(),
@@ -2067,13 +2304,37 @@ async fn drive(
         compat.supports_openai_grammar_tools,
     )
     .map_err(ResponsesApiError::Message)?;
-
-    let mut params = build_params(
+    let base_url = responses_base_url(model, env);
+    // PERF-DIVERGENCE(senpi openai-responses.ts): upstream builds a new SDK client per request but Bun fetch shares a keep-alive agent; this port reuses one pooled reqwest client. Requests are identical.
+    let client = options
+        .request
+        .fetch
+        .clone()
+        .unwrap_or_else(crate::utils::http_client::shared_http_client);
+    let normalized_context = crate::types::transcript::normalize_context(context);
+    let video_files = upload_videos(
+        &client,
+        model,
+        &normalized_context.messages,
+        options,
+        &build_responses_headers(
+            model,
+            context,
+            &client_auth.api_key,
+            client_auth.headers.as_ref(),
+            cache_session_id.as_deref(),
+            &compat,
+        ),
+        &base_url,
+    )
+    .await?;
+    let mut params = build_params_with_media(
         model,
         context,
         options,
         &compat,
         &grammar_tool_input_properties,
+        Some(&video_files),
     )
     .map_err(ResponsesApiError::Message)?;
     if let Some(next) = options
@@ -2216,7 +2477,6 @@ async fn drive(
         }
     }
 
-    let base_url = responses_base_url(model, env);
     let url = format!("{}/responses", base_url.trim_end_matches('/'));
     let headers = build_responses_headers(
         model,
@@ -2226,12 +2486,6 @@ async fn drive(
         cache_session_id.as_deref(),
         &compat,
     );
-    // PERF-DIVERGENCE(senpi openai-responses.ts): upstream builds a new SDK client per request but Bun fetch shares a keep-alive agent; this port reuses one pooled reqwest client. Requests are identical.
-    let client = options
-        .request
-        .fetch
-        .clone()
-        .unwrap_or_else(crate::utils::http_client::shared_http_client);
     let attempt_params = Arc::new(Mutex::new(params));
     let reasoning_replay = Arc::new(Mutex::new(reasoning_replay));
     let retried_allowed_tools = Arc::new(AtomicBool::new(false));
@@ -2539,6 +2793,7 @@ fn resolve_simple_options(
     let reasoning_effort = match clamped_reasoning {
         None | Some(ModelThinkingLevel::Off) => None,
         Some(ModelThinkingLevel::Max) if supports_max(model) => Some(String::from("max")),
+        Some(ModelThinkingLevel::Persistent) => Some(String::from("persistent")),
         Some(level) => {
             let thinking = match level {
                 ModelThinkingLevel::Off => ThinkingLevel::Medium,
@@ -2548,6 +2803,7 @@ fn resolve_simple_options(
                 ModelThinkingLevel::High => ThinkingLevel::High,
                 ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
                 ModelThinkingLevel::Max => ThinkingLevel::Max,
+                ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
             };
             clamp_max_for_openai(thinking, supports_xhigh(model))
                 .map(|level| ModelThinkingLevel::from(level).as_str().to_owned())
@@ -2886,5 +3142,21 @@ mod audit_resp2_tests {
             panic!("content must commit stream");
         };
         assert_eq!(replay.next().await.expect("chunk").expect("bytes"), bytes);
+    }
+
+    #[test]
+    fn lifecycle_and_keepalive_events_do_not_commit_the_prime() {
+        for (kind, content) in [
+            ("response.created", false),
+            ("response.queued", false),
+            ("response.in_progress", false),
+            ("gateway_ping", false),
+            ("error", false),
+            ("response.output_text.delta", true),
+            ("response.completed", true),
+            ("response.incomplete", true),
+        ] {
+            assert_eq!(responses_event_has_content(kind), content, "{kind}");
+        }
     }
 }

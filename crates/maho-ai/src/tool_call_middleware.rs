@@ -26,11 +26,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::model::Model;
-use crate::types::{AssistantMessageEventStream, Tool};
+use crate::types::{AssistantMessageEventStream, ContentBlock, Message, Tool};
+use protocols::antml::recovery_stream::create_antml_invoke_recovery_stream_parser;
 use protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser;
 use protocols::kimi_xtml::thinking_recovery_stream::wrap_stream_with_kimi_thinking_recovery;
 use recovery_stream_wrapper::{InvokeRecoveryOptions, wrap_stream_with_invoke_recovery};
-use replay_recovery::create_replay_recovery_parser;
+use replay_recovery::{create_replay_recovery_parser, quoted_replay_calls};
 use types::{RecoveryProtocol, ToolCallFormat};
 
 pub use context_transformer::{get_protocol, transform_context};
@@ -100,38 +101,93 @@ pub fn has_kimi_text_tool_call_recovery(model: &Model) -> bool {
     KIMI_MODEL_ID_PATTERN.is_match(&model.id)
 }
 
+fn has_foreign_tool_history(model: &Model, messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::Assistant(assistant) => {
+            (assistant.provider != model.provider
+                || assistant.api != model.api
+                || assistant.model != model.id)
+                && assistant
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        }
+        _ => false,
+    })
+}
+
 pub fn wrap_stream_with_model_recovery(
     inner_stream: AssistantMessageEventStream,
     model: &Model,
     tools: &[Tool],
+    history: Option<&[Message]>,
 ) -> AssistantMessageEventStream {
     let recovered_stream = if has_kimi_text_tool_call_recovery(model) {
         wrap_stream_with_kimi_thinking_recovery(inner_stream)
     } else {
         inner_stream
     };
-    if !should_recover_text_tool_calls(model) || tools.is_empty() {
+    if tools.is_empty() || get_tool_call_format(model).is_some() {
         return recovered_stream;
     }
-    if uses_unsigned_replay(model) {
+    let enabled = should_recover_text_tool_calls(model);
+    // A copied transcript can follow the session to a different model. Do not enable
+    // general XML recovery or the empty-turn retry policy on that account.
+    if !enabled && (model.recover_text_tool_calls.is_some() || model.api == "cursor-agent") {
+        return recovered_stream;
+    }
+    if !enabled && (model.api == "google-generative-ai" || model.api == "google-vertex") {
+        return recovered_stream;
+    }
+    // A valid header shows only that an action is well formed, not that the model meant to act (#8682).
+    // Promote one only where history from another model could have taught the syntax as an action,
+    // and never one the request itself showed as text. The low-level, history-less API remains an
+    // explicit request for recovery.
+    let quoted = match history {
+        None => Some(std::collections::HashSet::new()),
+        Some(history) => {
+            if has_foreign_tool_history(model, history) {
+                Some(quoted_replay_calls(history))
+            } else {
+                None
+            }
+        }
+    };
+    if !enabled || uses_unsigned_replay(model) {
+        // A projection snapshots mutable partials and changes their timing. Native providers
+        // need no projection just because tools were declared.
+        let Some(quoted) = quoted else {
+            return recovered_stream;
+        };
         return wrap_stream_with_invoke_recovery(
             recovered_stream,
             tools.to_vec(),
             InvokeRecoveryOptions {
-                create_parser: Some(std::sync::Arc::new(create_replay_recovery_parser)),
-                protocol: RecoveryProtocol::GoogleReplay,
+                create_parser: Some(std::sync::Arc::new(move |tools| {
+                    create_replay_recovery_parser(tools, quoted.clone(), None)
+                })),
+                protocol: RecoveryProtocol::Replay,
             },
         );
     }
-    let options = if has_kimi_text_tool_call_recovery(model) {
-        InvokeRecoveryOptions {
-            create_parser: Some(std::sync::Arc::new(|tools| {
-                create_xtml_recovery_stream_parser(tools, None)
-            })),
-            protocol: ToolCallFormat::KimiXtml.into(),
-        }
-    } else {
-        InvokeRecoveryOptions::default()
+    let kimi = has_kimi_text_tool_call_recovery(model);
+    let options = InvokeRecoveryOptions {
+        create_parser: Some(std::sync::Arc::new(move |tools| {
+            let primary = if kimi {
+                create_xtml_recovery_stream_parser(tools.clone(), None)
+            } else {
+                create_antml_invoke_recovery_stream_parser(tools.clone(), None)
+            };
+            match &quoted {
+                Some(quoted) => create_replay_recovery_parser(tools, quoted.clone(), Some(primary)),
+                None => primary,
+            }
+        })),
+        protocol: if kimi {
+            ToolCallFormat::KimiXtml.into()
+        } else {
+            ToolCallFormat::Antml.into()
+        },
     };
     wrap_stream_with_invoke_recovery(recovered_stream, tools.to_vec(), options)
 }

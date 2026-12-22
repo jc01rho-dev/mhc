@@ -2,8 +2,16 @@ use crate::internal::validate::{
     Node, any, enumeration, number_between, optional, positive_integer, record, required,
     strict_object, string, union,
 };
-pub const REASONING_LEVELS_OR_AUTO: [&str; 8] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+pub const REASONING_LEVELS_OR_AUTO: [&str; 9] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
 ];
 
 pub fn omo_reasoning_schema() -> Node {
