@@ -10379,8 +10379,10 @@ async fn person_answer_yields_a_held_settled_handler_and_keeps_later_observers()
         ))
         .await;
     let _subscription = session.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentSessionEvent::Agent(AgentEvent::AgentStart))
-            && let Some(started) = lock(&started_tx).take()
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) && let Some(started) = lock(&started_tx).take()
         {
             started.send(()).expect("start receiver");
         }

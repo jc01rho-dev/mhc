@@ -77,9 +77,116 @@ impl SessionManager for EnvSession {
         Some(self)
     }
 }
+/// Context actions that answer the session environment; the rule hooks read nothing else.
 impl ExtensionContextActions for EnvSession {
     fn get_session_env(&self) -> Option<std::collections::BTreeMap<String, String>> {
         Some(self.0.clone())
+    }
+    fn get_model(&self) -> Option<Model> {
+        None
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> std::path::PathBuf {
+        "/fixture/agent".into()
+    }
+    fn is_idle(&self) -> bool {
+        true
+    }
+    fn is_project_trusted(&self) -> bool {
+        true
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, _: Option<AbortSource>) {
+        panic!("unexpected abort")
+    }
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Err("unexpected reload".into()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn shutdown(&self) {
+        panic!("unexpected shutdown")
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        panic!("unexpected settings")
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        0.0
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        panic!("unexpected settings")
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        panic!("unexpected settings")
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        panic!("unexpected settings")
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        panic!("unexpected settings")
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        panic!("unexpected settings")
+    }
+    fn compact(&self, _: CompactOptions) {
+        panic!("unexpected compaction")
+    }
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err("unexpected provider request".into()) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        panic!("unexpected compaction")
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn end_compaction(&self, _: EndCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Err("unexpected compaction".into()) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        Default::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        panic!("unexpected hooks")
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
     }
 }
 struct TestRegistry;
