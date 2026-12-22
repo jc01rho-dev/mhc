@@ -535,7 +535,7 @@ fn nested_spans(
                 if i + 6 > end {
                     break;
                 }
-                let width = match parse_hex4(text, i + 2) {
+                match parse_hex4(text, i + 2) {
                     Some(code) if (0xD800..=0xDBFF).contains(&code) => {
                         if i + 12 <= end
                             && bytes.get(i + 6) == Some(&b'\\')
@@ -565,8 +565,7 @@ fn nested_spans(
                     // and keeps scanning like any other malformed escape, so a human record later in
                     // the same string is still masked.
                     None => 2,
-                };
-                width
+                }
             } else {
                 let Some(next) = text[i + 1..end].chars().next() else {
                     break;
