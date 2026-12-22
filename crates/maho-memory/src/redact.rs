@@ -167,7 +167,10 @@ fn eq_ignore_ascii(value: &str, expected: &str) -> bool {
 }
 
 fn starts_with_ignore_ascii(value: &str, prefix: &str) -> bool {
-    value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+    // `get`, not an index: the value may hold a multi-byte character across the prefix's length.
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn is_value_delimiter(ch: char) -> bool {
@@ -209,11 +212,47 @@ fn is_placeholder(value: &str) -> bool {
     }
     if starts_with_ignore_ascii(value, "os.environ") {
         let tail = &value["os.environ".len()..];
-        return tail.is_empty()
-            || (tail.starts_with('[') && tail.ends_with(']'))
-            || (tail.starts_with(".get(") && tail.ends_with(')'));
+        if tail.is_empty() {
+            return true;
+        }
+        if let Some(key) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return is_environ_key(key);
+        }
+        if let Some(args) = tail.strip_prefix(".get(").and_then(|s| s.strip_suffix(')')) {
+            // A default other than an empty one may itself be the secret.
+            return match args.split_once(',') {
+                Some((key, default)) => {
+                    is_environ_key(key) && matches!(default.trim(), "None" | "\"\"" | "''")
+                }
+                None => is_environ_key(args),
+            };
+        }
     }
     false
+}
+
+/// A variable name as `os.environ[...]` takes it: a string literal or an identifier.
+fn is_environ_key(key: &str) -> bool {
+    let key = key.trim();
+    let name = ['"', '\'']
+        .iter()
+        .find_map(|quote| key.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(key);
+    is_ident(name)
+}
+
+/// The length of an unquoted `os.environ[...]` or `os.environ.get(...)` that closes on its own line; its quotes and
+/// brackets would otherwise end the bare value early.
+fn environ_reference_len(rest: &str) -> Option<usize> {
+    let close = if starts_with_ignore_ascii(rest, "os.environ[") {
+        ']'
+    } else if starts_with_ignore_ascii(rest, "os.environ.get(") {
+        ')'
+    } else {
+        return None;
+    };
+    let end = rest.find(close)?;
+    (!rest[..end].contains(['\r', '\n'])).then_some(end + 1)
 }
 
 fn collect_pem_blocks(value: &str, found: &mut Vec<SecretMatch>) {
@@ -530,7 +569,9 @@ fn assignment_value_end(value: &str, name_end: usize) -> Option<usize> {
                 return None;
             }
             let candidate = &rest[..len];
-            if is_placeholder(candidate) {
+            if is_placeholder(candidate)
+                || is_placeholder(rest[1..end].trim().trim_matches(['"', '\'']))
+            {
                 return None;
             }
             Some(cursor + len)
@@ -546,9 +587,13 @@ fn assignment_value_end(value: &str, name_end: usize) -> Option<usize> {
                 }
             } else if rest.starts_with("${") {
                 match rest.find('}') {
-                    Some(end) => end + 1 + bare_value_len(&rest[end + 1..]),
-                    None => bare_value_len(rest),
+                    Some(end) if !rest[..end].contains(['\r', '\n']) => {
+                        end + 1 + bare_value_len(&rest[end + 1..])
+                    }
+                    _ => bare_value_len(rest),
                 }
+            } else if let Some(end) = environ_reference_len(rest) {
+                end + bare_value_len(&rest[end..])
             } else {
                 bare_value_len(rest)
             };
@@ -628,6 +673,47 @@ mod tests {
                 "should not match: {text}"
             );
         }
+    }
+
+    #[test]
+    fn python_environment_references_are_left_alone_but_not_a_secret_beside_them() {
+        for text in [
+            "api_key = os.environ[\"OPENAI_API_KEY\"]",
+            "password = os.environ[KEY]",
+            "token = os.environ.get(\"TOKEN\")",
+            "connect(token=os.environ.get('TOKEN', None))",
+        ] {
+            assert_eq!(redacted(text), text);
+        }
+        for (text, expected) in [
+            ("token = os.environ[\"KEY\"]||realSecret9", "***"),
+            ("token = os.environ.get(\"KEY\", \"realSecret9\")", "***"),
+        ] {
+            assert_eq!(redacted(text), expected);
+        }
+    }
+
+    #[test]
+    fn bracketed_placeholders_are_left_alone() {
+        for text in [
+            "password: [changeme]",
+            "token: [\"placeholder\"]",
+            "secret: [null]",
+        ] {
+            assert_eq!(redacted(text), text);
+        }
+        assert_eq!(redacted("password: [hunter2real]"), "***");
+    }
+
+    #[test]
+    fn an_unclosed_reference_never_masks_the_following_lines() {
+        let out = redacted("token = ${UNCLOSED\nordinary note\n}");
+        assert!(out.ends_with("\nordinary note\n}"), "{out}");
+    }
+
+    #[test]
+    fn a_multi_byte_value_is_masked_without_a_panic() {
+        assert_eq!(redacted("password: 가나다라마바사"), "***");
     }
 
     #[test]

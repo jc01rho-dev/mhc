@@ -115,14 +115,21 @@ thread_local! {
     static CANDIDATE_FS: RefCell<LockCandidateFs> = RefCell::new(LockCandidateFs::default());
 }
 
-/// Installs candidate-filesystem overrides for the current thread and returns a restore closure.
+/// Puts the previous candidate filesystem back when dropped, a failed assertion's unwind included.
+#[must_use = "dropping the guard restores the previous filesystem"]
+pub struct LockCandidateFsGuard(LockCandidateFs);
+
+impl Drop for LockCandidateFsGuard {
+    fn drop(&mut self) {
+        CANDIDATE_FS.with(|fs| fs.replace(std::mem::take(&mut self.0)));
+    }
+}
+
+/// Installs candidate-filesystem overrides for the current thread until the returned guard drops.
 ///
 /// Thread-local so concurrently running tests cannot replace each other's filesystem.
-pub fn set_lock_candidate_fs_for_tests(next: LockCandidateFs) -> impl FnOnce() {
-    let previous = CANDIDATE_FS.with(|fs| fs.replace(next));
-    move || {
-        CANDIDATE_FS.with(|fs| fs.replace(previous));
-    }
+pub fn set_lock_candidate_fs_for_tests(next: LockCandidateFs) -> LockCandidateFsGuard {
+    LockCandidateFsGuard(CANDIDATE_FS.with(|fs| fs.replace(next)))
 }
 
 /// The candidate-filesystem overrides currently installed (empty in production).

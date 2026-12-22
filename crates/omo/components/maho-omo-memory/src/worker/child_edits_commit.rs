@@ -9,12 +9,15 @@
 
 use memory_core::git::exec::{GitExecOptions, GitExecResult};
 use memory_core::reflection::worktree::ReflectionWorktree;
+use std::io::Read;
 use std::path::Path;
 
 /// Name of the file the child writes its commit message into, under the run directory.
 pub const CHILD_COMMIT_MESSAGE_FILENAME: &str = "commit-message.txt";
 const GIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_MESSAGE_CHARS: usize = 16 * 1024;
+/// Enough bytes for `MAX_MESSAGE_CHARS` characters of any width.
+const MAX_MESSAGE_BYTES: u64 = 4 * 16 * 1024;
 
 /// What [`commit_reflection_child_edits`] did with the child's edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub enum ChildEditsCommit {
 /// Stage and commit the child's edits in its worktree, or report why that failed.
 ///
 /// The message is read from `commit-message.txt` in the run directory (a missing one falls back
-/// to `chore(<kind>): update memory`), any `Agent-ID:` line the child wrote is dropped and the
+/// to `chore(<kind>): update memory`, and so does one the child left as anything but a file), any `Agent-ID:` line the child wrote is dropped and the
 /// parent's own `Agent-ID: <agent_id>` trailer is added.
 pub fn commit_reflection_child_edits(
     worktree: &ReflectionWorktree,
@@ -35,7 +38,7 @@ pub fn commit_reflection_child_edits(
     agent_id: &str,
     kind: &str,
 ) -> Result<ChildEditsCommit, String> {
-    if git_administration_changed(worktree)? {
+    if git_administration_changed(worktree) {
         return Ok(ChildEditsCommit::Untouched);
     }
     let status = git(
@@ -61,7 +64,10 @@ pub fn commit_reflection_child_edits(
     if staged.code == 0 {
         return Ok(ChildEditsCommit::Untouched);
     }
-    let message = child_message(run_dir, kind)?;
+    let message = match child_message(run_dir, kind) {
+        Ok(message) => message,
+        Err(error) => return Ok(failed("reading commit-message.txt", &error)),
+    };
     let trailer = format!("Agent-ID: {agent_id}");
     let committed = git(
         worktree,
@@ -97,20 +103,31 @@ fn git(
         .map_err(|error| format!("git: {error}"))
 }
 
-fn git_administration_changed(worktree: &ReflectionWorktree) -> Result<bool, String> {
-    let git_file = read_optional(&worktree.git_file_path)?;
-    let common_config = read_optional(&worktree.common_config_path)?;
-    Ok(
-        git_file.as_deref() != Some(worktree.git_file_snapshot.as_str())
-            || common_config != worktree.common_config_snapshot,
-    )
+/// A file the child replaced with a directory or link, or made unreadable, counts as changed: the completion gate
+/// then rejects the run, where an error here would leave it unsettled.
+fn git_administration_changed(worktree: &ReflectionWorktree) -> bool {
+    let linked = std::fs::symlink_metadata(&worktree.git_file_path)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    linked
+        || !holds(
+            &worktree.git_file_path,
+            Some(worktree.git_file_snapshot.as_str()),
+        )
+        || !holds(
+            &worktree.common_config_path,
+            worktree.common_config_snapshot.as_deref(),
+        )
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+/// Whether `path` is a file holding exactly `expected`, or is missing when nothing is expected.
+fn holds(path: &Path, expected: Option<&str>) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => expected.is_some_and(|expected| {
+            metadata.is_file()
+                && metadata.len() == expected.len() as u64
+                && std::fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+        }),
+        Err(error) => expected.is_none() && error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -145,11 +162,19 @@ fn remove_if_emptied(path: &Path) -> Result<(), String> {
 }
 
 fn child_message(run_dir: &Path, kind: &str) -> Result<String, String> {
-    let written = match std::fs::read_to_string(run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME)) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("commit-message.txt: {error}")),
-    };
+    let path = run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME);
+    let mut written = Vec::new();
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            std::fs::File::open(&path)
+                .and_then(|file| file.take(MAX_MESSAGE_BYTES).read_to_end(&mut written))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let written = String::from_utf8_lossy(&written);
     let truncated: String = written.chars().take(MAX_MESSAGE_CHARS).collect();
     let normalized = truncated.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized
@@ -195,6 +220,23 @@ mod tests {
         assert_eq!(
             child_message(dir.path(), "dream").unwrap(),
             "chore(dream): update memory\n"
+        );
+    }
+
+    #[test]
+    fn a_commit_message_that_is_no_file_falls_back_and_invalid_utf8_is_kept_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHILD_COMMIT_MESSAGE_FILENAME);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            child_message(dir.path(), "dream").unwrap(),
+            "chore(dream): update memory\n"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"feat: add \xff fact\n").unwrap();
+        assert_eq!(
+            child_message(dir.path(), "dream").unwrap(),
+            "feat: add \u{fffd} fact\n"
         );
     }
 
@@ -372,6 +414,21 @@ mod tests {
         assert_eq!(
             commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
                 .expect("tampered git file"),
+            ChildEditsCommit::Untouched
+        );
+
+        // A `.git` that is no longer a file, or not UTF-8, is tampering too, never an error.
+        std::fs::write(&worktree.git_file_path, b"gitdir: \xff\n").expect("binary git file");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("binary git file"),
+            ChildEditsCommit::Untouched
+        );
+        std::fs::remove_file(&worktree.git_file_path).expect("remove git file");
+        std::fs::create_dir(&worktree.git_file_path).expect("git directory");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("git directory"),
             ChildEditsCommit::Untouched
         );
     }

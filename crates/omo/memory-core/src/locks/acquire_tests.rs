@@ -237,7 +237,7 @@ fn given_the_owner_removes_its_dead_pid_record_first_when_the_waiters_unlink_fin
     let reclaims = Arc::new(AtomicUsize::new(0));
     let reclaims_in = Arc::clone(&reclaims);
     let target = lock_path.clone();
-    let restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
+    let _restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
         unlink: Some(Arc::new(
             move |path: &std::path::Path| -> std::io::Result<()> {
                 if path != target.as_path() {
@@ -264,7 +264,6 @@ fn given_the_owner_removes_its_dead_pid_record_first_when_the_waiters_unlink_fin
     // #then
     assert_eq!(held_nonce(&lock_path), Some(waiter.nonce));
     assert_eq!(reclaims.load(Ordering::SeqCst), 1);
-    restore();
 }
 
 #[test]
@@ -277,7 +276,7 @@ fn given_the_owners_release_still_holds_the_record_open_when_the_waiters_unlink_
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_in = Arc::clone(&attempts);
     let target = lock_path.clone();
-    let restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
+    let _restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
         unlink: Some(Arc::new(
             move |path: &std::path::Path| -> std::io::Result<()> {
                 if path != target.as_path() {
@@ -319,7 +318,6 @@ fn given_the_owners_release_still_holds_the_record_open_when_the_waiters_unlink_
             .join("reflection-run.slot-1.lock.recovery")
             .exists()
     );
-    restore();
 }
 
 fn write_aged_lock(path: &std::path::Path, raw: &str) {
