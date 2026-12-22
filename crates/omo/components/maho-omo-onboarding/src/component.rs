@@ -797,8 +797,10 @@ mod tests {
         }
     }
 
-    fn recording_log() -> (OnboardingLog, Arc<Mutex<Vec<(String, JsonValue)>>>) {
-        let records: Arc<Mutex<Vec<(String, JsonValue)>>> = Arc::default();
+    type RecordedOnboardingEvents = Arc<Mutex<Vec<(String, JsonValue)>>>;
+
+    fn recording_log() -> (OnboardingLog, RecordedOnboardingEvents) {
+        let records: RecordedOnboardingEvents = Arc::default();
         let sink = Arc::clone(&records);
         let log: OnboardingLog = Arc::new(
             move |_agent_dir: Option<&std::path::Path>,

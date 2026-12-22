@@ -22,7 +22,7 @@ use crate::session_role::TelemetrySessionRole;
 use crate::session_summary_owner::ProcessOwner;
 use crate::session_summary_purge::ConfigSelection;
 use crate::session_summary_store::{
-    ConsentScope, Probes, RecordConsent, WindowRecord, create_summary_storage,
+    ConsentScope, OWNER_STALE_MS, Probes, RecordConsent, WindowRecord, create_summary_storage,
 };
 use crate::session_summary_window::open_window;
 
@@ -121,6 +121,12 @@ fn an_injected_account_home_that_is_off_outvotes_the_process_home() {
 }
 
 fn dead_owner_window(scope: ConsentScope, session_hash: &str) -> WindowRecord {
+    let stale_heartbeat_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64
+        - OWNER_STALE_MS
+        - 60_000.0;
     WindowRecord {
         consent: RecordConsent::Enabled,
         scope: Some(scope),
@@ -130,7 +136,7 @@ fn dead_owner_window(scope: ConsentScope, session_hash: &str) -> WindowRecord {
             pid: 2_147_483_647,
             boot_id: "boot-dead".into(),
         },
-        heartbeat_at: -1_000_000.0,
+        heartbeat_at: stale_heartbeat_at,
         epoch: Some("0123456789abcdef".into()),
         seq: 3,
         sample_rate: 0.0,

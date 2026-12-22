@@ -99,9 +99,11 @@ const LEGACY_SCAN_LOCK: &str = "active.lock";
 /// Test seams for the digest store: the non-blocking lock attempt, the instant a scan directory
 /// first exists, and the instant the stable scan lock has been acquired, so a test can place a
 /// retention sweep or a concurrent writer inside those windows.
+pub type TryLockFn = Arc<dyn Fn(&fs::File) -> Result<(), fs::TryLockError> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionDigestStoreSeams {
-    pub try_lock: Arc<dyn Fn(&fs::File) -> Result<(), fs::TryLockError> + Send + Sync>,
+    pub try_lock: TryLockFn,
     pub after_directory_created: Arc<dyn Fn(&Path) + Send + Sync>,
     pub after_lock_acquired: Arc<dyn Fn(&Path) + Send + Sync>,
 }

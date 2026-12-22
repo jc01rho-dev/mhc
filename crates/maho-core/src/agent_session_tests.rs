@@ -2605,11 +2605,12 @@ async fn provider_hydration_projects_incomplete_assistant_blocks_without_touchin
         mixed["id"].as_str().map(str::to_owned),
         last["id"].as_str().map(str::to_owned),
     ];
-    let captured = lock(&observed);
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].0, provider_messages);
-    assert_eq!(captured[0].1, expected_entry_ids);
-    drop(captured);
+    {
+        let captured = lock(&observed);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, provider_messages);
+        assert_eq!(captured[0].1, expected_entry_ids);
+    }
     assert!(
         expected_entry_ids
             .iter()

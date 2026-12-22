@@ -166,7 +166,7 @@ pub async fn acquire_claude_code_with(
         return Err("Claude Code package failed its integrity check; nothing was installed".into());
     }
     let install = || -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_ref()));
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
         let entry_name = PathBuf::from("package").join(executable_name());
         for entry in archive.entries()? {
             let mut entry = entry?;
