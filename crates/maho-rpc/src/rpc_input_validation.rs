@@ -29,6 +29,8 @@ pub const APPROVALS_CONTEXT_KEY: &str = "approvals";
 pub const APPROVALS_REFUSE: &str = "refuse";
 pub const TOOLS_EXCLUDE_MAX_NAMES: usize = 128;
 pub const TOOL_NAME_MAX_CHARS: usize = 64;
+/// `RPC_INBOUND_LIMITS.images`: the most attachment parts one inbound prompt may carry.
+pub const MAX_PROMPT_MEDIA_PARTS: usize = 64;
 
 fn string(value: &Value, key: &str) -> bool {
     value.get(key).is_some_and(Value::is_string)
@@ -128,6 +130,20 @@ pub fn rpc_command_payload_error(command: &Value) -> Option<&'static str> {
         }
         Some("set_fast_mode") if !command.get("enabled").is_some_and(Value::is_boolean) => {
             Some("set_fast_mode requires a boolean 'enabled' field.")
+        }
+        Some("prompt")
+            if command.get("content").is_some_and(|content| {
+                !content.as_array().is_some_and(|parts| {
+                    parts.len() <= MAX_PROMPT_MEDIA_PARTS
+                        && parts
+                            .iter()
+                            .all(maho_tools::media_file::is_valid_media_part)
+                })
+            }) =>
+        {
+            Some(
+                "prompt content must be an array of at most 64 audio or video parts, each with type, data, and a mimeType for that type.",
+            )
         }
         Some("append_user_message") if !command.get("content").is_some_and(valid_content) => {
             Some("append_user_message content must be a string or text/image content array.")
@@ -676,6 +692,39 @@ mod tests {
         assert_eq!(
             check(json!({"type":"prompt","message":"hi","clientMessageId":"hostile:1"})),
             None
+        );
+    }
+    #[test]
+    fn prompt_content_accepts_only_matching_audio_and_video_parts() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        assert_eq!(
+            check(json!({"type":"prompt","message":"inspect","content":[
+                {"type":"audio","mimeType":"audio/wav","data":"AQID"},
+                {"type":"video","mimeType":"video/mp4","data":"BAUG"}
+            ]})),
+            None
+        );
+        assert_eq!(check(json!({"type":"prompt","message":"inspect"})), None);
+        let many = |count: usize| {
+            let part = json!({"type":"audio","mimeType":"audio/wav","data":"AQID"});
+            check(json!({"type":"prompt","message":"inspect","content":vec![part; count]}))
+        };
+        assert_eq!(many(MAX_PROMPT_MEDIA_PARTS), None);
+        assert!(many(MAX_PROMPT_MEDIA_PARTS + 1).is_some());
+        assert!(
+            check(json!({"type":"prompt","message":"inspect","content":[
+                {"type":"audio","mimeType":"video/mp4","data":"AQID"}
+            ]}))
+            .is_some()
+        );
+        assert!(
+            check(json!({"type":"prompt","message":"inspect","content":[
+                {"type":"audio","mimeType":"audio/wav","data":""}
+            ]}))
+            .is_some()
+        );
+        assert!(
+            check(json!({"type":"prompt","message":"inspect","content":"audio/wav"})).is_some()
         );
     }
     #[test]

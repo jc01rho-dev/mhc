@@ -211,6 +211,7 @@ async fn attach_prompts(
         .map(|text| AttachPrompt {
             text: text.clone(),
             images: Vec::new(),
+            media: Vec::new(),
         })
         .collect();
     if parsed.file_args.is_empty() {
@@ -219,6 +220,7 @@ async fn attach_prompts(
             out.push(AttachPrompt {
                 text: first.clone(),
                 images: Vec::new(),
+                media: Vec::new(),
             });
         }
         out.extend(rest);
@@ -228,6 +230,7 @@ async fn attach_prompts(
     let mut out = vec![AttachPrompt {
         text: format!("{}{}", processed.text, first.map_or("", String::as_str)),
         images: processed.images,
+        media: processed.content,
     }];
     out.extend(rest);
     Ok(out)
@@ -346,6 +349,7 @@ mod tests {
                 prompts: vec![AttachPrompt {
                     text: "hi".into(),
                     images: Vec::new(),
+                    media: Vec::new(),
                 }],
             })
         );

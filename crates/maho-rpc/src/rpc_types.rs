@@ -174,6 +174,8 @@ pub enum RpcCommandBody {
     Prompt {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         images: Option<Vec<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,

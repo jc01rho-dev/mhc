@@ -33,7 +33,7 @@ pub async fn run_print_runtime(
     runtime: &maho_core::agent_session_runtime::AgentSessionRuntime,
     scope: &maho_ai::node::provider_scope::ProviderScope,
     json_mode: bool,
-    initial: Option<(String, Vec<maho_ai::types::ImageContent>)>,
+    initial: Option<(String, Vec<maho_ai::types::ImageContent>, Vec<ContentBlock>)>,
     messages: &[String],
     output: impl tokio::io::AsyncWrite + Unpin,
     diagnostics: impl tokio::io::AsyncWrite + Unpin,
@@ -61,7 +61,7 @@ pub async fn run_print_runtime(
 pub async fn run_print_session(
     session: &maho_core::agent_session::AgentSession,
     json_mode: bool,
-    initial: Option<(String, Vec<maho_ai::types::ImageContent>)>,
+    initial: Option<(String, Vec<maho_ai::types::ImageContent>, Vec<ContentBlock>)>,
     messages: &[String],
     mut output: impl tokio::io::AsyncWrite + Unpin,
     mut diagnostics: impl tokio::io::AsyncWrite + Unpin,
@@ -106,12 +106,13 @@ pub async fn run_print_session(
     // session never settles a turn, so no `agent_idle` is expected and the runner must not wait.
     let ran_prompt = initial.is_some() || !messages.is_empty();
     let prompts = async {
-        if let Some((text, images)) = initial {
+        if let Some((text, images, content)) = initial {
             session
                 .prompt(
                     &text,
                     maho_core::agent_session::PromptOptions {
                         images: Some(images),
+                        media: content,
                         session_title_prompt: Some(
                             maho_core::agent_session::SessionTitlePrompt::Disabled,
                         ),
@@ -441,6 +442,7 @@ pub struct PrintModeOptions {
     pub messages: Vec<String>,
     pub initial_message: Option<String>,
     pub initial_images: Vec<maho_ai::types::ImageContent>,
+    pub initial_content: Vec<ContentBlock>,
 }
 /// Run print (single-shot) mode: send the prompts, output the result, return the exit code
 /// (senpi `runPrintMode`).
@@ -451,9 +453,13 @@ pub async fn run_print_mode(
     output: impl tokio::io::AsyncWrite + Unpin,
     diagnostics: impl tokio::io::AsyncWrite + Unpin,
 ) -> std::io::Result<i32> {
-    let initial = options
-        .initial_message
-        .map(|text| (text, options.initial_images.clone()));
+    let initial = options.initial_message.map(|text| {
+        (
+            text,
+            options.initial_images.clone(),
+            options.initial_content.clone(),
+        )
+    });
     run_print_runtime(
         runtime,
         scope,

@@ -99,6 +99,23 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
     }
 }
 
+/// Registers every history fold the session folds once while its file loads (senpi `foldAtLoad`):
+/// the core reducers, the builtin extensions' reducers and the persona record. Idempotent, so each
+/// entry point that can open a session file calls it before the open.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::register_load_folds();
+    maho_ext_gpt_apply_patch::extension::register_history_load_folds();
+    maho_ext_handoff_hint::index::register_history_load_folds();
+    maho_ext_builtin_loose::prompt_url_widget::register_history_load_folds();
+    maho_ext_ttsr::index::register_history_load_folds();
+    maho_rpc::session_persona::register_history_load_folds();
+    maho_core::session_history_reduce::fold_at_load(
+        maho_ext_tool_search::activation_history::activation_markers_key(),
+        maho_ext_tool_search::activation_history::activation_markers_initial,
+        maho_ext_tool_search::activation_history::activation_markers_add,
+    );
+}
+
 /// MIT profile: startup config notices (migration + load diagnostics), the config hot-reload watch,
 /// the session-start model profile and the LSP tools (`maho-lsp`, linking through the `mhc-lsp`
 /// daemon when it sits beside the executable), the subagent delegation tools (`maho-task`),

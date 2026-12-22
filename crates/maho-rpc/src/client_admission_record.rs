@@ -74,9 +74,19 @@ pub struct PreparedAdmissionInput {
     pub client_turn_id: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<PreparedMedia>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<PreparedImage>>,
     pub mode: PreparedInputMode,
     pub enqueue_order: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedMedia {
+    pub r#type: String,
+    pub data: String,
+    pub mime_type: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +145,11 @@ pub fn parse_client_admission_record(value: &serde_json::Value) -> Option<Client
                     .images
                     .as_ref()
                     .is_none_or(|images| images.iter().all(|image| image.r#type == "image"))
+                && prepared.content.as_ref().is_none_or(|content| {
+                    content
+                        .iter()
+                        .all(|part| matches!(part.r#type.as_str(), "audio" | "video"))
+                })
         }
         _ => value.get("prepared").is_none_or(serde_json::Value::is_null),
     };
@@ -206,6 +221,25 @@ pub fn client_input_fingerprint(command: &serde_json::Value) -> String {
         payload.insert("clientTurnId".into(), turn);
     }
     if kind == "prompt" {
+        if let Some(content) = command
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .filter(|content| !content.is_empty())
+        {
+            let parts = content
+                .iter()
+                .map(|part| {
+                    let mut out = serde_json::Map::new();
+                    for key in ["type", "data", "mimeType"] {
+                        if let Some(value) = part.get(key) {
+                            out.insert(key.into(), value.clone());
+                        }
+                    }
+                    serde_json::Value::Object(out)
+                })
+                .collect();
+            payload.insert("content".into(), serde_json::Value::Array(parts));
+        }
         for key in ["streamingBehavior", "thinkingLevel", "sessionTitlePrompt"] {
             if let Some(value) = field(key) {
                 payload.insert(key.into(), value);
@@ -275,6 +309,60 @@ mod tests {
             client_input_fingerprint(&json!({"type":"steer","message":"m"}))
         );
     }
+    #[test]
+    fn fingerprint_covers_prompt_media_and_ignores_an_empty_list() {
+        let plain = client_input_fingerprint(&json!({"type":"prompt","message":"m"}));
+        let empty = client_input_fingerprint(&json!({"type":"prompt","message":"m","content":[]}));
+        assert_eq!(plain, empty);
+        let with_media = client_input_fingerprint(&json!({
+            "type":"prompt","message":"m",
+            "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+        }));
+        assert_ne!(plain, with_media);
+        let expected = hex::encode(Sha256::digest(
+            br#"{"type":"prompt","message":"m","images":[],"content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}],"expandPromptTemplates":true,"unknownCommandAsText":false}"#,
+        ));
+        assert_eq!(with_media, expected);
+        let steer = client_input_fingerprint(&json!({
+            "type":"steer","message":"m",
+            "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+        }));
+        assert_eq!(
+            steer,
+            client_input_fingerprint(&json!({"type":"steer","message":"m"}))
+        );
+    }
+
+    #[test]
+    fn a_queued_record_keeps_audio_and_video_content_and_refuses_other_part_types() {
+        let queued = json!({
+            "clientMessageId":"c1","durableSessionId":"d","fingerprint":"f",
+            "disposition":"queued","state":"queued","prepared":{
+                "text":"hi",
+                "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}],
+                "mode":"followUp","enqueueOrder":1
+            }
+        });
+        let record = parse_client_admission_record(&queued).expect("queued with media");
+        let AdmissionState::Queued { prepared } = &record.state else {
+            panic!("queued record");
+        };
+        assert_eq!(
+            prepared.content.as_ref().map(Vec::len),
+            Some(1),
+            "the prepared content round-trips"
+        );
+        let invalid = json!({
+            "clientMessageId":"c1","durableSessionId":"d","fingerprint":"f",
+            "disposition":"queued","state":"queued","prepared":{
+                "text":"hi",
+                "content":[{"type":"image","data":"AQID","mimeType":"image/png"}],
+                "mode":"followUp","enqueueOrder":1
+            }
+        });
+        assert!(parse_client_admission_record(&invalid).is_none());
+    }
+
     #[test]
     fn record_without_source_restores_unknown() {
         let input: PreparedInput =

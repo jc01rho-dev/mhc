@@ -80,7 +80,7 @@ fn message_text(content: &Value) -> String {
                 if part["type"] == "text" {
                     part["text"].as_str().unwrap_or_default().to_owned()
                 } else {
-                    "[image]".to_owned()
+                    format!("[{}]", part["type"].as_str().unwrap_or_default())
                 }
             })
             .collect::<Vec<_>>()
@@ -400,6 +400,21 @@ mod tests {
         renderer.prepend(&history());
         assert_eq!(renderer.row_count(), 1);
         assert!(rendered(&mut renderer).contains("Previous"));
+    }
+
+    #[test]
+    fn a_media_part_shows_its_own_type() {
+        let mut renderer = renderer();
+        renderer.prepend(&[json!({
+            "type": "message", "id": "media", "parentId": null, "timestamp": "2026-01-01",
+            "message": {"role": "user", "timestamp": 1, "content": [
+                {"type": "audio", "data": "AQID", "mimeType": "audio/wav"},
+                {"type": "video", "data": "BAUG", "mimeType": "video/mp4"},
+            ]},
+        })]);
+        let text = rendered(&mut renderer);
+        assert!(text.contains("[audio]"), "{text}");
+        assert!(text.contains("[video]"), "{text}");
     }
 
     #[test]

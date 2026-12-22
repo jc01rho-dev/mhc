@@ -255,3 +255,47 @@ async fn read_keeps_png_for_alpha_image_that_must_be_resized() {
         other => panic!("unexpected content {other:?}"),
     }
 }
+
+async fn read_named_bytes(bytes: Vec<u8>, name: &str) -> ToolResult {
+    let directory = tempfile::tempdir().expect("media directory");
+    std::fs::write(directory.path().join(name), bytes).expect("media fixture");
+    let tool = create_read_tool_definition(directory.path().into(), ReadToolOptions::default());
+    (tool.execute)(ToolCall {
+        id: "media",
+        params: json!({"path": name}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("media read")
+}
+
+#[tokio::test]
+async fn read_preserves_audio_and_video_bytes_by_extension() {
+    let bytes = vec![0u8, 255, 128, 1];
+    for (kind, name, mime) in [
+        ("audio", "tone.WAV", "audio/wav"),
+        ("video", "clip.mp4", "video/mp4"),
+    ] {
+        let result = read_named_bytes(bytes.clone(), name).await;
+        assert_eq!(result.content.len(), 2);
+        assert_eq!(
+            result.content[0],
+            ToolContent::text(format!("Read {kind} file [{mime}, {} bytes]", bytes.len()))
+        );
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let expected = if kind == "audio" {
+            ToolContent::Audio {
+                data,
+                mime_type: mime.into(),
+            }
+        } else {
+            ToolContent::Video {
+                data,
+                mime_type: mime.into(),
+            }
+        };
+        assert_eq!(result.content[1], expected);
+    }
+}

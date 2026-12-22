@@ -1652,6 +1652,21 @@ pub trait SessionManager: ToolSessionManager {
         self.for_each_entry(&mut |entry| add(&mut state, &entry.data));
         state
     }
+    /// Folds a keyed, memoized fold over the branch leading to `tip` (senpi `reduceHistory(reducer, { branch })`):
+    /// a host that folded the branch at the initial load answers without walking it. The default folds `get_branch()`.
+    fn reduce_branch_history_memoized(
+        &self,
+        _key: usize,
+        _tip: &str,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        let mut state = initial();
+        for entry in self.get_branch() {
+            add(&mut state, &entry.data);
+        }
+        state
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         None
     }
