@@ -7646,6 +7646,153 @@ async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when
     session.dispose().await;
 }
 
+/// A session whose context sits `last_input_tokens` into a 450,000-token window, answering a summary, then a reply.
+fn delivery_compaction_session(last_input_tokens: u64) -> AgentSession {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![FauxModelDefinition {
+            id: "private-model".to_owned(),
+            context_window: Some(450_000),
+            max_tokens: Some(4_096),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message("private-summary", Default::default()).into(),
+        faux_assistant_message("private-answer", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    keep_custom_messages(&session);
+    let model = provider.get_model(Some("private-model")).expect("model");
+    session.agent.set_model(model.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            json!({"enabled":true,"keepRecentTokens":100,"reserveTokens":10_000,"reserveScalingEnabled":true}),
+        )]))
+    });
+    for input_tokens in [300, 800, last_input_tokens] {
+        let mut reply = faux_assistant_message("previous reply", Default::default());
+        reply.api = model.api.clone();
+        reply.provider = model.provider.clone();
+        reply.model = model.id.clone();
+        reply.usage.input = input_tokens;
+        reply.usage.total_tokens = input_tokens;
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "history ".repeat(300)}],
+                "timestamp": 1,
+            }));
+            manager.append_message(serde_json::to_value(reply).expect("assistant"))
+        });
+    }
+    session.rebuild_session_context().expect("context");
+    session
+}
+
+// senpi#8704 "distinguishes the %s gate when both compactions report pre_prompt". The history alone fills the window
+// for `pre_prompt`; for `final` only the delivery's own text, which the first gate does not measure, does.
+#[tokio::test]
+async fn a_delivery_names_the_gate_whose_compaction_it_waits_on() {
+    use crate::delivery_timing::tests::{current_scenario, records_of, wait_for_parent};
+    if let Some(gate) = current_scenario() {
+        let at_final = gate == "final";
+        let session = delivery_compaction_session(if at_final { 431_000 } else { 449_804 });
+        let admitted = session
+            .admit_external_message(
+                &json!({
+                    "delivery_id": "private-id",
+                    "text": "extra ".repeat(if at_final { 5_000 } else { 1 }),
+                    "deliverAs": "followUp",
+                }),
+                &json!({}),
+            )
+            .expect("admit");
+        assert_eq!(admitted["kind"], "started");
+        session.wait_for_idle().await;
+        assert_eq!(
+            session.external_admission().list(),
+            json!({"pending": [], "emitted": ["private-id"]})
+        );
+        session.dispose().await;
+        return wait_for_parent();
+    }
+    let test = "agent_session::tests::a_delivery_names_the_gate_whose_compaction_it_waits_on";
+    let compaction = |gate: &str| {
+        [
+            format!("{gate}.compact start"),
+            format!("{gate}.summary_history start"),
+            format!("{gate}.summary_history finish"),
+            format!("{gate}.compact finish"),
+        ]
+    };
+    for gate in ["pre_prompt", "final"] {
+        let mut expected = Vec::new();
+        for step in ["pre_prompt", "before_agent_start", "final"] {
+            expected.push(format!("{step} start"));
+            if step == gate {
+                expected.extend(compaction(gate));
+            }
+            expected.push(format!("{step} finish"));
+        }
+        expected.extend(["persist start", "persist finish"].map(str::to_owned));
+        assert_eq!(records_of(test, gate, "persist finish"), expected, "{gate}");
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_waiting_for_the_running_prompt_times_the_existing_work() {
+    use crate::delivery_timing::tests::{current_scenario, records_of, wait_for_parent};
+    if current_scenario().is_some() {
+        let (session, _provider) = ledger_session(vec![
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+        ]);
+        keep_custom_messages(&session);
+        let busy = session.prompt_admission.lock().await;
+        let turn = session.trigger_custom_message_turn(queued_delivery_carrier("d1"), None, 0);
+        tokio::pin!(turn);
+        assert!(futures::poll!(&mut turn).is_pending());
+        drop(busy);
+        turn.await.expect("the delivery's turn");
+        session.dispose().await;
+        return wait_for_parent();
+    }
+    let records = records_of(
+        "agent_session::tests::a_delivery_waiting_for_the_running_prompt_times_the_existing_work",
+        "busy",
+        "persist finish",
+    );
+    assert_eq!(
+        records[..3],
+        [
+            "existing_work start",
+            "existing_work finish",
+            "pre_prompt start"
+        ]
+    );
+}
+
 // senpi#7513 (review point 1): a delivery that cannot be retained answers exactly
 // `delivery_not_persisted: ...` and leaves no admission behind, so a restart cannot replay it.
 #[tokio::test]

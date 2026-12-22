@@ -6,6 +6,7 @@ mod model_admission;
 mod parent_extensions;
 mod protocol_client;
 mod rpc_process;
+mod rpc_process_allowed_providers;
 mod spawn;
 mod terminate;
 mod turn_outcome;

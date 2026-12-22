@@ -175,6 +175,7 @@ fn started_detail(
         subagent_type,
         model: item.model.clone(),
         resolved_model: start.resolved_model().cloned(),
+        route: start.route().cloned(),
         status: start.status().to_string(),
         queue_position: start.queue_position(),
         skills: skills.cloned(),

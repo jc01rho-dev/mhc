@@ -8,6 +8,8 @@ use omo_computer_session::Session;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
+#[cfg(test)]
+mod listing_tests;
 mod refusals;
 use refusals::{host_failure, refused, refused_call, unresolved};
 
@@ -114,6 +116,7 @@ fn dispatch(session: &mut Session, name: &str, params: Value) -> Result<Value, F
             parse::<omo_computer_core::params::EmptyParams>(params)?;
             json!(session.displays().map_err(|r| refused(&r))?)
         }
+        Method::Windows => json!(session.windows(parse(params)?).map_err(|r| refused(&r))?),
         Method::Capture => json!(session.capture(parse(params)?).map_err(|r| refused(&r))?),
         Method::Click => json!(session
             .click(parse(params)?)

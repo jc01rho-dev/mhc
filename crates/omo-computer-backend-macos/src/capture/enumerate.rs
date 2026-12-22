@@ -171,6 +171,7 @@ fn record(
         } else {
             Placement::Unknown
         },
+        in_use: false,
         minimized: ax.minimized,
         elevated: false,
         z,

@@ -411,6 +411,42 @@ async fn test_11_arms_stop_path_once_per_chord() {
 }
 
 #[tokio::test]
+async fn failed_restart_relatched_stop_remains_suspended() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = HashMap::new();
+    env.insert(
+        "FAKE_ENGINE_STOP_MARKER".to_string(),
+        dir.path()
+            .join("stop-marker")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let log = SpawnLog::new(env);
+    let service = DesktopService::new(DesktopServiceOptions {
+        create_child: Some(log.factory.clone()),
+        on_notification: Some(log.notification_tracer(0)),
+    });
+    service.open(Default::default()).await.unwrap();
+    service
+        .ensure_stop_path("ctrl+alt+shift+escape")
+        .await
+        .unwrap();
+    assert!(service.stop().await.unwrap().suspended);
+    assert!(
+        service
+            .call("windows", json!({ "fake": "exit" }), CallOptions::default())
+            .await
+            .is_err()
+    );
+
+    assert!(service.stop_path_status().await.is_err());
+    log.nth_request("stopPath.start", 2).await;
+    log.nth_request("stopPath.stop", 2).await;
+    assert!(service.latched_stop());
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_12_acquiring_reacquires_before_every_engine_spawn() {
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
     let spawned = Arc::new(std::sync::Mutex::new(Vec::new()));

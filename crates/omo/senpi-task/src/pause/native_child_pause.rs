@@ -36,7 +36,7 @@ pub enum NativePauseError {
     Engine(String),
 }
 impl NativePauseError {
-    pub fn code(&self) -> &str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Unavailable { .. } => "native_pause_unavailable",
             Self::Refused { .. } => "native_resume_refused",

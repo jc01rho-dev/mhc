@@ -91,8 +91,18 @@ for line in sys.stdin:
     elif method == "capabilities":
         reply(req_id, capabilities)
     elif method in ("stopPath.start", "stopPath.status"):
+        marker = os.environ.get("FAKE_ENGINE_STOP_MARKER")
+        if method == "stopPath.start" and marker and os.path.exists(marker):
+            send({"method": "stopPath.changed", "params": get_status()})
         reply(req_id, get_status())
     elif method == "stopPath.stop":
+        marker = os.environ.get("FAKE_ENGINE_STOP_MARKER")
+        if marker and os.path.exists(marker):
+            fail(req_id, "Internal", "injected stop failure")
+            continue
+        if marker:
+            with open(marker, "w", encoding="utf-8") as file:
+                file.write("stopped")
         suspended = True
         send({"method": "stopPath.changed", "params": get_status()})
         reply(req_id, get_status())

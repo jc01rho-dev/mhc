@@ -516,7 +516,7 @@ fn a_retained_receipt_exposes_each_refusal_without_changing_its_original_admissi
             }
             other => panic!("expected a replay, got {other:?}"),
         }
-        let rows = store.list(Some("target"), None).expect("list");
+        let rows = store.list(Some("target"), None, None).expect("list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, DeliveryState::Refused);
         assert_eq!(rows[0].reason.as_deref(), Some(reason.as_str()));
@@ -644,7 +644,10 @@ fn a_queued_row_is_pending_until_its_lifetime_passes_and_then_settles_expired() 
             reason: ReceiptRefusalReason::Expired
         }
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Refused);
     assert_eq!(row.reason.as_deref(), Some("expired"));
     let marker = maho_omo_gateway::gateway_inbox_directory(dir.path(), "target").join("d-1");
@@ -663,6 +666,7 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: "d-1".to_owned(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })
@@ -702,7 +706,10 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         ),
         ReceiptOutcome::Applied
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Applied);
 }
 
@@ -773,6 +780,58 @@ fn device_refusal(
         store
             .refuse_queued(now, &delivery_id, RefusalReason::Expired)
             .expect("refuse")
+    );
+}
+
+#[test]
+fn a_settled_outcome_is_read_without_the_writer_lock_unless_a_session_receipt_needs_refreshing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    let now = clock.load(Ordering::Relaxed);
+    device_refusal(&store, &connection, 0, now);
+    let before = store.stats().transactions;
+    assert_eq!(
+        store
+            .receipt_outcome(&ReceiptOutcomeRequest {
+                now,
+                principal: "device:peer".to_owned(),
+                delivery_id: "d-0".to_owned(),
+                target_durable_id: "target-0".to_owned(),
+                session_path: None,
+            })
+            .expect("outcome"),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before,
+        "a peer's terminal outcome comes from the read snapshot"
+    );
+
+    store
+        .enqueue(&send("d-session", "target", now))
+        .expect("enqueue");
+    assert!(
+        store
+            .refuse_queued(now, "d-session", RefusalReason::Expired)
+            .expect("refuse")
+    );
+    let before = store.stats().transactions;
+    assert_eq!(
+        outcome_of(&store, "d-session", now, None),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before + 1,
+        "a session takes the writer to refresh its saved receipt"
     );
 }
 

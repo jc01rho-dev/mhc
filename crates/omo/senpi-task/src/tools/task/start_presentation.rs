@@ -12,6 +12,9 @@ pub trait StartedView {
     fn resolved_model(&self) -> Option<&ResolvedModelRecord> {
         None
     }
+    fn route(&self) -> Option<&crate::manager::task_route::TaskRoute> {
+        None
+    }
 }
 
 impl StartedView for StartedTask {
@@ -33,6 +36,9 @@ impl StartedView for StartedTask {
 
     fn resolved_model(&self) -> Option<&ResolvedModelRecord> {
         self.resolved_model.as_ref()
+    }
+    fn route(&self) -> Option<&crate::manager::task_route::TaskRoute> {
+        self.route.as_ref()
     }
 }
 

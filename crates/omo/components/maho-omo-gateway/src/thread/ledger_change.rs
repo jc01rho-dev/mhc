@@ -130,58 +130,28 @@ pub fn apply_ledger_change(store: &dyn GatewayStoreApi, change: &LedgerChange) -
                     limit: None,
                 };
             }
-            let opener = match store.thread_opener(created) {
-                Ok(opener) => opener,
-                Err(error) => {
-                    return LedgerAnswer::Refused {
-                        code: "invalid_arguments".to_owned(),
-                        message: error.message(),
-                        bytes: None,
-                        limit: None,
-                    };
-                }
-            };
-            match opener {
-                Some(opener) if opener.creator_durable_id == *to => LedgerAnswer::Ok,
-                None => match store.record_thread_creation(
-                    &super::store_extension_facade::ThreadCreationRecord {
-                        creator_durable_id: to.clone(),
-                        created_durable_id: created.clone(),
-                        creator_device: to_device.clone(),
-                        created_device: None,
-                    },
-                    store.now(),
-                ) {
-                    Ok(()) => LedgerAnswer::Ok,
-                    Err(error) => LedgerAnswer::Refused {
-                        code: "invalid_arguments".to_owned(),
-                        message: error.message(),
-                        bytes: None,
-                        limit: None,
-                    },
+            match store.hand_over_thread(
+                &HandOverRequest {
+                    created_durable_id: created.clone(),
+                    from_durable_id: from.clone(),
+                    to_durable_id: to.clone(),
+                    to_device: to_device.clone(),
+                    replica: true,
                 },
-                Some(_) => match store.hand_over_thread(
-                    &HandOverRequest {
-                        created_durable_id: created.clone(),
-                        from_durable_id: from.clone(),
-                        to_durable_id: to.clone(),
-                        to_device: to_device.clone(),
-                    },
-                    store.now(),
-                ) {
-                    Ok(HandOverResult::Ok) => LedgerAnswer::Ok,
-                    Ok(HandOverResult::Refused { code, message }) => LedgerAnswer::Refused {
-                        code: code.to_owned(),
-                        message,
-                        bytes: None,
-                        limit: None,
-                    },
-                    Err(error) => LedgerAnswer::Refused {
-                        code: "invalid_arguments".to_owned(),
-                        message: error.message(),
-                        bytes: None,
-                        limit: None,
-                    },
+                store.now(),
+            ) {
+                Ok(HandOverResult::Ok) => LedgerAnswer::Ok,
+                Ok(HandOverResult::Refused { code, message }) => LedgerAnswer::Refused {
+                    code: code.to_owned(),
+                    message,
+                    bytes: None,
+                    limit: None,
+                },
+                Err(error) => LedgerAnswer::Refused {
+                    code: "invalid_arguments".to_owned(),
+                    message: error.message(),
+                    bytes: None,
+                    limit: None,
                 },
             }
         }
@@ -271,10 +241,12 @@ mod tests {
                 .expect("opener");
             assert_eq!(opener.creator_durable_id, "heir");
             assert_eq!(opener.creator_device.as_deref(), Some("dev-c"));
+            let transactions = device.stats().transactions;
             assert_eq!(
                 apply_ledger_change(device.as_ref(), &change),
                 LedgerAnswer::Ok
             );
+            assert_eq!(device.stats().transactions, transactions);
         }
     }
 

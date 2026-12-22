@@ -28,6 +28,14 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         },
     ),
     (
+        "held_by_device_service",
+        CodeEntry {
+            namespaces: &["account"],
+            next_action: "This computer's device service holds the device; sign in from the OmO desktop app to share it, never forget it here.",
+            retires_with: None,
+        },
+    ),
+    (
         "device_limit",
         CodeEntry {
             namespaces: &["account"],
@@ -567,31 +575,31 @@ pub const HELD_CODES: &[(&str, HeldCode)] = &[
     (
         "approval_route_locked",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); answering a dialog is attach's, held for P1a-s",
+            note: "The attach surface owns dialog responses. Thread controls do not lock approval routes.",
         },
     ),
     (
         "approval_unavailable",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); answering a dialog is attach's, held for P1a-s",
+            note: "The attach surface owns dialog responses. Thread controls do not answer approvals.",
         },
     ),
     (
         "orphaned",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only)",
+            note: "A thread without a live holder is inactive. A control that needs a holder reports not_resumable.",
         },
     ),
     (
         "no_active_turn",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); an idle interrupt answers ok with interrupted false",
+            note: "Interrupting an idle thread succeeds with interrupted false.",
         },
     ),
     (
         "transport_closed",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); a closed socket maps to device_unavailable",
+            note: "The device SDK reports transport_closed. A thread reports device_unavailable before dispatch or an uncertain outcome after dispatch.",
         },
     ),
     (
@@ -626,6 +634,15 @@ pub fn held_code(code: &str) -> Option<&'static HeldCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_by_device_service_is_registered_for_account() {
+        // #13858: the code belongs to the account namespace and is registered, not held (mhc has no separate exit/surfaces table).
+        let entry = code_entry("held_by_device_service").expect("held_by_device_service");
+        assert!(entry.namespaces.contains(&"account"));
+        assert!(held_code("held_by_device_service").is_none());
+        assert!(crate::OMO_SDK_CODES.contains(&"held_by_device_service"));
+    }
 
     #[test]
     fn device_unavailable_replaces_the_retired_host_code() {

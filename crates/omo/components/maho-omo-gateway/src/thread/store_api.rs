@@ -18,9 +18,9 @@ use super::store_tool_receipts::{
     ToolReceiptReviseRequest, ToolReceiptScope, ToolReceiptSettleRequest,
 };
 use super::types::{
-    ClaimOutcome, ClaimRequest, DeliveryRow, EnqueueOutcome, EnqueueRequest, GatewayStoreStats,
-    IntakeOutcome, IntakeRequest, ProcessIdentity, ReceiptOutcome, ReconcileOutcome,
-    ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
+    ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, EnqueueOutcome, EnqueueRequest,
+    GatewayStoreStats, IntakeOutcome, IntakeRequest, ProcessIdentity, ReceiptOutcome,
+    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
 };
 
 pub type ExtensionErrorListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -118,6 +118,7 @@ pub trait GatewayStoreApi: Send + Sync {
         &self,
         target_durable_id: Option<&str>,
         root_id: Option<&str>,
+        states: Option<&[DeliveryState]>,
     ) -> Result<Vec<DeliveryRow>, StoreError>;
     fn is_referenced(&self, durable_id: &str) -> Result<bool, StoreError>;
     /// Each session's undelivered deliveries (omo#14428), keyed by durable id; a session holding none is absent.

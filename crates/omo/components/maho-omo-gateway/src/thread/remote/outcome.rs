@@ -344,6 +344,19 @@ pub fn engine_lacks_record(reason: &str) -> bool {
     ENGINE_LACKS_RECORD.contains(&reason) || reason.starts_with("Unknown command")
 }
 
+/// The refusals an omo update can change; every other reason the device sent is answered as its own refusal.
+const SERVICE_LACKS_LOCATE: [&str; 4] = [
+    "unsupported",
+    "unknown_type",
+    "unknown_method",
+    "not_supported",
+];
+
+/// Whether a locate refusal names a device service that lacks `session.locate` (an older build, #14181).
+pub fn service_lacks_locate(reason: &str) -> bool {
+    SERVICE_LACKS_LOCATE.contains(&reason) || engine_lacks_record(reason)
+}
+
 // #15887: the device service's own answers for a record or a type it does not take. With the reasons above, the only
 // refusals an omo update can change; every other reason the device sent is answered as its own refusal.
 const SERVICE_LACKS_RECORD: [&str; 2] = ["unsupported", "unknown_type"];

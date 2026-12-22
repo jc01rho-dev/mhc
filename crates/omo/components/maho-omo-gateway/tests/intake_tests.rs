@@ -77,7 +77,7 @@ fn an_attested_record_is_one_queued_row_under_its_ledger_key() {
     assert_eq!(position, 1);
     assert!(!deduplicated);
     let row = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .find(|row| row.delivery_id == row_id)
@@ -104,7 +104,7 @@ fn a_repeat_from_the_same_device_answers_the_first_row_and_stores_nothing_new() 
     assert_eq!(first_row, second_row);
     assert!(!first_deduplicated);
     assert!(second_deduplicated);
-    assert_eq!(store.list(Some("lead"), None).expect("list").len(), 1);
+    assert_eq!(store.list(Some("lead"), None, None).expect("list").len(), 1);
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn the_same_delivery_id_from_another_device_is_a_second_row() {
         .expect("second");
     assert_ne!(queued(&first).0, queued(&second).0);
     assert_eq!(queued(&second).1, "device:desktop/delivery-1");
-    assert_eq!(store.list(Some("lead"), None).expect("list").len(), 2);
+    assert_eq!(store.list(Some("lead"), None, None).expect("list").len(), 2);
 }
 
 #[test]
@@ -132,7 +132,12 @@ fn a_steer_to_a_session_that_is_not_running_is_a_turn_conflict() {
         IntakeOutcome::Refused { code, .. } => assert_eq!(code.as_str(), "turn_conflict"),
         other => panic!("expected turn_conflict, got {other:?}"),
     }
-    assert!(store.list(Some("lead"), None).expect("list").is_empty());
+    assert!(
+        store
+            .list(Some("lead"), None, None)
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -187,7 +192,12 @@ fn a_malformed_record_is_refused_before_anything_is_stored() {
         IntakeOutcome::Refused { code, .. } => assert_eq!(code.as_str(), "invalid_arguments"),
         other => panic!("expected invalid_arguments, got {other:?}"),
     }
-    assert!(store.list(Some("lead"), None).expect("list").is_empty());
+    assert!(
+        store
+            .list(Some("lead"), None, None)
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]

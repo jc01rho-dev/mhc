@@ -6,6 +6,7 @@ pub use definitions::LspMcpTool;
 pub use definitions::LspToolKind;
 pub use definitions::lsp_mcp_tools;
 pub use handlers::execute_lsp_diagnostics;
+pub use handlers::execute_lsp_diagnostics_with_manager;
 pub use handlers::execute_lsp_find_references;
 pub use handlers::execute_lsp_format;
 pub use handlers::execute_lsp_goto_definition;

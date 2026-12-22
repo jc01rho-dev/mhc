@@ -21,17 +21,32 @@ pub fn assert_pinned_model_honoured(
     let (Some(selected), Some(effective)) = (selected, session.model()) else {
         return Ok(());
     };
-    let fallback_entry = CatalogModelIdentity::new(&selected.provider, &selected.id);
-    let entry = model
-        .downcast_ref::<CatalogModelIdentity>()
-        .or(Some(&fallback_entry));
     let registry = spec
         .model_registry
         .as_ref()
         .and_then(|registry| registry.downcast_ref::<std::sync::Arc<dyn PriorityPairingRegistry>>())
         .map(|registry| registry.as_ref());
     let registry = session.priority_pairing_registry().or(registry);
-    if started_on_pinned_model(&effective, &selected, entry, registry) {
+    let mut started_entry = session
+        .catalog_model()
+        .unwrap_or_else(|| CatalogModelIdentity::from_identity(&effective));
+    if started_entry.api.is_none() {
+        started_entry.api = effective
+            .api
+            .clone()
+            .or_else(|| registry.and_then(|registry| registry.get_api(&effective)));
+    }
+    let mut pinned_entry = model
+        .downcast_ref::<CatalogModelIdentity>()
+        .cloned()
+        .unwrap_or_else(|| CatalogModelIdentity::new(&selected.provider, &selected.id));
+    if pinned_entry.api.is_none() {
+        pinned_entry.api = selected
+            .api
+            .clone()
+            .or_else(|| registry.and_then(|registry| registry.get_api(&selected)));
+    }
+    if started_on_pinned_model(&started_entry, &selected, Some(&pinned_entry), registry) {
         return Ok(());
     }
     Err(RunnerError::new(
