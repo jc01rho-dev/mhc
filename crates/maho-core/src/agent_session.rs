@@ -441,7 +441,7 @@ pub struct QueuedInputOptions {
         Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
     pub client_turn_id: Option<String>,
     pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
-    pub on_queue_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_queue_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
     pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub source: Option<InputSource>,
     /// Internal: the input already went through `prompt()`, so a held session was already released for it.
@@ -10025,10 +10025,10 @@ impl AgentSession {
                         on_queued_input: options.on_queued_input.clone(),
                         preflight_abort: options.preflight_abort.clone(),
                         preflight_claim: options.preflight_claim.clone(),
-                        on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
-                            Arc::new(move || admitted(PromptDisposition::Queued))
-                                as Arc<dyn Fn() + Send + Sync>
-                        }),
+                        on_queue_admitted: options
+                            .prompt_admitted
+                            .clone()
+                            .map(|admitted| Arc::new(move |disposition| admitted(disposition))),
                         details: options.details.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
@@ -10040,6 +10040,7 @@ impl AgentSession {
             })
             .await?;
             if queued_disposition == PromptDisposition::Handled {
+                *disposition_reported = true;
                 return Ok(PromptDisposition::Handled);
             }
             if options.prompt_admitted.is_some() {
@@ -10064,8 +10065,8 @@ impl AgentSession {
                 );
                 self.run_kept_queue();
             }
-            // `queue_user_input` reports a queued input through `on_queue_admitted`; an input it
-            // handled itself (an input handler consumed it) reports nothing, so `prompt` reports it.
+            // `queue_user_input` reports both dispositions through `on_queue_admitted`: Queued for an
+            // input it queued, Handled for one an input handler consumed.
             return Ok(PromptDisposition::Queued);
         }
         let _admission = if let Some(signal) = &options.signal {
@@ -11131,7 +11132,7 @@ impl AgentSession {
             .await?
         else {
             if let Some(admitted) = &options.on_queue_admitted {
-                admitted();
+                admitted(PromptDisposition::Handled);
             }
             return Ok(PromptDisposition::Handled);
         };
@@ -11220,7 +11221,7 @@ impl AgentSession {
             update.is_none(),
         );
         if let Some(admitted) = &options.on_queue_admitted {
-            admitted();
+            admitted(PromptDisposition::Queued);
         }
         if let Some(update) = update {
             update.flush();

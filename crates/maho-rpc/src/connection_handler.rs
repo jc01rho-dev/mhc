@@ -5618,6 +5618,20 @@ mod new_session_tests {
             Vec::new(),
         )
         .await;
+        // The connection handler does not subscribe to the session: a binding streams the session's
+        // records into the same sink (session_binding.rs), so this test wires that stream itself.
+        let record_session = session.weak_accessor();
+        let record_abort_source = rpc.last_abort_source.clone();
+        let record_tx = records_tx.clone();
+        let _records = session.subscribe(Arc::new(move |event| {
+            let record = match record_session() {
+                Some(session) => rpc_session_event_record(&session, event, &record_abort_source),
+                None => crate::session_binding::session_event_record(event),
+            };
+            let _ = record_tx.send(record.unwrap_or_else(|error| {
+                serde_json::json!({"type":"rpc_error","error":error.to_string()})
+            }));
+        }));
         let line =
             serde_json::json!({"id":"p1","type":"prompt","message":"start"}).to_string();
         let dispatch = rpc.handle_input_line(&line);
