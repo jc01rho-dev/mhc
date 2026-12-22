@@ -222,7 +222,10 @@ mod tests {
         spec.parent_session_id = None;
         spec.root_session_id = None;
         let message = open(&spec, Some("2026.12.16-9"), true).expect_err("no ancestry");
-        assert!(message.contains("no parent or root session ID"), "{message}");
+        assert!(
+            message.contains("no parent or root session ID"),
+            "{message}"
+        );
         spec.require_ancestry = false;
         assert!(!open(&spec, None, false).expect("not demanded").0);
     }
