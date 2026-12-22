@@ -352,6 +352,36 @@ async fn enter_captures_editor_text_clears_draft_and_submits_native_prompt() {
     );
 }
 
+/// A startup message ending in a newline (`@clip.wav` alone builds one) keeps the media queued with it.
+#[tokio::test]
+async fn an_initial_message_with_a_trailing_newline_keeps_its_media() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let audio = maho_ai::types::ContentBlock::Audio(maho_ai::types::AudioContent {
+        data: "UklGRg==".into(),
+        mime_type: "audio/wav".into(),
+    });
+    let expected = serde_json::to_value(&audio).expect("audio json");
+    mode.enqueue_initial_message("listen\n", None, Some(vec![audio]));
+    mode.submit_editor().await.expect("submit");
+    let user = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .find(|entry| entry["message"]["role"] == "user")
+        .expect("user message");
+    assert!(
+        user["message"]["content"]
+            .as_array()
+            .is_some_and(|content| content.contains(&expected)),
+        "the audio part reaches the prompt: {user}"
+    );
+}
+
 async fn next_auth_lifecycle_event(
     mode: &mut maho_interactive::interactive_mode::InteractiveMode,
     events: &mut tokio::sync::broadcast::Receiver<

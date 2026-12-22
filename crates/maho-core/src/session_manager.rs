@@ -1869,7 +1869,11 @@ impl SessionManager {
                     blobs_dir: None,
                 },
             );
+            // senpi `foldAtLoad`: the load sees every entry with its strings once, so the reducers a reader
+            // answers synchronously fold here, before the strings become resident tokens.
+            let mut folds = crate::session_history_reduce::LoadFolds::create();
             let mut prepare = |entry: &mut Value| {
+                folds.add(entry);
                 staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
                 shrink_json_to_fit(entry);
             };
@@ -1926,11 +1930,15 @@ impl SessionManager {
                 self.rewrite_file();
                 // The migration rewrote the mirror as the whole history, so trimming below is free to
                 // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
+                // It also gave entries their ids and current shape, so the folds start over on those.
+                folds = crate::session_history_reduce::LoadFolds::create();
+                for entry in &self.file_entries {
+                    folds.add(&self.resident_store.materialize_cow(entry));
+                }
             }
             self.build_index();
-            // senpi `foldAtLoad`: the load already holds the whole history, so fold the reducers a
-            // reader answers synchronously once here and seed their memo before the mirror trims.
-            crate::session_history_reduce::seed_load_folds(
+            // Seeded before the trim below relinks the mirror.
+            folds.seed(
                 &self.history_reductions,
                 &self.file_entries,
                 self.leaf_id.as_deref(),
@@ -3505,8 +3513,8 @@ impl SessionManager {
                 .map(str::to_owned);
             path.push(entry);
         }
-        for entry in path.iter().rev() {
-            visit(*entry);
+        for entry in path.into_iter().rev() {
+            visit(entry);
         }
     }
 
@@ -8212,43 +8220,74 @@ mod tests {
         walked
     }
 
-    /// senpi#7600: a fold the caller keys itself keeps its state in the session, so a later call folds only the entries
-    /// appended since and still ends where a walk of the whole history does.
-    #[test]
-    fn a_load_fold_seeds_the_branch_memo_of_an_opened_session() {
-        fn initial() -> Value {
-            json!(0)
-        }
-        fn add(state: &mut Value, entry: &Value) {
-            *state = json!(state.as_i64().unwrap_or(0) + entry["data"]["n"].as_i64().unwrap_or(0));
-        }
-        fn project(entry: &Value) -> Option<Value> {
-            (entry["type"] == "custom" && entry["customType"] == "fold-probe")
-                .then(|| entry["data"]["n"].clone())
-        }
-        fn apply(state: &mut Value, fact: Value) {
-            *state = json!(state.as_i64().unwrap_or(0) + fact.as_i64().unwrap_or(0));
-        }
-        let key = 0x5eed_0001usize;
-        crate::session_history_reduce::fold_branch_at_load_json(key, initial, add, project, apply);
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path().to_string_lossy().into_owned();
-        let dir = tmp.path().join("sessions");
-        let dir_text = dir.to_string_lossy().into_owned();
-        let mut manager = SessionManager::create(&cwd, Some(dir_text.as_str()), None);
-        manager.append_custom("fold-probe", Some(json!({"n": 2})));
-        manager.append_custom("fold-probe", Some(json!({"n": 3})));
-        let path = manager.session_file().expect("session file").to_owned();
-        let leaf = manager.leaf_id().expect("leaf").to_owned();
-        drop(manager);
-        let opened =
-            SessionManager::open(&path, Some(dir_text.as_str()), None, None).expect("open");
-        assert_eq!(
-            opened.reduce_branch_history_keyed(key, &leaf, initial, add),
-            json!(5)
-        );
+    fn joined_probe_initial() -> Value {
+        json!("")
     }
 
+    fn joined_probe_add(_: &mut Value, _: &Value) {
+        panic!("the load seeded this branch, so nothing reads the history again");
+    }
+
+    fn joined_probe_project(entry: &Value) -> Option<Value> {
+        (entry["customType"] == "fold-probe").then(|| entry["data"].clone())
+    }
+
+    fn joined_probe_apply(state: &mut Value, fact: Value) {
+        *state = json!(format!(
+            "{}{}",
+            state.as_str().unwrap_or_default(),
+            fact.as_str().unwrap_or_default()
+        ));
+    }
+
+    /// Opens a session file made of `lines` and returns what the load folded for its leaf.
+    fn folded_at_load(lines: &[Value]) -> Value {
+        let key = 0x5eed_0001usize;
+        crate::session_history_reduce::fold_branch_at_load_json(
+            key,
+            joined_probe_initial,
+            joined_probe_add,
+            joined_probe_project,
+            joined_probe_apply,
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("2026-09-24T01-00-00-000Z_sess.jsonl");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, text).expect("write");
+        let opened = SessionManager::open(
+            &path.to_string_lossy(),
+            Some(&tmp.path().to_string_lossy()),
+            None,
+            None,
+        )
+        .expect("open");
+        let leaf = opened.leaf_id().expect("leaf").to_owned();
+        opened.reduce_branch_history_keyed(key, &leaf, joined_probe_initial, joined_probe_add)
+    }
+
+    #[test]
+    fn a_load_fold_sees_the_long_strings_of_the_active_branch() {
+        let long = "x".repeat(4096);
+        let probe = |id: &str, parent: Option<&str>, data: &str| json!({ "type": "custom", "id": id, "parentId": parent, "timestamp": "2026-09-24T01:00:01.000Z", "customType": "fold-probe", "data": data });
+        let folded = folded_at_load(&[
+            header("sess", Some(CURRENT_SESSION_VERSION), "/w"),
+            probe("a", None, &long),
+            probe("sibling", Some("a"), "sibling"),
+            probe("b", Some("a"), "end"),
+        ]);
+        assert_eq!(folded, json!(format!("{long}end")));
+    }
+
+    #[test]
+    fn a_load_fold_runs_over_the_migrated_entries_of_an_old_file() {
+        let long = "x".repeat(4096);
+        let probe = |data: &str| json!({ "type": "custom", "timestamp": "2026-09-24T01:00:01.000Z", "customType": "fold-probe", "data": data });
+        let folded = folded_at_load(&[header("sess", None, "/w"), probe(&long), probe("end")]);
+        assert_eq!(folded, json!(format!("{long}end")));
+    }
+
+    /// senpi#7600: a fold the caller keys itself keeps its state in the session, so a later call folds only the entries
+    /// appended since and still ends where a walk of the whole history does.
     #[test]
     fn reduce_history_keyed_folds_only_the_entries_appended_since_the_last_call() {
         let mut manager = SessionManager::in_memory("/tmp", None, None);

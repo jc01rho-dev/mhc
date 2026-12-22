@@ -6234,7 +6234,7 @@ impl InteractiveMode {
         if let Some(media) = media.filter(|media| !media.is_empty()) {
             self.submission_media
                 .borrow_mut()
-                .push_back((text.to_owned(), media));
+                .push_back((trimmed.to_owned(), media));
         }
         self.enqueue_submission(text, images);
     }

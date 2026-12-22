@@ -159,17 +159,6 @@ pub fn hint_history_add(state: &mut Value, entry: &Value) {
     }
 }
 
-/// Registers the branch fold so the session's initial load restores the hint history.
-pub fn register_history_load_folds() {
-    maho_core::session_history_reduce::fold_branch_at_load_json(
-        hint_history_key(),
-        hint_history_initial,
-        hint_history_add,
-        hint_history_projection,
-        hint_history_apply,
-    );
-}
-
 struct HintHistory {
     dismissed: bool,
     last_reply_at_ms: Option<i64>,
@@ -552,7 +541,7 @@ impl Extension for HandoffHint {
                     match event {
                         ExtensionEvent::SessionStart(_) => {
                             shared.disarm();
-                            let history = read_hint_history(&ctx);
+                            let history = read_hint_history(ctx);
                             {
                                 let mut state = lock(&shared.state);
                                 state.ctx = Some(ctx.clone());

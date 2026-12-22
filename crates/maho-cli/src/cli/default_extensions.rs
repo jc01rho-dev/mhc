@@ -104,8 +104,21 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// entry point that can open a session file calls it before the open.
 pub fn register_history_load_folds() {
     maho_core::session_history_reduce::register_load_folds();
-    maho_ext_gpt_apply_patch::extension::register_history_load_folds();
-    maho_ext_handoff_hint::index::register_history_load_folds();
+    // These extensions do not depend on maho-core, so their folds are registered from here.
+    maho_core::session_history_reduce::fold_branch_at_load_json(
+        maho_ext_gpt_apply_patch::extension::edit_tool_swap_key(),
+        maho_ext_gpt_apply_patch::extension::edit_tool_swap_initial,
+        maho_ext_gpt_apply_patch::extension::edit_tool_swap_add,
+        maho_ext_gpt_apply_patch::extension::edit_tool_swap_projection,
+        maho_ext_gpt_apply_patch::extension::edit_tool_swap_apply,
+    );
+    maho_core::session_history_reduce::fold_branch_at_load_json(
+        maho_ext_handoff_hint::index::hint_history_key(),
+        maho_ext_handoff_hint::index::hint_history_initial,
+        maho_ext_handoff_hint::index::hint_history_add,
+        maho_ext_handoff_hint::index::hint_history_projection,
+        maho_ext_handoff_hint::index::hint_history_apply,
+    );
     maho_ext_builtin_loose::prompt_url_widget::register_history_load_folds();
     maho_ext_ttsr::index::register_history_load_folds();
     maho_rpc::session_persona::register_history_load_folds();

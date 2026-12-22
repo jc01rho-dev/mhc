@@ -242,39 +242,47 @@ pub fn register_load_folds() {
     register_core_load_folds();
 }
 
-/// Runs every registered load fold over the history a session just read and seeds their memo
-/// (`LoadFolds.seed`): the load already holds the entries, so the first reader answers without IO.
-pub fn seed_load_folds(
-    reductions: &HistoryReductions,
-    entries: &[Value],
-    leaf_id: Option<&str>,
-    generation: u64,
-    count: usize,
-) {
-    register_core_load_folds();
-    let mut folds: Vec<Box<dyn LoadFold>> = {
+/// The registered folds for one load (senpi `LoadFolds`); `seed` hands their states to the loaded session's
+/// reductions, so the first reader answers without IO.
+pub struct LoadFolds {
+    folds: Vec<Box<dyn LoadFold>>,
+}
+
+impl LoadFolds {
+    pub fn create() -> Self {
+        register_core_load_folds();
         let list = registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        list.iter().map(|fold| (fold.factory)()).collect()
-    };
-    if folds.is_empty() {
-        return;
-    }
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) == Some("session") {
-            continue;
+        Self {
+            folds: list.iter().map(|fold| (fold.factory)()).collect(),
         }
-        for fold in &mut folds {
+    }
+
+    /// `entry` carries its real strings, never resident-store tokens: a fold reads message bodies.
+    pub fn add(&mut self, entry: &Value) {
+        if entry.get("type").and_then(Value::as_str) == Some("session") {
+            return;
+        }
+        for fold in &mut self.folds {
             fold.add(entry);
         }
     }
-    let path = branch_id_path(entries, leaf_id);
-    for fold in &mut folds {
-        fold.select_branch(&path);
-    }
-    for fold in folds {
-        fold.seed(reductions, generation, count);
+
+    /// `entries` supplies only the id links of the path to `leaf_id`, before a trim relinks them.
+    pub fn seed(
+        self,
+        reductions: &HistoryReductions,
+        entries: &[Value],
+        leaf_id: Option<&str>,
+        generation: u64,
+        count: usize,
+    ) {
+        let path = branch_id_path(entries, leaf_id);
+        for mut fold in self.folds {
+            fold.select_branch(&path);
+            fold.seed(reductions, generation, count);
+        }
     }
 }
 
@@ -668,7 +676,7 @@ mod tests {
             "c",
             0,
             3,
-            || Some(vec![json!({"id":"c","parentId":"b","n":5})]),
+            |_| Some(vec![json!({"id":"c","parentId":"b","n":5})]),
             |_, visit| {
                 visited += 1;
                 visit(&json!({"n": 100}));
@@ -683,7 +691,7 @@ mod tests {
             "c",
             0,
             3,
-            || panic!("no append read when the branch did not move"),
+            |_| panic!("no append read when the branch did not move"),
             |_, _| panic!("no branch visit when the branch did not move"),
         );
         assert_eq!(state, 35);
@@ -694,7 +702,7 @@ mod tests {
             "sib",
             0,
             3,
-            || Some(vec![json!({"id":"sib","parentId":"a","n":7})]),
+            |_| Some(vec![json!({"id":"sib","parentId":"a","n":7})]),
             |_, visit| visit(&json!({"n": 1})),
         );
         assert_eq!(state, 1, "a sibling tip folds its own path");
@@ -708,8 +716,22 @@ mod tests {
         *state += entry.get("n").and_then(Value::as_i64).unwrap_or(0);
     }
 
+    fn seed_from(
+        reductions: &HistoryReductions,
+        entries: &[Value],
+        leaf_id: Option<&str>,
+        generation: u64,
+        count: usize,
+    ) {
+        let mut folds = LoadFolds::create();
+        for entry in entries {
+            folds.add(entry);
+        }
+        folds.seed(reductions, entries, leaf_id, generation, count);
+    }
+
     #[test]
-    fn seed_load_folds_folds_a_registered_keyed_reducer_once_at_load() {
+    fn load_folds_fold_a_registered_keyed_reducer_once_at_load() {
         let key = 0x10ad_f01dusize;
         fold_at_load(key, load_fold_initial, load_fold_add);
         let entries = vec![
@@ -718,7 +740,7 @@ mod tests {
             json!({"type":"message","id":"b","parentId":"a","n":2}),
         ];
         let reductions = HistoryReductions::new();
-        seed_load_folds(&reductions, &entries, Some("b"), 7, 2);
+        seed_from(&reductions, &entries, Some("b"), 7, 2);
         let source = fake(&[1, 2]);
         source.generation.set(7);
         assert_eq!(
@@ -737,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_load_folds_seeds_a_branch_fold_along_the_active_path() {
+    fn load_folds_seed_a_branch_fold_along_the_active_path() {
         let key = 0x10ad_f02dusize;
         fold_branch_at_load_json(key, zero, sum_add, branch_fold_project, branch_fold_apply);
         let entries = vec![
@@ -747,7 +769,7 @@ mod tests {
             json!({"type":"message","id":"b","parentId":"a","n":2}),
         ];
         let reductions = HistoryReductions::new();
-        seed_load_folds(&reductions, &entries, Some("b"), 9, 3);
+        seed_from(&reductions, &entries, Some("b"), 9, 3);
         let state = reductions.reduce_branch_keyed(
             key,
             zero,
