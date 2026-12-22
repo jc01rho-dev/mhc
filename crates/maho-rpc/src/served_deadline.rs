@@ -66,4 +66,57 @@ mod tests {
         let result = run_with_served_deadline(100, || 0, std::future::pending::<()>()).await;
         assert!(result.is_none());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_of_a_running_host_gets_no_extension() {
+        let started = Instant::now();
+        let result = run_with_served_deadline(1_000, || 0, std::future::pending::<()>()).await;
+        assert!(result.is_none());
+        assert_eq!(started.elapsed().as_secs(), 1);
+    }
+
+    // senpi#7168: an exchange that reads something on every extra turn is still bounded by the extension count.
+    #[tokio::test(start_paused = true)]
+    async fn progress_on_the_extra_turn_extends_at_most_the_maximum_times() {
+        let received = std::cell::Cell::new(0);
+        let started = Instant::now();
+        let result = run_with_served_deadline(
+            1_000,
+            || received.get(),
+            std::future::poll_fn(|_| {
+                received.set(received.get() + 1);
+                std::task::Poll::<()>::Pending
+            }),
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(
+            started.elapsed().as_secs(),
+            1 + u64::from(SERVED_DEADLINE_MAX_EXTENSIONS)
+        );
+    }
+
+    const SLICE_MS: u64 = 1_000;
+
+    /// One exchange on a runtime that stalls for `stall_ms` right after arming it; the peer answers half a slice later.
+    async fn answered_after_a_stall(stall_ms: u64) -> bool {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (result, ()) =
+            tokio::join!(run_with_served_deadline(SLICE_MS, || 0, answered), async {
+                tokio::time::advance(Duration::from_millis(stall_ms)).await;
+                tokio::time::sleep(Duration::from_millis(SLICE_MS / 2)).await;
+                let _ = answer.send(());
+            });
+        result.is_some()
+    }
+
+    // senpi#7168: only a timer that fired late (the runtime could not run) extends, and never past the ceiling.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_deadline_extends_until_the_wall_clock_ceiling() {
+        let on_time = SLICE_MS + SERVED_DEADLINE_LATE_MS;
+        assert!(!answered_after_a_stall(on_time).await);
+        assert!(answered_after_a_stall(on_time + 1).await);
+        assert!(answered_after_a_stall(SERVED_DEADLINE_CEILING_MS - 1).await);
+        assert!(!answered_after_a_stall(SERVED_DEADLINE_CEILING_MS).await);
+    }
 }

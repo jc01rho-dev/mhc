@@ -451,4 +451,237 @@ mod tests {
             .unwrap();
         assert!(first.admitted.is_some());
     }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    fn engine(day: i64) -> EngineBuildIdentity {
+        engine_identity_of(
+            &format!("2026.12.{day}"),
+            [2026.0, 12.0, day as f64, 0.0, 0.0],
+        )
+    }
+
+    fn record(value: Value) -> Map<String, Value> {
+        value.as_object().expect("a record").clone()
+    }
+
+    fn admit_request(day: i64) -> Map<String, Value> {
+        record(json!({
+            "id": "a",
+            "type": ADMIT_HANDOFF_COMMAND,
+            "successor_engine": {"text": format!("2026.12.{day}"), "ordinal": [2026, 12, day, 0, 0]},
+        }))
+    }
+
+    fn drain_request(admission_id: &Value) -> Map<String, Value> {
+        record(json!({"id": "d", "type": DRAIN_FOR_HANDOFF_COMMAND, "admission_id": admission_id}))
+    }
+
+    /// A host running engine day 20 that no successor replaced yet, whose operator consented to the nonce "operator".
+    struct Host {
+        admissions: HostHandoffAdmissions,
+        owner: Arc<Mutex<Option<(PublicSocketOwner, bool)>>>,
+        sessions: Arc<AtomicUsize>,
+        now: Arc<AtomicI64>,
+    }
+
+    fn host() -> Host {
+        let owner = Arc::new(Mutex::new(Some((
+            PublicSocketOwner {
+                instance_id: None,
+                engine: Some(engine(20)),
+            },
+            true,
+        ))));
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let now = Arc::new(AtomicI64::new(0));
+        let admissions = HostHandoffAdmissions::new(HandoffAdmissionHooks {
+            engine: engine(20),
+            drain: Box::new(|_| {}),
+            log: Box::new(|_| {}),
+            consent: Box::new(|nonce: Option<&Value>| {
+                nonce.and_then(Value::as_str) == Some("operator")
+            }),
+            public_owner: Box::new({
+                let owner = owner.clone();
+                move || {
+                    let owner = owner.lock().unwrap().clone();
+                    Box::pin(async move { owner })
+                }
+            }),
+            session_count: Box::new({
+                let sessions = sessions.clone();
+                move || {
+                    let sessions = sessions.load(Ordering::SeqCst);
+                    Box::pin(async move { sessions })
+                }
+            }),
+            now: Some(Box::new({
+                let now = now.clone();
+                move || now.load(Ordering::SeqCst)
+            })),
+        });
+        Host {
+            admissions,
+            owner,
+            sessions,
+            now,
+        }
+    }
+
+    impl Host {
+        /// The id of a grant issued to `connection` for engine day 21.
+        fn grant(&self, connection: &str) -> Value {
+            let answer = self.admissions.admit(&admit_request(21), connection);
+            assert_eq!(answer["data"]["admitted"], true, "{answer}");
+            answer["data"]["admission_id"].clone()
+        }
+
+        async fn drain(&self, id: &Value, connection: &str) -> HandoffDrainAnswer {
+            self.admissions.drain(&drain_request(id), connection).await
+        }
+    }
+
+    // senpi#7044: the host judges the stated successor itself, and a refusal clears what the connection held.
+    #[tokio::test]
+    async fn an_older_successor_is_refused_and_takes_the_connections_grant_with_it() {
+        let host = host();
+        let id = host.grant("peer");
+        let refused = host.admissions.admit(&admit_request(19), "peer");
+        assert_eq!(refused["id"], "a");
+        assert_eq!(refused["success"], true);
+        assert_eq!(refused["data"]["refused"], "older_engine");
+        let drained = host.drain(&id, "peer").await;
+        assert_eq!(drained.answer["data"]["refused"], "unknown_admission");
+        assert!(drained.admitted.is_none());
+    }
+
+    // senpi#7044: `allow_downgrade` authorizes nothing by itself; only the operator's recorded consent does.
+    #[test]
+    fn a_downgrade_is_admitted_only_with_the_operators_consent() {
+        let host = host();
+        for (consent, admitted) in [
+            (Value::Null, false),
+            (json!("forged"), false),
+            (json!("operator"), true),
+        ] {
+            let mut request = admit_request(19);
+            request.insert("allow_downgrade".into(), true.into());
+            request.insert("downgrade_consent".into(), consent.clone());
+            let answer = host.admissions.admit(&request, "peer");
+            assert_eq!(
+                answer["data"]["admitted"] == true,
+                admitted,
+                "{consent}: {answer}"
+            );
+        }
+        // A consent presented without asking for the downgrade does not authorize one either.
+        let mut request = admit_request(19);
+        request.insert("downgrade_consent".into(), "operator".into());
+        assert_eq!(
+            host.admissions.admit(&request, "peer")["data"]["refused"],
+            "older_engine"
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_unstated_successor_is_never_admitted() {
+        let host = host();
+        for (key, value, reason) in [
+            ("allow_downgrade", json!("yes"), "invalid_request"),
+            (
+                "successor_engine",
+                json!({"text": "2026.12.21"}),
+                "invalid_request",
+            ),
+            (
+                "successor_engine",
+                json!({"text": "2026.12.21", "ordinal": [2026, 12, 21]}),
+                "invalid_request",
+            ),
+        ] {
+            let mut request = admit_request(21);
+            request.insert(key.into(), value.clone());
+            assert_eq!(
+                host.admissions.admit(&request, "peer")["data"]["refused"],
+                reason,
+                "{key}: {value}"
+            );
+        }
+        let mut unstated = admit_request(21);
+        unstated.remove("successor_engine");
+        assert_eq!(
+            host.admissions.admit(&unstated, "peer")["data"]["refused"],
+            "older_engine"
+        );
+    }
+
+    // senpi#7044: a grant belongs to the connection it was issued on, and a foreign or wrong claim does not spend it.
+    #[tokio::test]
+    async fn only_the_admitting_connection_drains_and_only_once() {
+        let host = host();
+        let id = host.grant("peer");
+        for (presented, connection) in [(&id, "intruder"), (&json!("guess"), "peer")] {
+            let refused = host.drain(presented, connection).await;
+            assert_eq!(refused.answer["data"]["refused"], "unknown_admission");
+            assert!(refused.admitted.is_none());
+        }
+        let drained = host.drain(&id, "peer").await;
+        assert_eq!(drained.answer["data"]["draining"], true);
+        let admitted = drained.admitted.expect("the grant drains");
+        assert_eq!(admitted.id, id.as_str().expect("an id"));
+        assert_eq!(admitted.engine, Some(engine(21)));
+        let replayed = host.drain(&id, "peer").await;
+        assert_eq!(replayed.answer["data"]["refused"], "unknown_admission");
+    }
+
+    #[tokio::test]
+    async fn a_grant_ends_with_its_connection_and_at_its_deadline() {
+        let host = host();
+        let released = host.grant("peer");
+        host.admissions.release("peer");
+        assert!(host.drain(&released, "peer").await.admitted.is_none());
+
+        let ttl = i64::try_from(HANDOFF_ADMISSION_TTL_MS).expect("a small ttl");
+        let live = host.grant("peer");
+        host.now.store(ttl - 1, Ordering::SeqCst);
+        assert!(host.drain(&live, "peer").await.admitted.is_some());
+        let expired = host.grant("peer");
+        host.now.store(ttl - 1 + ttl, Ordering::SeqCst);
+        assert!(host.drain(&expired, "peer").await.admitted.is_none());
+    }
+
+    // senpi#7044: the generation on the public socket must run the admitted engine, or, while no successor took it,
+    // this host must hold no session.
+    #[tokio::test]
+    async fn a_drain_needs_the_admitted_engine_on_the_public_socket() {
+        let successor = |day| {
+            Some((
+                PublicSocketOwner {
+                    instance_id: Some("next".into()),
+                    engine: Some(engine(day)),
+                },
+                false,
+            ))
+        };
+        let itself = host().owner.lock().unwrap().clone();
+        for (owner, sessions, drains) in [
+            (successor(21), 3, true),
+            (successor(22), 0, false),
+            (None, 0, false),
+            (itself.clone(), 0, true),
+            (itself, 1, false),
+        ] {
+            let host = host();
+            let id = host.grant("peer");
+            *host.owner.lock().unwrap() = owner.clone();
+            host.sessions.store(sessions, Ordering::SeqCst);
+            let answered = host.drain(&id, "peer").await;
+            assert_eq!(answered.admitted.is_some(), drains, "{owner:?} {sessions}");
+            if !drains {
+                assert_eq!(answered.answer["data"]["refused"], "successor_mismatch");
+            }
+        }
+    }
 }

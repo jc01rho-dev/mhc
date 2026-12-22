@@ -145,4 +145,83 @@ mod tests {
             timestamp
         ));
     }
+
+    /// A fresh consent, its nonce, and the epoch ms it was recorded at.
+    fn granted() -> (tempfile::TempDir, Value, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = Value::String(grant_downgrade_consent(dir.path()).unwrap());
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(CONSENT_FILE)).unwrap()).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(record["at"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis();
+        (dir, nonce, at)
+    }
+
+    #[test]
+    fn a_consent_expires_after_its_maximum_age() {
+        let (dir, nonce, at) = granted();
+        let taken = |now_ms| take_downgrade_consent(Some(dir.path()), Some(&nonce), now_ms);
+        assert!(!taken(at + CONSENT_MAX_AGE_MS + 1));
+        assert!(
+            taken(at + CONSENT_MAX_AGE_MS),
+            "the refused take kept the record"
+        );
+    }
+
+    // senpi#8571 review: a wrong nonce never spends the operator's consent, and leaves no claimed copy behind.
+    #[test]
+    fn a_request_without_the_recorded_nonce_leaves_the_consent_for_the_operator() {
+        let (dir, nonce, at) = granted();
+        for presented in [
+            None,
+            Some(Value::from("")),
+            Some(Value::from(7)),
+            Some(Value::from("another-nonce")),
+        ] {
+            assert!(
+                !take_downgrade_consent(Some(dir.path()), presented.as_ref(), at),
+                "{presented:?}"
+            );
+        }
+        assert!(!take_downgrade_consent(None, Some(&nonce), at));
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [CONSENT_FILE]);
+        assert!(take_downgrade_consent(Some(dir.path()), Some(&nonce), at));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_consent_is_refused() {
+        let (dir, nonce, at) = granted();
+        let file = dir.path().join(CONSENT_FILE);
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert!(!take_downgrade_consent(Some(dir.path()), Some(&nonce), at));
+
+        // The same record as a regular file is honoured: the link alone was refused.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&elsewhere, &file).unwrap();
+        assert!(take_downgrade_consent(Some(dir.path()), Some(&nonce), at));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_consent_others_can_reach_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, nonce, at) = granted();
+        let file = dir.path().join(CONSENT_FILE);
+        let with_mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            take_downgrade_consent(Some(dir.path()), Some(&nonce), at)
+        };
+        for widened in [0o644, 0o640, 0o602] {
+            assert!(!with_mode(widened), "mode {widened:o}");
+        }
+        assert!(with_mode(0o600));
+    }
 }

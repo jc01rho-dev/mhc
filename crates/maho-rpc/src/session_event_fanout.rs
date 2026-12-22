@@ -1869,4 +1869,115 @@ mod tests {
             "c2 must not receive c1's replay"
         );
     }
+
+    async fn read_record(reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>) -> Value {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("a record in time")
+        .expect("read");
+        serde_json::from_str(&line).expect("a JSON line")
+    }
+
+    // senpi#8732: after the last holder detached, only a peer mirroring the session's status needs its final record;
+    // any other close still reaches every connection.
+    #[tokio::test]
+    async fn a_last_detach_close_reaches_only_status_subscribers() {
+        let mut fanout = SessionEventFanout::default();
+        let (watcher, watcher_end) = tokio::io::duplex(4096);
+        let (bystander, bystander_end) = tokio::io::duplex(4096);
+        fanout.register("watcher", test_actor(watcher));
+        fanout.register("bystander", test_actor(bystander));
+        let mut watcher = tokio::io::BufReader::new(watcher_end);
+        let mut bystander = tokio::io::BufReader::new(bystander_end);
+        {
+            let status = std::sync::Arc::clone(&fanout.status);
+            let mut guard = status.lock().unwrap();
+            let hub = &mut *guard;
+            hub.source.upsert(
+                "s1",
+                crate::session_status_source::entry_view(
+                    crate::session_status_source::RegistryEntryFields {
+                        state: crate::session_registry::RpcSessionState::Open,
+                        kind: maho_ext_api::SessionKind::Interactive,
+                        cwd: "/w",
+                        attachments: 0,
+                        last_activity_at: None,
+                        durable_session_id: Some("d1".into()),
+                        session_path: None,
+                        context: &BTreeMap::new(),
+                        overlay: None,
+                    },
+                ),
+                crate::session_status_source::StatusRuntime::None,
+            );
+            let subscribed = hub.stream.subscribe(
+                &hub.source,
+                &fanout,
+                "watcher",
+                crate::session_status_subscriptions::parse_subscription(&json!({})).unwrap(),
+            );
+            hub.stream.activate(&fanout, &subscribed.subscription_id);
+        }
+
+        fanout
+            .deliver(
+                "s1",
+                None,
+                false,
+                &json!({"type":"session_closed","reason":crate::session_status::LAST_DETACH_REASON}),
+            )
+            .unwrap();
+        assert!(fanout.enqueue_raw_line("bystander", "{\"type\":\"marker\"}\n"));
+        while read_record(&mut watcher).await["type"] != "session_closed" {}
+        assert_eq!(
+            read_record(&mut bystander).await["type"],
+            "marker",
+            "the bystander was sent nothing before the marker"
+        );
+
+        fanout
+            .deliver(
+                "s2",
+                None,
+                false,
+                &json!({"type":"session_closed","reason":"client_close"}),
+            )
+            .unwrap();
+        assert_eq!(read_record(&mut bystander).await["reason"], "client_close");
+    }
+
+    #[tokio::test]
+    async fn raw_lines_and_drains_cover_exactly_the_registered_connections() {
+        let mut fanout = SessionEventFanout::default();
+        let (gone, gone_end) = tokio::io::duplex(1024);
+        let (live, live_end) = tokio::io::duplex(1024);
+        fanout.register("gone", test_actor(gone));
+        fanout.register("live", test_actor(live));
+        assert_eq!(fanout.connection_ids(), ["gone", "live"]);
+        assert!(fanout.has_connection("live") && !fanout.has_connection("nobody"));
+        assert!(!fanout.enqueue_raw_line("nobody", "{}\n"));
+
+        drop(gone_end);
+        for id in ["gone", "live"] {
+            assert!(fanout.enqueue_raw_line(id, "{\"type\":\"raw\"}\n"));
+        }
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::future::join_all(fanout.connection_drains()),
+        )
+        .await
+        .expect("every drain settles");
+        assert_eq!(
+            drained.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [false, true],
+            "a peer that went away fails its own drain only"
+        );
+        let mut live = tokio::io::BufReader::new(live_end);
+        assert_eq!(read_record(&mut live).await["type"], "raw");
+    }
 }

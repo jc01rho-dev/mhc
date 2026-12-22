@@ -930,4 +930,79 @@ mod tests {
             .is_empty()
         );
     }
+
+    fn listed_handles(session: &str) -> DormantHandles {
+        let mut handles = DormantHandles::default();
+        assert_eq!(
+            handles.handle_for(session, || Some("rpc-1".into())),
+            Some("rpc-1".to_owned())
+        );
+        handles
+    }
+
+    // senpi#8554: a close holds its listing against an open and a second close, and a close that ended without
+    // clearing the park lists it again under the same handle.
+    #[test]
+    fn a_claimed_close_refuses_an_open_and_a_second_close_until_it_ends() {
+        let scene = scene();
+        let mut handles = listed_handles(&scene.session);
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-1"),
+            DormantCloseClaim::Claimed
+        );
+        assert!(handles.closing(&scene.session));
+        assert!(!handles.begin_open(&scene.session));
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-1"),
+            DormantCloseClaim::Closing
+        );
+
+        handles.finish_close(&scene.session, "rpc-1", false);
+        assert!(!handles.closing(&scene.session));
+        assert_eq!(
+            handles.listed_handle(&scene.session).as_deref(),
+            Some("rpc-1")
+        );
+        assert!(handles.begin_open(&scene.session));
+    }
+
+    #[test]
+    fn a_close_during_an_open_is_busy_and_a_cleared_close_forgets_the_handle() {
+        let scene = scene();
+        let mut handles = listed_handles(&scene.session);
+        assert!(handles.begin_open(&scene.session));
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-1"),
+            DormantCloseClaim::Busy
+        );
+
+        let mut handles = listed_handles(&scene.session);
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-1"),
+            DormantCloseClaim::Claimed
+        );
+        handles.finish_close(&scene.session, "rpc-1", true);
+        assert_eq!(handles.listed_handle(&scene.session), None);
+        assert_eq!(handles.path_of("rpc-1"), None);
+    }
+
+    #[test]
+    fn a_handle_that_no_longer_names_the_park_neither_claims_nor_ends_its_close() {
+        let scene = scene();
+        let mut handles = listed_handles(&scene.session);
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-0"),
+            DormantCloseClaim::Closing
+        );
+        assert!(!handles.closing(&scene.session), "nothing was claimed");
+        assert_eq!(
+            handles.claim_close(&scene.session, "rpc-1"),
+            DormantCloseClaim::Claimed
+        );
+        handles.finish_close(&scene.session, "rpc-0", true);
+        assert!(
+            handles.closing(&scene.session),
+            "a stale handle ends no other close"
+        );
+    }
 }

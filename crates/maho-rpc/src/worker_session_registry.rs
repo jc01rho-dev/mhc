@@ -1207,4 +1207,43 @@ mod tests {
                 .is_ok()
         );
     }
+
+    // A worker that fails while its session is closing dies as part of that close: it is not quarantined and no client
+    // hears a failure. The same failure of an open session is both.
+    #[test]
+    fn a_worker_failure_is_reported_only_when_its_session_is_not_closing() {
+        for (state, after, reported) in [
+            (RpcSessionState::Closing, RpcSessionState::Closing, false),
+            (RpcSessionState::Open, RpcSessionState::Quarantined, true),
+        ] {
+            let registry = registry_with_entry(state, 1);
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let (failed, ended) = (Arc::clone(&heard), Arc::clone(&heard));
+            let callbacks = registry.callbacks(
+                "rpc-1",
+                WorkerRoutes {
+                    output: Box::new(|_, _| {}),
+                    request_close: Box::new(|| {}),
+                    failure: Box::new(move |error| {
+                        lock(&failed).push(format!("failure: {error}"));
+                    }),
+                    terminal_failure: Box::new(move |error| {
+                        lock(&ended).push(format!("terminal: {error}"));
+                    }),
+                    security: None,
+                    presenters: None,
+                },
+            );
+            (callbacks.failure)("boom");
+            assert_eq!(lock(&registry.state).entries["rpc-1"].close.state, after);
+            (callbacks.exit)();
+            assert_eq!(registry.size(), 0);
+            let expected: &[&str] = if reported {
+                &["failure: boom", "terminal: boom"]
+            } else {
+                &[]
+            };
+            assert_eq!(*lock(&heard), expected);
+        }
+    }
 }

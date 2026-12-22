@@ -1227,6 +1227,89 @@ mod tests {
         );
         assert_eq!(upgrade_refusal("unknown_owner"), "unknown_owner");
     }
+    /// An endpoint nothing answers on, with one registered generation: a real child process named with `start`, or with
+    /// its own start time.
+    #[cfg(unix)]
+    fn registered_child(start: Option<&str>) -> (tempfile::TempDir, String, tokio::process::Child) {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp
+            .path()
+            .join("absent.sock")
+            .to_string_lossy()
+            .into_owned();
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid,
+                process_start_time: start
+                    .map(str::to_owned)
+                    .or_else(|| crate::host_reservations::read_process_start_time(pid)),
+                socket: socket.clone(),
+                instance_id: "g1".into(),
+                generation: 1.,
+                launch_profile_id: String::new(),
+                build: None,
+            },
+        )
+        .unwrap();
+        (temp, socket, child)
+    }
+    // senpi#8511: a generation that cannot be proven empty is stopped only by force, and the answer names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_refuses_an_unanswering_generation_until_forced() {
+        use std::os::unix::process::ExitStatusExt;
+        let (temp, socket, mut child) = registered_child(None);
+        let pid = child.id().unwrap();
+        let refused = stop_all_outcome(&socket, temp.path(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(refused.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(refused.payload["reason"], "sessions_unknown");
+        assert!(child.try_wait().unwrap().is_none(), "nothing was signalled");
+
+        let stopped = stop_all_outcome(&socket, temp.path(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(stopped.exit_code, HOST_EXIT_OK, "{}", stopped.payload);
+        assert_eq!(stopped.payload["action"], "stopped_all");
+        assert_eq!(
+            stopped.payload["stopped"],
+            serde_json::json!([{"instanceId": "g1", "pid": pid, "current": true}])
+        );
+        assert_eq!(stopped.payload["unproven"], serde_json::json!([]));
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the generation ends")
+            .unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::TERM.as_raw())
+        );
+    }
+    // A generation left running makes the answer a refusal, so no caller reads "done" while one is still alive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_answers_a_refusal_naming_a_generation_it_cannot_prove() {
+        let (temp, socket, mut child) = registered_child(Some("not-this-process"));
+        let outcome = stop_all_outcome(&socket, temp.path(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["action"], "stopped_all");
+        assert_eq!(outcome.payload["reason"], "unknown_owner");
+        assert_eq!(outcome.payload["stopped"], serde_json::json!([]));
+        assert_eq!(outcome.payload["unproven"][0]["instanceId"], "g1");
+        assert!(child.try_wait().unwrap().is_none(), "nothing was signalled");
+    }
     // senpi#7811: the runner refuses immediate+drain before any probe, so the core contract holds without the CLI.
     #[tokio::test]
     async fn an_immediate_drain_is_refused_invalid_argument() {

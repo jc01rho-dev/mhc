@@ -226,3 +226,156 @@ fn endpoint_daemon_paths() -> Option<crate::host_daemon_paths::HostDaemonPaths> 
         std::path::Path::new(daemon_dir),
     ))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::host_daemon_paths::{HostDaemonPaths, HostGenerationPaths};
+    use maho_core::engine_build_identity::engine_identity_of;
+    use std::time::Duration;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    const SUPERVISED_ENV: &str = "MAHO_RPC_DRAIN_CHANNELS_CHILD";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Heard {
+        Drained,
+        Logged,
+    }
+
+    /// Runs `test` alone in a child process that is told, like a supervised host, its daemon directory and generation.
+    /// The channels read that environment, and the signal a test sends itself reaches no other test.
+    async fn run_supervised(test: &str) {
+        let daemon = tempfile::tempdir().unwrap();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("host_drain_channels::tests::{test}"),
+                "--test-threads=1",
+            ])
+            .env(SUPERVISED_ENV, daemon.path())
+            .env(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV, daemon.path())
+            .env(crate::protocol_identity::HOST_INSTANCE_ID_ENV, "g1")
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(60), child)
+            .await
+            .expect("the supervised run ends")
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// The daemon directory of a supervised run, or `None` in the process that starts one.
+    fn supervised() -> Option<(HostDaemonPaths, HostGenerationPaths)> {
+        let daemon = std::env::var_os(SUPERVISED_ENV)?;
+        let paths =
+            crate::host_daemon_paths::host_daemon_directory_paths(std::path::Path::new(&daemon));
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "g1");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        Some((paths, generation))
+    }
+
+    fn armed() -> (HostDrainChannels, UnboundedReceiver<Heard>) {
+        let (heard_tx, heard) = tokio::sync::mpsc::unbounded_channel();
+        let log_tx = heard_tx.clone();
+        let channels = arm_host_drain_channels(HostDrainChannelHooks {
+            drain: Arc::new(move || {
+                let _ = heard_tx.send(Heard::Drained);
+            }),
+            draining: Arc::new(|| false),
+            log: Arc::new(move |_| {
+                let _ = log_tx.send(Heard::Logged);
+            }),
+            endpoint: Arc::new(|| ("/public.sock".to_owned(), "g1".to_owned())),
+        });
+        (channels, heard)
+    }
+
+    async fn next(heard: &mut UnboundedReceiver<Heard>) -> Heard {
+        tokio::time::timeout(Duration::from_secs(30), heard.recv())
+            .await
+            .expect("the host reacts")
+            .expect("the channels are armed")
+    }
+
+    // senpi#7044: any process of this user can send SIGUSR1, so it drains nothing unless the supervisor asked.
+    #[tokio::test]
+    async fn a_bare_sigusr1_is_ignored_and_the_supervisors_relay_drains() {
+        let Some((_paths, generation)) = supervised() else {
+            run_supervised("a_bare_sigusr1_is_ignored_and_the_supervisors_relay_drains").await;
+            return;
+        };
+        let (_channels, mut heard) = armed();
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::USR1)
+            .unwrap();
+        assert_eq!(next(&mut heard).await, Heard::Logged);
+
+        crate::host_stop_intent::write_drain_request(
+            &generation.child_drain_request_file,
+            &crate::host_stop_intent::HostStopSender {
+                pid: std::process::id(),
+                kind: "supervisor".into(),
+                generation: None,
+            },
+            "supervisor_drain",
+        )
+        .unwrap();
+        assert_eq!(next(&mut heard).await, Heard::Drained);
+    }
+
+    // senpi#7044: an admitted handoff asks the supervisor instead of draining this host behind its back, and only the
+    // admitted engine may start from it, whatever drain begins afterwards.
+    #[tokio::test]
+    async fn an_admitted_drain_goes_through_the_supervisor_and_licenses_only_its_engine() {
+        let Some((paths, generation)) = supervised() else {
+            run_supervised(
+                "an_admitted_drain_goes_through_the_supervisor_and_licenses_only_its_engine",
+            )
+            .await;
+            return;
+        };
+        let admitted = engine_identity_of("2026.12.21", [2026.0, 12.0, 21.0, 0.0, 0.0]);
+        let other = engine_identity_of("2026.12.22", [2026.0, 12.0, 22.0, 0.0, 0.0]);
+        crate::host_endpoint_owner::claim_endpoint(&paths, "g1").unwrap();
+        let (channels, mut heard) = armed();
+        channels.drain_for_admitted_handoff(AdmittedDrain {
+            id: "grant".into(),
+            expires_at: 100,
+            engine: Some(admitted.clone()),
+        });
+        channels.retire_endpoint();
+
+        assert_eq!(
+            crate::host_stop_intent::read_drain_request(&generation.drain_request_file)
+                .expect("the supervisor is asked")
+                .reason,
+            "admitted_handoff"
+        );
+        let refusal =
+            |engine| crate::host_endpoint_owner::retirement_refusal(&paths, engine, 50).unwrap();
+        assert_eq!(refusal(&admitted), None);
+        assert!(refusal(&other).is_some());
+        while let Ok(event) = heard.try_recv() {
+            assert_eq!(event, Heard::Logged, "this host did not drain itself");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drain_no_grant_backs_licenses_no_successor() {
+        let Some((paths, _generation)) = supervised() else {
+            run_supervised("a_drain_no_grant_backs_licenses_no_successor").await;
+            return;
+        };
+        let engine = engine_identity_of("2026.12.21", [2026.0, 12.0, 21.0, 0.0, 0.0]);
+        crate::host_endpoint_owner::claim_endpoint(&paths, "g1").unwrap();
+        let (channels, _heard) = armed();
+        channels.retire_endpoint();
+        assert!(
+            crate::host_endpoint_owner::retirement_refusal(&paths, &engine, 0)
+                .unwrap()
+                .is_some()
+        );
+    }
+}

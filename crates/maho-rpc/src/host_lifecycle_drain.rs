@@ -715,4 +715,98 @@ mod tests {
             .expect("drain signal");
         assert_eq!(*order.lock().unwrap(), ["replaced", "drain", "drain"]);
     }
+
+    // senpi#8511: the retirement deadline is its own setting, else three of whatever grace period applies.
+    #[test]
+    fn the_retirement_deadline_defaults_to_three_grace_periods() {
+        use crate::host_lifecycle::{
+            DEFAULT_HANDOFF_GRACE_MS, HANDOFF_GRACE_MS_ENV, HANDOFF_RETIRE_MS_ENV,
+            resolve_handoff_retire_ms,
+        };
+        let resolve = |env: &[(&str, &str)]| {
+            resolve_handoff_retire_ms(
+                &env.iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        };
+        assert_eq!(resolve(&[]), 3. * DEFAULT_HANDOFF_GRACE_MS);
+        assert_eq!(resolve(&[(HANDOFF_GRACE_MS_ENV, "100")]), 300.);
+        assert_eq!(
+            resolve(&[(HANDOFF_GRACE_MS_ENV, "100"), (HANDOFF_RETIRE_MS_ENV, "50")]),
+            50.
+        );
+        for unusable in ["0", "-1", "soon", ""] {
+            assert_eq!(
+                resolve(&[
+                    (HANDOFF_GRACE_MS_ENV, "100"),
+                    (HANDOFF_RETIRE_MS_ENV, unusable)
+                ]),
+                300.,
+                "{unusable:?}"
+            );
+        }
+    }
+
+    /// A drain that records each retirement it asks for; its child runs and its supervisor stays up unless told.
+    fn retiring(
+        child_running: bool,
+        shutting_down: bool,
+    ) -> (Arc<SupervisorDrain>, Arc<std::sync::Mutex<Vec<f64>>>) {
+        let drain = SupervisorDrain::new(
+            0,
+            Arc::new(AtomicBool::new(child_running)),
+            move || shutting_down,
+            || {},
+            None,
+            true,
+        );
+        let retired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&retired);
+        drain.set_retire(move |draining_for_ms| seen.lock().unwrap().push(draining_for_ms));
+        (drain, retired)
+    }
+
+    // senpi#8511: a predecessor whose child cannot settle retires once at the deadline; one whose child left, or that
+    // is already shutting down, does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_retirement_deadline_retires_only_a_supervisor_whose_child_still_drains() {
+        for (child_running, shutting_down, expected) in [
+            (true, false, vec![250.]),
+            (false, false, vec![]),
+            (true, true, vec![]),
+        ] {
+            let (drain, retired) = retiring(child_running, shutting_down);
+            drain.arm_retirement(250.);
+            let timer = drain.retire_timer.lock().unwrap().take().unwrap();
+            timer.await.unwrap();
+            assert_eq!(*retired.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_cancels_the_retirement_a_drain_armed() {
+        let (drain, retired) = retiring(true, false);
+        drain.drain();
+        assert!(drain.retire_timer.lock().unwrap().is_some());
+        drain.stop();
+        assert!(drain.retire_timer.lock().unwrap().is_none());
+        // Time is the behavior here: the paused clock runs past the cancelled deadline.
+        tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        assert!(retired.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_drain_nobody_retires_arms_no_deadline() {
+        let drain = SupervisorDrain::new(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            || false,
+            || {},
+            None,
+            true,
+        );
+        drain.arm_retirement(1.);
+        assert!(drain.retire_timer.lock().unwrap().is_none());
+    }
 }

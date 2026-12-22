@@ -611,4 +611,41 @@ mod tests {
         drop(client);
         proxy.await.expect("proxy");
     }
+
+    // senpi#7168: a hop the host answered busy is retryable, so every request the client sent is answered with the
+    // host's delay, and the connection then ends without waiting for the client (senpi#7425).
+    #[tokio::test]
+    async fn a_busy_hop_answers_every_request_with_the_retry_delay_then_ends() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission(),
+            HopFailure {
+                detail: "busy before auth".into(),
+                retry_after_ms: Some(2_000),
+            },
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n{\"id\":\"l\",\"type\":\"list_sessions\"}\n")
+            .await
+            .expect("w");
+        for (id, command) in [("o", "open_session"), ("l", "list_sessions")] {
+            let refused = read_line(&mut client).await;
+            assert_eq!(refused["id"], id);
+            assert_eq!(refused["command"], command);
+            assert_eq!(refused["success"], false);
+            assert_eq!(refused["errorCode"], "host_busy");
+            assert_eq!(
+                refused["errorData"],
+                json!({"reason": "internal_connection_busy", "detail": "busy before auth", "retry_after_ms": 2_000})
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), proxy)
+            .await
+            .expect("the proxy ends while its client stays connected")
+            .expect("proxy");
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.expect("eof");
+        assert!(rest.is_empty());
+    }
 }

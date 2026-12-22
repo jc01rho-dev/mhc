@@ -153,4 +153,109 @@ mod tests {
             Some("sessions_unknown")
         );
     }
+
+    /// An endpoint "s" with a proven superseded generation, two generations nobody can prove (a reused pid and another
+    /// endpoint's record), and a proven current one. All of them name this live test process.
+    fn endpoint() -> (tempfile::TempDir, HostDaemonPaths) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("s", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let own = std::process::id();
+        let started = crate::host_reservations::read_process_start_time(own);
+        assert!(started.is_some());
+        for (generation, (id, start, socket)) in [
+            ("old", started.clone(), "s"),
+            ("reused", Some("not-this-process".to_owned()), "s"),
+            ("foreign", started.clone(), "other"),
+            ("current", started, "s"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::host_daemon_registration::write_host_registration(
+                &paths,
+                &crate::host_daemon_registration::HostRegistration {
+                    pid: own,
+                    process_start_time: start,
+                    socket: socket.into(),
+                    instance_id: id.into(),
+                    generation: generation as f64,
+                    launch_profile_id: String::new(),
+                    build: None,
+                },
+            )
+            .unwrap();
+        }
+        (temp, paths)
+    }
+
+    fn generation(
+        paths: &HostDaemonPaths,
+        id: &str,
+    ) -> crate::host_daemon_paths::HostGenerationPaths {
+        crate::host_daemon_paths::generation_paths(paths, id)
+    }
+
+    // senpi#8511: every proven generation is signalled, oldest first, with its stop intent; an unproven one is only
+    // named, and a signalled one keeps its records for its own exit to release.
+    #[test]
+    fn stop_all_signals_every_proven_generation_and_names_the_unproven() {
+        let (_temp, paths) = endpoint();
+        let own = std::process::id();
+        let signalled = std::cell::RefCell::new(Vec::new());
+        let result = stop_all_generations(&paths, "s", true, |pid| {
+            signalled.borrow_mut().push(pid);
+            Ok(true)
+        })
+        .unwrap();
+        let stopped = |id: &str, current| StoppedGeneration {
+            instance_id: id.into(),
+            pid: own,
+            current,
+        };
+        let unproven = |id: &str| UnprovenGeneration {
+            instance_id: id.into(),
+            pid: own,
+        };
+        assert_eq!(
+            result,
+            StopAllResult {
+                stopped: vec![stopped("old", false), stopped("current", true)],
+                unproven: vec![unproven("reused"), unproven("foreign")],
+            }
+        );
+        assert_eq!(*signalled.borrow(), [own, own]);
+        let now = chrono::Utc::now().timestamp_millis();
+        for (id, intended) in [
+            ("old", true),
+            ("reused", false),
+            ("foreign", false),
+            ("current", true),
+        ] {
+            let intent =
+                crate::host_stop_intent::read_stop_intent(&generation(&paths, id), now, None);
+            assert_eq!(
+                intent.is_some_and(|intent| intent.immediate),
+                intended,
+                "{id}"
+            );
+            assert!(generation(&paths, id).pid_file.exists(), "{id}");
+        }
+    }
+
+    #[test]
+    fn stop_all_releases_only_the_records_of_generations_already_gone() {
+        let (_temp, paths) = endpoint();
+        let result = stop_all_generations(&paths, "s", false, |_| Ok(false)).unwrap();
+        assert_eq!(result.stopped.len(), 2);
+        for (id, kept) in [
+            ("old", false),
+            ("reused", true),
+            ("foreign", true),
+            ("current", false),
+        ] {
+            assert_eq!(generation(&paths, id).dir.exists(), kept, "{id}");
+        }
+        assert!(!paths.pointer_file.exists());
+    }
 }

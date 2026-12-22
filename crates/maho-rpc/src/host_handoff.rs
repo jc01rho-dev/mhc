@@ -531,4 +531,51 @@ mod tests {
         );
         assert!(handoff_refusal("linux", Some(&host), true).is_none());
     }
+
+    // senpi#7018/#7040/#7044: the requester refuses a successor it cannot prove is not older than the running host.
+    #[test]
+    fn a_downgrade_is_refused_unless_it_is_allowed_or_the_host_states_no_engine() {
+        let engine = |day: i64| {
+            maho_core::engine_build_identity::engine_identity_of(
+                &format!("2026.12.{day}"),
+                [2026.0, 12.0, day as f64, 0.0, 0.0],
+            )
+        };
+        let options = |allow_downgrade| HandoffOptions {
+            host_args: vec![],
+            policy: None,
+            env: Default::default(),
+            expected_runtime_build_id: None,
+            launch_profile_id: String::new(),
+            readiness_ms: 1,
+            launch: None,
+            allow_downgrade,
+        };
+        let mut host = crate::host_protocol_info::parse_host_protocol_info(
+            &serde_json::json!({"protocolVersion":1,"serverVersion":"1","capabilities":[],"engineVersion":"2026.12.20","engineOrdinal":[2026,12,20,0,0]}),
+        )
+        .unwrap();
+        for (successor, refused) in [
+            (Some(engine(19)), true),
+            (None, true),
+            (Some(engine(20)), false),
+            (Some(engine(21)), false),
+        ] {
+            let refusal = downgrade_refusal(&options(false), &host, successor.as_ref());
+            assert_eq!(
+                refusal.map(|refusal| (refusal.reason, refusal.upgradeable)),
+                refused.then_some(("older_engine", false)),
+                "{successor:?}"
+            );
+            assert_eq!(
+                downgrade_refusal(&options(true), &host, successor.as_ref()),
+                None
+            );
+        }
+        host.engine_ordinal = None;
+        assert_eq!(
+            downgrade_refusal(&options(false), &host, Some(&engine(19))),
+            None
+        );
+    }
 }

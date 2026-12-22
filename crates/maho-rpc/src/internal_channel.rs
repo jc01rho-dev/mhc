@@ -519,4 +519,74 @@ mod tests {
         );
         drop(server.await.expect("join"));
     }
+
+    // senpi#7168: a host that could not take a hop in its budget says so, and a client that comes to it late reads the
+    // retry delay even though the host no longer takes its writes.
+    #[tokio::test(start_paused = true)]
+    async fn a_hop_the_host_gave_up_on_is_reported_busy_with_its_retry_delay() {
+        let (client, host) = tokio::io::duplex(4096);
+        let refused = accept_internal_connection(host, &KEY, Map::new())
+            .await
+            .err();
+        assert_eq!(
+            refused,
+            Some(InternalChannelError("internal_auth_timeout", None))
+        );
+        let busy = connect_internal_connection(client, &KEY, Some(5000))
+            .await
+            .err()
+            .expect("the hop is refused");
+        assert_eq!(busy.0, INTERNAL_HOP_BUSY);
+        assert_eq!(busy.retry_after_ms(), Some(HOST_PRE_AUTH_TIMEOUT_MS));
+    }
+
+    /// One exchange with a host that wrote `answer` and closed before the request reached it.
+    async fn exchange_with_a_closed_host(answer: Option<Value>) -> InternalChannelError {
+        let (socket, mut host) = tokio::io::duplex(4096);
+        if let Some(answer) = answer {
+            host.write_all(format!("{answer}\n").as_bytes())
+                .await
+                .expect("w");
+        }
+        drop(host);
+        let mut hop = Handshake {
+            socket,
+            buffer: Vec::new(),
+            read_bytes: 0,
+            max_bytes: MAX_RPC_LINE_CHARACTERS,
+            received: Arc::default(),
+        };
+        hop.exchange(json!({"id":"p"}))
+            .await
+            .expect_err("the write failed")
+    }
+
+    // Only a busy refusal wins over the failed write: any other answer cannot belong to a request the host never read.
+    #[tokio::test]
+    async fn only_a_busy_refusal_wins_over_a_failed_write() {
+        assert_eq!(
+            exchange_with_a_closed_host(Some(busy_refusal(7))).await,
+            InternalChannelError(INTERNAL_HOP_BUSY, Some(7))
+        );
+        for answer in [None, Some(json!({"type":"response","success":true}))] {
+            assert_eq!(
+                exchange_with_a_closed_host(answer).await,
+                InternalChannelError("internal_hop_lost", None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_refusal_without_a_usable_delay_may_be_retried_at_once() {
+        for data in [
+            json!({}),
+            json!({"retry_after_ms": -5}),
+            json!({"retry_after_ms": "soon"}),
+        ] {
+            let frame = json!({"errorCode":"host_busy","errorData":data});
+            let busy = throw_if_busy(frame.as_object().expect("frame").clone())
+                .expect_err("a busy refusal");
+            assert_eq!(busy.retry_after_ms(), Some(0), "{frame}");
+        }
+    }
 }

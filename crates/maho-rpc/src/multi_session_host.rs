@@ -8753,6 +8753,109 @@ mod handoff_tests {
             writer,
         ))
     }
+    /// A host that admits handoffs, still answering its own public socket with no session, and the drains it starts.
+    fn admitting_core() -> (
+        std::sync::Arc<HostCore>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::host_handoff_admission::AdmittedDrain>,
+    ) {
+        let core = idle_core();
+        let (drains_tx, drains) = tokio::sync::mpsc::unbounded_channel();
+        core.enable_handoff_admission(crate::host_handoff_admission::HandoffAdmissionHooks {
+            engine: maho_core::engine_build_identity::engine_identity_of(
+                "2026.12.20",
+                [2026.0, 12.0, 20.0, 0.0, 0.0],
+            ),
+            drain: Box::new(move |admitted| {
+                let _ = drains_tx.send(admitted);
+            }),
+            log: Box::new(|_| {}),
+            consent: Box::new(|_| false),
+            public_owner: Box::new(|| {
+                Box::pin(async {
+                    Some((
+                        crate::host_public_owner::PublicSocketOwner {
+                            instance_id: None,
+                            engine: None,
+                        },
+                        true,
+                    ))
+                })
+            }),
+            session_count: Box::new(|| Box::pin(async { 0 })),
+            now: None,
+        });
+        (core, drains)
+    }
+    async fn ask(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        connection: &str,
+        command: serde_json::Value,
+    ) -> serde_json::Value {
+        core.handle(Some(connection), &command.to_string())
+            .await
+            .unwrap();
+        reply_to(client, command["id"].as_str().unwrap()).await
+    }
+    fn admit_handoff() -> serde_json::Value {
+        serde_json::json!({"id":"a","type":"admit_handoff","successor_engine":{"text":"2026.12.21","ordinal":[2026,12,21,0,0]}})
+    }
+    // senpi#7044: the handshake over the wire. The grant drains for the connection it was issued on, once.
+    #[tokio::test]
+    async fn an_admitted_handoff_drains_only_for_the_connection_that_asked() {
+        let (core, mut drains) = admitting_core();
+        let mut owner = peer(&core, "owner");
+        let mut other = peer(&core, "other");
+        let granted = ask(&core, &mut owner, "owner", admit_handoff()).await;
+        assert_eq!(granted["data"]["admitted"], true, "{granted}");
+        let drain = serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":granted["data"]["admission_id"]});
+
+        let refused = ask(&core, &mut other, "other", drain.clone()).await;
+        assert_eq!(refused["success"], true, "{refused}");
+        assert_eq!(refused["data"]["refused"], "unknown_admission");
+        assert!(drains.try_recv().is_err(), "a refused drain starts nothing");
+
+        let draining = ask(&core, &mut owner, "owner", drain.clone()).await;
+        assert_eq!(draining["data"]["draining"], true, "{draining}");
+        assert_eq!(
+            drains.try_recv().unwrap().id,
+            granted["data"]["admission_id"].as_str().unwrap()
+        );
+        let replayed = ask(&core, &mut owner, "owner", drain).await;
+        assert_eq!(replayed["data"]["refused"], "unknown_admission");
+        assert!(drains.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn a_connection_that_ends_takes_its_handoff_grant_with_it() {
+        let (core, mut drains) = admitting_core();
+        let mut client = peer(&core, "c");
+        let granted = ask(&core, &mut client, "c", admit_handoff()).await;
+        core.release_connection("c").await;
+
+        let mut client = peer(&core, "c");
+        let refused = ask(
+            &core,
+            &mut client,
+            "c",
+            serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":granted["data"]["admission_id"]}),
+        )
+        .await;
+        assert_eq!(refused["data"]["refused"], "unknown_admission", "{refused}");
+        assert!(drains.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn a_host_without_admission_hooks_refuses_both_handoff_records() {
+        let core = idle_core();
+        let mut client = peer(&core, "c");
+        for command in [
+            admit_handoff(),
+            serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":"x"}),
+        ] {
+            let refused = ask(&core, &mut client, "c", command).await;
+            assert_eq!(refused["success"], true, "{refused}");
+            assert_eq!(refused["data"]["refused"], "handoff_unsupported");
+        }
+    }
     #[derive(Clone, Copy)]
     enum AnswererDeparture {
         Socket,
@@ -16013,5 +16116,240 @@ mod dormant_tests {
                 .list_sessions(true)
                 .is_empty()
         );
+    }
+
+    /// What the dispatch reads before it ends a dormant session: its park and the registry rows beside it.
+    async fn dormant_end(
+        scene: &Scene,
+        rows: Vec<serde_json::Value>,
+    ) -> crate::session_dormant::DormantEnd {
+        crate::session_dormant::DormantEnd {
+            path: crate::session_path_key::canonical_session_path(Path::new(&scene.session)),
+            park: parks(scene).await.into_iter().next().expect("park"),
+            rows,
+        }
+    }
+
+    async fn end(
+        scene: &mut Scene,
+        command: serde_json::Value,
+        end: crate::session_dormant::DormantEnd,
+    ) -> serde_json::Value {
+        let typed: crate::rpc_types::RpcCommand =
+            serde_json::from_value(command.clone()).expect("typed command");
+        // Boxed as the dispatch boxes it: the future is large for a test thread's stack in debug builds.
+        Box::pin(scene.core.end_dormant(Some("c"), &typed, &command, end)).await;
+        let id = command["id"].as_str().expect("command id");
+        super::handoff_tests::reply_to(&mut scene.client, id).await
+    }
+
+    async fn nothing_loaded(scene: &Scene) -> bool {
+        scene
+            .core
+            .registry
+            .lock()
+            .await
+            .list_sessions(true)
+            .is_empty()
+    }
+
+    fn retirement(scene: &Scene) -> Option<maho_core::session_retirement::SessionRetirement> {
+        maho_core::session_retirement::read_session_retirement(&scene.agent, ID)
+            .expect("read marker")
+    }
+
+    // senpi#8554: closing a dormant session removes its park without starting its runtime, so it works after the
+    // session's folder is gone; the transcript stays, and nothing is retired unless the close asks for it.
+    #[tokio::test]
+    async fn closing_a_dormant_session_clears_its_park_without_loading_it() {
+        for retire in [false, true] {
+            let mut scene = scene();
+            record_park(&scene, &scene.session.clone()).await;
+            let handle = dormant_handle(&mut scene).await;
+            std::fs::remove_dir_all(&scene.cwd).expect("the worktree goes away");
+
+            let closed = send(
+                &mut scene,
+                &serde_json::json!({"id":"x","type":"close_session","sessionId":handle,"retire":retire}),
+            )
+            .await;
+            assert_eq!(closed["success"], true, "{closed}");
+            assert_eq!(closed["sessionId"], handle);
+            assert!(parks(&scene).await.is_empty(), "the park is gone");
+            assert!(nothing_loaded(&scene).await);
+            assert!(Path::new(&scene.session).exists(), "the transcript stays");
+            assert_eq!(retirement(&scene).is_some(), retire);
+            assert_eq!(
+                scene.core.dormant_handles.lock().unwrap().path_of(&handle),
+                None,
+                "a completed close consumes the handle"
+            );
+        }
+    }
+
+    // senpi#8554: an open child refuses the unload and leaves the park listed under the same handle; detaching the
+    // children lets the same handle unload.
+    #[tokio::test]
+    async fn a_dormant_unload_keeps_its_park_while_a_child_is_open() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let child = serde_json::json!({"sessionId":"rpc-7","durableSessionId":"child","context":{"parent_session_id":ID}});
+
+        let reading = dormant_end(&scene, vec![child.clone()]).await;
+        let refused = end(
+            &mut scene,
+            serde_json::json!({"id":"u1","type":"unload_session","sessionId":handle}),
+            reading,
+        )
+        .await;
+        assert_eq!(refused["data"]["outcome"], "refused", "{refused}");
+        assert_eq!(refused["data"]["reason"], "children_live");
+        assert_eq!(parks(&scene).await.len(), 1);
+        assert_eq!(dormant_handle(&mut scene).await, handle);
+
+        let reading = dormant_end(&scene, vec![child]).await;
+        let unloaded = end(
+            &mut scene,
+            serde_json::json!({"id":"u2","type":"unload_session","sessionId":handle,"children":"detach"}),
+            reading,
+        )
+        .await;
+        assert_eq!(unloaded["data"]["outcome"], "unloaded", "{unloaded}");
+        assert_eq!(unloaded["data"]["detached"], serde_json::json!(["rpc-7"]));
+        assert!(parks(&scene).await.is_empty());
+        assert!(nothing_loaded(&scene).await);
+    }
+
+    // senpi#8554: a close that loses to an open, to another close or to a host drain is refused and removes nothing.
+    #[tokio::test]
+    async fn a_dormant_close_is_refused_while_its_listing_is_held_or_the_host_drains() {
+        for code in [
+            crate::rpc_types::RPC_ERROR_SESSION_BUSY,
+            crate::rpc_types::RPC_ERROR_SESSION_CLOSING,
+            crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+        ] {
+            let mut scene = scene();
+            record_park(&scene, &scene.session.clone()).await;
+            let handle = dormant_handle(&mut scene).await;
+            let reading = dormant_end(&scene, Vec::new()).await;
+            if code == crate::rpc_types::RPC_ERROR_HOST_DRAINING {
+                scene.core.begin_drain().await;
+            } else {
+                let mut handles = scene.core.dormant_handles.lock().unwrap();
+                if code == crate::rpc_types::RPC_ERROR_SESSION_BUSY {
+                    assert!(handles.begin_open(&scene.session));
+                } else {
+                    assert_eq!(
+                        handles.claim_close(&scene.session, &handle),
+                        crate::session_dormant::DormantCloseClaim::Claimed
+                    );
+                }
+            }
+            let refused = end(
+                &mut scene,
+                serde_json::json!({"id":"x","type":"close_session","sessionId":handle}),
+                reading,
+            )
+            .await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error"], code);
+            assert_eq!(parks(&scene).await.len(), 1, "{code}: the park stays");
+        }
+    }
+
+    // senpi#8554: a park rewritten after it was read belongs to whoever rewrote it, so the close leaves it.
+    #[tokio::test]
+    async fn a_dormant_close_leaves_a_park_rewritten_after_it_was_read() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let reading = dormant_end(&scene, Vec::new()).await;
+        let mut rewritten = reading.park.clone();
+        rewritten.thinking_level = Some("high".into());
+        crate::host_handover_parked::record_handover_parked_session(&scene.daemon, &rewritten)
+            .await
+            .expect("park rewritten");
+
+        let refused = end(
+            &mut scene,
+            serde_json::json!({"id":"x","type":"close_session","sessionId":handle}),
+            reading,
+        )
+        .await;
+        assert_eq!(refused["error"], crate::rpc_types::RPC_ERROR_SESSION_BUSY);
+        let left = parks(&scene).await;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].thinking_level.as_deref(), Some("high"));
+        assert!(
+            scene
+                .core
+                .dormant_handles
+                .lock()
+                .unwrap()
+                .begin_open(&scene.session),
+            "the refused close gave its claim back"
+        );
+    }
+
+    // A close dropped while it waits (its connection went away) gives its claim back instead of leaving the listing
+    // closing forever. The retirement lock held here is what the close waits on.
+    #[tokio::test]
+    async fn a_dormant_close_dropped_mid_way_lists_the_session_again() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let reading = dormant_end(&scene, Vec::new()).await;
+        let lock = maho_core::session_retirement::RetirementLock::acquire(
+            scene.agent.clone(),
+            ID.to_owned(),
+        )
+        .await
+        .expect("retirement lock");
+        let command =
+            serde_json::json!({"id":"x","type":"close_session","sessionId":handle,"retire":true});
+        let typed: crate::rpc_types::RpcCommand =
+            serde_json::from_value(command.clone()).expect("typed command");
+        let closing = |scene: &Scene| {
+            scene
+                .core
+                .dormant_handles
+                .lock()
+                .unwrap()
+                .closing(&scene.session)
+        };
+
+        let mut close = Box::pin(scene.core.end_dormant(Some("c"), &typed, &command, reading));
+        assert!(futures::poll!(close.as_mut()).is_pending());
+        assert!(closing(&scene), "the waiting close holds the listing");
+        drop(close);
+        assert!(!closing(&scene));
+        assert_eq!(parks(&scene).await.len(), 1);
+        let _released = lock.release();
+    }
+
+    // senpi#8554: a park whose transcript names no id is retired under the id the park recorded; one that names none
+    // either cannot be retired, and a close that does not retire records nothing.
+    #[tokio::test]
+    async fn a_dormant_retirement_falls_back_to_the_id_its_park_recorded() {
+        let scene = scene();
+        let mut park = crate::host_handover_parked::HandoverParkedEntry {
+            session_path: scene
+                .agent
+                .join("gone.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            durable_session_id: Some(ID.into()),
+            ..Default::default()
+        };
+        assert!(scene.core.retire_dormant(false, &park).await.is_ok());
+        assert!(retirement(&scene).is_none());
+        assert!(scene.core.retire_dormant(true, &park).await.is_ok());
+        assert!(retirement(&scene).is_some());
+        park.durable_session_id = None;
+        assert!(matches!(
+            scene.core.retire_dormant(true, &park).await,
+            Err(None)
+        ));
     }
 }

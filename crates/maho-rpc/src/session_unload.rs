@@ -1614,4 +1614,52 @@ mod tests {
         assert!(port.live.entries.lock().unwrap().is_empty());
         assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
     }
+
+    // senpi#8554: a dormant session has no runtime work, so only children open on this host refuse its unload.
+    #[test]
+    fn a_dormant_unload_is_refused_only_while_children_are_open() {
+        let children = vec!["rpc-7".to_owned()];
+        let command = json!({"id":"u","type":"unload_session"});
+        let refused = dormant_unload_answer(&command, &children, "/s.jsonl");
+        assert_eq!(refused["id"], "u");
+        assert_eq!(refused["data"]["outcome"], "refused");
+        assert_eq!(refused["data"]["reason"], "children_live");
+        assert_eq!(refused["data"]["action"], ACTION_CHILDREN_LIVE);
+
+        let unloaded = dormant_unload_answer(&command, &[], "/s.jsonl");
+        assert_eq!(
+            unloaded["data"],
+            json!({"outcome":"unloaded","sessionPath":"/s.jsonl"})
+        );
+        let detached = dormant_unload_answer(
+            &json!({"id":"u","type":"unload_session","children":"detach"}),
+            &children,
+            "/s.jsonl",
+        );
+        assert_eq!(
+            detached["data"],
+            json!({"outcome":"unloaded","sessionPath":"/s.jsonl","detached":["rpc-7"]})
+        );
+    }
+
+    // Only `unloaded` may remove the park, so a dry run answers `ready` or the refusal and never that outcome.
+    #[test]
+    fn a_dormant_dry_run_and_contradicting_options_never_answer_unloaded() {
+        let dry = json!({"id":"u","type":"unload_session","dryRun":true});
+        let ready = dormant_unload_answer(&dry, &[], "/s.jsonl");
+        assert_eq!(ready["data"]["outcome"], "ready");
+        assert_eq!(ready["data"]["dry_run"], true);
+        assert_eq!(ready["data"]["blockers"], json!([]));
+        let blocked = dormant_unload_answer(&dry, &["rpc-7".to_owned()], "/s.jsonl");
+        assert_eq!(blocked["data"]["outcome"], "refused");
+        assert_eq!(blocked["data"]["blockers"][0]["reason"], "children_live");
+
+        let contradicting = dormant_unload_answer(
+            &json!({"id":"u","type":"unload_session","graceful":true,"interrupt":true}),
+            &[],
+            "/s.jsonl",
+        );
+        assert_eq!(contradicting["data"]["outcome"], "refused");
+        assert_eq!(contradicting["data"]["reason"], "unsupported");
+    }
 }

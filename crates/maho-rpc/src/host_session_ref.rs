@@ -415,4 +415,25 @@ mod tests {
             ResolvedSessionRef::TooMany(detail) if detail.contains("more than 3 session files")
         ));
     }
+
+    // senpi#8554: a dormant row is a park that keeps its listed handle; without a durable id it cannot be reopened as
+    // one, and a row without `dormant: true` is live.
+    #[test]
+    fn a_dormant_row_resolves_to_its_park_under_the_listed_handle() {
+        let row = json!({"sessionId":"h1","sessionPath":"/w/a.jsonl","durableSessionId":"d1","cwd":"/w","dormant":true});
+        assert_eq!(
+            from_row(&row),
+            ResolvedSessionRef::Parked {
+                session_id: Some("h1".into()),
+                session_path: "/w/a.jsonl".into(),
+                cwd: "/w".into(),
+                durable_session_id: "d1".into(),
+            }
+        );
+        for (key, value) in [("dormant", json!(false)), ("durableSessionId", Value::Null)] {
+            let mut live = row.clone();
+            live[key] = value;
+            assert_eq!(from_row(&live), ResolvedSessionRef::Live(live.clone()));
+        }
+    }
 }

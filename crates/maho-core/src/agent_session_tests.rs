@@ -4355,6 +4355,86 @@ async fn plain_bash_exclusion_keeps_user_bash() {
     session.dispose().await;
 }
 
+// senpi#8554: a retained session can outlive its worktree, so an RPC client's bash is refused typed before any shell.
+#[tokio::test]
+async fn user_bash_in_a_lost_session_cwd_is_refused_typed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is gone");
+    };
+    assert!(failure.not_directory.is_none());
+    let missing = failure.missing_cwd.expect("typed as missing_cwd");
+    assert_eq!(missing.issue.session_cwd, gone);
+
+    let file = temp.path().join("file");
+    std::fs::write(&file, "not a folder").expect("write");
+    let file = file.to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&file, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is a file");
+    };
+    assert!(failure.missing_cwd.is_none());
+    let refused = failure.not_directory.expect("typed as not_directory");
+    assert_eq!(refused.issue.session_cwd, file);
+}
+
+// senpi#8554: an extension that answers the command itself may run it remotely, so the local cwd is not checked.
+#[tokio::test]
+async fn an_extension_that_answers_user_bash_skips_the_session_cwd_check() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:remote-bash>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::UserBash,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::UserBash {
+                    operations: None,
+                    result: Some(maho_tools::bash_executor::BashResult {
+                        output: "ran remotely".into(),
+                        exit_code: Some(0),
+                        cancelled: false,
+                        truncated: false,
+                        full_output_path: None,
+                    }),
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+        .map_err(|failure| failure.message);
+    assert_eq!(
+        result.map(|result| result.output),
+        Ok("ran remotely".to_owned())
+    );
+    session.dispose().await;
+}
+
 /// Extensions read the session's `--exclude-tools` entries through the bound runtime (delegated
 /// children inherit them), past the host's gated actions wrapper.
 #[tokio::test]
