@@ -441,9 +441,9 @@ mod tests {
         }
         // An error end and an abort end keep their classification when the host decides a continuation.
         let mut errored = faux_end_event("provider failed", false);
-        if let Some(maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+        if let maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
             ref mut msg,
-        ))) = errored.messages[0]
+        )) = errored.messages[0]
         {
             let mut clone = (**msg).clone();
             clone.stop_reason = maho_ai::types::StopReason::Error;

@@ -15,6 +15,19 @@ impl ExtensionContextActions for ContinuationOverride {
     fn get_model(&self) -> Option<Model> {
         self.inner.get_model()
     }
+    fn prepare_provider_request(
+        &self,
+        messages: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        self.inner.prepare_provider_request(messages)
+    }
+    fn apply_compaction(
+        &self,
+        result: CompactionResult,
+        options: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        self.inner.apply_compaction(result, options)
+    }
     fn get_service_tier(&self) -> Option<ServiceTier> {
         self.inner.get_service_tier()
     }
