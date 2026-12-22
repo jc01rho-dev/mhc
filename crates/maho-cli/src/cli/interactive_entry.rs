@@ -796,7 +796,7 @@ pub async fn run(
                 last_rebuild_ms = now;
                 let width = usize::from(terminal.columns());
                 let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
-                    mode.render_dialog_dock_if_cached(width)
+                    mode.render_dialog_dock_if_cached(width, fullscreen)
                 } else {
                     None
                 };

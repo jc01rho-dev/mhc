@@ -16729,7 +16729,13 @@ impl InteractiveMode {
         self.finish_render_frame();
         rendered
     }
-    pub fn render_dialog_dock_if_cached(&mut self, width: usize) -> Option<(usize, Vec<String>)> {
+    /// The dock alone, when the cached document still stands. `fullscreen` pins the dock outside the document, so only
+    /// the main screen places its widget rows below the document's.
+    pub fn render_dialog_dock_if_cached(
+        &mut self,
+        width: usize,
+        fullscreen: bool,
+    ) -> Option<(usize, Vec<String>)> {
         let reuse = std::mem::take(&mut self.reuse_cached_document);
         let (cached_width, doc_len) = self.cached_document_meta?;
         if !reuse
@@ -16751,7 +16757,7 @@ impl InteractiveMode {
             return None;
         }
         let dock = self.render_dock(width);
-        if let Some((top, _)) = &mut self.side_column_widget_bounds {
+        if !fullscreen && let Some((top, _)) = &mut self.side_column_widget_bounds {
             *top += doc_len;
         }
         self.finish_render_frame();

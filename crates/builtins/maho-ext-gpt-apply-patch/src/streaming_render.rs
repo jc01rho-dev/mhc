@@ -294,6 +294,16 @@ mod tests {
         assert!(state.error.is_none());
     }
     #[test]
+    fn a_restarted_stream_counts_its_added_lines_from_zero() {
+        // The old scan offset (after "+aa\n") falls inside the first character of the new body.
+        let mut state = StreamingRenderState::default();
+        let first = render_patch("*** Begin Patch\n*** Add File: a\n+aa\n+bb\n", &mut state);
+        assert!(first.contains("• Added a (+2 -0)"), "{first}");
+        let restarted = render_patch("*** Begin Patch\n*** Add File: b\n+가나다\n", &mut state);
+        assert!(restarted.contains("• Added b (+1 -0)"), "{restarted}");
+        assert!(restarted.contains("  + 가나다"), "{restarted}");
+    }
+    #[test]
     fn error_retains_previous_input_and_hunks() {
         let mut state = StreamingRenderState::default();
         let input = "*** Begin Patch\n*** Add File: a\n";
