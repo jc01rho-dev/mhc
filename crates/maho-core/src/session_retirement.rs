@@ -1640,10 +1640,10 @@ mod tests {
             .await
             .unwrap();
         drop(dropped);
-        let next = RetirementLock::acquire(agent_dir.clone(), "next".into())
+        let again = RetirementLock::acquire(agent_dir.clone(), "dropped".into())
             .await
             .expect("a dropped lock releases the owner record it published");
-        next.release().unwrap();
+        again.release().unwrap();
     }
 
     #[tokio::test]
