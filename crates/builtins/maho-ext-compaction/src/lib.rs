@@ -714,11 +714,13 @@ impl maho_ext_api::Extension for CompactionExtension {
                         return Ok(maho_ext_api::EventResult::None);
                     }
                     if let Some(job) = claimed {
+                        let warm_wait = maho_core::delivery_timing::begin_delivery_operation(maho_core::delivery_timing::DeliveryOperation::WarmWait);
                         let settled = tokio::select! {
                             biased;
                             () = event.signal.cancelled() => {job.cancel().await;return Ok(maho_ext_api::EventResult::None);}
                             settled = job.settled() => settled,
                         };
+                        drop(warm_wait);
                         job.cancel().await;
                         if let Some(compaction) = settled.result {
                             return Ok(maho_ext_api::EventResult::SessionBefore(maho_ext_api::SessionBeforeEventResult {compaction:Some(compaction),..Default::default()}));
