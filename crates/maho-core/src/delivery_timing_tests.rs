@@ -219,15 +219,19 @@ async fn detached_work_and_ordinary_turns_are_not_attributed_to_a_gate() {
     if current_scenario().is_some() {
         let summary = || drop(begin_delivery_operation(DeliveryOperation::SummaryHistory));
         let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let detached = delivery_gate(true, DeliveryGate::PrePrompt, async {
-            tokio::spawn(async move {
+        let mut detached = None;
+        delivery_gate(true, DeliveryGate::PrePrompt, async {
+            detached = Some(tokio::spawn(async move {
                 released.await.expect("release");
                 summary();
-            })
+            }));
         })
         .await;
         release.send(()).expect("detached summary");
-        detached.await.expect("detached summary ran");
+        detached
+            .expect("the gate spawned the summary")
+            .await
+            .expect("detached summary ran");
         delivery_gate(false, DeliveryGate::BeforeAgentStart, async { summary() }).await;
         delivery_gate(true, DeliveryGate::Final, async {}).await;
         return wait_for_parent();
