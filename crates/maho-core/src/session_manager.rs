@@ -8467,6 +8467,30 @@ mod tests {
         assert_eq!(beyond_history, whole);
     }
 
+    #[test]
+    fn a_rewrite_writes_every_mirrored_entry_back_to_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_str().expect("dir");
+        let mut manager = SessionManager::create(dir, Some(dir), None);
+        manager.persist_header_now().expect("flush");
+        manager.append_message(json!({"role":"user","content":"first","timestamp":1}));
+        manager.append_custom("note", Some(json!({"text":"kept"})));
+        manager.append_message(json!({"role":"user","content":"second","timestamp":2}));
+        let file = manager.session_file().expect("file").to_owned();
+        let expected: String = manager
+            .file_entries
+            .iter()
+            .map(|entry| format!("{}\n", serialize_entry(entry)))
+            .collect();
+        std::fs::write(&file, "stale bytes another writer left\n").expect("mark disk input");
+        assert!(matches!(manager.rewrite_file(), RewriteOutcome::Written));
+        assert_eq!(manager.last_persistence_error(), None);
+        assert_eq!(std::fs::read_to_string(&file).expect("rewritten"), expected);
+        let reread = SessionManager::open(&file, Some(dir), None, None).expect("reopen");
+        assert_eq!(reread.entries(), manager.entries());
+        assert_eq!(reread.entries().len(), 3);
+    }
+
     /// senpi#8483: a rewrite may only write the whole history. A trimmed mirror holds the tail only, and an
     /// entry set without its header would write a file that reads as a session and is not.
     #[test]

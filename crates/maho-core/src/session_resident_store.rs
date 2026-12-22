@@ -712,6 +712,24 @@ mod tests {
     }
 
     #[test]
+    fn externalizing_the_same_string_twice_counts_it_once() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let text = "a".repeat(40 * KB);
+        let first = store.externalize_string(&text);
+        let after_first = store.size();
+        assert_eq!(after_first.entries, 1);
+        let second = store.externalize_string(&text);
+        assert_eq!(second, first);
+        assert_eq!(store.size(), after_first);
+        assert_eq!(store.size().utf8_bytes, 40 * KB);
+        assert_eq!(store.stats().blob_count, 0);
+        assert_eq!(store.materialize_string(&second, None), text);
+    }
+
+    #[test]
     fn round_trips_large_strings_without_a_backing_directory() {
         let store = ResidentStringStore::new(ResidentStringStoreOptions {
             max_bytes: Some(usize::MAX),

@@ -171,8 +171,9 @@ pub trait DeadlineSessionOwner: Send + Sync {
     /// End the turn whose handler scope is `turn` through the normal system abort; resolves once the
     /// session is idle.
     fn abort_turn_for_deadline(&self, turn: u64) -> DeadlineAbort;
-    /// Force-settle a stopped run no abort could end (senpi `abandonTurnForDeadline`).
-    fn abandon_turn_for_deadline(&self) -> DeadlineAbandon;
+    /// Force-settle a stopped run no abort could end (senpi `abandonTurnForDeadline`). `turn` is the
+    /// handler scope the tracker stopped; a turn admitted since keeps its run.
+    fn abandon_turn_for_deadline(&self, turn: u64) -> DeadlineAbandon;
     /// Stop waiting on extension handlers that still hold the turn whose scope is `turn`; returns how
     /// many were released.
     fn release_held_extension_handlers(&self, turn: u64) -> usize;
@@ -281,10 +282,10 @@ impl AgentDeadlineTracker {
         }
     }
 
-    pub fn arm(&self) -> Option<u64> {
+    pub fn arm(&self) {
         let settings = (self.settings)();
         let Ok(mut state) = self.state.lock() else {
-            return None;
+            return;
         };
         state.clear_timers();
         state.deadline = None;
@@ -307,7 +308,6 @@ impl AgentDeadlineTracker {
                 settings.max_runtime_ms,
             );
         }
-        Some(scope)
     }
 
     pub fn renew(&self) {
@@ -464,10 +464,12 @@ impl AgentDeadlineTracker {
                 (self.now)().saturating_sub(abort_started_at)
             ),
         );
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.state.lock()
+            && state.turn == turn
+        {
             state.unsettled = true;
         }
-        self.session.abandon_turn_for_deadline().await;
+        self.session.abandon_turn_for_deadline(abort_turn).await;
         Ok(())
     }
 }
@@ -634,7 +636,7 @@ mod tests {
             }
             Box::pin(async { Ok(()) })
         }
-        fn abandon_turn_for_deadline(&self) -> DeadlineAbandon {
+        fn abandon_turn_for_deadline(&self, _turn: u64) -> DeadlineAbandon {
             self.abandons.fetch_add(1, Ordering::SeqCst);
             self.abandoned.notify_one();
             Box::pin(async {})

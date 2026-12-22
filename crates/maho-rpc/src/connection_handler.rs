@@ -5556,6 +5556,119 @@ mod new_session_tests {
         assert!(other.get("deadline").is_none());
         assert!(other.get("deadlineUnsettled").is_none());
     }
+    // senpi#8804: a turn the runtime deadline stopped and had to force-settle reaches a client as an
+    // `agent_end` record carrying the deadline that stopped it and the unsettled flag; no other record
+    // of that turn carries either key.
+    // Drives a full native turn through RpcConnectionHandler::handle_input_line; see the stack note on
+    // when_idle_start_answers_before_the_admitted_turn_ends.
+    #[test]
+    fn a_deadline_force_settled_turn_routes_its_deadline_on_agent_end() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+        use maho_agent::types::AgentEvent;
+        use maho_test_support::faux::{FauxResponse, FauxScript};
+        use maho_test_support::faux_session::FauxSession;
+        let native = FauxSession::new(FauxScript {
+            name: "deadline-force-settled-record".into(),
+            prompt: String::new(),
+            responses: vec![FauxResponse {
+                content: "unreached".into(),
+                stop_reason: "stop".into(),
+            }],
+        })
+        .with_settings(serde_json::json!({
+            "turn_inactivity_ms": 0,
+            "turn_max_runtime_ms": 1_000,
+            "extensionEventHandlerWarnMs": 0,
+            "extensionEventHandlerTimeoutMs": 0,
+        }))
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let _held = session.agent.subscribe_unbounded(Arc::new(move |event, _signal| {
+            let holds = matches!(
+                &event,
+                AgentEvent::MessageStart { message, .. } if message.as_assistant().is_some()
+            );
+            let sender = holds
+                .then(|| started_tx.lock().ok().and_then(|mut slot| slot.take()))
+                .flatten();
+            Box::pin(async move {
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        let (records_tx, mut records_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = RpcConnectionHandler::create(
+            session.clone(),
+            Arc::new(move |record| {
+                let _ = records_tx.send(record);
+            }),
+            Vec::new(),
+        )
+        .await;
+        let line =
+            serde_json::json!({"id":"p1","type":"prompt","message":"start"}).to_string();
+        let dispatch = rpc.handle_input_line(&line);
+        tokio::pin!(dispatch);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                () = async { started_rx.await.expect("run reached the held subscriber") } => {}
+                outcome = &mut dispatch => panic!("prompt dispatch ended ({outcome:?}) before the run was held"),
+            }
+        })
+        .await
+        .expect("run reaches the held subscriber within the bound");
+        let mut end: Option<serde_json::Value> = None;
+        let mut earlier = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                tokio::select! {
+                    record = records_rx.recv() => {
+                        let record = record.expect("record channel stays open");
+                        if record["type"] == "agent_end" {
+                            end = Some(record);
+                            break;
+                        }
+                        earlier.push(record);
+                    }
+                    outcome = &mut dispatch => {
+                        panic!("prompt dispatch ended ({outcome:?}) before agent_end arrived");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("agent_end within the bound");
+        let end = end.expect("agent_end record");
+        assert_eq!(end["deadline"]["kind"], "max_runtime", "{end}");
+        assert_eq!(end["deadline"]["limitMs"], 1_000, "{end}");
+        assert!(end["deadline"]["elapsedMs"].is_u64(), "{end}");
+        assert_eq!(end["deadlineUnsettled"], true, "{end}");
+        assert!(!earlier.is_empty(), "records before agent_end");
+        for record in &earlier {
+            assert!(record.get("deadline").is_none(), "{record}");
+            assert!(record.get("deadlineUnsettled").is_none(), "{record}");
+        }
+        rpc.release().await;
+        native.close().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
     #[tokio::test]
     async fn agent_end_records_abort_source_for_get_state_and_omits_aborted_when_false() {
         let session = session();

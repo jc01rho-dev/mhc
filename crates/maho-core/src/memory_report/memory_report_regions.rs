@@ -228,6 +228,55 @@ TOTAL             2G        1.2G       1.2G       12M          25K
     }
 
     #[test]
+    fn rows_with_a_note_keep_the_name_and_the_last_size_columns() {
+        let with_notes = "Physical footprint:         2G
+                     VIRTUAL   RESIDENT    DIRTY   SWAPPED   REGION
+REGION TYPE          SIZE      SIZE       SIZE    SIZE       SIZE
+=============== ========== ========== ========== ========== ==========
+MALLOC ZONES      512M       300M       280M       12M          12K   see MALLOC ZONE table below
+Kernel Alloc Once 4K          1K         1K       0K             1    see something else
+";
+        let regions = parse_vmmap_summary(with_notes);
+        let names: Vec<&str> = regions.top.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["MALLOC ZONES", "Kernel Alloc Once"]);
+        assert_eq!(regions.top[0].dirty_bytes, 280 * 1024 * 1024);
+        assert_eq!(regions.top[0].swapped_bytes, 12 * 1024 * 1024);
+        assert_eq!(regions.top[0].region_count, 12 * 1024);
+        assert_eq!(regions.top[1].resident_bytes, 1024);
+    }
+
+    #[test]
+    fn regions_without_dirty_or_swapped_bytes_are_dropped_and_only_the_top_are_kept() {
+        let mut table = String::from(
+            "Physical footprint:         1G\n                     VIRTUAL   RESIDENT    DIRTY   SWAPPED   REGION\nREGION TYPE          SIZE      SIZE       SIZE    SIZE       SIZE\n=============== ========== ========== ========== ========== ==========\n",
+        );
+        table.push_str("Zero Region 1K 1K 0K 0K 1\n");
+        for index in 0..14 {
+            table.push_str(&format!("Region {index:02} 1M 1M {}K 0K 1\n", index + 1));
+        }
+        table.push_str("=============== ========== ========== ========== ========== ==========\n");
+        let regions = parse_vmmap_summary(&table);
+        assert_eq!(regions.top.len(), TOP_REGIONS);
+        assert!(
+            regions
+                .top
+                .iter()
+                .all(|region| region.name != "Zero Region")
+        );
+        let dirty: Vec<u64> = regions
+            .top
+            .iter()
+            .map(|region| region.dirty_bytes)
+            .collect();
+        let mut sorted = dirty.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(dirty, sorted);
+        assert_eq!(regions.top[0].name, "Region 13");
+        assert_eq!(regions.top[0].dirty_bytes, 14 * 1024);
+        assert_eq!(regions.top[TOP_REGIONS - 1].name, "Region 02");
+    }
+
+    #[test]
     fn a_reading_without_a_region_table_is_empty_but_keeps_the_footprint() {
         let regions = parse_vmmap_summary("Physical footprint: 16M\nNothing here\n");
         assert_eq!(regions.footprint_bytes, Some(16 * 1024 * 1024));

@@ -4,7 +4,7 @@
 //! a header-only file is only discarded while the file still holds exactly the lines that mirror would
 //! write.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde_json::Value;
@@ -19,13 +19,22 @@ fn transcript(entries: &[Value]) -> Vec<u8> {
     expected.into_bytes()
 }
 
-/// Whether the file at `path` holds exactly `expected`. A file that is gone is not a match.
+/// Whether the file at `path` holds exactly `expected`. A file that is gone is not a match. The file is
+/// compared by size first and read only up to one byte past `expected`, so a transcript another writer has
+/// grown is refused without loading it.
 fn matches(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
-    match std::fs::read(path) {
-        Ok(actual) => Ok(actual.len() == expected.len() && actual == expected),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
     }
+    let mut actual = Vec::with_capacity(expected.len());
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    Ok(actual == expected)
 }
 
 /// Discards the session file at `path` while it still holds exactly the transcript `entries` would write
@@ -119,6 +128,24 @@ mod tests {
                 .expect("discard")
         );
         assert_eq!(std::fs::read(&path).expect("read"), written);
+    }
+
+    #[test]
+    fn a_transcript_larger_than_the_mirror_is_refused_by_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.jsonl");
+        let written = transcript(&entries());
+        let mut grown = written.clone();
+        grown.extend_from_slice(&[b'x'; 1024]);
+        std::fs::write(&path, &grown).expect("write");
+        assert!(
+            !discard_unchanged_transcript(&path.to_string_lossy(), &entries(), || true)
+                .expect("discard")
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len(),
+            grown.len() as u64
+        );
     }
 
     #[test]
