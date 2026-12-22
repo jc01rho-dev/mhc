@@ -2171,21 +2171,22 @@ mod tests {
                 .await
                 .unwrap();
             assert!(owner.pending_report.lock().unwrap().is_none());
-            let reports = reports.lock().unwrap();
-            assert_eq!(reports.len(), 1, "{continuation}: {reports:?}");
-            assert_eq!(
-                reports[0]["input"]["endedBy"], "clean",
-                "{continuation}: a decided end classifies as settled"
-            );
-            assert_eq!(reports[0]["input"]["willRetry"], false, "{continuation}");
-            if continuation == "required-compaction" {
-                assert_eq!(reports[0]["verdict"]["kind"], "held", "{reports:?}");
+            {
+                let reports = reports.lock().unwrap();
+                assert_eq!(reports.len(), 1, "{continuation}: {reports:?}");
                 assert_eq!(
-                    reports[0]["verdict"]["reason"], "required-compaction",
-                    "{reports:?}"
+                    reports[0]["input"]["endedBy"], "clean",
+                    "{continuation}: a decided end classifies as settled"
                 );
+                assert_eq!(reports[0]["input"]["willRetry"], false, "{continuation}");
+                if continuation == "required-compaction" {
+                    assert_eq!(reports[0]["verdict"]["kind"], "held", "{reports:?}");
+                    assert_eq!(
+                        reports[0]["verdict"]["reason"], "required-compaction",
+                        "{reports:?}"
+                    );
+                }
             }
-            drop(reports);
             drop(subscription);
             runtime
                 .event(

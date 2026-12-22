@@ -31536,7 +31536,7 @@ mod decided_end_continuation {
     ) {
         let (started, entered) = tokio::sync::oneshot::channel();
         let started = Arc::new(Mutex::new(Some(started)));
-        let (release, mut released) = tokio::sync::watch::channel(false);
+        let (release, released) = tokio::sync::watch::channel(false);
         let hook: Option<Arc<dyn Fn() -> maho_ai::types::BoxFuture<'static, ()> + Send + Sync>> =
             hold.then(|| {
                 Arc::new(move || {
@@ -31680,7 +31680,8 @@ mod decided_end_continuation {
         }
         assert_eq!(
             assistant_texts(&session),
-            ["never answered", "kept input answered"]
+            ["", "kept input answered"],
+            "the aborted run's message carries no text; the kept input answers"
         );
         assert!(
             continuations(&observed, "agent_start").contains(&Some("queued".to_owned())),
@@ -31733,7 +31734,11 @@ mod decided_end_continuation {
                 .expect("the stopped run settles")
                 .expect("idle channel");
         }
-        assert_eq!(assistant_texts(&session), ["never answered"]);
+        assert_eq!(
+            assistant_texts(&session),
+            [""],
+            "the aborted run's message carries no text"
+        );
         assert_eq!(session.pending_message_count(), 1);
         assert_eq!(
             continuations(&observed, "agent_settled"),
