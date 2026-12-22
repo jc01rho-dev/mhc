@@ -8759,7 +8759,8 @@ async fn escape_returns_a_prompt_typed_while_settling_to_the_editor() {
     let (mut mode, _directory, session, release) = mode_with_a_prompt_typed_while_settling().await;
     mode.handle_input_at("\x1b", 1);
     assert_eq!(mode.editor.editor.get_text(), "second");
-    release.send(()).expect("release settle");
+    // The abort may already have dropped the held handler, so a closed receiver is fine.
+    let _ = release.send(());
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while mode.has_pending_turn() {
             mode.pump_turn().await;
@@ -8790,7 +8791,8 @@ async fn new_session_does_not_run_a_prompt_typed_while_the_old_one_settled() {
     let before_id = session.session_id();
     mode.enqueue_submission("/new", None);
     mode.pump_turn().await;
-    release.send(()).expect("release settle");
+    // The replacement may already have dropped the held handler, so a closed receiver is fine.
+    let _ = release.send(());
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while session.session_id() == before_id
             || mode.has_pending_turn()
