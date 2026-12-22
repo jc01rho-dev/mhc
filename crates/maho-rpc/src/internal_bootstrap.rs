@@ -162,7 +162,8 @@ fn bootstrap(
 #[allow(unsafe_code)]
 fn descriptor_is_open(fd: i32) -> bool {
     // SAFETY: `fcntl(F_GETFD)` takes no pointers and only reports whether `fd` is open (`-1`/EBADF otherwise).
-    (unsafe { libc::fcntl(fd, libc::F_GETFD) }) != -1
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags != -1
 }
 
 /// Takes ownership of the key descriptor the supervisor named, so dropping it closes it exactly once.

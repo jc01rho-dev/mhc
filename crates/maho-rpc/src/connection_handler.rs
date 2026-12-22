@@ -1588,7 +1588,7 @@ async fn run_queued_input_command(
                 } else {
                     maho_ext_api::StreamingBehavior::FollowUp
                 };
-                let options = maho_core::agent_session::PromptOptions {
+                let mut options = maho_core::agent_session::PromptOptions {
                     images,
                     streaming_behavior: Some(streaming_behavior),
                     source: Some(maho_ext_api::InputSource::Rpc),
@@ -7663,10 +7663,18 @@ mod connection_events_tests {
             assert_eq!(response["success"], true, "{response}");
             assert_eq!(response["command"], kind, "{response}");
             assert_eq!(response["data"]["disposition"], "started", "{response}");
-            // The admitted turn has reached the held provider response: it has not ended yet.
-            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
-                .await
-                .expect("provider entered the held response");
+            // Keep driving `dispatch` while awaiting `gate.entered()`: the response arrived before
+            // the provider turn settled, and the turn must reach the held gate without finishing.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    () = gate.entered() => {}
+                    outcome = &mut dispatch => panic!(
+                        "{kind} dispatch ended ({outcome:?}) before reaching the held provider response"
+                    ),
+                }
+            })
+            .await
+            .expect("provider entered the held response");
             assert!(
                 session.is_streaming(),
                 "{kind} answered after the turn ended"
