@@ -42,6 +42,16 @@ pub struct RecordingServer {
 impl RecordingServer {
     /// Serves `body` with `content_type` for every request, recording each request.
     pub async fn start(body: Vec<u8>, content_type: &'static str) -> Self {
+        Self::start_with_status("200 OK", body, content_type).await
+    }
+
+    /// Serves `body` with `content_type` and the `status` HTTP status line for every request,
+    /// recording each request.
+    pub async fn start_with_status(
+        status: &'static str,
+        body: Vec<u8>,
+        content_type: &'static str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind recording server");
@@ -101,7 +111,7 @@ impl RecordingServer {
                             body: String::from_utf8_lossy(&body_bytes).into_owned(),
                         });
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;

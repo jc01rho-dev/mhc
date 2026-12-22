@@ -78,6 +78,52 @@ async fn failed_connect_retains_degraded_error() {
     assert!(connection.last_error().is_some());
     connection.dispose().await.unwrap();
 }
+/// Upstream 4013-dispose-inflight-connect "failure notification" (senpi 754033809f): a connect failure that does
+/// not say "connect was superseded" still belongs to the generation that opened it, so the generation a renew
+/// moved on to owns the failure.
+#[tokio::test]
+async fn superseded_connect_failure_keeps_its_owning_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.command = Some("/missing/fixture-command".into());
+    let connection = ServerConnection::new(
+        "superseded",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("superseded", root.path(), None).unwrap(),
+        )),
+    );
+    let error = connection.connect().await.err().unwrap();
+    assert!(!error.message.contains("connect was superseded"));
+    assert!(!connection.is_superseded_connect_failure(&error));
+    connection.bump_generation().await.unwrap();
+    assert!(connection.is_superseded_connect_failure(&error));
+    connection.dispose().await.unwrap();
+}
+/// An older generation's failure stays superseded even after a newer generation fails with an
+/// equal-valued error: the match is by the generation stamped on the error, not by its value.
+#[tokio::test]
+async fn superseded_failure_is_distinguished_from_a_later_equal_error() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.command = Some("/missing/fixture-command".into());
+    let connection = ServerConnection::new(
+        "superseded-equal",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("superseded-equal", root.path(), None).unwrap(),
+        )),
+    );
+    let older = connection.connect().await.err().unwrap();
+    connection.bump_generation().await.unwrap();
+    let newer = connection.connect().await.err().unwrap();
+    assert_eq!(older.message, newer.message);
+    assert!(connection.is_superseded_connect_failure(&older));
+    assert!(!connection.is_superseded_connect_failure(&newer));
+    connection.dispose().await.unwrap();
+}
 #[tokio::test]
 async fn invalid_transport_configuration_releases_single_flight() {
     let root = tempfile::tempdir().unwrap();

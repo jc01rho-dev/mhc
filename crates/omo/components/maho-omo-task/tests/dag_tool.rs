@@ -337,7 +337,7 @@ fn deps(manager: &DagManager) -> DagToolDeps {
 fn get_text(content: &ToolContent) -> &str {
     match content {
         ToolContent::Text { text, .. } => text.as_str(),
-        ToolContent::Image { .. } => "",
+        ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => "",
     }
 }
 

@@ -17,6 +17,10 @@ pub struct McpError {
     pub retriable: bool,
     pub server_name: Option<String>,
     pub cause: Option<Box<Value>>,
+    /// The connection generation a single-flight connect ran under, recorded by the connect task so
+    /// `is_superseded_connect_failure` can tell which failure belongs to an older generation
+    /// (upstream keys this by error object identity in a `WeakMap`). Never serialized.
+    pub connect_generation: Option<u64>,
 }
 impl McpError {
     pub fn new(kind: McpErrorKind, message: impl Into<String>) -> Self {
@@ -27,6 +31,7 @@ impl McpError {
             retriable: false,
             server_name: None,
             cause: None,
+            connect_generation: None,
         }
     }
 }

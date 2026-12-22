@@ -9,6 +9,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
 use crate::files::glob::WALK_SKIP;
 use crate::files::identity_access::{IdentitySnapshot, ToolFileOpen, open_tool_file_with_snapshot};
 use crate::files::identity_walk::{IdentityWalk, identity_walk, walked};
@@ -28,14 +29,47 @@ fn read_limit_error(path: &Path, size: u64, limit: u64) -> MachineOpError {
     )
 }
 
-async fn collect_files(root: &Path, walk: &IdentityWalk, guard: &WalkGuard) -> Vec<PathBuf> {
+async fn collect_files(
+    root: &Path,
+    walk: &IdentityWalk,
+    guard: &WalkGuard,
+    signal: &CancellationToken,
+    deadline_ms: u64,
+) -> Result<Vec<PathBuf>, MachineOpError> {
     let mut files = Vec::new();
     let mut pending = VecDeque::from([root.to_path_buf()]);
     while let Some(dir) = pending.pop_front() {
-        let Ok(mut read_dir) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(dirent)) = read_dir.next_entry().await {
+        if signal.is_cancelled() {
+            return Err(MachineOpError::aborted());
+        }
+        let mut read_dir =
+            match filesystem_answer_ms(tokio::fs::read_dir(&dir), &dir, Some(signal), deadline_ms)
+                .await
+            {
+                Ok(read_dir) => read_dir,
+                Err(error)
+                    if error.is_filesystem_not_answering()
+                        || error.code == OpErrorCode::Aborted =>
+                {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            };
+        loop {
+            let dirent =
+                match filesystem_answer_ms(read_dir.next_entry(), &dir, Some(signal), deadline_ms)
+                    .await
+                {
+                    Ok(Some(dirent)) => dirent,
+                    Ok(None) => break,
+                    Err(error)
+                        if error.is_filesystem_not_answering()
+                            || error.code == OpErrorCode::Aborted =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => break,
+                };
             let name = dirent.file_name();
             if name.to_str().is_some_and(|text| WALK_SKIP.contains(&text)) {
                 continue;
@@ -44,9 +78,19 @@ async fn collect_files(root: &Path, walk: &IdentityWalk, guard: &WalkGuard) -> V
             if walk.hidden(&walked(&walk.start, root, &full)) {
                 continue;
             }
-            let Ok(kind) = dirent.file_type().await else {
-                continue;
-            };
+            let kind =
+                match filesystem_answer_ms(dirent.file_type(), &full, Some(signal), deadline_ms)
+                    .await
+                {
+                    Ok(kind) => kind,
+                    Err(error)
+                        if error.is_filesystem_not_answering()
+                            || error.code == OpErrorCode::Aborted =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
+                };
             if kind.is_dir() {
                 if !guard.skips(&full) {
                     pending.push_back(full);
@@ -56,7 +100,7 @@ async fn collect_files(root: &Path, walk: &IdentityWalk, guard: &WalkGuard) -> V
             }
         }
     }
-    files
+    Ok(files)
 }
 
 /// Search `root` (a file, or a tree whose symlinks are never followed) for lines matching `pattern`.
@@ -91,6 +135,31 @@ pub async fn local_grep_guarded(
     signal: &CancellationToken,
     protected: &crate::files::privacy_protected::ProtectedDirs,
 ) -> Result<GrepResult, MachineOpError> {
+    local_grep_guarded_with_deadline(
+        root,
+        pattern,
+        limit,
+        read_max_bytes,
+        signal,
+        protected,
+        FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+}
+
+/// [`local_grep_guarded`] with an explicit filesystem answer deadline.
+pub(crate) async fn local_grep_guarded_with_deadline(
+    root: &Path,
+    pattern: &str,
+    limit: Option<usize>,
+    read_max_bytes: u64,
+    signal: &CancellationToken,
+    protected: &crate::files::privacy_protected::ProtectedDirs,
+    deadline_ms: u64,
+) -> Result<GrepResult, MachineOpError> {
+    if signal.is_cancelled() {
+        return Err(MachineOpError::aborted());
+    }
     let regex = Regex::new(pattern).map_err(|error| {
         MachineOpError::new(
             OpErrorCode::InvalidPattern,
@@ -104,10 +173,13 @@ pub async fn local_grep_guarded(
             "limit must be a positive integer",
         ));
     }
-    let snapshot = IdentitySnapshot::load().await?;
-    snapshot.check_path(root).await?;
+    let snapshot = IdentitySnapshot::load_with_signal(Some(signal), deadline_ms).await?;
+    snapshot
+        .check_path_with_signal(root, Some(signal), deadline_ms)
+        .await?;
     let walk = identity_walk(root).await?;
-    let info = tokio::fs::metadata(root).await?;
+    let info =
+        filesystem_answer_ms(tokio::fs::metadata(root), root, Some(signal), deadline_ms).await?;
     let files = if info.is_file() {
         if info.len() > read_max_bytes {
             return Err(read_limit_error(root, info.len(), read_max_bytes));
@@ -118,18 +190,31 @@ pub async fn local_grep_guarded(
             root,
             &walk,
             &crate::files::privacy_protected::walk_guard(root, protected),
+            signal,
+            deadline_ms,
         )
-        .await
+        .await?
     };
     let mut matches: Vec<GrepMatch> = Vec::new();
     for file in files {
         if signal.is_cancelled() {
             return Err(MachineOpError::aborted());
         }
-        let mut handle =
-            open_tool_file_with_snapshot(&file, ToolFileOpen::read(), &snapshot).await?;
-        if file != root && handle.metadata().await?.len() > read_max_bytes {
-            continue;
+        let mut handle = open_tool_file_with_snapshot(
+            &file,
+            ToolFileOpen::read(),
+            &snapshot,
+            Some(signal),
+            deadline_ms,
+        )
+        .await?;
+        if file != root {
+            let size = filesystem_answer_ms(handle.metadata(), &file, Some(signal), deadline_ms)
+                .await?
+                .len();
+            if size > read_max_bytes {
+                continue;
+            }
         }
         let mut content = Vec::new();
         handle.read_to_end(&mut content).await?;

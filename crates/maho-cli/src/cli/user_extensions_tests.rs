@@ -219,6 +219,26 @@ fn package_entries_do_not_map_to_a_port_and_generated_shims_are_provided() {
 }
 
 #[test]
+fn gateway_model_provider_entry_resolves_to_the_omomeow_port() {
+    let paths = ResolvedPaths {
+        extensions: vec![resource(
+            "/home/user/Work/omo-nyang/src/model-provider.ts",
+            true,
+        )],
+        ..Default::default()
+    };
+    let result = discover(&paths);
+
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.factories.len(), 1);
+    assert_eq!(result.factories[0].path, "<user:model-provider>");
+    assert_eq!(
+        result.factories[0].source_info.path,
+        paths.extensions[0].path
+    );
+}
+
+#[test]
 fn builtin_native_specifier_resolves_to_the_linked_port() {
     let (sources, builtins) = split_builtin_specifiers(&["builtin:pi-ast-grep".to_owned()]);
 

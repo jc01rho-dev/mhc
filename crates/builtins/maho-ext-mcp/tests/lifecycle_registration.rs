@@ -138,6 +138,21 @@ impl Extension for McpExtension {
     }
 }
 
+/// EventResult has no Debug, so a failed assertion prints only an error's message.
+fn describe_result(result: &Result<EventResult, ExtensionFailure>) -> String {
+    match result {
+        Ok(EventResult::None) => "Ok(None)".into(),
+        Ok(EventResult::BeforeAgentStart(_)) => "Ok(BeforeAgentStart)".into(),
+        Ok(_) => "Ok(other)".into(),
+        Err(failure) => format!("Err({})", failure.message),
+    }
+}
+
+/// The MCP service log, where the lifecycle reports its async errors (upstream `wrapAsync` sink).
+fn service_log(agent_dir: &Path) -> String {
+    std::fs::read_to_string(agent_dir.join("service.log")).unwrap_or_default()
+}
+
 fn seed_direct_server(agent_dir: &Path) {
     let declaration = json!({"type":"stdio","command":support::node(),"args":[support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),"--tools","2"],"exposure":"direct"});
     std::fs::write(
@@ -416,11 +431,26 @@ struct RecordingMcpExtension {
     registry: Arc<HostMcpRegistry>,
     service:
         Arc<std::sync::Mutex<Option<Arc<tokio::sync::Mutex<maho_ext_mcp::service::McpService>>>>>,
+    /// The lifecycle's BeforeAgentStart handler and the session_start context, so a test can wait
+    /// for the background session_start attach with a preview turn (which starts no attach).
+    before: Arc<std::sync::Mutex<Option<(maho_ext_api::ExtensionHandler, ExtensionContext)>>>,
 }
 impl Extension for RecordingMcpExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let service = maho_ext_mcp::index::register_mcp_lifecycle(api, self.registry.clone(), 1);
         *self.service.lock().unwrap() = Some(service);
+        let handler = api.registered.handlers[&EventKind::BeforeAgentStart][0].clone();
+        let before = self.before.clone();
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_, ctx| {
+                *before
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((handler.clone(), ctx.clone()));
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
     }
 }
 
@@ -511,11 +541,13 @@ async fn sizes_only_session_start_skips_the_builtin_mcp_attach() {
         .unwrap();
         let registry = Arc::new(HostMcpRegistry::default());
         let recorded = Arc::new(std::sync::Mutex::new(None));
+        let before = Arc::new(std::sync::Mutex::new(None));
         session
             .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
                 vec![Box::new(RecordingMcpExtension {
                     registry: registry.clone(),
                     service: recorded.clone(),
+                    before: before.clone(),
                 })],
                 context(),
             ))
@@ -531,6 +563,20 @@ async fn sizes_only_session_start_skips_the_builtin_mcp_attach() {
             .unwrap()
             .clone()
             .expect("lifecycle registered");
+        // The session_start attach runs in the background; wait for it with a preview turn (which
+        // starts no attach of its own) before inspecting the service.
+        let (handler, ctx) = before
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("session_start recorded the before handler");
+        let mut preview = turn_event();
+        if let ExtensionEvent::BeforeAgentStart(event) = &mut preview {
+            event.preview = true;
+        }
+        handler(&mut preview, &ctx)
+            .await
+            .expect("the preview waits for the session_start attach");
         let attached = service.lock().await.config.is_some();
         assert_eq!(attached, !sizes_only, "sizes_only={sizes_only}");
         session.dispose().await;
@@ -680,4 +726,609 @@ async fn wire_status_published_by_the_pre_reload_runtime_is_dropped_without_pani
     drop(subscription);
     session.dispose().await;
     registry.dispose().await.unwrap();
+}
+
+/// A first turn does not wait for a server still connecting after the startup race (upstream index.ts
+/// before_agent_start): the late connect registers its tools afterwards and its instructions join the next turn.
+#[tokio::test]
+async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions_land_later() {
+    use axum::response::IntoResponse;
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let mut released = released.clone();
+            async move {
+                let method = request.get("method").and_then(serde_json::Value::as_str);
+                if method == Some("server/discover") {
+                    return axum::Json(json!({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}))
+                    .into_response();
+                }
+                if request.get("id").is_none() {
+                    return axum::http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match method {
+                    Some("initialize") => {
+                        // The slow server answers only once the test releases it.
+                        let _ = released.wait_for(|ready| *ready).await;
+                        json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "slow", "version": "1"},
+                                "instructions": "late slow instructions"})
+                    }
+                    Some("tools/list") => {
+                        json!({"tools": [{"name": "probe", "inputSchema": {"type": "object"}}]})
+                    }
+                    Some("prompts/list") => json!({"prompts": []}),
+                    Some("resources/list") => json!({"resources": []}),
+                    Some("resources/templates/list") => json!({"resourceTemplates": []}),
+                    _ => json!({}),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let cwd: PathBuf = temp.path().to_path_buf();
+    std::fs::write(
+        cwd.join("mcp.json"),
+        // upstream races every attach with `deadlineMs: 0`: a long `startupTimeoutMs` must not hold
+        // the attach (and with it the first turn) for the still-connecting server.
+        json!({"mcpServers": {"slow": {"type": "http", "url": url, "auth": false,
+            "exposure": "direct", "connectTimeoutMs": 10000, "startupTimeoutMs": 60000}}})
+        .to_string(),
+    )
+    .unwrap();
+    use maho_ai::providers::faux::{
+        FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,
+        faux_provider, faux_streams,
+    };
+    use maho_core::agent_session::{
+        AgentSession, AgentSessionConfig, ExtensionBindings, PromptOptions,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        api: Some("faux".into()),
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("faux-1 model");
+    provider.set_responses(vec![
+        faux_assistant_message(
+            vec![ContentBlock::text("ok")],
+            FauxAssistantMessageOptions {
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let stream_fn: maho_agent::types::StreamFn = Arc::new(move |model, context, options| {
+        streams.stream_simple(model, context, options.map(|options| options.simple))
+    });
+    let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(cwd.join("models.json")),
+            auth_path: Some(cwd.join("auth.json")),
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        },
+    )
+    .expect("valid model runtime");
+    let cwd_string = cwd.to_string_lossy().into_owned();
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+            initial_state: Some(maho_agent::agent::PartialAgentState {
+                model: Some(model),
+                ..Default::default()
+            }),
+            stream_fn: Some(stream_fn),
+            ..Default::default()
+        }),
+        session_manager: maho_core::session_manager::SessionManager::in_memory(
+            &cwd_string,
+            None,
+            None,
+        ),
+        settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+            Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        ),
+        cwd: cwd_string.clone(),
+        agent_dir: Some(cwd_string),
+        fallback_now: Some(Arc::new(|| 0.0)),
+        retry_random: Some(Arc::new(|| 0.5)),
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: Default::default(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(false),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: Some(false),
+    })
+    .unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let recorded = Arc::new(std::sync::Mutex::new(None));
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(RecordingMcpExtension {
+                registry: registry.clone(),
+                service: recorded.clone(),
+                before: Arc::default(),
+            })],
+            context(),
+        ))
+        .await;
+    session.bind_extensions(ExtensionBindings::default()).await;
+    let service = recorded
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("lifecycle registered");
+    let has_probe = |session: &AgentSession| {
+        session
+            .get_active_tool_names()
+            .iter()
+            .any(|name| name == "mcp_slow_probe")
+    };
+
+    // Bounded well below MCP_ATTACH_SETTLE_TIMEOUT_MS, which the first turn used to wait out.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        session.prompt("hi", PromptOptions::default()),
+    )
+    .await
+    .expect("the first turn must not wait for the slow connect")
+    .unwrap();
+    assert!(!has_probe(&session));
+
+    let mut registrations = service.lock().await.on_registration_changed();
+    release.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !has_probe(&session) {
+            registrations.changed().await.expect("service stays alive");
+        }
+    })
+    .await
+    .expect("the late connect registers its tools for the next request");
+    // The next turn's BeforeAgentStart composes this block into its system prompt.
+    let instructions = maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(
+        &*service.lock().await,
+        None,
+    )
+    .await;
+    assert!(
+        instructions.contains("late slow instructions"),
+        "{instructions}"
+    );
+
+    session.dispose().await;
+    registry.dispose().await.unwrap();
+    let _ = stop.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("stub stops in time")
+        .unwrap();
+}
+
+/// The fork attaches at session_start (it has no lazy turn attach), so the setup runs it before the turn.
+async fn instructions_turn_setup(
+    root: &Path,
+) -> (
+    ExtensionApi,
+    Arc<tokio::sync::Mutex<maho_ext_mcp::service::McpService>>,
+    ExtensionContext,
+    ExtensionEvent,
+) {
+    std::fs::write(root.join("mcp.json"), "{}").unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.into();
+    ctx.agent_dir = root.into();
+    let registered = LoadedExtension::new("builtin:mcp", root.into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::New,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx)
+        .await
+        .expect("session_start attaches");
+    let before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: "hello".into(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "base".into(),
+        system_prompt_options: BuildSystemPromptOptions::default(),
+    });
+    (api, service, ctx, before)
+}
+
+#[tokio::test]
+async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path()).await;
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn composes its prompt");
+
+    // A deferred registration or tools-changed refresh holds the service lock across its awaits; the
+    // next turn composes the known instructions instead of waiting for it (upstream index.ts).
+    let held = service.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handler(&mut before, &ctx),
+    )
+    .await
+    .expect("the turn must not wait for the held service lock")
+    .expect("the turn composes its prompt");
+    drop(held);
+}
+
+#[tokio::test]
+async fn session_shutdown_does_not_wait_for_a_background_job_holding_the_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path()).await;
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn composes its prompt");
+    // A late registration or tools-changed refresh: holds the service lock across a server round
+    // trip that does not finish before the session shuts down.
+    let cancel = service.lock().await.background_cancel();
+    let (locked_send, locked) = tokio::sync::oneshot::channel();
+    let held = service.clone();
+    let job = tokio::spawn(cancel.cancellable(async move {
+        let _guard = held.lock_owned().await;
+        locked_send.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    locked.await.unwrap();
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        reason: SessionReason::New,
+        target_session_file: None,
+        signal: None,
+        closed: false,
+    });
+    let dispose = &api.registered.handlers[&EventKind::SessionShutdown][0];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        dispose(&mut shutdown, &ctx),
+    )
+    .await
+    .expect("the dispose must not queue behind the background job")
+    .expect("the dispose succeeds");
+    assert_eq!(job.await.unwrap(), None);
+}
+
+fn session_start_setup(
+    root: &Path,
+) -> (
+    ExtensionApi,
+    Arc<tokio::sync::Mutex<maho_ext_mcp::service::McpService>>,
+    ExtensionContext,
+) {
+    let mut ctx = context();
+    ctx.cwd = root.into();
+    ctx.agent_dir = root.into();
+    let registered = LoadedExtension::new("builtin:mcp", root.into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    (api, service, ctx)
+}
+
+fn session_start_event() -> ExtensionEvent {
+    ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::New,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    })
+}
+
+fn turn_event() -> ExtensionEvent {
+    ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: "hello".into(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "base".into(),
+        system_prompt_options: BuildSystemPromptOptions::default(),
+    })
+}
+
+/// index.ts `void work`: session_start returns while its attach still waits for the service; the
+/// next turn's prompt preparation waits for that attach and logs its failure without failing the turn.
+#[tokio::test]
+async fn session_start_returns_before_its_attach_and_its_failure_is_logged() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{ invalid").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        start_handler(&mut start, &ctx),
+    )
+    .await
+    .expect("session_start does not wait for the attach")
+    .expect("session_start succeeds");
+    drop(guard);
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    let mut before = turn_event();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        before_handler(&mut before, &ctx),
+    )
+    .await
+    .expect("attach settles");
+    // index.ts onBeforeAgentStart: the attach failure is logged and the turn goes on without the
+    // MCP block, instead of failing the turn.
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the turn goes on: {}",
+        describe_result(&result)
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("mcp.session_start"), "{log}");
+    assert!(log.contains("mcp.before_agent_start"), "{log}");
+    assert!(log.contains("Invalid MCP config"), "{log}");
+
+    // The failed session attach is not retried: a later turn re-awaits the same rejected outcome,
+    // logs it again, and the service never attached (upstream re-awaits the rejected promise).
+    let mut before_again = turn_event();
+    let result = before_handler(&mut before_again, &ctx).await;
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the later turn goes on: {}",
+        describe_result(&result)
+    );
+    assert!(service.lock().await.config.is_none(), "no second attach");
+    let log = service_log(root.path());
+    assert_eq!(
+        log.matches("mcp.before_agent_start").count(),
+        2,
+        "the later turn reports the same failure again: {log}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    start_handler(&mut start, &ctx)
+        .await
+        .expect("session_start starts the attach");
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        reason: SessionReason::New,
+        target_session_file: None,
+        signal: None,
+        closed: false,
+    });
+    let shutdown_handler = &api.registered.handlers[&EventKind::SessionShutdown][0];
+    // The shutdown future is created while the test still holds the service lock; the handler's
+    // synchronous prefix aborts the blocked attach before the lock is released.
+    let shutdown_future = shutdown_handler(&mut shutdown, &ctx);
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_future)
+        .await
+        .expect("shutdown settles")
+        .expect("shutdown succeeds");
+    let mut before = turn_event();
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        before_handler(&mut before, &ctx),
+    )
+    .await
+    .expect("cancelled attach settles");
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the turn goes on: {}",
+        describe_result(&result)
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("without a result"), "{log}");
+}
+
+// The fork attaches once at session_start on a detached task (it has no turn-triggered first-use
+// attach). A turn's bounded wait that runs out fails/logs that turn only: the detached attach is not
+// aborted, and a later turn awaits its outcome (upstream 646dfc1's first-use guarantee).
+#[tokio::test(start_paused = true)]
+async fn a_session_start_attach_slower_than_the_turn_bound_still_attaches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    start_handler(&mut start, &ctx)
+        .await
+        .expect("session_start returns immediately");
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the attach waiting past the bound; paused virtual time fires it.
+    let result = before_handler(&mut turn_event(), &ctx).await;
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the timed-out turn goes on: {}",
+        describe_result(&result)
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("MCP attach timed out"), "{log}");
+    // Release the lock; the detached attach is still running and now settles for the next turn.
+    drop(guard);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        before_handler(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("the attach settles for the next turn");
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {}",
+        describe_result(&result)
+    );
+    assert!(
+        service.lock().await.config.is_some(),
+        "the background attach completed"
+    );
+    let log = service_log(root.path());
+    assert!(
+        !log.contains("without a result"),
+        "the timed-out wait did not abort the attach: {log}"
+    );
+}
+
+// upstream d911a7cf92: a turn whose preparation is dropped mid-attach (Esc) stops waiting, not
+// attaching. The fork's session_start attach is a detached task (it has no turn lazy attach), so
+// dropping the turn's wait future leaves the attach running; the next turn gets its outcome.
+#[tokio::test]
+async fn a_turn_dropped_during_its_attach_leaves_the_attach_running() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the session attach pending while the first turn is dropped.
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    start_handler(&mut start, &ctx)
+        .await
+        .expect("session_start starts the attach");
+    {
+        let mut event = turn_event();
+        let turn = before_handler(&mut event, &ctx);
+        tokio::pin!(turn);
+        assert!(futures::poll!(&mut turn).is_pending());
+    }
+    drop(guard);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        before_handler(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("the attach settles for the next turn");
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {}",
+        describe_result(&result)
+    );
+    assert!(
+        service.lock().await.config.is_some(),
+        "the attach completed after the aborted turn"
+    );
+    let log = service_log(root.path());
+    assert!(
+        !log.contains("without a result"),
+        "dropping the turn did not abort the detached attach: {log}"
+    );
+}
+
+#[tokio::test]
+async fn session_start_attaches_the_servers_of_the_mcp_config_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("session-mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}}}).to_string(),
+    )
+    .unwrap();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    api.runtime.set_flag(
+        maho_ext_mcp::index::MCP_CONFIG_FLAG,
+        maho_ext_api::FlagValue::String(file.to_string_lossy().into_owned()),
+    );
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().to_path_buf();
+    ctx.agent_dir = agent_dir;
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut event, &ctx)
+        .await
+        .expect("session_start succeeds");
+    // The session_start attach runs in the background; a preview turn waits for its outcome and
+    // starts no attach of its own.
+    let mut preview = turn_event();
+    if let ExtensionEvent::BeforeAgentStart(event) = &mut preview {
+        event.preview = true;
+    }
+    (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut preview, &ctx)
+        .await
+        .expect("the preview waits for the session_start attach");
+    let mut guard = service.lock().await;
+    let server = &guard.config.as_ref().expect("attached").servers["goat"];
+    assert_eq!(
+        server.source,
+        maho_ext_mcp::config_schema::McpServerSource::Flag
+    );
+    assert_eq!(server.source_path, file);
+    guard.dispose().await.unwrap();
 }

@@ -85,6 +85,7 @@ struct State<T, R> {
     done: bool,
     error: Option<StreamError>,
     result: Option<Result<R, StreamError>>,
+    explicit_end_result: Option<R>,
 }
 
 /// Runs under the queue lock before an event is queued: sanitize it and build its capture
@@ -100,6 +101,7 @@ struct Inner<T, R> {
     end_hook: Option<fn(&mut R)>,
     result_tx: watch::Sender<bool>,
     local_work_depth: AtomicUsize,
+    local_work_source: OnceLock<EventStream<T, R>>,
     /// Monotonic count of provider chunks read off the wire, including frames the adapter
     /// deliberately turns into no public event (an SSE keepalive with an empty delta). The agent
     /// loop compares it around a read so a stream that keeps answering is not mistaken for a
@@ -153,9 +155,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
                     done: false,
                     error: None,
                     result: None,
+                    explicit_end_result: None,
                 }),
                 result_tx,
                 local_work_depth: AtomicUsize::new(0),
+                local_work_source: OnceLock::new(),
                 provider_chunks: AtomicU64::new(0),
                 cancellation_handler: Mutex::new(None),
                 cancellation: OnceLock::new(),
@@ -247,10 +251,25 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
         self.state().result.clone()
     }
 
+    /// A result supplied by `end(result)`, distinct from exhaustion with no result (TS `endResult`).
+    pub fn end_result(&self) -> Option<R> {
+        self.state().explicit_end_result.clone()
+    }
+
+    /// Whether two handles refer to the same stream object (TS `===`).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Relay ownership, not just events: abandoning the target closes the source first.
     /// This is for transparent forwarding only; projecting wrappers finalize their own state.
     pub fn forward_cancellation_from(&self, source: Self) {
         self.forward_cancellation_after(async move { Some(source) });
+    }
+
+    /// Report the source's pending local work as this stream's own (TS `hasPendingLocalWork`).
+    pub fn forward_local_work_from(&self, source: Self) {
+        let _ = self.inner.local_work_source.set(source);
     }
 
     pub fn forward_cancellation_after(
@@ -388,6 +407,9 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
 
     pub fn end(&self, result: Option<R>) {
         let mut state = self.state();
+        if !state.done {
+            state.explicit_end_result = result.clone();
+        }
         state.done = true;
         if let Some(mut result) = result {
             if let Some(hook) = self.inner.end_hook {
@@ -484,6 +506,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
 
     pub fn has_pending_local_work(&self) -> bool {
         self.inner.local_work_depth.load(Ordering::SeqCst) > 0
+            || self
+                .inner
+                .local_work_source
+                .get()
+                .is_some_and(|source| source.has_pending_local_work())
     }
 
     /// Record one provider chunk consumed from the wire, whether or not it became an event.
@@ -1001,5 +1028,177 @@ mod tests {
         stream.end(None);
         assert_eq!(first_task.await.expect("join"), Ok(None));
         assert_eq!(second_task.await.expect("join"), Ok(None));
+    }
+
+    fn usage_counters() -> Usage {
+        Usage {
+            input: 10,
+            output: 20,
+            cache_read: 3,
+            cache_write: 0,
+            total_tokens: 33,
+            cost: crate::types::UsageCost {
+                input: 0.1,
+                output: 0.2,
+                cache_read: 0.01,
+                cache_write: 0.0,
+                total: 0.31,
+            },
+            ..Usage::default()
+        }
+    }
+
+    fn usage_text_delta(partial_text: &str, usage: Usage) -> AssistantMessageEvent {
+        AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "x".into(),
+            partial: AssistantMessage {
+                content: vec![crate::types::ContentBlock::Text(
+                    crate::types::TextContent {
+                        text: partial_text.to_owned(),
+                        ..Default::default()
+                    },
+                )],
+                usage,
+                ..message(StopReason::Stop)
+            },
+        }
+    }
+
+    async fn next_event_record(
+        stream: &AssistantMessageEventStream,
+    ) -> Captured<AssistantMessageEvent> {
+        loop {
+            match stream
+                .next_record()
+                .await
+                .expect("record")
+                .expect("event record")
+            {
+                Record::Event(captured) => return captured,
+                Record::Progress(_) => {}
+            }
+        }
+    }
+
+    // event-stream.test.ts: "AssistantMessageEventStream usage at push", rows a typed `Usage` can
+    // express. JavaScript key order, prototypes, getters, symbol keys, array fields, unknown
+    // fields and a missing or class-instance cost have no Rust counterpart; `Usage` is `Copy`, so
+    // copy identity and freezing are unobservable here.
+    #[tokio::test]
+    async fn reuses_the_previous_copy_only_when_nothing_changed() {
+        let with = |update: fn(&mut Usage)| {
+            let mut usage = usage_counters();
+            update(&mut usage);
+            usage
+        };
+        let cases: Vec<(&str, Usage, Usage, bool)> = vec![
+            (
+                "an equal fresh copy",
+                usage_counters(),
+                usage_counters(),
+                true,
+            ),
+            (
+                "-0 where the copy holds 0",
+                usage_counters(),
+                with(|usage| usage.cost.cache_write = f64::from_bits(1_u64 << 63)),
+                true,
+            ),
+            (
+                "an equal context_usage",
+                with(|usage| {
+                    usage.context_usage = Some(Some(crate::types::ContextUsage {
+                        input: 5,
+                        output: 1,
+                    }));
+                }),
+                with(|usage| {
+                    usage.context_usage = Some(Some(crate::types::ContextUsage {
+                        input: 5,
+                        output: 1,
+                    }));
+                }),
+                true,
+            ),
+            (
+                "a null context_usage on both",
+                with(|usage| usage.context_usage = Some(None)),
+                with(|usage| usage.context_usage = Some(None)),
+                true,
+            ),
+            (
+                "a changed counter",
+                usage_counters(),
+                with(|usage| usage.output = 21),
+                false,
+            ),
+            (
+                "a changed cost",
+                usage_counters(),
+                with(|usage| usage.cost.total = 0.5),
+                false,
+            ),
+            (
+                "an added counter",
+                usage_counters(),
+                with(|usage| usage.reasoning = Some(5)),
+                false,
+            ),
+            (
+                "a dropped counter",
+                with(|usage| usage.cache_write_1h = Some(0)),
+                usage_counters(),
+                false,
+            ),
+            (
+                "a changed context_usage",
+                with(|usage| {
+                    usage.context_usage = Some(Some(crate::types::ContextUsage {
+                        input: 5,
+                        output: 1,
+                    }));
+                }),
+                with(|usage| {
+                    usage.context_usage = Some(Some(crate::types::ContextUsage {
+                        input: 5,
+                        output: 2,
+                    }));
+                }),
+                false,
+            ),
+        ];
+        for (label, previous, next, reused) in cases {
+            let stream = create_assistant_message_event_stream();
+            stream.push(usage_text_delta("a", previous));
+            stream.push(usage_text_delta("ab", next));
+            let first = next_event_record(&stream).await;
+            let second = next_event_record(&stream).await;
+            let previous_copy = first.usage_at_push.expect("previous usage");
+            let next_copy = second.usage_at_push.expect("next usage");
+            assert_eq!(previous_copy, previous, "{label}: previous usage");
+            assert_eq!(next_copy, next, "{label}: next usage");
+            assert_eq!(
+                crate::utils::assistant_capture_record::same_value(&next, &previous_copy),
+                reused,
+                "{label}: same_value"
+            );
+            assert_eq!(next_copy == previous_copy, reused, "{label}: reused copy");
+        }
+        let nan_usage = with(|usage| usage.cost.input = f64::NAN);
+        let stream = create_assistant_message_event_stream();
+        stream.push(usage_text_delta("a", nan_usage));
+        stream.push(usage_text_delta("b", nan_usage));
+        let first = next_event_record(&stream).await;
+        let second = next_event_record(&stream).await;
+        let previous_copy = first.usage_at_push.expect("previous usage");
+        let next_copy = second.usage_at_push.expect("next usage");
+        assert!(previous_copy.cost.input.is_nan());
+        assert!(next_copy.cost.input.is_nan());
+        assert!(!crate::utils::assistant_capture_record::same_value(
+            &nan_usage,
+            &previous_copy
+        ));
+        assert!(next_copy != previous_copy);
     }
 }

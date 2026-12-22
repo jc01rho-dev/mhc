@@ -68,18 +68,30 @@ pub enum SessionConnectionError {
 pub fn create_mcp_session_connection(
     options: SessionConnectionOptions<'_>,
 ) -> Result<McpSessionConnection, SessionConnectionError> {
-    create_session_connection(options, None)
+    create_session_connection(options, None, false)
 }
 pub fn create_shared_mcp_session_connection(
     options: SessionConnectionOptions<'_>,
     cwd: &str,
 ) -> Result<McpSessionConnection, SessionConnectionError> {
-    create_session_connection(options, Some(cwd))
+    create_session_connection(options, Some(cwd), false)
+}
+/// service-connection.ts with `worker`: a worker session also pools a directory-bound server, keyed by its
+/// directory (the caller's `key` carries `workerCwd`, see [`crate::sharing_policy::shared_mcp_key_for_worker`]).
+pub fn create_worker_shared_mcp_session_connection(
+    options: SessionConnectionOptions<'_>,
+    cwd: &str,
+    worker: bool,
+) -> Result<McpSessionConnection, SessionConnectionError> {
+    create_session_connection(options, Some(cwd), worker)
 }
 fn create_session_connection(
     options: SessionConnectionOptions<'_>,
     shared_cwd: Option<&str>,
+    worker: bool,
 ) -> Result<McpSessionConnection, SessionConnectionError> {
+    // host-registry.ts `#assertOpen`: no session leases a connection once the host has shut down.
+    options.registry.ensure_open()?;
     let SessionConnectionOptions {
         registry,
         owner,
@@ -121,8 +133,15 @@ fn create_session_connection(
         elicitation_enabled,
         project_policy: policy.clone(),
     };
+    // A worker's project can differ from the process cwd even for identical global declarations.
     let shared = shared_cwd
-        .filter(|cwd| crate::sharing_policy::shareable(&config, Some(cwd)))
+        .filter(
+            |cwd| match crate::sharing_policy::mcp_sharing_scope(&config, Some(cwd)) {
+                crate::config_schema::McpSharingScope::Host => true,
+                crate::config_schema::McpSharingScope::Directory => worker,
+                crate::config_schema::McpSharingScope::Session => false,
+            },
+        )
         .map(|_| {
             let pool_key = format!(
                 "{key}\0legacy-form:{}",
@@ -158,7 +177,7 @@ fn create_session_connection(
             owner,
             || ServerConnection::new(name, config.clone(), env, logger.clone()),
             false,
-        ),
+        )?,
     };
     // The pool key carries elicitationEnabled, so every lease of a pooled connection agrees on it.
     connection.set_elicitation_enabled(elicitation_enabled);
