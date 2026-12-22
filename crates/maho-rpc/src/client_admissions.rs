@@ -284,7 +284,7 @@ impl ClientAdmissions {
 
     pub fn existing_or_new(session: &Arc<dyn EffectSession>) -> Arc<Self> {
         let route = session.effect_route();
-        let durable = effect_session.durable_session_id();
+        let durable = session.durable_session_id();
         let mut ledgers = registry();
         if let Some(existing) = ledgers.get(&route)
             && existing.durable_session_id == durable
@@ -1571,11 +1571,11 @@ mod tests {
     #[tokio::test]
     async fn a_reopen_reports_its_restored_queue_only_when_the_restore_succeeded() {
         let queued = |session: &Arc<dyn EffectSession>| {
-            effect_session.append_custom_entry(
+            session.append_custom_entry(
                 CLIENT_ADMISSION_ENTRY,
                 json!({
                     "clientMessageId":"q1",
-                    "durableSessionId":effect_session.durable_session_id(),
+                    "durableSessionId":session.durable_session_id(),
                     "fingerprint":"f",
                     "disposition":"queued",
                     "state":"queued",
