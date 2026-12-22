@@ -10025,10 +10025,11 @@ impl AgentSession {
                         on_queued_input: options.on_queued_input.clone(),
                         preflight_abort: options.preflight_abort.clone(),
                         preflight_claim: options.preflight_claim.clone(),
-                        on_queue_admitted: options
-                            .prompt_admitted
-                            .clone()
-                            .map(|admitted| Arc::new(move |disposition| admitted(disposition))),
+                        on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
+                            let reported: Arc<dyn Fn(PromptDisposition) + Send + Sync> =
+                                Arc::new(move |disposition| admitted(disposition));
+                            reported
+                        }),
                         details: options.details.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
