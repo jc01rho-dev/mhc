@@ -579,8 +579,6 @@ pub async fn run(
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let mut installed_native_renderers = Vec::new();
         let mut installed_renderer_revision: Option<(u64, u64)> = None;
-        // senpi `applyTerminalTitle` / `setProgress`: written only when the value changes.
-        let mut applied_title: Option<String> = None;
         let mut last_size = (terminal.columns(), terminal.rows());
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
@@ -769,8 +767,10 @@ pub async fn run(
             screen.base_mut().set_clear_on_shrink(clear_on_shrink);
             let progress = mode.terminal_progress_active();
             if progress != *progress_active { terminal.set_progress(progress); *progress_active = progress; }
+            // senpi `applyTerminalTitle`: the TUI writes the title with its next frame, and not at all when the
+            // terminal already shows it.
             let title = mode.terminal_window_title();
-            if applied_title.as_deref() != Some(title.as_str()) { terminal.set_title(&title); applied_title = Some(title); }
+            screen.base_mut().set_title(&mut terminal, &title, now);
             // senpi repaints only on `requestRender`: the mode's lines are rebuilt when input, a
             // resize, a host repaint request or a mode state change asks for it, or while a
             // time-driven element runs. A long idle transcript is not re-laid-out every frame; a

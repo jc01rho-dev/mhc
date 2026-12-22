@@ -1049,6 +1049,11 @@ pub struct TuiBaseState {
     /// senpi `#hardwareCursorCol`: the column the cursor sequence last moved the terminal cursor
     /// to; `None` once anything else may have moved it.
     hardware_cursor_col: Option<usize>,
+    /// senpi `#title`: the window title this TUI last wrote while started; `None` before that and after a
+    /// stop, when another program may set one.
+    title: Option<String>,
+    /// senpi `#pendingTitle`: the window title the next render writes (see [`TuiBase::set_title`]).
+    pending_title: Option<String>,
     focus_order_counter: u64,
     overlay_stack: Vec<OverlayStackEntry>,
     rendered_overlay_layouts: Vec<RenderedOverlayLayout>,
@@ -1213,6 +1218,8 @@ impl Default for TuiBaseState {
             last_cursor_visibility: None,
             previous_lines_painted: false,
             hardware_cursor_col: None,
+            title: None,
+            pending_title: None,
             focus_order_counter: 0,
             overlay_stack: Vec::new(),
             rendered_overlay_layouts: Vec::new(),
@@ -1838,8 +1845,63 @@ impl TuiBase {
         terminal.write(QUERY_CELL_SIZE);
     }
 
+    /// senpi `setTitle`: sets the terminal window title. A started TUI writes it with the render this requests:
+    /// inside that frame's synchronized update, or alone when the render writes no frame. A title replaced before
+    /// that render is never written, and one equal to the title the terminal already shows is not written again. A
+    /// stopped TUI writes at once.
+    pub fn set_title(&mut self, terminal: &mut dyn Terminal, title: &str, now_ms: u64) {
+        if self.state.borrow().stopped {
+            terminal.set_title(title);
+            return;
+        }
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.title.as_deref() != Some(title);
+            state.pending_title = changed.then(|| title.to_owned());
+            changed
+        };
+        if changed {
+            self.request_render(false, now_ms);
+        }
+    }
+
+    /// senpi `takePendingTitle`: the pending title as OSC 0 for the frame being written, counted as written from
+    /// here on; "" when none is pending.
+    pub(crate) fn take_pending_title(&mut self) -> String {
+        let mut state = self.state.borrow_mut();
+        let Some(title) = state.pending_title.take() else {
+            return String::new();
+        };
+        let sequence = crate::terminal::terminal_title_sequence(&title);
+        state.title = Some(title);
+        sequence
+    }
+
+    /// senpi `#writePendingTitle`: writes a pending title on its own, after a render that wrote no frame to carry it
+    /// and at `stop`.
+    pub(crate) fn write_pending_title(&mut self, terminal: &mut dyn Terminal) {
+        let title = {
+            let mut state = self.state.borrow_mut();
+            let Some(title) = state.pending_title.take() else {
+                return;
+            };
+            state.title = Some(title.clone());
+            title
+        };
+        terminal.set_title(&title);
+    }
+
+    /// The title step of senpi's `stop()`: no frame follows to carry a pending title, so it goes out first, where an
+    /// immediate write would have been. Once stopped, another program may set the title, so the next one is written
+    /// even if it repeats the last.
+    pub fn settle_title_for_stop(&mut self, terminal: &mut dyn Terminal) {
+        self.write_pending_title(terminal);
+        self.state.borrow_mut().title = None;
+    }
+
     /// The part of senpi's `stop()` that precedes `beforeTerminalStop`.
     pub fn begin_stop(&mut self, terminal: &mut dyn Terminal) {
+        self.settle_title_for_stop(terminal);
         {
             let mut state = self.state.borrow_mut();
             state.stopped = true;
@@ -3637,11 +3699,17 @@ impl TuiBase {
         reserved_rows
     }
 
+    /// senpi `#render`: one render, the frame, then a pending window title the frame did not carry.
+    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+        self.render_frame(terminal);
+        self.write_pending_title(terminal);
+    }
+
     /// Apply the differential rendering algorithm and write the resulting frame(s) to
     /// `terminal`. Called by [`crate::tui_main_screen::TuiMainScreen::do_render`] and
     /// [`crate::tui_alt_screen::TuiAltScreen::do_render`] once per due frame.
     #[allow(clippy::too_many_lines)]
-    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+    fn render_frame(&mut self, terminal: &mut dyn Terminal) {
         if self.state.borrow().stopped {
             return;
         }
@@ -5115,13 +5183,10 @@ impl TuiBase {
             state.hardware_cursor_col = None;
         }
         let reports = self.frame_reports(&buffer);
-        format!(
-            "{}{}{}{}",
-            buffer,
-            self.build_hardware_cursor_sequence(cursor_pos, total_lines),
-            reports,
-            FRAME_END
-        )
+        let cursor = self.build_hardware_cursor_sequence(cursor_pos, total_lines);
+        // A written frame also carries a pending window title.
+        let title = self.take_pending_title();
+        format!("{buffer}{cursor}{reports}{title}{FRAME_END}")
     }
 
     fn position_hardware_cursor(
@@ -5132,7 +5197,8 @@ impl TuiBase {
     ) {
         let buffer = self.build_hardware_cursor_sequence(cursor_pos, total_lines);
         if !buffer.is_empty() {
-            terminal.write(&format!("{FRAME_BEGIN}{buffer}{FRAME_END}"));
+            let title = self.take_pending_title();
+            terminal.write(&format!("{FRAME_BEGIN}{buffer}{title}{FRAME_END}"));
         }
     }
 
