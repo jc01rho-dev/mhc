@@ -307,11 +307,23 @@ pub enum EntryType {
     Other,
 }
 
+/// Which `limit` matches a limited glob answers (senpi `GlobRequest.order`, omo-relay-daemon#1508).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlobOrder {
+    /// The first `limit` matches the walk finds, which can differ between runs when more exist.
+    #[default]
+    Walk,
+    /// The `limit` smallest paths of all visible matches, the same on every run: the whole match set is
+    /// read, at most `limit` paths are held, and `truncated` means more than `limit` matched.
+    Sorted,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobRequest {
     pub pattern: String,
     pub cwd: Option<PathBuf>,
     pub limit: Option<usize>,
+    pub order: GlobOrder,
 }
 
 impl GlobRequest {
@@ -326,7 +338,7 @@ impl GlobRequest {
         Self {
             pattern: pattern.into(),
             cwd: Some(cwd.into()),
-            limit: None,
+            ..Self::default()
         }
     }
 }

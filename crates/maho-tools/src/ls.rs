@@ -25,23 +25,39 @@ pub trait LsOperations: Send + Sync {
 pub struct LocalLsOperations;
 impl LsOperations for LocalLsOperations {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool> {
-        Box::pin(async move { Ok(tokio::fs::metadata(path).await.is_ok()) })
+        Box::pin(async move {
+            match maho_machine_ops::lookup_answered(
+                tokio::fs::metadata(path),
+                path,
+                None,
+                maho_machine_ops::FILESYSTEM_ANSWER_DEADLINE_MS,
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(true),
+                Ok(Err(_)) => Ok(false),
+                Err(machine) => Err(ToolError::Message(machine.message)),
+            }
+        })
     }
     fn is_directory<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool> {
         Box::pin(async move {
-            Ok(tokio::fs::metadata(path)
-                .await
-                .map_err(|e| node_fs_error(e, "stat", path))?
-                .is_dir())
+            Ok(
+                crate::path_utils::bounded_lookup("stat", path, tokio::fs::metadata(path))
+                    .await?
+                    .is_dir(),
+            )
         })
     }
     fn readdir<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let mut entries = tokio::fs::read_dir(path)
-                .await
-                .map_err(|e| node_fs_error(e, "scandir", path))?;
+            let mut entries =
+                crate::path_utils::bounded_lookup("scandir", path, tokio::fs::read_dir(path))
+                    .await?;
             let mut names = Vec::new();
-            while let Some(entry) = entries.next_entry().await? {
+            while let Some(entry) =
+                crate::path_utils::bounded_lookup("scandir", path, entries.next_entry()).await?
+            {
                 names.push(entry.file_name().to_string_lossy().into_owned());
             }
             Ok(names)
@@ -49,12 +65,26 @@ impl LsOperations for LocalLsOperations {
     }
     fn readdir_typed<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<(String, Option<bool>)>> {
         Box::pin(async move {
-            let mut entries = tokio::fs::read_dir(path)
-                .await
-                .map_err(|e| node_fs_error(e, "scandir", path))?;
+            let mut entries =
+                crate::path_utils::bounded_lookup("scandir", path, tokio::fs::read_dir(path))
+                    .await?;
             let mut typed = Vec::new();
-            while let Some(entry) = entries.next_entry().await? {
-                let directory = entry.file_type().await.map(|kind| kind.is_dir()).ok();
+            while let Some(entry) =
+                crate::path_utils::bounded_lookup("scandir", path, entries.next_entry()).await?
+            {
+                let directory = match maho_machine_ops::lookup_answered(
+                    entry.file_type(),
+                    &entry.path(),
+                    None,
+                    maho_machine_ops::FILESYSTEM_ANSWER_DEADLINE_MS,
+                )
+                .await
+                {
+                    Ok(result) => result.ok().map(|kind| kind.is_dir()),
+                    Err(error) => {
+                        return Err(crate::path_utils::machine_op_error_to_tool_error(error));
+                    }
+                };
                 typed.push((entry.file_name().to_string_lossy().into_owned(), directory));
             }
             Ok(typed)

@@ -152,6 +152,22 @@ async fn edit_is_atomic_when_one_match_fails() {
     );
 }
 #[tokio::test]
+async fn edit_missing_target_returns_enoent_and_stays_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_edit_tool_definition(dir.path().into(), EditToolOptions::default());
+    let error = execute(
+        &tool,
+        json!({"path":"missing.txt","edits":[{"oldText":"first","newText":"changed"}]}),
+    )
+    .await
+    .expect_err("a missing target cannot be edited");
+    assert!(error.to_string().contains("ENOENT"), "{error}");
+    assert!(
+        !dir.path().join("missing.txt").exists(),
+        "the edit access probe must not create a missing target"
+    );
+}
+#[tokio::test]
 async fn edit_preserves_bom_crlf_and_legacy_preparation() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), "\u{feff}one\r\ntwo\r\n").unwrap();
