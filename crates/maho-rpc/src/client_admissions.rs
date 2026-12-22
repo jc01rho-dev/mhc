@@ -1563,11 +1563,11 @@ mod tests {
 
     #[tokio::test]
     async fn abandoned_preflight_during_restoration_never_invokes_input() {
-        let (fake, session) = session("ca-preflight-integration");
-        session.append_custom_entry(
+        let (fake, effect_session) = session("ca-preflight-integration");
+        effect_session.append_custom_entry(
             CLIENT_ADMISSION_ENTRY,
             json!({
-                "clientMessageId":"old", "durableSessionId":session.durable_session_id(),
+                "clientMessageId":"old", "durableSessionId":effect_session.durable_session_id(),
                 "fingerprint":"old", "disposition":"queued", "state":"queued",
                 "prepared":{"clientMessageId":"old","text":"old","mode":"followUp","enqueueOrder":1}
             }),
@@ -1580,7 +1580,7 @@ mod tests {
         let cancel = Arc::new(crate::prompt_preflights::PreflightCancel::default());
         let cancelled = cancel.clone();
         let ticket = preflights.track(move || cancelled.abort());
-        let ledger = ClientAdmissions::existing_or_new(&session);
+        let ledger = ClientAdmissions::existing_or_new(&effect_session);
         let command = json!({"type":"prompt","message":"new","clientMessageId":"new"});
         let mut admission = Box::pin(ledger.admit(&command, never_delivers, Some(cancel.signal())));
         assert!(futures::poll!(&mut admission).is_pending());
@@ -1617,8 +1617,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_same_id_admit_during_delivery_joins_the_owner() {
-        let (fake, session) = session("ca-join");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-join");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let command = json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release, held_owner) = tokio::sync::oneshot::channel();
@@ -1640,8 +1640,8 @@ mod tests {
 
     #[tokio::test]
     async fn same_id_admits_from_two_threads_deliver_once() {
-        let (fake, session) = session("ca-threads");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-threads");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let answers: Vec<Value> = std::thread::scope(|scope| {
