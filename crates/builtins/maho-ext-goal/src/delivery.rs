@@ -2107,6 +2107,167 @@ mod tests {
         session.dispose().await;
     }
 
+    // senpi#3900: a deferred report consumed at AgentSettled carries the continuation the host decided,
+    // and a required-compaction decision reads as its own continuation.
+    #[tokio::test]
+    async fn a_deferred_turn_end_report_reads_the_decided_continuation_on_settle() {
+        use maho_ext_api::*;
+        let assistant =
+            maho_ai::providers::faux::faux_assistant_message("step", Default::default());
+        let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            std::sync::Arc::new(assistant),
+        ));
+        let end = ExtensionEvent::AgentEnd {
+            messages: vec![message],
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(true),
+        };
+        for continuation in ["settled", "required-compaction"] {
+            let dir = tempfile::tempdir().unwrap();
+            let reference = crate::types::GoalStoreRef {
+                base_dir: dir.path().into(),
+                thread_id: "s".into(),
+            };
+            let stored = reference.clone();
+            let resolver: crate::accounting_hooks::GoalStoreReference =
+                Arc::new(move |_| stored.clone());
+            let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+            let capture = Arc::new(Capture::new());
+            let transport = ExtensionRuntime::default();
+            transport.bind(capture.clone());
+            let api = ExtensionApi::new(
+                LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+                Default::default(),
+                Default::default(),
+                transport,
+            );
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let seen = reports.clone();
+            let subscription = api.events.on(
+                crate::turn_end_liveness::TURN_END_LIVENESS_EVENT,
+                Arc::new(move |data| seen.lock().unwrap().push(data.clone())),
+            );
+            let owner = Arc::new(GoalDelivery::new(
+                runtime.clone(),
+                resolver,
+                Arc::new(|| 2000.0),
+                &api,
+            ));
+            let mut context = crate::test_context::context();
+            let session =
+                crate::test_context::bind_session_with_continuation(&mut context, continuation);
+            context.has_ui = false;
+            runtime.event(&end, &context).await.unwrap();
+            owner.event(&end, &context, None).await.unwrap();
+            assert!(
+                owner.pending_report.lock().unwrap().is_some(),
+                "a predicted retry defers the report"
+            );
+            assert!(reports.lock().unwrap().is_empty(), "nothing reported yet");
+            // The host decided the continuation; the settled end reports it.
+            owner
+                .event(&ExtensionEvent::AgentSettled, &context, None)
+                .await
+                .unwrap();
+            assert!(owner.pending_report.lock().unwrap().is_none());
+            let reports = reports.lock().unwrap();
+            assert_eq!(reports.len(), 1, "{continuation}: {reports:?}");
+            assert_eq!(
+                reports[0]["input"]["endedBy"], "clean",
+                "{continuation}: a decided end classifies as settled"
+            );
+            assert_eq!(reports[0]["input"]["willRetry"], false, "{continuation}");
+            if continuation == "required-compaction" {
+                assert_eq!(reports[0]["verdict"]["kind"], "held", "{reports:?}");
+                assert_eq!(
+                    reports[0]["verdict"]["reason"], "required-compaction",
+                    "{reports:?}"
+                );
+            }
+            drop(reports);
+            drop(subscription);
+            runtime
+                .event(
+                    &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                        closed: false,
+                        reason: SessionReason::Quit,
+                        target_session_file: None,
+                        signal: None,
+                    }),
+                    &context,
+                )
+                .await
+                .unwrap();
+            session.dispose().await;
+        }
+    }
+
+    // senpi#3900: a clean end that leaves a person input queued while the host's continuation decision is
+    // still open defers the report, and the decided continuation is read once it settles.
+    #[tokio::test]
+    async fn a_queued_person_input_with_an_open_decision_defers_the_turn_end_report() {
+        use maho_ext_api::*;
+        let assistant =
+            maho_ai::providers::faux::faux_assistant_message("step", Default::default());
+        let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            std::sync::Arc::new(assistant),
+        ));
+        let end = ExtensionEvent::AgentEnd {
+            messages: vec![message],
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(false),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session_with_pending_input(&mut context);
+        context.has_ui = false;
+        runtime.event(&end, &context).await.unwrap();
+        owner.event(&end, &context, None).await.unwrap();
+        assert!(
+            owner.pending_report.lock().unwrap().is_some(),
+            "an open continuation decision defers the report"
+        );
+        assert!(capture.messages.lock().unwrap().is_empty());
+        runtime
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+
     /// A monitor wait that came due while busy is delivered on settle with the timer path's admission: the
     /// reply that follows awaits the wake instead of counting as an idle no-progress reply.
     #[tokio::test]

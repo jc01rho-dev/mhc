@@ -14372,14 +14372,17 @@ impl AgentSession {
                     .await?;
                 // senpi `_runBeforeSettleBoundary`: what a handler's drafts and the held custom messages
                 // added is part of the context, so the verdict is read after both, not from the payload's.
-                let continues = should_continue && {
+                // A person's Stop ends the continuation before any of its work runs: the held custom
+                // messages stay unflushed and the boundary role check is skipped while aborted.
+                let not_aborted = !self.state().user_aborted;
+                let continues = should_continue && not_aborted && {
                     self.flush_pending_custom_messages();
                     self.session_can_continue(ContinuationBoundary::AgentBeforeSettle)
                 };
-                if should_continue && !continues && !self.state().user_aborted {
+                if should_continue && not_aborted && !continues {
                     self.report_invalid_boundary_continuation("agent_before_settle");
                 }
-                if continues && !self.state().user_aborted {
+                if continues {
                     self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);

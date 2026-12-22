@@ -452,6 +452,9 @@ mod tests {
             clone.error_message = Some("529 overload".into());
             *msg = Arc::new(clone);
         }
+        // The errored end keeps its retry flag: the classification must override it, or a decided end
+        // would read as a provider-error retry.
+        errored.will_retry = true;
         let mut aborted = faux_end_event("stopped", false);
         aborted.aborted = true;
         aborted.abort_source = Some(maho_ext_api::AbortSource::User);
@@ -473,6 +476,41 @@ mod tests {
                     "{continuation} of {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_queued_continuation_keeps_the_pending_messages_expectation_with_an_empty_queue() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let mut ctx = crate::test_context::context();
+        ctx.cwd = dir.path().into();
+        ctx.agent_dir = dir.path().join("agent");
+        let _session = crate::test_context::bind_session(&mut ctx);
+        let monitor = MonitorAwareGoalContinuation::default();
+        let event = faux_end_event("step", false);
+        let expectations = |continuation: Option<&str>| {
+            collect_turn_end_liveness_input(
+                &ctx,
+                (&event, &[], continuation),
+                None,
+                None,
+                (false, false),
+                &monitor,
+                1000,
+            )
+            .unwrap()
+            .expectations
+        };
+        // No queue and no continuation: nothing is expected to wake the session.
+        assert!(!expectations(None).contains(&WakeExpectation::PendingMessages));
+        // The host decided the end continues through a queued input; the queue may be drained
+        // already, so the queued continuation still carries the pending-messages expectation.
+        assert!(expectations(Some("queued")).contains(&WakeExpectation::PendingMessages));
+        for settled in ["settled", "required-compaction"] {
+            assert!(
+                !expectations(Some(settled)).contains(&WakeExpectation::PendingMessages),
+                "{settled}"
+            );
         }
     }
 
