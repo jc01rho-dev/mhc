@@ -4,7 +4,6 @@ pub const HOST_COLD_START_ENV: &str = "SENPI_RPC_HOST_COLD_START";
 pub const HOST_IDLE_EXIT_MS_ENV: &str = "SENPI_RPC_HOST_IDLE_EXIT_MS";
 pub const DEFAULT_HOST_IDLE_EXIT_MS: f64 = 900000.;
 pub const HANDOFF_GRACE_MS_ENV: &str = "SENPI_RPC_HANDOFF_GRACE_MS";
-pub const HANDOFF_RETIRE_MS_ENV: &str = "SENPI_RPC_HANDOFF_RETIRE_MS";
 pub const DEFAULT_HANDOFF_GRACE_MS: f64 = 600000.;
 /// Hard handoff deadline (senpi#8511): see [`resolve_handoff_retire_ms`].
 pub const HANDOFF_RETIRE_MS_ENV: &str = "SENPI_RPC_HANDOFF_RETIRE_MS";
