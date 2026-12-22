@@ -9,9 +9,11 @@
 //! rendered [`Image`] components borrow that same allocation through `Image::new_shared`. The
 //! conversion cache keeps only the converted payload plus a source fingerprint, so a converted
 //! image is never retained twice and never applied to changed source bytes.
+use maho_tui::bounded_cache::{BoundedCache, BoundedCacheOptions, utf16_bytes};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use maho_tools::definition::ToolContent;
 use maho_tui::components::image::{Image, ImageOptions, ImageTheme};
@@ -87,15 +89,34 @@ struct CachedBlock {
 
 /// A converted payload: the PNG bytes and mime only. The source copy is deliberately absent - it
 /// is recognized by `source` instead of being stored.
+#[derive(Clone)]
 struct ConvertedImage {
     source: SourceFingerprint,
     data: Rc<str>,
     mime: Rc<str>,
 }
 
+static NEXT_IMAGES_KEY: AtomicU64 = AtomicU64::new(0);
+
+// Image components use Rc and live on the UI thread. All cards on that thread share this cache;
+// its ledger account is charged against the same process budget as Markdown and rendered lines.
+thread_local! {
+    static CONVERTED_IMAGES: RefCell<BoundedCache<(u64, usize), ConvertedImage>> = RefCell::new(BoundedCache::new(BoundedCacheOptions {
+        name: "tool-execution.converted-images".into(), max_entries: 64,
+        max_bytes: 8 * 1024 * 1024, max_entry_bytes: Some(8 * 1024 * 1024), ttl: None,
+        // The fork retains a fingerprint, not a second copy of the source payload.
+        size_of: |_, entry: &ConvertedImage| 32 + utf16_bytes(&entry.data) + utf16_bytes(&entry.mime),
+        same_value: |_, _| false, on_evict: None,
+    }));
+}
+
 pub struct ToolExecutionImages {
     content: Container,
+    images_key: u64,
+    cached_indexes: HashSet<usize>,
+    requested_conversions: HashSet<usize>,
     result: Option<Rc<ToolExecutionResult>>,
+    /// Conversions currently shown by children; these share the children's payload allocations.
     converted: HashMap<usize, ConvertedImage>,
     /// Shared payloads by image index, so repeated `image_blocks` calls reuse allocations.
     blocks: RefCell<HashMap<usize, CachedBlock>>,
@@ -107,6 +128,9 @@ impl ToolExecutionImages {
     pub fn new(theme: Theme) -> Self {
         Self {
             content: Container::new(),
+            images_key: NEXT_IMAGES_KEY.fetch_add(1, Ordering::Relaxed),
+            cached_indexes: HashSet::new(),
+            requested_conversions: HashSet::new(),
             result: None,
             converted: HashMap::new(),
             blocks: RefCell::new(HashMap::new()),
@@ -128,6 +152,7 @@ impl ToolExecutionImages {
         }
         self.options = normalized;
         self.rebuild();
+        self.maybe_convert_images_for_kitty();
     }
 
     pub fn update_result(&mut self, result: Rc<ToolExecutionResult>) {
@@ -135,6 +160,7 @@ impl ToolExecutionImages {
         // against the new content so conversions that still describe their image survive (the
         // partial-result path re-sends the same images) and stale ones are dropped.
         self.result = Some(result);
+        self.requested_conversions.clear();
         self.blocks.get_mut().clear();
         self.prune_converted_images();
         self.rebuild();
@@ -204,14 +230,58 @@ impl ToolExecutionImages {
         blocks
     }
 
+    fn conversion_for(&self, index: usize, source: SourceFingerprint) -> Option<ConvertedImage> {
+        if let Some(entry) = self
+            .converted
+            .get(&index)
+            .filter(|entry| entry.source == source)
+        {
+            return Some(entry.clone());
+        }
+        CONVERTED_IMAGES.with(|cache| {
+            cache
+                .borrow_mut()
+                .get(&(self.images_key, index))
+                .filter(|entry| entry.source == source)
+                .cloned()
+        })
+    }
+
     fn prune_converted_images(&mut self) {
         let sources = self.block_fingerprints();
         self.converted
             .retain(|index, entry| sources.get(*index) == Some(&entry.source));
+        let images_key = self.images_key;
+        self.cached_indexes.retain(|index| {
+            CONVERTED_IMAGES.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let key = (images_key, *index);
+                let keep = cache
+                    .get(&key)
+                    .is_some_and(|entry| sources.get(*index) == Some(&entry.source));
+                if !keep {
+                    cache.delete(&key);
+                }
+                keep
+            })
+        });
+    }
+
+    fn release_conversions(&mut self) {
+        CONVERTED_IMAGES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for index in self.cached_indexes.drain() {
+                cache.delete(&(self.images_key, index));
+            }
+        });
+        self.converted.clear();
     }
 
     fn maybe_convert_images_for_kitty(&mut self) {
-        if get_capabilities().images != Some(ImageProtocol::Kitty) || self.result.is_none() {
+        if !self.options.show_images
+            || get_capabilities().images != Some(ImageProtocol::Kitty)
+            || self.result.is_none()
+        {
             return;
         }
         let blocks = self.image_blocks();
@@ -226,26 +296,32 @@ impl ToolExecutionImages {
             {
                 continue;
             }
-            if self
-                .converted
-                .get(&index)
-                .is_some_and(|entry| entry.source == fingerprint)
+            if self.requested_conversions.contains(&index)
+                || self.conversion_for(index, fingerprint).is_some()
             {
                 continue;
             }
+            self.requested_conversions.insert(index);
             let Some(converted) =
                 maho_core::utils::image_convert::convert_to_png(source_data, source_mime_type)
             else {
                 continue;
             };
-            self.converted.insert(
-                index,
-                ConvertedImage {
-                    source: fingerprint,
-                    data: Rc::from(converted.data),
-                    mime: Rc::from(converted.mime_type),
-                },
-            );
+            self.requested_conversions.remove(&index);
+            let entry = ConvertedImage {
+                source: fingerprint,
+                data: Rc::from(converted.data),
+                mime: Rc::from(converted.mime_type),
+            };
+            if CONVERTED_IMAGES.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .set((self.images_key, index), entry.clone())
+            }) {
+                self.cached_indexes.insert(index);
+            }
+            // A shown image survives refusal/eviction without retaining another payload copy.
+            self.converted.insert(index, entry);
             changed = true;
         }
         if changed {
@@ -257,8 +333,10 @@ impl ToolExecutionImages {
         self.content.clear();
         let capabilities = get_capabilities();
         if !self.options.show_images || capabilities.images.is_none() {
+            self.converted.clear();
             return;
         }
+        let mut shown = HashMap::new();
         let blocks = self.image_blocks();
         let fingerprints = self.block_fingerprints();
         for (index, ((data, mime_type), fingerprint)) in
@@ -267,11 +345,13 @@ impl ToolExecutionImages {
             if data.is_empty() || mime_type.is_empty() {
                 continue;
             }
-            let (image_data, image_mime_type) = match self.converted.get(&index) {
-                Some(entry) if entry.source == fingerprint => {
-                    (Rc::clone(&entry.data), Rc::clone(&entry.mime))
+            let (image_data, image_mime_type) = match self.conversion_for(index, fingerprint) {
+                Some(entry) => {
+                    let payload = (Rc::clone(&entry.data), Rc::clone(&entry.mime));
+                    shown.insert(index, entry);
+                    payload
                 }
-                _ => (Rc::clone(data), Rc::clone(mime_type)),
+                None => (Rc::clone(data), Rc::clone(mime_type)),
             };
             if capabilities.images == Some(ImageProtocol::Kitty) && &*image_mime_type != "image/png"
             {
@@ -299,6 +379,7 @@ impl ToolExecutionImages {
             );
             self.add_image_component(Rc::new(RefCell::new(image)));
         }
+        self.converted = shown;
     }
 
     fn add_image_component(&mut self, component: Rc<RefCell<dyn Component>>) {
@@ -319,7 +400,14 @@ impl Component for ToolExecutionImages {
         self.content.invalidate();
     }
     fn dispose(&mut self) {
+        self.release_conversions();
         self.content.dispose();
+    }
+}
+
+impl Drop for ToolExecutionImages {
+    fn drop(&mut self) {
+        self.release_conversions();
     }
 }
 
@@ -353,6 +441,45 @@ mod tests {
             data: Rc::from(data),
             mime: Rc::from(mime),
         }
+    }
+
+    #[test]
+    fn reconverts_an_image_evicted_while_hidden() {
+        use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
+        const JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAGCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AD3VTB3/2Q==";
+        with_capabilities(
+            TerminalCapabilities {
+                images: Some(ImageProtocol::Kitty),
+                true_color: true,
+                hyperlinks: true,
+                ..Default::default()
+            },
+            || {
+                CONVERTED_IMAGES.with(|cache| cache.borrow_mut().clear());
+                let mut first = ToolExecutionImages::new(theme());
+                first.update_result(result(vec![image(JPEG, "image/jpeg")]));
+                assert!(first.render(80).join("\n").contains("\x1b_G"));
+                first.update_options(ToolExecutionImageOptions {
+                    show_images: false,
+                    ..Default::default()
+                });
+                assert!(first.converted.is_empty());
+                let mut other = ToolExecutionImages::new(theme());
+                other.update_result(result((0..64).map(|_| image(JPEG, "image/jpeg")).collect()));
+                CONVERTED_IMAGES.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    assert_eq!(cache.len(), 64);
+                    assert!(cache.get(&(first.images_key, 0)).is_none());
+                });
+                // The native converter is synchronous, so update_options returns after reconversion.
+                first.update_options(ToolExecutionImageOptions::default());
+                assert!(first.render(80).join("\n").contains("\x1b_G"));
+                assert_eq!(first.converted.len(), 1);
+                first.dispose();
+                other.dispose();
+                CONVERTED_IMAGES.with(|cache| assert!(cache.borrow().is_empty()));
+            },
+        );
     }
 
     #[test]
