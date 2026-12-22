@@ -2001,6 +2001,87 @@ mod tests {
             .unwrap();
         session.dispose().await;
     }
+    // senpi#3900: a turn-end report deferred for a predicted retry is emitted once the host decides
+    // the continuation, at AgentStart, with the decided continuation in it.
+    #[tokio::test]
+    async fn a_deferred_turn_end_report_is_emitted_on_the_decided_continuation() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session_with_continuation(&mut context, "retry");
+        context.has_ui = false;
+        let assistant =
+            maho_ai::providers::faux::faux_assistant_message("step", Default::default());
+        let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            std::sync::Arc::new(assistant),
+        ));
+        // A predicted retry defers the report: the host has not decided yet.
+        runtime
+            .event(
+                &ExtensionEvent::AgentEnd {
+                    messages: vec![message],
+                    aborted: Some(false),
+                    abort_source: None,
+                    will_retry: Some(true),
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(
+            owner.pending_report.lock().unwrap().is_some(),
+            "a predicted retry defers the report"
+        );
+        assert!(capture.messages.lock().unwrap().is_empty());
+        // The host decided a continuation: the next run's start reports the deferred end.
+        owner
+            .event(&ExtensionEvent::AgentStart, &context, Some(&goal))
+            .await
+            .unwrap();
+        assert!(owner.pending_report.lock().unwrap().is_none());
+        let facts = owner.last_facts.lock().unwrap().clone().expect("facts");
+        assert!(facts.input.expect("input").will_retry);
+        runtime
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+
     /// A monitor wait that came due while busy is delivered on settle with the timer path's admission: the
     /// reply that follows awaits the wake instead of counting as an idle no-progress reply.
     #[tokio::test]

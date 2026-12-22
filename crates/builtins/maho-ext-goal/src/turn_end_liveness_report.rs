@@ -439,6 +439,39 @@ mod tests {
             );
             assert_eq!(decided.ended_by, "clean", "{continuation}");
         }
+        // An error end and an abort end keep their classification when the host decides a continuation.
+        let mut errored = faux_end_event("provider failed", false);
+        if let Some(maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            ref mut msg,
+        ))) = errored.messages[0]
+        {
+            let mut clone = (**msg).clone();
+            clone.stop_reason = maho_ai::types::StopReason::Error;
+            clone.error_message = Some("529 overload".into());
+            *msg = Arc::new(clone);
+        }
+        let mut aborted = faux_end_event("stopped", false);
+        aborted.aborted = true;
+        aborted.abort_source = Some(maho_ext_api::AbortSource::User);
+        for (event, expected) in [(&errored, "provider-error"), (&aborted, "user-abort")] {
+            for (continuation, will_retry) in [("retry", true), ("settled", false)] {
+                let decided = collect_turn_end_liveness_input(
+                    &ctx,
+                    (event, &[], Some(continuation)),
+                    None,
+                    None,
+                    (false, false),
+                    &monitor,
+                    1000,
+                )
+                .unwrap();
+                assert_eq!(decided.ended_by, expected, "{continuation} of {expected}");
+                assert_eq!(
+                    decided.will_retry, will_retry,
+                    "{continuation} of {expected}"
+                );
+            }
+        }
     }
 
     #[test]

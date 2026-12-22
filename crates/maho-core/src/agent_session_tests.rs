@@ -30938,23 +30938,16 @@ mod fallback_recovery_on_wakes {
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (session, calls, primary, fallback) = chain_session("never", clock.clone());
         primary.set_responses(vec![temporary_error().into()]);
-        let advanced = clock.clone();
-        fallback.set_responses(vec![FauxResponseStep::Factory(Arc::new(
-            move |_context, _options, _state, _model| {
-                advanced.fetch_add(6 * 60_000, Ordering::SeqCst);
-                Box::pin(std::future::ready(spent_error()))
-            },
-        ))]);
+        fallback.set_responses(vec![answered("fallback").into(), answered("wake").into()]);
+        let (reverts, _subscription) = reverted(&session);
         prompt(&session, "first").await;
-        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
-        assert!(
-            session
-                .messages()
-                .iter()
-                .rev()
-                .find_map(AgentMessage::as_assistant)
-                .is_some_and(|message| message.stop_reason == StopReason::Error)
-        );
+        assert_eq!(session.model().id, "faux-2");
+        // The cooldown has expired, but a `never` policy keeps the fallback across the next wake.
+        clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-2"]);
+        assert_eq!(session.model().id, "faux-2");
+        assert!(lock(&reverts).is_empty());
         session.dispose().await;
     }
 }
@@ -31311,6 +31304,121 @@ mod retry_cancellation_queue {
                 .state()
                 .required_compaction_admission_error
                 .is_none()
+        );
+        session.dispose().await;
+    }
+
+    /// Records `last_agent_end_continuation()` from every AgentStart/AgentSettled the session runs.
+    async fn observe_continuations(session: &AgentSession) -> RecordedContinuations {
+        let observed = RecordedContinuations::default();
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:continuation>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let start_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentStart,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = start_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_start".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        let settle_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentSettled,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = settle_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_settled".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(session),
+            ))
+            .await;
+        observed
+    }
+
+    // senpi#3900: a retry continuation reads `retry`, any other queued start `queued`.
+    #[tokio::test]
+    async fn a_retry_continuation_reports_retry_and_a_queued_start_reports_queued() {
+        let (session, _requests) =
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);
+        let observed = observe_continuations(&session).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("First request", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        assert!(
+            lock(&observed)
+                .iter()
+                .any(|(event, continuation)| event == "agent_start"
+                    && continuation.as_deref() == Some("retry")),
+            "the retried run reads retry: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_start_after_a_cancelled_retry_reports_queued() {
+        let (session, _requests) =
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);
+        let observed = observe_continuations(&session).await;
+        let (retry_started_tx, mut retry_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                let _ = retry_started_tx.send(());
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let interrupted = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                session
+                    .follow_up("Next request", None, QueuedInputOptions::default())
+                    .await
+                    .expect("follow up");
+                session.abort_retry();
+            };
+            tokio::join!(
+                session.prompt("First request", PromptOptions::default()),
+                interrupted
+            )
+        })
+        .await
+        .expect("bounded prompt");
+        assert!(
+            lock(&observed)
+                .iter()
+                .any(|(event, continuation)| event == "agent_start"
+                    && continuation.as_deref() == Some("queued")),
+            "the queued follow-up start reads queued: {:?}",
+            lock(&observed)
         );
         session.dispose().await;
     }

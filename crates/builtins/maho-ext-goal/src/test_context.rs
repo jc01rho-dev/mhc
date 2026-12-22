@@ -1,6 +1,129 @@
 use maho_ext_api::*;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 struct Session(Option<Arc<dyn ExtensionContextActions>>);
+
+/// Wraps the bound session's actions, overriding only the decided continuation the host reports
+/// (senpi#3900). Every other call forwards to the session's own actions.
+struct ContinuationOverride {
+    inner: Arc<dyn ExtensionContextActions>,
+    continuation: &'static str,
+}
+impl ExtensionContextActions for ContinuationOverride {
+    fn get_model(&self) -> Option<Model> {
+        self.inner.get_model()
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        self.inner.get_service_tier()
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        self.inner.get_scoped_models()
+    }
+    fn get_agent_dir(&self) -> PathBuf {
+        self.inner.get_agent_dir()
+    }
+    fn is_idle(&self) -> bool {
+        self.inner.is_idle()
+    }
+    fn is_project_trusted(&self) -> bool {
+        self.inner.is_project_trusted()
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        self.inner.get_signal()
+    }
+    fn abort(&self, source: Option<AbortSource>) {
+        self.inner.abort(source)
+    }
+    fn has_pending_messages(&self) -> bool {
+        self.inner.has_pending_messages()
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        self.inner.request_reload()
+    }
+    fn is_compacting(&self) -> bool {
+        self.inner.is_compacting()
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        self.inner.check_reload_veto()
+    }
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        self.inner.get_context_usage()
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        self.inner.get_compaction_settings()
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        self.inner.get_prompt_cache_safe_wait_seconds()
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        self.inner.get_prompt_cache_goal_backstop_max_seconds()
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        self.inner.get_prompt_cache_keep_alive_settings()
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        self.inner.get_look_at_settings()
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        self.inner.get_ask_user_settings()
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        self.inner.get_image_settings()
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        self.inner.session_settings()
+    }
+    fn compact(&self, options: CompactOptions) {
+        self.inner.compact(options)
+    }
+    fn begin_compaction(&self, options: BeginCompactionOptions) -> Option<AbortSignal> {
+        self.inner.begin_compaction(options)
+    }
+    fn update_compaction(&self, options: UpdateCompactionOptions) {
+        self.inner.update_compaction(options)
+    }
+    fn end_compaction(&self, options: EndCompactionOptions) {
+        self.inner.end_compaction(options)
+    }
+    fn get_message_revision(&self) -> u64 {
+        self.inner.get_message_revision()
+    }
+    fn get_system_prompt(&self) -> String {
+        self.inner.get_system_prompt()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        self.inner.get_system_prompt_options()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        self.inner.get_loaded_hook_sources()
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        self.inner.kernel_tools()
+    }
+    fn last_agent_end_continuation(&self) -> Option<&'static str> {
+        Some(self.continuation)
+    }
+}
+
+/// Binds the context to the session and reports `continuation` as the host's decided continuation
+/// for the last agent_end (senpi#3900), so a deferred turn-end report has one to read.
+pub fn bind_session_with_continuation(
+    context: &mut ExtensionContext,
+    continuation: &'static str,
+) -> maho_core::agent_session::AgentSession {
+    let session = bind_session(context);
+    let inner = session.extension_context_actions();
+    context.session_manager = Arc::new(Session(Some(Arc::new(ContinuationOverride {
+        inner,
+        continuation,
+    }))));
+    session
+}
 impl ToolSessionManager for Session {
     fn session_id(&self) -> &str {
         "s"
