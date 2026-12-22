@@ -495,13 +495,12 @@ impl GoalDelivery {
         let branch = ctx.session_manager.get_branch();
         let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
             ctx,
-            (&ended, &branch),
+            (&ended, &branch, Some(continuation)),
             state.goal.as_ref(),
             state.todo_outcome.as_deref(),
             (state.deadline_stop, state.continuation_pending),
             &*self.runtime.monitor.lock().map_err(failure)?,
             (self.now)() as i64,
-            Some(continuation),
         )?;
         crate::turn_end_liveness_report::report_turn_end_liveness(&self.api, ctx, &input, &branch);
         if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref() {
@@ -630,7 +629,7 @@ impl GoalDelivery {
                                 context.last_agent_end_continuation().unwrap_or(None);
                             match crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                                 &context,
-                                (end_event, &branch),
+                                (end_event, &branch, continuation),
                                 goal.as_ref(),
                                 todo_outcome.as_deref(),
                                 (
@@ -639,7 +638,6 @@ impl GoalDelivery {
                                 ),
                                 &monitor,
                                 now() as i64,
-                                continuation,
                             ) {
                                 Ok(input) => Some(input),
                                 Err(error) => {
@@ -885,13 +883,12 @@ impl GoalDelivery {
                     let continuation = ctx.last_agent_end_continuation()?;
                     let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                         ctx,
-                        (&ended, &branch),
+                        (&ended, &branch, continuation),
                         goal,
                         Some(&outcome),
                         (deadline_stop, continuation_pending),
                         &*self.runtime.monitor.lock().map_err(failure)?,
                         (self.now)() as i64,
-                        continuation,
                     )?;
                     crate::turn_end_liveness_report::report_turn_end_liveness(
                         &self.api, ctx, &input, &branch,

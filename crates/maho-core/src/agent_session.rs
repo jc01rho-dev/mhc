@@ -10647,7 +10647,8 @@ impl AgentSession {
         if finish_error.is_none() {
             self.flush_pending_bash_messages();
         }
-        let required_compaction_error = self.state().required_compaction_admission_error.take();
+        // Read, not taken: the settle below still decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         session_work.release();
         drop(_admission);
         // senpi `prompt()` calls `releaseStart` before the run starts, so input submitted while
@@ -11249,19 +11250,16 @@ impl AgentSession {
         }
     }
 
-    /// senpi#7985 `_canRunKeptQueue` as the kept person input uses it: a person's input is among the queued.
+    /// senpi#7985 `_canRunKeptQueue`: the kept person input may run when nothing is streaming, no run is
+    /// active, no automatic hold is live beyond the Stop's own, no human continuation is required, and the
+    /// agent still holds queued messages, a person's among them.
     fn can_run_kept_person_queue(&self) -> bool {
-        self.can_run_kept_queue() && self.person_input_queued()
-    }
-
-    /// senpi `_canRunKeptQueue`: a kept queue starts a run when nothing is streaming, no run is active, no
-    /// automatic hold is live beyond the Stop's own, no human continuation is required, and input is queued.
-    fn can_run_kept_queue(&self) -> bool {
         !self.is_streaming()
             && !self.agent_run_active.load(Ordering::SeqCst)
             && !self.automatic_input_hold_live_after_stop()
             && !self.requires_human_continuation()
             && self.agent.has_queued_messages()
+            && self.person_input_queued()
     }
 
     /// senpi `StopKeptPersonInput.hasKeptInput`: the kept input has not run yet and a person's input is still
@@ -14001,7 +13999,12 @@ impl AgentSession {
             runner.emit_error(error.clone());
             true
         });
-        if !emitted && let Some(listener) = self.state().extension_error_listener.clone() {
+        if emitted {
+            return;
+        }
+        // Cloned out first: the listener must not run under the state lock.
+        let listener = self.state().extension_error_listener.clone();
+        if let Some(listener) = listener {
             listener(&error);
         }
     }
@@ -14080,10 +14083,16 @@ impl AgentSession {
                         }
                     })
                     .await?;
-                if should_continue && !can_continue && !self.state().user_aborted {
+                // senpi `_runBeforeSettleBoundary`: what a handler's drafts and the held custom messages
+                // added is part of the context, so the verdict is read after both, not from the payload's.
+                let continues = should_continue && {
+                    self.flush_pending_custom_messages();
+                    self.session_can_continue(ContinuationBoundary::AgentBeforeSettle)
+                };
+                if should_continue && !continues && !self.state().user_aborted {
                     self.report_invalid_boundary_continuation("agent_before_settle");
                 }
-                if should_continue && can_continue && !self.state().user_aborted {
+                if continues && !self.state().user_aborted {
                     self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
@@ -23584,6 +23593,11 @@ impl AgentSession {
             self.agent.wait_for_idle().await;
         }
         self.settle_own_listener_work().await;
+        let required_compaction = self
+            .state()
+            .required_compaction_admission_error
+            .take()
+            .is_some();
         if !self.agent_run_active.load(Ordering::SeqCst) {
             self.state().abort_provenance.close_agent_end_boundary();
             return;
@@ -23599,7 +23613,7 @@ impl AgentSession {
             if state.pending_agent_end.take().is_some() {
                 state.agent_end_continuation = Some(if kept {
                     "queued"
-                } else if state.required_compaction_admission_error.is_some() {
+                } else if required_compaction {
                     "required-compaction"
                 } else {
                     "settled"

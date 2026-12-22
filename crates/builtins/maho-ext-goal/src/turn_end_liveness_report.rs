@@ -27,15 +27,15 @@ pub fn deadline_stop_pending(branch: &[maho_ext_api::SessionEntry]) -> bool {
 }
 pub fn collect_turn_end_liveness_input(
     ctx: &ExtensionContext,
-    end: (&AgentEndEvent, &[maho_ext_api::SessionEntry]),
+    end: (&AgentEndEvent, &[maho_ext_api::SessionEntry], Option<&str>),
     goal: Option<&Goal>,
     todo_outcome: Option<&str>,
     stop_and_pending: (bool, bool),
     monitor: &MonitorAwareGoalContinuation,
     now: i64,
-    continuation: Option<&str>,
 ) -> Result<TurnEndLivenessInput, ExtensionFailure> {
-    let (event, branch) = end;
+    // senpi reads the decision off `AgentEndEvent.continuation`; here it travels with the event (senpi#3900).
+    let (event, branch, continuation) = end;
     let (deadline_stop, pending) = stop_and_pending;
     let count = crate::todo_gate::open_todo_task_contents(branch).len();
     let open_work = if let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Active) {
@@ -331,13 +331,12 @@ mod tests {
         let monitor = MonitorAwareGoalContinuation::default();
         let input = collect_turn_end_liveness_input(
             &ctx,
-            (&event, &[]),
+            (&event, &[], None),
             Some(&goal),
             Some("delivered"),
             (false, false),
             &monitor,
             1000,
-            None,
         )
         .unwrap();
         assert_eq!(input.ended_by, "clean");
@@ -372,13 +371,12 @@ mod tests {
         let monitor = MonitorAwareGoalContinuation::default();
         let input = collect_turn_end_liveness_input(
             &ctx,
-            (&event, &[]),
+            (&event, &[], None),
             None,
             None,
             (true, false),
             &monitor,
             1000,
-            None,
         )
         .unwrap();
         assert_eq!(input.ended_by, "provider-error");
@@ -400,13 +398,12 @@ mod tests {
         let predicted = faux_end_event("completed step", true);
         let pending = collect_turn_end_liveness_input(
             &ctx,
-            (&predicted, &[]),
+            (&predicted, &[], None),
             None,
             None,
             (false, false),
             &monitor,
             1000,
-            None,
         )
         .unwrap();
         assert!(pending.will_retry);
@@ -420,13 +417,12 @@ mod tests {
         ] {
             let decided = collect_turn_end_liveness_input(
                 &ctx,
-                (&predicted, &[]),
+                (&predicted, &[], Some(continuation)),
                 None,
                 None,
                 (false, false),
                 &monitor,
                 1000,
-                Some(continuation),
             )
             .unwrap();
             assert_eq!(decided.will_retry, will_retry, "{continuation}");
@@ -513,13 +509,16 @@ mod tests {
         );
         let input = collect_turn_end_liveness_input(
             &ctx,
-            (&faux_end_event("done", false), std::slice::from_ref(&todo)),
+            (
+                &faux_end_event("done", false),
+                std::slice::from_ref(&todo),
+                None,
+            ),
             None,
             None,
             (false, false),
             &MonitorAwareGoalContinuation::default(),
             1000,
-            None,
         )
         .unwrap();
         assert_eq!(input.open_work, OpenWork::OpenTodos { count: 2 });

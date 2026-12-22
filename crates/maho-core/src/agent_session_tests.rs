@@ -30882,6 +30882,75 @@ mod boundary_context_roles {
     }
 
     #[tokio::test]
+    async fn a_settle_continuation_is_judged_after_the_handlers_drafts_are_committed() {
+        let session = retry_session(
+            vec![
+                maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+                maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+            ],
+            0,
+        );
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:settle-continue>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentBeforeSettle,
+            vec![Arc::new(move |_, _| {
+                let first = !asked.swap(true, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(maho_ext_api::EventResult::Boundary(
+                        maho_ext_api::BoundaryResult {
+                            entries: first.then(|| {
+                                vec![maho_ext_api::SessionBoundaryDraft::CustomMessage {
+                                    custom_type: "receipt".to_owned(),
+                                    content: json!("Go on."),
+                                    display: false,
+                                    details: None,
+                                }]
+                            }),
+                            should_continue: Some(first),
+                        },
+                    ))
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+        let observed = errors.clone();
+        session.state().extension_error_listener = Some(Arc::new(move |error| {
+            lock(&observed).push(error.error.clone());
+        }));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        // The run ended on an assistant response; the committed draft is what makes the context runnable.
+        assert_eq!(*lock(&errors), Vec::<String>::new());
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .map(AgentMessage::role)
+                .collect::<Vec<_>>(),
+            ["user", "assistant", "custom", "assistant"]
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
     async fn the_boundary_check_reads_roles_and_queued_input_of_the_session_context() {
         let session = test_session();
         assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
@@ -31044,6 +31113,56 @@ mod retry_cancellation_queue {
             ["faux-1:First request", "faux-1:Next request"]
         );
         assert!(session.get_follow_up_messages().is_empty());
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_required_compaction_refusal_is_the_settled_ends_continuation() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:refused>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        // The refusal is recorded while the run ends, as the turn's admission check does.
+        let weak = Arc::downgrade(&session.inner);
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentEnd,
+            vec![Arc::new(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    let ending = AgentSession { inner };
+                    ending.state().required_compaction_admission_error =
+                        Some(RequiredCompactionError.to_string());
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hello", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect_err("required compaction");
+        assert_eq!(refused, RequiredCompactionError.to_string());
+        assert_eq!(
+            session.state().agent_end_continuation,
+            Some("required-compaction")
+        );
+        assert!(
+            session
+                .state()
+                .required_compaction_admission_error
+                .is_none()
+        );
         session.dispose().await;
     }
 
