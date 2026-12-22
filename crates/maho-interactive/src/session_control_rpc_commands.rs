@@ -508,6 +508,7 @@ fn subscribe(
             ));
         }
     };
+    status.prepare_snapshot(&attachments.status_source, &options);
     let subscribed = status.subscribe(
         &attachments.status_source,
         &attachments.status_delivery,

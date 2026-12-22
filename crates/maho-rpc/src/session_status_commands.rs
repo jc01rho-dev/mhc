@@ -57,6 +57,29 @@ pub fn answer_subscribe_sessions(
     source: &dyn SessionStatusSource,
     delivery: &dyn SessionStatusDelivery,
 ) -> SubscribeAnswer {
+    answer_subscribe_sessions_inner(command, connection_id, stream, source, delivery, true)
+}
+
+/// Same as [`answer_subscribe_sessions`], for async callers that already ran `plan_prepare_snapshot` +
+/// `session_worktrees().await` + `finish_observe_worktrees` outside any mutex lock.
+pub fn answer_subscribe_sessions_prepared(
+    command: &Value,
+    connection_id: Option<&str>,
+    stream: &mut SessionStatusStream,
+    source: &dyn SessionStatusSource,
+    delivery: &dyn SessionStatusDelivery,
+) -> SubscribeAnswer {
+    answer_subscribe_sessions_inner(command, connection_id, stream, source, delivery, false)
+}
+
+fn answer_subscribe_sessions_inner(
+    command: &Value,
+    connection_id: Option<&str>,
+    stream: &mut SessionStatusStream,
+    source: &dyn SessionStatusSource,
+    delivery: &dyn SessionStatusDelivery,
+    prepare_worktrees: bool,
+) -> SubscribeAnswer {
     let id = command["id"].as_str();
     let refused = |code: &str, detail: RefusalDetail<'_>| SubscribeAnswer {
         answer: refusal(id, "subscribe_sessions", code, detail),
@@ -71,8 +94,11 @@ pub fn answer_subscribe_sessions(
             },
         );
     };
-    if stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
-        return refused(
+    let full = |stream: &crate::session_status_stream::SessionStatusStream| {
+        stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION
+    };
+    let limit = || {
+        refused(
             RPC_ERROR_SUBSCRIPTION_LIMIT,
             RefusalDetail {
                 reason: &format!(
@@ -80,7 +106,10 @@ pub fn answer_subscribe_sessions(
                 ),
                 action: "unsubscribe_sessions the ones you no longer read, then subscribe again",
             },
-        );
+        )
+    };
+    if full(stream) {
+        return limit();
     }
     let options = match crate::session_status_subscriptions::parse_subscription(command) {
         Ok(options) => options,
@@ -94,6 +123,12 @@ pub fn answer_subscribe_sessions(
             );
         }
     };
+    if prepare_worktrees {
+        stream.prepare_snapshot(source, &options);
+    }
+    if full(stream) {
+        return limit();
+    }
     let subscribed = stream.subscribe(source, delivery, connection_id, options);
     // The response must reach the connection's FIFO before the subscription goes live: a delta published meanwhile
     // queues behind it, and `seq 0` (the snapshot) is always the first record the client reads for this id.

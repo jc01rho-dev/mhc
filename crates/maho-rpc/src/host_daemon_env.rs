@@ -274,7 +274,7 @@ mod tests {
             "SENPI_RPC_SOCKET_SECRET_FILE",
             "SENPI_RPC_ORIGIN_HOST_INSTANCE",
             "SENPI_RPC_CLIENT_CAPABILITIES",
-            "SENPI_RPC_INTERNAL_KEY_STDIN",
+            "SENPI_RPC_INTERNAL_KEY_FD",
             "MAHO_RPC_INTERNAL_KEY_FD",
         ] {
             assert!(!daemon_env_is_allowed(name, "linux"), "{name}");
@@ -295,7 +295,7 @@ mod tests {
         let spec = BTreeMap::from([
             ("CI_TOKEN".into(), "explicit".into()),
             ("SENPI_OFFLINE".into(), "1".into()),
-            ("SENPI_RPC_INTERNAL_KEY_STDIN".into(), "1".into()),
+            ("SENPI_RPC_INTERNAL_KEY_FD".into(), "5".into()),
         ]);
         assert_eq!(
             daemon_env_overrides(&process, &spec, "linux"),

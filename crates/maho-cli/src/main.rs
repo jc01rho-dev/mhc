@@ -244,6 +244,11 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
     // resolve the brand before scrubbing it, mark the agent, and enter offline mode.
     let _ = maho_core::brand::brand_profile();
     let startup_env = maho_core::config::current_env();
+    // senpi cli.ts/cli-main.ts `internal-bootstrap`: a supervised POSIX host consumes its 32-byte key
+    // from the inherited descriptor before any thread or descendant can inherit it, and
+    // `startup_process_env` below scrubs `SENPI_RPC_INTERNAL_KEY_FD` from the process environment.
+    maho_rpc::internal_bootstrap::init_internal_host_bootstrap(&startup_env)
+        .map_err(|error| error.to_string())?;
     // senpi cli.ts `dispatchAgentDirectoryCommand`: answered before settings, migrations, extensions
     // or hosts, and before the process env is rewritten.
     if let Some((record, code)) = maho_cli::cli::agent_dir_command::agent_directory_command_output(
