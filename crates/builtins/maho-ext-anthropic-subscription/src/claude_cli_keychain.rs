@@ -99,15 +99,25 @@ fn parse_item(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()
 }
 
+/// A Keychain login read with the item's non-secret modification date (senpi `ClaudeCliKeychainRead`). The
+/// secret `-w` read can be denied while the metadata lookup still succeeds; `modified_at` is the hex capture of
+/// the `mdat` timedate field, a one-second-precision hint that the item rotated, never proof of identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeychainLogin {
+    pub read: ClaudeCliLoginRead,
+    pub modified_at: Option<String>,
+}
+
 /// The login a Keychain read gives, after the two-phase `security` protocol (senpi `readClaudeCliKeychainToken`).
 /// `None` off macOS; `Missing` when no item is named for the dir; `Unreadable` when the item exists but this
 /// process may not read it (a refusal, a locked Keychain, a prompt nobody answered before the timeout, an
-/// unparsable value); `Stale` when its access token is past its expiry.
-pub async fn read_claude_cli_keychain_token(
+/// unparsable value); `Stale` when its access token is past its expiry. An unreadable item keeps its `mdat`
+/// modification date when the non-secret lookup printed one (senpi#8604).
+pub async fn read_claude_cli_keychain(
     config_dir: impl AsRef<Path>,
     now: u64,
     deps: &KeychainReaderDeps,
-) -> Option<ClaudeCliLoginRead> {
+) -> Option<KeychainLogin> {
     if !deps.enabled {
         return None;
     }
@@ -120,25 +130,61 @@ pub async fn read_claude_cli_keychain_token(
     let args: Vec<String> = std::iter::once("find-generic-password".to_owned())
         .chain(item.iter().cloned())
         .collect();
-    match (deps.run)(&args, KEYCHAIN_READ_TIMEOUT).await {
-        Ok(_) => {}
+    // The existence/metadata lookup never prompts; keep its stdout, which carries the item's modification date.
+    let metadata = match (deps.run)(&args, KEYCHAIN_READ_TIMEOUT).await {
+        Ok(text) => text,
         Err(error) => {
-            return Some(if is_item_not_found(&error) {
-                ClaudeCliLoginRead::Missing
-            } else {
-                ClaudeCliLoginRead::Unreadable
+            return Some(KeychainLogin {
+                read: if is_item_not_found(&error) {
+                    ClaudeCliLoginRead::Missing
+                } else {
+                    ClaudeCliLoginRead::Unreadable
+                },
+                modified_at: None,
             });
         }
-    }
+    };
     let with_secret: Vec<String> = std::iter::once("find-generic-password".to_owned())
         .chain(item.iter().cloned())
         .chain(["-w".to_owned()])
         .collect();
-    let raw = match (deps.run)(&with_secret, KEYCHAIN_READ_TIMEOUT).await {
-        Ok(raw) => raw,
-        Err(_) => return Some(ClaudeCliLoginRead::Unreadable),
+    let login = match (deps.run)(&with_secret, KEYCHAIN_READ_TIMEOUT).await {
+        Ok(raw) => read_login(&raw, now),
+        Err(_) => ClaudeCliLoginRead::Unreadable,
     };
-    Some(read_login(&raw, now))
+    // Only an unreadable secret needs the metadata hint; a usable token or a stale one stands on its own value.
+    let modified_at = if login == ClaudeCliLoginRead::Unreadable {
+        keychain_modified_at(&metadata)
+    } else {
+        None
+    };
+    Some(KeychainLogin {
+        read: login,
+        modified_at,
+    })
+}
+
+/// The login kind alone, as [`read_claude_cli_keychain`] reports it (senpi `readClaudeCliKeychainToken`).
+pub async fn read_claude_cli_keychain_token(
+    config_dir: impl AsRef<Path>,
+    now: u64,
+    deps: &KeychainReaderDeps,
+) -> Option<ClaudeCliLoginRead> {
+    read_claude_cli_keychain(config_dir, now, deps)
+        .await
+        .map(|login| login.read)
+}
+
+/// The hex `mdat` timedate of a `security find-generic-password` metadata listing (senpi#8604): the ASCII UTC
+/// timestamp plus its NUL terminator, e.g. `20261213083000Z\0`, captured as hex. `None` when the field is absent.
+fn keychain_modified_at(metadata: &str) -> Option<String> {
+    static MDAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?im)^\s*"mdat"<timedate>=0x([0-9a-f]{30}(?:00)?)\b"#)
+            .expect("mdat pattern")
+    });
+    MDAT.captures(metadata)
+        .and_then(|captures| captures.get(1))
+        .map(|matching| matching.as_str().to_owned())
 }
 
 /// The login read of a Keychain item's raw text (senpi `parseItem` then `parseClaudeCliLogin`).
@@ -394,5 +440,66 @@ mod tests {
             read_claude_cli_keychain_token(dir, NOW, &off_macos).await,
             None
         );
+    }
+
+    fn mdat_line(date: &str) -> (String, String) {
+        let hex: String = (date.to_owned() + "\0")
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let line = format!("    \"mdat\"<timedate>=0x{hex}  \"{date}\\000\"");
+        (line, hex)
+    }
+
+    #[test]
+    fn the_mdat_date_is_captured_and_absent_without_the_field() {
+        let (line, hex) = mdat_line("20261213083000Z");
+        assert_eq!(keychain_modified_at(&line), Some(hex));
+        assert_eq!(keychain_modified_at("no timedate here"), None);
+        assert_eq!(keychain_modified_at(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_secret_read_keeps_the_items_modification_date() {
+        let dir = Path::new("/tmp/accounts/0123456789abcdef0123456789abcdef");
+        let (metadata, hex) = mdat_line("20261213083000Z");
+        let refused = || SecurityFailure {
+            status: Some(36),
+            stderr: "User interaction is not allowed.".into(),
+        };
+        let deps = KeychainReaderDeps {
+            enabled: true,
+            user: Some("owner".into()),
+            run: answers(vec![Ok(metadata.clone()), Err(refused())]),
+        };
+        let login = read_claude_cli_keychain(dir, NOW, &deps)
+            .await
+            .expect("a keychain read");
+        assert_eq!(login.read, ClaudeCliLoginRead::Unreadable);
+        assert_eq!(login.modified_at.as_deref(), Some(hex.as_str()));
+        // The token-only wrapper preserves the read kind for existing callers.
+        let deps = KeychainReaderDeps {
+            enabled: true,
+            user: Some("owner".into()),
+            run: answers(vec![Ok(metadata), Err(refused())]),
+        };
+        assert_eq!(
+            read_claude_cli_keychain_token(dir, NOW, &deps).await,
+            Some(ClaudeCliLoginRead::Unreadable)
+        );
+        // A metadata listing without mdat yields no date, but the login is still unreadable.
+        let deps = KeychainReaderDeps {
+            enabled: true,
+            user: Some("owner".into()),
+            run: answers(vec![
+                Ok("keychain metadata without a date".into()),
+                Err(refused()),
+            ]),
+        };
+        let login = read_claude_cli_keychain(dir, NOW, &deps)
+            .await
+            .expect("a keychain read");
+        assert_eq!(login.read, ClaudeCliLoginRead::Unreadable);
+        assert_eq!(login.modified_at, None);
     }
 }

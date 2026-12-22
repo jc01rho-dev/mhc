@@ -685,7 +685,7 @@ impl RelocationSession for AgentSessionRelocation {
                         maho_ext_api::AgentSessionEvent::AgentSettled => {
                             RelocationRunEvent::AgentSettled
                         }
-                        maho_ext_api::AgentSessionEvent::SessionAbort => {
+                        maho_ext_api::AgentSessionEvent::SessionAbort { .. } => {
                             RelocationRunEvent::SessionAbort
                         }
                         maho_ext_api::AgentSessionEvent::AgentIdle => RelocationRunEvent::AgentIdle,

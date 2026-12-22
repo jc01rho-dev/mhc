@@ -73,7 +73,7 @@ pub fn narrow(event: &AgentSessionEvent) -> Option<EffectSessionEvent> {
                 .map(|assistant| assistant.error_message.clone()),
         },
         AgentSessionEvent::AgentIdle => EffectSessionEvent::AgentIdle,
-        AgentSessionEvent::SessionAbort => EffectSessionEvent::SessionAbort,
+        AgentSessionEvent::SessionAbort { .. } => EffectSessionEvent::SessionAbort,
         AgentSessionEvent::QueueUpdate { ordered, .. } => EffectSessionEvent::QueueUpdate {
             queued_ids: ordered
                 .iter()
@@ -112,7 +112,7 @@ fn queued_change_status(change: QueuedInputChange) -> QueuedChangeStatus {
     }
 }
 
-fn abort_source_name(source: AbortSource) -> &'static str {
+pub(crate) fn abort_source_name(source: AbortSource) -> &'static str {
     match source {
         AbortSource::User => "user",
         AbortSource::System => "system",
@@ -492,7 +492,10 @@ mod tests {
             })
         );
         assert_eq!(
-            narrow(&AgentSessionEvent::SessionAbort),
+            narrow(&AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            }),
             Some(EffectSessionEvent::SessionAbort)
         );
     }

@@ -447,6 +447,7 @@ mod tests {
                     timeout_ms: None,
                     expires_at: None,
                     monitor_id: Some(monitor_id.to_owned()),
+                    delivery_paused: false,
                     agent_dir: terminal.path().into(),
                     endpoints: Some(std::sync::Arc::new(
                         || -> crate::rpc_monitor_watch::BoxFuture<Vec<String>> {

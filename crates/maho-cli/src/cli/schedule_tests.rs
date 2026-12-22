@@ -2,6 +2,7 @@ use super::{
     parse, parse_run_options, schedule_delivery::*, schedule_runner::*, schedule_watch::*,
 };
 use maho_core::schedule::{Result, occurrences::*, runner_lease::*, store::*, types::*};
+use maho_ext_api::ChildPermissions;
 use std::{
     path::Path,
     sync::{
@@ -46,7 +47,7 @@ fn create(dir: &Path, session: &str, every: Option<u64>) -> Result<ScheduledJob>
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: every,
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         10,
     )
@@ -156,7 +157,7 @@ async fn moved_paths_reach_guard_and_delivery_without_rewriting_recurring_job() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: Some(60_000),
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         10,
     )?;
@@ -210,7 +211,7 @@ async fn native_session_holder_defers_default_delivery_until_manager_disposes() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: None,
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         10,
     )?;
@@ -580,7 +581,7 @@ async fn recurring_schedule_pauses_until_a_usage_limit_resets() -> Result<()> {
             prompt: "ping".into(),
             due_at: T0,
             every_ms: Some(EVERY),
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         T0,
     )?;
@@ -657,7 +658,7 @@ async fn a_failure_without_a_reset_keeps_the_recurrence_interval() -> Result<()>
             prompt: "ping".into(),
             due_at: T0,
             every_ms: Some(EVERY),
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         T0,
     )?;
@@ -728,7 +729,7 @@ async fn cancellation_during_delivery_with_usage_limit_reset_prevents_rearm() ->
             prompt: "ping".into(),
             due_at: T0,
             every_ms: Some(EVERY),
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         T0,
     )?;
@@ -767,7 +768,7 @@ async fn out_of_range_usage_limit_reset_settles_and_keeps_regular_interval() -> 
             prompt: "ping".into(),
             due_at: T0,
             every_ms: Some(EVERY),
-            permissions: JobPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         T0,
     )?;
