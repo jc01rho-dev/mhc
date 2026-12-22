@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use super::contracts_permission_presets::{PERMISSION_PRESETS, is_permission_preset};
 use super::control_tools::THINKING_LEVELS;
 use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::operation_errors::thread_operation_failure;
 use super::worktree::thread_worktree::WorktreeRequest;
 
 pub const THREAD_MESSAGE_MAX_BYTES: usize = 32_768;
@@ -87,6 +88,44 @@ fn invalid_field(field: &str, message: &str) -> Box<ThreadToolFailure> {
         "Fix the flagged field and call the tool again with a valid payload.",
         None,
     ))
+}
+
+pub fn oversized_message_failure(field: &str, bytes: usize) -> ThreadToolFailure {
+    thread_operation_failure(
+        "message_too_large",
+        format!("{field} exceeds {THREAD_MESSAGE_MAX_BYTES} UTF-8 bytes ({bytes})."),
+        format!("Keep {field} within {THREAD_MESSAGE_MAX_BYTES} UTF-8 bytes."),
+        Some(json!({
+            "field": field,
+            "bytes": bytes,
+            "limit": THREAD_MESSAGE_MAX_BYTES,
+        })),
+    )
+}
+
+pub fn check_thread_message_size(
+    tool: &str,
+    value: &Map<String, Value>,
+) -> Option<ThreadToolFailure> {
+    let field = match tool {
+        "thread_send" | "thread_handoff" => "message",
+        "thread_create" => "prompt",
+        _ => return None,
+    };
+    let raw = value.get(field)?;
+    let text = if field == "prompt"
+        && let Value::Object(prompt) = raw
+    {
+        prompt.get("message")
+    } else {
+        Some(raw)
+    };
+    match text {
+        Some(Value::String(text)) if text.len() > THREAD_MESSAGE_MAX_BYTES => {
+            Some(oversized_message_failure(field, text.len()))
+        }
+        _ => None,
+    }
 }
 
 fn unknown_field(field: &str) -> Box<ThreadToolFailure> {
@@ -257,7 +296,7 @@ impl ThreadCreateInput {
                 })),
             )));
         }
-        Ok(Self {
+        let parsed = Self {
             thread: text(object, "thread", 1, usize::MAX)?,
             device: text(object, "device", 1, usize::MAX)?,
             alias: text(object, "alias", 1, 64)?,
@@ -274,10 +313,19 @@ impl ThreadCreateInput {
             model: text(object, "model", 3, usize::MAX)?,
             reasoning: one_of(object, "reasoning", &THINKING_LEVELS)?,
             permission_preset: one_of(object, "permission_preset", PERMISSION_PRESETS)?,
-            prompt: text(object, "prompt", 1, THREAD_MESSAGE_MAX_BYTES)?,
+            prompt: text(object, "prompt", 1, usize::MAX)?,
             delivery: one_of(object, "delivery", &DELIVERY_MODES)?,
             idempotency_key: text(object, "idempotency_key", 0, usize::MAX)?,
-        })
+        };
+        if let Some(ref prompt_text) = parsed.prompt
+            && prompt_text.len() > THREAD_MESSAGE_MAX_BYTES
+        {
+            return Err(Box::new(oversized_message_failure(
+                "prompt",
+                prompt_text.len(),
+            )));
+        }
+        Ok(parsed)
     }
 }
 

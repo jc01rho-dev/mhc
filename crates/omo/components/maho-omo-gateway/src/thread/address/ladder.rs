@@ -6,7 +6,7 @@ use crate::thread::addressing::{
     ResolveOptions as TargetResolveOptions, TargetResolution, ThreadAddressEntry, resolve_self,
     resolve_target,
 };
-use crate::thread::errors::thread_tool_failure;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::store_extension_session_ops::UNKNOWN_CALLER;
 
 use super::refusals::ThreadRefusal;
@@ -44,7 +44,7 @@ pub fn ladder(
 ) -> LadderResult {
     let target: String = if text == "self" {
         if ctx.caller_id == UNKNOWN_CALLER {
-            return Err(Box::new(thread_tool_failure(
+            return Err(Box::new(thread_operation_failure(
                 "caller_context_missing",
                 "The caller's durable session id is not in the thread address book.",
                 "Call thread_list (tool.thread_list() in an eval cell) and pass an explicit thread, or retry from a session with caller context.",

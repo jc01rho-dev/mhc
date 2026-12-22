@@ -121,6 +121,7 @@ pub fn create_gateway_thread_component_with_alerts(
             run.clone(),
         ),
         installed_engine_version: options.installed_engine_version.clone(),
+        on_read_failure: options.log.clone(),
         on_unexpected: Some(on_unexpected),
     });
     let notices = Arc::new(super::tools::notice_deps(
@@ -705,6 +706,7 @@ impl GatewayThreadComponent {
         endpoint_socket: Option<&str>,
         endpoint_kind: Option<&str>,
     ) -> Result<(), super::store_ops::StoreError> {
+        self.drain.set_incarnation(incarnation);
         self.store.register_incarnation(
             &self.durable_id,
             incarnation,

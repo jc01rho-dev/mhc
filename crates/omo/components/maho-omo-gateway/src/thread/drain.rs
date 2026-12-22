@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::adapter::{
-    Admission, DrainWakeEvent, GatewayAdmissionKind, RuntimePhase, SessionControlDrainResult,
-    SessionRuntimePort, WakeReason, to_session_control_drain_result,
+    Admission, DrainWakeEvent, GatewayAdmissionKind, RuntimePhase, SessionAdmissionGate,
+    SessionControlDrainResult, SessionRuntimePort, to_session_control_drain_result,
 };
 use super::decision::{
     DeliveryDecision, Expect, RefusalKind, TargetState, decide_delivery, effective_lane_of,
@@ -24,8 +24,8 @@ use super::intake_admission::{AdmitIntake, IntakeAdmissionPass, IntakeVerdict};
 use super::provenance::{delivery_provenance_line, render_delivery_text};
 use super::store_api::GatewayStoreApi;
 use super::types::{
-    AdmissionLedger, ClaimOutcome, ClaimRequest, DeliveryRow, EffectiveLane, ProcessIdentity,
-    ReconcileRequest, RefusalReason,
+    AdmissionLedger, ClaimLostReason, ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState,
+    EffectiveLane, ProcessIdentity, ReconcileRequest, RefusalReason,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,17 +72,6 @@ pub(super) fn admission_text(row: &DeliveryRow) -> (String, String) {
     )
 }
 
-fn releasing_reason(reason: WakeReason) -> bool {
-    matches!(
-        reason,
-        WakeReason::Submission
-            | WakeReason::DraftCleared
-            | WakeReason::Idle
-            | WakeReason::Start
-            | WakeReason::Continue
-    )
-}
-
 pub struct InboxDrainOptions {
     pub store: Arc<dyn GatewayStoreApi>,
     pub runtime: SessionRuntimePort,
@@ -104,11 +93,14 @@ pub struct InboxDrainOptions {
 }
 
 /// A held row (the user is composing) costs no store write and stops the pass, so nothing behind it
-/// overtakes it.
+/// overtakes it. A submission can settle without an editor edit, so every wake reads the live gate even if the
+/// submission notification has not arrived.
 pub struct InboxDrain {
     pub(super) options: Arc<InboxDrainOptions>,
     pub(super) held: Mutex<BTreeMap<String, i64>>,
     noticed: Mutex<BTreeMap<String, bool>>,
+    /// The registration this drain claims for; absent, a claim is not fenced by ownership (legacy).
+    incarnation: Mutex<Option<String>>,
     /// One pass at a time, the way the upstream promise chain serializes them.
     pass: Mutex<()>,
 }
@@ -119,8 +111,38 @@ impl InboxDrain {
             options: Arc::new(options),
             held: Mutex::new(BTreeMap::new()),
             noticed: Mutex::new(BTreeMap::new()),
+            incarnation: Mutex::new(None),
             pass: Mutex::new(()),
         }
+    }
+
+    /// The incarnation whose published endpoint this drain serves; every later claim is fenced by it.
+    pub fn set_incarnation(&self, incarnation: impl Into<String>) {
+        if let Ok(mut slot) = self.incarnation.lock() {
+            *slot = Some(incarnation.into());
+        }
+    }
+
+    fn incarnation(&self) -> Option<String> {
+        self.incarnation.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Holds `row` when `gate` says the user is composing; the pass then stops.
+    fn held_by_input(
+        &self,
+        out: &mut DrainOutputs,
+        row: &DeliveryRow,
+        gate: &SessionAdmissionGate,
+    ) -> bool {
+        if gate.can_admit {
+            return false;
+        }
+        if let Ok(mut held) = self.held.lock() {
+            held.insert(row.delivery_id.clone(), gate.editor_revision);
+        }
+        self.notice_queued(row);
+        out.held_draft(row);
+        true
     }
 
     pub fn held_deliveries(&self) -> BTreeMap<String, i64> {
@@ -173,10 +195,10 @@ impl InboxDrain {
         }
     }
 
-    /// One drain pass; `event.reason` decides whether a held row may be released.
+    /// One drain pass. Every wake reason reads the live gate, so the reason no longer decides a release.
     pub fn drain(
         &self,
-        event: &DrainWakeEvent,
+        _event: &DrainWakeEvent,
     ) -> Result<InboxDrainResult, super::store_ops::StoreError> {
         let _serialized = self.pass.lock();
         let self_identity = self.identity();
@@ -214,12 +236,7 @@ impl InboxDrain {
             .is_some_and(|gated| gated())
         {
             for row in &reconciled.queued {
-                out.admitted.push(Admission {
-                    delivery_id: row.delivery_id.clone(),
-                    kind: super::adapter::ExternalAdmissionKind::HeldDraft,
-                });
-                out.outcomes
-                    .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
+                out.held_draft(row);
             }
             return Ok(out.into_result());
         }
@@ -228,35 +245,19 @@ impl InboxDrain {
         // has joined it, so that one start carries them all.
         let mut held_start: Option<(DeliveryRow, DeliveryRow)> = None;
         for (index, row) in reconciled.queued.iter().enumerate() {
-            let gate = (self.options.runtime.admission_gate)();
-            let held_revision = self
-                .held
-                .lock()
-                .ok()
-                .and_then(|held| held.get(&row.delivery_id).copied());
-            if let Some(held_revision) = held_revision
-                && !releasing_reason(event.reason)
-                && held_revision == gate.editor_revision
-            {
+            if self.held_by_input(&mut out, row, &(self.options.runtime.admission_gate)()) {
                 break;
             }
-            if !gate.can_admit {
-                if let Ok(mut held) = self.held.lock() {
-                    held.insert(row.delivery_id.clone(), gate.editor_revision);
-                }
-                self.notice_queued(row);
-                out.admitted.push(Admission {
-                    delivery_id: row.delivery_id.clone(),
-                    kind: super::adapter::ExternalAdmissionKind::HeldDraft,
-                });
-                out.outcomes
-                    .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
+            let verdict = intake_admission.check(row);
+            // A new submission may have begun while the sending device was checked.
+            let gate = (self.options.runtime.admission_gate)();
+            if self.held_by_input(&mut out, row, &gate) {
                 break;
             }
             if let Ok(mut held) = self.held.lock() {
                 held.remove(&row.delivery_id);
             }
-            match intake_admission.check(row) {
+            match verdict {
                 IntakeVerdict::Admit => {}
                 IntakeVerdict::Skip => continue,
                 IntakeVerdict::Refuse => {
@@ -324,6 +325,7 @@ impl InboxDrain {
             let claimed = self.options.store.claim(&ClaimRequest {
                 now: self.now(),
                 delivery_id: row.delivery_id.clone(),
+                incarnation: self.incarnation(),
                 self_identity: self.identity(),
                 lane: if starts && held_start.is_some() {
                     EffectiveLane::Steer
@@ -331,6 +333,9 @@ impl InboxDrain {
                     effective_lane_of(deliver_as, expect)
                 },
             })?;
+            if out.fenced(&claimed, &reconciled.queued[index..]) {
+                break;
+            }
             let ClaimOutcome::Claimed { row: claimed_row } = claimed else {
                 continue;
             };
@@ -381,6 +386,33 @@ pub(super) struct DrainOutputs {
 }
 
 impl DrainOutputs {
+    fn held_draft(&mut self, row: &DeliveryRow) {
+        self.admitted.push(Admission {
+            delivery_id: row.delivery_id.clone(),
+            kind: super::adapter::ExternalAdmissionKind::HeldDraft,
+        });
+        self.outcomes
+            .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
+    }
+
+    /// The receiver lost authority, not the row: a claim lost on a still-queued head stops the pass even if the
+    /// opening might end before a later claim. Only a live opener is a hold, reported for `rest` (the head onward).
+    fn fenced(&mut self, claim: &ClaimOutcome, rest: &[DeliveryRow]) -> bool {
+        let ClaimOutcome::Lost {
+            state: Some(DeliveryState::Queued),
+            reason,
+        } = claim
+        else {
+            return false;
+        };
+        if *reason == Some(ClaimLostReason::Opening) {
+            for row in rest {
+                self.held_draft(row);
+            }
+        }
+        true
+    }
+
     fn into_result(self) -> InboxDrainResult {
         InboxDrainResult {
             admitted: self.admitted,
@@ -486,18 +518,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_releasing_reason_lets_a_held_row_go() {
-        assert!(releasing_reason(WakeReason::Submission));
-        assert!(releasing_reason(WakeReason::DraftCleared));
-        assert!(!releasing_reason(WakeReason::Inbox));
-        assert!(!releasing_reason(WakeReason::Emitted));
-    }
-
-    #[test]
     fn held_admission_and_waiting_question_write_their_outcomes_without_noticing_a_held_row() {
-        use super::super::adapter::{
-            AdmitResult, ExternalAdmissionKind, RuntimePhase, SessionAdmissionGate,
-        };
+        use super::super::adapter::{AdmitResult, ExternalAdmissionKind, RuntimePhase, WakeReason};
         use super::super::store::{GatewayStoreOptions, create_gateway_store};
         use super::super::types::{EnqueueOutcome, EnqueueRequest, Provenance, ReceiptRef};
 
