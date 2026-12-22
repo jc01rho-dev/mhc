@@ -42,7 +42,13 @@ fn is_sgr_only(text: &str) -> bool {
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
-        if (0x80..=0x9f).contains(&byte) {
+        // senpi tests UTF-16 code units for C1 controls (U+0080..=U+009F). In UTF-8 those are
+        // `C2 80..=C2 9F`; a bare `80..=9F` byte is a continuation byte of ordinary text.
+        if byte == 0xc2
+            && bytes
+                .get(index + 1)
+                .is_some_and(|next| (0x80..=0x9f).contains(next))
+        {
             return false;
         }
         if byte != 0x1b {

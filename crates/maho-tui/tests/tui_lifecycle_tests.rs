@@ -420,4 +420,12 @@ fn row_from_default_state_drops_only_a_reset_that_changes_nothing() {
     assert!(leaves_default_state("plain", true));
     assert!(!leaves_default_state("plain", false));
     assert!(!leaves_default_state("\x1b[31mred", true));
+    // Non-ASCII text carries UTF-8 continuation bytes in 0x80..=0x9F; only a C1 control is not text.
+    for text in ["한글 ── … ❯", "🚀 완료"] {
+        assert_eq!(row_from_default_state(&format!("{text}{reset}")), text);
+        assert!(leaves_default_state(text, true));
+    }
+    let c1 = format!("text\u{9b}31m{reset}");
+    assert_eq!(row_from_default_state(&c1), c1);
+    assert!(!leaves_default_state("text\u{9b}31m", true));
 }
