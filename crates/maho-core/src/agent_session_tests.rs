@@ -30470,3 +30470,345 @@ async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_
     assert!(lock(&session.engine_turn_starts).is_empty());
     session.dispose().await;
 }
+
+// senpi#3302: the fallback chain returns to its original head at an idle custom wake and once the chain
+// is exhausted. Port of packages/coding-agent/test/suite/retry-fallback-custom-wake.test.ts.
+mod fallback_recovery_on_wakes {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxCore, FauxModelDefinition, FauxResponseStep, RegisterFauxProviderOptions,
+        faux_provider, faux_streams,
+    };
+
+    type RecordedCalls = Arc<Mutex<Vec<String>>>;
+
+    fn temporary_error() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("provider rejected the request permanently".to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn spent_error() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(
+                    r#"429 {"type":"usage_limit_reached","message":"The usage limit has been reached"}"#
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    fn wake() -> maho_ext_api::CustomMessage {
+        maho_ext_api::CustomMessage {
+            custom_type: "monitor".into(),
+            content: vec![maho_ext_api::ToolContent::text("continue")],
+            display: false,
+            details: None,
+        }
+    }
+
+    /// Two faux providers, `faux` (primary) and `other-faux` (the chain's target), with the chain settings
+    /// and an injected fallback clock. Each provider keeps its own response queue, so an account limit on
+    /// the fallback's provider says nothing about the primary.
+    fn chain_session(
+        policy: &str,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (AgentSession, RecordedCalls, Arc<FauxCore>, Arc<FauxCore>) {
+        let primary = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-1".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let fallback = faux_provider(RegisterFauxProviderOptions {
+            provider: Some("other-faux".into()),
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-2".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid fallback faux provider");
+        let primary_streams = faux_streams(primary.core.clone());
+        let fallback_streams = faux_streams(fallback.core.clone());
+        let calls: RecordedCalls = Arc::default();
+        let recorded = calls.clone();
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![primary.provider.clone(), fallback.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored primary auth");
+        runtime
+            .credentials
+            .set(
+                "other-faux",
+                Some(json!({"type":"api_key","key":"faux-test"})),
+            )
+            .expect("stored fallback auth");
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": {
+                    "enabled": true,
+                    "maxRetries": 0,
+                    "baseDelayMs": 1,
+                    "modelFallback": true,
+                    "fallbackChains": { "faux/faux-1": ["other-faux/faux-2"] },
+                    "fallbackRevertPolicy": policy,
+                }}))
+                .expect("settings"),
+            )
+            .expect("save settings");
+        let now = clock.clone();
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)),
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(primary.get_model(Some("faux-1")).expect("primary model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push(model.id.clone());
+                let simple = options.map(|options| options.simple);
+                if model.provider == "other-faux" {
+                    fallback_streams.stream_simple(model, context, simple)
+                } else {
+                    primary_streams.stream_simple(model, context, simple)
+                }
+            }));
+        let primary_core = primary.core.clone();
+        let fallback_core = fallback.core.clone();
+        (session, calls, primary_core, fallback_core)
+    }
+
+    async fn prompt(session: &AgentSession, text: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt(text, PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+    }
+
+    async fn send_wake(session: &AgentSession) {
+        session
+            .send_custom_message(
+                wake(),
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: None,
+                },
+            )
+            .await
+            .expect("wake accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("wake turn settles");
+    }
+
+    fn reverted(
+        session: &AgentSession,
+    ) -> (Arc<Mutex<Vec<(String, String)>>>, AgentSessionSubscription) {
+        let reverts: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let captured = reverts.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackReverted { from, to, .. } = event {
+                lock(&captured).push((from.clone(), to.clone()));
+            }
+        }));
+        (reverts, subscription)
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_restores_a_recovered_primary_at_the_continuation_boundary() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![temporary_error().into(), answered("wake").into()]);
+        fallback.set_responses(vec![answered("fallback").into()]);
+        let (reverts, _subscription) = reverted(&session);
+        prompt(&session, "first").await;
+        assert_eq!(session.model().id, "faux-2");
+        clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-1"]);
+        assert_eq!(
+            *lock(&reverts),
+            [("other-faux/faux-2".to_owned(), "faux/faux-1".to_owned())]
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_keeps_the_fallback_while_the_primary_cooldown_holds() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![temporary_error().into()]);
+        fallback.set_responses(vec![answered("fallback").into(), answered("wake").into()]);
+        let (reverts, _subscription) = reverted(&session);
+        prompt(&session, "first").await;
+        assert_eq!(session.model().id, "faux-2");
+        clock.fetch_add(1, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-2"]);
+        assert_eq!(session.model().id, "faux-2");
+        assert!(lock(&reverts).is_empty());
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_chain_wraps_to_the_primary_recovered_within_the_turn() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![
+            temporary_error().into(),
+            answered("primary recovered").into(),
+        ]);
+        let advanced = clock.clone();
+        fallback.set_responses(vec![FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                advanced.fetch_add(6 * 60_000, Ordering::SeqCst);
+                Box::pin(std::future::ready(spent_error()))
+            },
+        ))]);
+        let exhausted = Arc::new(Mutex::new(0_usize));
+        let captured = exhausted.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackExhausted { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "first").await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-1"]);
+        assert_eq!(session.model().id, "faux-1");
+        assert_eq!(*lock(&exhausted), 0);
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_spent_accounts_retain_a_refused_wake_without_ping_pong() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![spent_error().into()]);
+        fallback.set_responses(vec![spent_error().into()]);
+        prompt(&session, "first").await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
+        assert!(
+            session
+                .messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .is_some_and(|message| message.stop_reason == StopReason::Error)
+        );
+        let refusals = Arc::new(Mutex::new(0_usize));
+        let captured = refusals.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::ContinuationError { error_message } = event
+                && error_message.contains("account usage limit")
+            {
+                *lock(&captured) += 1;
+            }
+        }));
+        send_wake(&session).await;
+        // The wake cannot start on an account the session knows is spent with no candidate left: it is
+        // refused with the typed usage-limit error and retained in the queue for the next turn.
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
+        assert_eq!(*lock(&refusals), 1);
+        assert!(session.last_usage_limit_refusal().is_some());
+        assert!(session.agent.has_queued_messages());
+        clock.fetch_add(31 * 60_000, Ordering::SeqCst);
+        primary.set_responses(vec![answered("retained wake").into()]);
+        prompt(&session, "after reset").await;
+        let monitor_messages = session
+            .messages()
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                        if custom.custom_type == "monitor"
+                )
+            })
+            .count();
+        assert_eq!(monitor_messages, 1, "the retained wake is delivered once");
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_never_policy_wake_keeps_the_fallback_after_the_primary_cooldown_expired() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("never", clock.clone());
+        primary.set_responses(vec![temporary_error().into()]);
+        let advanced = clock.clone();
+        fallback.set_responses(vec![FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                advanced.fetch_add(6 * 60_000, Ordering::SeqCst);
+                Box::pin(std::future::ready(spent_error()))
+            },
+        ))]);
+        prompt(&session, "first").await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
+        assert!(
+            session
+                .messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .is_some_and(|message| message.stop_reason == StopReason::Error)
+        );
+        session.dispose().await;
+    }
+}

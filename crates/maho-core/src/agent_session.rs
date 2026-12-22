@@ -11829,6 +11829,49 @@ impl AgentSession {
         }
     }
 
+    /// senpi `_prepareFallbackForWake` (senpi#3302): an idle custom wake restores a recovered primary at the
+    /// continuation boundary, then reroutes off a provider this session knows is spent, refusing the wake
+    /// before provider admission when no candidate remains.
+    async fn prepare_fallback_for_wake(&self) -> Result<(), String> {
+        self.restore_fallback_primary_at(
+            crate::retry_fallback::controller_types::FallbackBoundary::Continuation,
+        )
+        .await;
+        let model = self.model();
+        if self.pending_model_switch().is_some() {
+            return Ok(());
+        }
+        let (error_message, resets_at) = {
+            let mut guard = self.retry_fallback.lock().await;
+            let Some(controller) = guard.as_mut() else {
+                return Ok(());
+            };
+            if !controller.is_provider_spent(&model.provider) {
+                return Ok(());
+            }
+            controller.reset_turn();
+            let error_message = controller.account_error(&model.provider);
+            let failure = crate::retry_fallback::cooldown::SelectorFailure {
+                retry_after_ms: None,
+                error_message: error_message.as_deref(),
+            };
+            // Routing around a remembered failure did not observe another provider failure.
+            let switched = controller
+                .try_fallback_unobserved(
+                    crate::retry_fallback::controller::FallbackReason::Transient,
+                    failure,
+                )
+                .await?;
+            if switched {
+                return Ok(());
+            }
+            (error_message, controller.account_reset_at(&model.provider))
+        };
+        let refusal =
+            self.usage_limit_refusal(&model.provider, error_message.as_deref(), resets_at);
+        Err(refusal.message)
+    }
+
     /// senpi `_claimCompactionController(controller, "auto")`: the post-turn compaction is owned by
     /// `_autoCompactionAbortController`, which prompt admission never rejects on.
     fn begin_auto_compaction(&self) -> AutoCompactionOwnerGuard<'_> {
@@ -25361,6 +25404,23 @@ impl AgentSession {
         messages.push(app_message.clone());
         self.state().trigger_turn_admission_abort_generation = Some(user_abort_generation);
         let admitted: Result<bool, String> = async {
+            let wake_model = self.model();
+            let pending_switch = self.pending_model_switch().is_some();
+            let needs_fallback = {
+                let mut guard = self.retry_fallback.lock().await;
+                guard.as_mut().is_some_and(|controller| {
+                    controller.state.is_some()
+                        || (!pending_switch && controller.is_provider_spent(&wake_model.provider))
+                })
+            };
+            if needs_fallback {
+                // senpi#3302 review: an idle wake runs fallback preparation only when there is fallback
+                // state to act on, so wakes without it keep the exact admission ordering below.
+                self.prepare_fallback_for_wake().await?;
+                if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+            }
             self.revalidate_continuation_admission(false).await?;
             let prompt = match &message.content {
                 maho_agent::harness::messages::CustomMessageContent::Text(text) => text.clone(),
