@@ -28,12 +28,17 @@ pub fn read_claude_code_pin(runtime: &Path) -> Result<Option<ClaudeCodePin>, Str
     }
 }
 
+/// Reads one environment variable.
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Writes one environment variable.
+pub type SetEnv = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// The environment the component reads and writes: the process overlay by default, a test map in
 /// tests so a login can assert on `CLAUDE_CODE_EXECUTABLE` without touching global state.
 #[derive(Clone)]
 pub struct ClaudeCodeEnvironment {
-    pub get: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
-    pub set: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    pub get: GetEnv,
+    pub set: SetEnv,
 }
 
 impl Default for ClaudeCodeEnvironment {
@@ -65,6 +70,7 @@ pub fn create_claude_code_component(
 #[derive(Default)]
 pub struct ClaudeCodeComponent;
 
+#[derive(Default)]
 pub struct ClaudeCodeComponentWithOptions {
     pub options: ClaudeCodeComponentOptions,
 }
@@ -72,14 +78,6 @@ pub struct ClaudeCodeComponentWithOptions {
 impl Extension for ClaudeCodeComponent {
     fn register(&self, api: &mut ExtensionApi) {
         ClaudeCodeComponentWithOptions::default().register(api);
-    }
-}
-
-impl Default for ClaudeCodeComponentWithOptions {
-    fn default() -> Self {
-        Self {
-            options: ClaudeCodeComponentOptions::default(),
-        }
     }
 }
 
