@@ -1043,6 +1043,12 @@ pub struct TuiBaseState {
     over_wide_crash_dump_written: bool,
     pub stopped: bool,
     last_cursor_visibility: Option<bool>,
+    /// senpi `#paintedLines`: `previous_lines` is the frame this TUI painted, not one restored
+    /// from another renderer.
+    pub(crate) previous_lines_painted: bool,
+    /// senpi `#hardwareCursorCol`: the column the cursor sequence last moved the terminal cursor
+    /// to; `None` once anything else may have moved it.
+    hardware_cursor_col: Option<usize>,
     focus_order_counter: u64,
     overlay_stack: Vec<OverlayStackEntry>,
     rendered_overlay_layouts: Vec<RenderedOverlayLayout>,
@@ -1205,6 +1211,8 @@ impl Default for TuiBaseState {
             over_wide_crash_dump_written: false,
             stopped: false,
             last_cursor_visibility: None,
+            previous_lines_painted: false,
+            hardware_cursor_col: None,
             focus_order_counter: 0,
             overlay_stack: Vec::new(),
             rendered_overlay_layouts: Vec::new(),
@@ -1617,6 +1625,7 @@ impl TuiBase {
         };
         state.previous_lines_bytes = bytes;
         state.previous_lines = lines;
+        state.previous_lines_painted = true;
     }
 
     pub fn previous_lines_bytes(&self) -> usize {
@@ -1732,6 +1741,7 @@ impl TuiBase {
         state.render_requested = false;
         state.input_render_pending = false;
         state.last_cursor_visibility = None;
+        state.hardware_cursor_col = None;
     }
 
     /// The output half of senpi's `start()` that follows `terminal.start(...)`: tmux focus
@@ -2852,6 +2862,7 @@ impl TuiBase {
         state.previous_height = 0;
         state.cursor_row = 0;
         state.hardware_cursor_row = 0;
+        state.hardware_cursor_col = None;
         state.max_lines_rendered = 0;
         state.previous_viewport_top = 0;
         state.last_cursor_visibility = None;
@@ -2928,6 +2939,7 @@ impl TuiBase {
         state.previous_height = -1;
         state.cursor_row = 0;
         state.hardware_cursor_row = 0;
+        state.hardware_cursor_col = None;
         state.max_lines_rendered = 0;
         state.previous_viewport_top = 0;
     }
@@ -3651,7 +3663,11 @@ impl TuiBase {
         let width_changed = previous_width != 0 && previous_width != width as i64;
         let height_changed = previous_height != 0 && previous_height != height as i64;
         if width_changed || height_changed {
-            self.state.borrow_mut().placement_epoch += 1;
+            let mut state = self.state.borrow_mut();
+            state.placement_epoch += 1;
+            // A resize can move the terminal cursor (reflow, clamping), so the next cursor
+            // sequence states the column again.
+            state.hardware_cursor_col = None;
         }
         let previous_buffer_length = if previous_height_i > 0 {
             previous_viewport_top + previous_height as usize
@@ -4332,14 +4348,21 @@ impl TuiBase {
 
         let first_inserted_screen_row = region_bottom + 1 - plan.inserted_rows.len();
         let mut final_painted_screen_row = first_inserted_screen_row + plan.inserted_rows.len() - 1;
+        // The segment reset after a row clear is only needed while the terminal state is not known
+        // to be the default.
+        let mut default_state = false;
         for (index, row) in plan.inserted_rows.iter().enumerate() {
             let screen_row = first_inserted_screen_row + index;
-            buffer += &format!("\x1b[{};1H\x1b[2K{SEGMENT_RESET}", screen_row + 1);
-            buffer += row;
+            let reset = if default_state { "" } else { SEGMENT_RESET };
+            buffer += &format!("\x1b[{};1H\x1b[2K{reset}", screen_row + 1);
+            buffer += &row_from_default_state(row);
+            default_state = leaves_default_state(row, true);
         }
         for (screen_row, content) in &plan.mutated_rows {
-            buffer += &format!("\x1b[{};1H\x1b[2K{SEGMENT_RESET}", screen_row + 1);
-            buffer += content;
+            let reset = if default_state { "" } else { SEGMENT_RESET };
+            buffer += &format!("\x1b[{};1H\x1b[2K{reset}", screen_row + 1);
+            buffer += &row_from_default_state(content);
+            default_state = leaves_default_state(content, true);
             final_painted_screen_row = *screen_row;
         }
 
@@ -4825,9 +4848,42 @@ impl TuiBase {
         buffer += if append_start { "\r\n" } else { "\r" };
 
         let render_end = last_changed.min(new_lines.len().saturating_sub(1));
+        // A row inside the range that equals the frame this TUI painted is already on screen: pass
+        // over it with a cursor move instead of rewriting it. Only rows on screen qualify (a move
+        // down stops at the bottom where a line feed scrolls), never the last row (the frame ends
+        // with the cursor where a full rewrite leaves it), and never while an image or a restored
+        // frame is involved.
+        let pass_unchanged_rows = {
+            let state = self.state.borrow();
+            let height_changed =
+                state.previous_height != 0 && state.previous_height != height as i64;
+            state.previous_lines_painted
+                && !height_changed
+                && !needs_kitty_expansion
+                && !state.previous_lines.iter().any(|line| is_image_line(line))
+        };
+        let screen_bottom = *viewport_top + height - 1;
+        let mut passed_rows = 0usize;
+        // The terminal state is unknown at frame start; a row clear needs the segment reset only
+        // until a row leaves the default state behind it.
+        let mut default_state = false;
         let mut i = first_changed;
         while i <= render_end {
+            if pass_unchanged_rows
+                && i > first_changed
+                && i < render_end
+                && i <= screen_bottom
+                && self.state.borrow().previous_lines.get(i) == Some(&new_lines[i])
+            {
+                passed_rows += 1;
+                i += 1;
+                continue;
+            }
             if i > first_changed {
+                if passed_rows > 0 {
+                    buffer += &format!("\x1b[{passed_rows}B");
+                }
+                passed_rows = 0;
                 buffer += "\r\n";
             }
             // PERF-DIVERGENCE(senpi tui.ts): upstream reads the immutable JS string per row; we borrow the row instead of cloning it (the over-wide branch assigns only after the borrow ends). Output bytes are identical.
@@ -4847,21 +4903,27 @@ impl TuiBase {
                 buffer += line;
                 buffer += &format!("\x1b[{}B", image_reserved_rows - 1);
                 i += image_reserved_rows;
+                default_state = false;
                 continue;
             }
 
-            buffer += &format!("\x1b[2K{SEGMENT_RESET}");
+            buffer += "\x1b[2K";
+            if !default_state {
+                buffer += SEGMENT_RESET;
+            }
             let line_width = visible_width(line);
             if !is_image && line_width > width {
                 self.log_over_wide_render(&new_lines, width, i, line_width);
                 let truncated_line =
                     format!("{}{}", slice_by_column(line, 0, width, true), SEGMENT_RESET);
-                new_lines[i] = truncated_line.clone();
-                buffer += &truncated_line;
+                buffer += &row_from_default_state(&truncated_line);
+                new_lines[i] = truncated_line;
+                default_state = true;
                 i += 1;
                 continue;
             }
-            buffer += line;
+            buffer += &row_from_default_state(line);
+            default_state = leaves_default_state(line, true);
             i += 1;
         }
 
@@ -4875,7 +4937,11 @@ impl TuiBase {
             }
             let extra_lines = previous_lines_len - new_lines.len();
             for _ in new_lines.len()..previous_lines_len {
-                buffer += &format!("\r\n\x1b[2K{SEGMENT_RESET}");
+                buffer += "\r\n\x1b[2K";
+                if !default_state {
+                    buffer += SEGMENT_RESET;
+                }
+                default_state = true;
             }
             buffer += &format!("\x1b[{extra_lines}A");
         }
@@ -5018,7 +5084,12 @@ impl TuiBase {
                 } else if row_delta < 0 {
                     buffer += &format!("\x1b[{}A", -row_delta);
                 }
-                buffer += &format!("\x1b[{}G", col + 1);
+                // Vertical moves keep the column, so a cursor already parked in this column needs
+                // no move: a frame that changed nothing then writes nothing.
+                if state.hardware_cursor_col != Some(col) {
+                    buffer += &format!("\x1b[{}G", col + 1);
+                    state.hardware_cursor_col = Some(col);
+                }
                 state.hardware_cursor_row = target_row;
                 let show = state.show_hardware_cursor;
                 if state.last_cursor_visibility != Some(show) {
@@ -5037,7 +5108,12 @@ impl TuiBase {
         total_lines: usize,
         hardware_cursor_row: usize,
     ) -> String {
-        self.state.borrow_mut().hardware_cursor_row = hardware_cursor_row;
+        {
+            let mut state = self.state.borrow_mut();
+            state.hardware_cursor_row = hardware_cursor_row;
+            // The rows this frame wrote left the cursor after the last of them.
+            state.hardware_cursor_col = None;
+        }
         let reports = self.frame_reports(&buffer);
         format!(
             "{}{}{}{}",
