@@ -1311,6 +1311,14 @@ async fn run_prompt_command(
             if thinking_level.is_some() && session.is_streaming() && streaming_behavior.is_some() {
                 return Err("Cannot set thinkingLevel on a queued prompt; set it after the current turn completes.".to_owned());
             }
+            if content.as_ref().is_some_and(|parts| {
+                parts.len() > crate::rpc_input_validation::MAX_PROMPT_MEDIA_PARTS
+            }) {
+                return Err(format!(
+                    "prompt content holds at most {} audio or video parts",
+                    crate::rpc_input_validation::MAX_PROMPT_MEDIA_PARTS
+                ));
+            }
             let media = content
                 .as_ref()
                 .map(|parts| {

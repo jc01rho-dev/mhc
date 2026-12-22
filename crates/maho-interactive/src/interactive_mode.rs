@@ -5333,7 +5333,22 @@ impl InteractiveMode {
                     streaming: None,
                 });
                 let value = serde_json::to_value(message).expect("user message");
-                let text = user_message_text_from_value(&value);
+                // Only what was typed: the `[audio: ...]` labels the chat shows are not input to recall.
+                let text = value["content"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        value["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(|part| part["text"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default()
+                    });
                 self.editor.editor.add_to_history(&text);
             }
             AgentMessage::Custom(CustomAgentMessage::Custom(message)) if message.display => {

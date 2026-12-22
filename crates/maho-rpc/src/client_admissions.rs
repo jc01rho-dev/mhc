@@ -1211,6 +1211,28 @@ mod tests {
             )
             .await;
         assert!(matches!(with_audio, Err(AdmitError::Conflict(_))));
+        // A delivery noted with attachments answers the same attachments, media before images.
+        let audio = json!({"type":"audio","data":"AQID","mimeType":"audio/wav"});
+        let image = json!({"type":"image","data":"AA==","mimeType":"image/png"});
+        fake.admitted.lock().unwrap().insert(
+            "N2".into(),
+            DeliveryAdmission {
+                digest: message_digest("in flight", Some(&[audio.clone(), image.clone()])),
+                started: false,
+            },
+        );
+        let same_media = ledger
+            .admit(
+                &json!({
+                    "type":"prompt","message":"in flight","clientMessageId":"N2",
+                    "content":[audio],"images":[image]
+                }),
+                never_delivers,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_media["disposition"], "queued");
         ClientAdmissions::forget("ca-book-noted");
     }
 
