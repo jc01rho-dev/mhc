@@ -5,7 +5,10 @@
 //! senpi passes the public filter as `auth` (every reply through `auth.response()`, reads from `auth.input`, no
 //! batched fast path). Here a public client arrives already wrapped by `rpc_public_auth::public_rpc_stream`, whose
 //! reads are the released frames and whose writes pass `response()`, so the same contract holds for any `client`.
-use crate::host_admission::{HostAdmission, host_stopping_response, host_unavailable_response};
+use crate::host_admission::{
+    HopFailure, HostAdmission, host_busy_response, host_stopping_response,
+    host_unavailable_response,
+};
 use crate::jsonl::{JsonlLineReader, LineRecord, MAX_RPC_LINE_CHARACTERS, serialize_json_line};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -128,14 +131,19 @@ pub async fn proxy_with_admission<C, I>(
     proxy_frames(client, internal, admission, true, None).await;
 }
 
-/// senpi `proxyWithAdmission(..., hopFailure)` (senpi#7388): a client whose hop to the host could not be set up. Every
-/// request is answered `host_unavailable` naming `detail` (a stopping host still answers as stopping), instead of a
-/// bare reset; returns when the client ends.
-pub async fn proxy_with_hop_failure<C>(client: C, admission: Arc<HostAdmission>, detail: String)
-where
+/// senpi `proxyWithAdmission(..., hopFailure)` (senpi#7388, senpi#7168): a client whose hop to the host could not be set
+/// up. Every request is answered `host_unavailable` naming `detail`, or `host_busy` with the host's `retry_after_ms`
+/// when the host answered it is busy (a stopping host still answers as stopping), instead of a bare reset; returns when
+/// the client ends.
+pub async fn proxy_with_hop_failure<C>(
+    client: C,
+    admission: Arc<HostAdmission>,
+    hop_failure: HopFailure,
+) where
     C: AsyncRead + AsyncWrite + Send + 'static,
 {
-    proxy_frames::<C, tokio::io::DuplexStream>(client, None, admission, true, Some(detail)).await;
+    proxy_frames::<C, tokio::io::DuplexStream>(client, None, admission, true, Some(hop_failure))
+        .await;
 }
 
 #[cfg(windows)]
@@ -152,7 +160,7 @@ async fn proxy_frames<C, I>(
     internal: Option<I>,
     admission: Arc<HostAdmission>,
     half_close: bool,
-    hop_failure: Option<String>,
+    hop_failure: Option<HopFailure>,
 ) where
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
@@ -222,14 +230,17 @@ async fn proxy_frames<C, I>(
                             &line_of(&host_stopping_response(id, &command, &admission)),
                         )
                         .await?;
-                    } else if let Some(detail) =
-                        hop_failure.as_deref().filter(|_| internal_write.is_none())
+                    } else if let Some(failure) =
+                        hop_failure.as_ref().filter(|_| internal_write.is_none())
                     {
-                        reply(
-                            &client,
-                            &line_of(&host_unavailable_response(id, &command_of(kind), detail)),
-                        )
-                        .await?;
+                        let command = command_of(kind);
+                        let refusal = match failure.retry_after_ms {
+                            Some(retry_after_ms) => {
+                                host_busy_response(id, &command, &failure.detail, retry_after_ms)
+                            }
+                            None => host_unavailable_response(id, &command, &failure.detail),
+                        };
+                        reply(&client, &line_of(&refusal)).await?;
                     } else if let Some(internal) = internal_write.as_mut() {
                         // Record admission before writing: a child response can arrive immediately.
                         {
@@ -297,7 +308,12 @@ async fn proxy_frames<C, I>(
                     break;
                 }
             }
-            let _ = done.send(());
+            // Child exit can precede the last hop read (senpi#8634): with a hop, `done` is held until this proxy
+            // ends, so `admission.flush` (under its existing deadline) also joins the forwarding of the child's
+            // final records before shutdown destroys the public clients.
+            if !has_internal {
+                let _ = done.send(());
+            }
             refusals_done.send_replace(true);
             result?;
             std::future::pending::<std::io::Result<()>>().await
@@ -546,7 +562,10 @@ mod tests {
         let proxy = tokio::spawn(proxy_with_hop_failure(
             proxied,
             admission,
-            "connection refused".into(),
+            HopFailure {
+                detail: "connection refused".into(),
+                retry_after_ms: None,
+            },
         ));
         client
             .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n{\"id\":\"l\",\"type\":\"list_sessions\"}\n")
@@ -573,7 +592,10 @@ mod tests {
         let proxy = tokio::spawn(proxy_with_hop_failure(
             proxied,
             admission(),
-            "connection refused".into(),
+            HopFailure {
+                detail: "connection refused".into(),
+                retry_after_ms: None,
+            },
         ));
         client
             .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n")
@@ -588,5 +610,42 @@ mod tests {
         );
         drop(client);
         proxy.await.expect("proxy");
+    }
+
+    // senpi#7168: a hop the host answered busy is retryable, so every request the client sent is answered with the
+    // host's delay, and the connection then ends without waiting for the client (senpi#7425).
+    #[tokio::test]
+    async fn a_busy_hop_answers_every_request_with_the_retry_delay_then_ends() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission(),
+            HopFailure {
+                detail: "busy before auth".into(),
+                retry_after_ms: Some(2_000),
+            },
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n{\"id\":\"l\",\"type\":\"list_sessions\"}\n")
+            .await
+            .expect("w");
+        for (id, command) in [("o", "open_session"), ("l", "list_sessions")] {
+            let refused = read_line(&mut client).await;
+            assert_eq!(refused["id"], id);
+            assert_eq!(refused["command"], command);
+            assert_eq!(refused["success"], false);
+            assert_eq!(refused["errorCode"], "host_busy");
+            assert_eq!(
+                refused["errorData"],
+                json!({"reason": "internal_connection_busy", "detail": "busy before auth", "retry_after_ms": 2_000})
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), proxy)
+            .await
+            .expect("the proxy ends while its client stays connected")
+            .expect("proxy");
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.expect("eof");
+        assert!(rest.is_empty());
     }
 }

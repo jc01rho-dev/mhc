@@ -53,6 +53,7 @@ pub async fn handoff_unregistered_host(
     agent_dir: &std::path::Path,
     options: HandoffOptions,
     mut context: HandoffContext,
+    admission: Option<&mut crate::host_handoff_admission_request::HeldAdmission>,
 ) -> std::io::Result<Result<RunningSuccessor, HandoffRefusal>> {
     #[cfg(unix)]
     {
@@ -75,9 +76,10 @@ pub async fn handoff_unregistered_host(
             Box::pin(async move { held.recount(SESSION_COUNT_TIMEOUT_MS).await == Some(0) })
                 as crate::host_successor::DrainGate
         });
-        let result =
-            crate::host_handoff::launch_successor(socket, agent_dir, options, &context, drain_gate)
-                .await?;
+        let result = crate::host_handoff::launch_successor(
+            socket, agent_dir, options, &context, drain_gate, admission,
+        )
+        .await?;
         if result.is_ok() && legacy.is_none() {
             eprint!("{}", unsignalled_predecessor_warning(socket, &context.host));
         }
@@ -85,7 +87,7 @@ pub async fn handoff_unregistered_host(
     }
     #[cfg(not(unix))]
     {
-        let _ = (agent_dir, options, &mut context);
+        let _ = (agent_dir, options, &mut context, admission);
         Ok(Err(HandoffRefusal {
             reason: "unknown_owner",
             upgradeable: true,

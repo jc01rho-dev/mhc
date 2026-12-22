@@ -29,6 +29,7 @@ fn request_is_stateless_and_omits_empty_optional_fields() {
             content: crate::types::UserContent::Text("hello".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         active_tool_names: None,

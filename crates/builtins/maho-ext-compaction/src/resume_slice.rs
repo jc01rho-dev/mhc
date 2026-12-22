@@ -136,6 +136,76 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_measures_the_pinned_first_user_message_the_append_projects() {
+        use maho_core::session_manager::SessionManager;
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        // Spaced text: an unbroken run of 512+ base64 characters counts four times over (weightedChars).
+        // The brief (1000 tokens) and the dropped reply (3000) leave a 3000-token window only by
+        // cutting at the second user turn (1600), so the slice must pin the brief it drops.
+        let first = manager
+            .append_message(json!({"role": "user", "content": "x ".repeat(2_000), "timestamp": 1}));
+        manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "y".repeat(12_000)}],
+            "provider": "p",
+            "model": "m",
+            "timestamp": 2
+        }));
+        manager
+            .append_message(json!({"role": "user", "content": "z ".repeat(3_200), "timestamp": 3}));
+        manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "done"}],
+            "provider": "p",
+            "model": "m",
+            "timestamp": 4
+        }));
+        let entries = manager.entries();
+        let projection = ModelUsabilityBudgetProjection {
+            model: "m".into(),
+            context_window: 3_000.0,
+            live_context_tokens: 5_700.0,
+            system_prompt_tokens: 0.0,
+            active_tool_schema_tokens: 0.0,
+            output_reserve_tokens: 0.0,
+            compaction_reserve_tokens: 0.0,
+            speculation_lead_tokens: 0.0,
+            safety_margin_tokens: 0.0,
+            safety_margin_profile: "test",
+            required_tokens: 5_700.0,
+            shortfall_tokens: 2_700.0,
+            usable: false,
+            admission: crate::model_usability_budget::ModelUsabilityAdmission::Resume,
+            verdict: crate::model_usability_budget::ModelUsabilityVerdict::FitsAfterCompaction,
+            post_compaction_required_tokens: 0.0,
+            compaction_required_tokens: 0.0,
+            kept_first_message_tokens: 0.0,
+            kept_first_message_outgrows_window: false,
+        };
+        let plan = plan_resume_slice(&entries, &projection).expect("a slice fits");
+        assert_ne!(plan.first_kept_entry_id, first["id"].as_str().expect("id"));
+        // The appended slice pins the first user message; the plan's estimate is that context's.
+        let entry = manager.append_compaction(
+            &plan.summary,
+            &plan.first_kept_entry_id,
+            plan.tokens_before as i64,
+            None,
+            None,
+            Some(false),
+        );
+        assert!(entry.get("firstUserMessage").is_some());
+        let appended = manager
+            .current_context()
+            .messages
+            .iter()
+            .map(estimate_tokens)
+            .sum::<u64>() as f64;
+        assert_eq!(plan.tokens_after, appended);
+        // Brief (1000) + kept turn (1600 + 1) + summary: the estimate charges the pin.
+        assert!(plan.tokens_after >= 2_601.0);
+    }
+
+    #[test]
     fn long_carried_summary_is_cut_to_8000_utf16_units() {
         let entries = [json!({"type":"compaction","id":"c","summary":"\u{1f600}".repeat(5000)})];
         let summary = build_slice_summary(&entries);

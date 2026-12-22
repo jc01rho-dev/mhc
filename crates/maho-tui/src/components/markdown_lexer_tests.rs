@@ -177,3 +177,31 @@ fn resolves_inline_slots_for_blockquote_children() {
         "blockquote inline tokens were not resolved: {inline:?}"
     );
 }
+
+#[test]
+fn skipping_the_setext_rule_leaves_an_underline_line_as_a_paragraph() {
+    let source = "Title\n===\n";
+    let mut unfiltered = Lexer::new();
+    let headings = unfiltered.lex_with_options(source, true);
+    assert!(
+        headings
+            .iter()
+            .any(|token| matches!(token, Token::Heading { depth: 1, .. })),
+        "{headings:?}"
+    );
+    let mut filtered = Lexer::new();
+    let tokens = filtered.lex_with_options(source, false);
+    assert!(
+        !tokens
+            .iter()
+            .any(|token| matches!(token, Token::Heading { .. })),
+        "{tokens:?}"
+    );
+    assert!(
+        matches!(
+            tokens.as_slice(),
+            [Token::Paragraph { .. } | Token::Text { .. }]
+        ),
+        "{tokens:?}"
+    );
+}

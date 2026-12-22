@@ -56,15 +56,13 @@ pub fn find_session_brief(entries: &[(&Value, &[Value])]) -> Option<LocatedSessi
         }
         if entry_type(source_entry) == "compaction"
             && let Some(pin) = source_entry.get("firstUserMessage")
+            && let Some(entry_id) = pin.get("entryId").and_then(Value::as_str)
             && let Some(message) = pin.get("message")
+            && message.is_object()
         {
             return Some(LocatedSessionBrief {
                 brief: SessionBrief {
-                    entry_id: pin
-                        .get("entryId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
+                    entry_id: entry_id.to_owned(),
                     message: message.clone(),
                 },
                 holder: (*source_entry).clone(),
@@ -130,6 +128,21 @@ pub fn pin_before_kept_window(path: &[Value], first_kept_entry_id: &str) -> Opti
         "entryId": located.brief.entry_id,
         "message": located.brief.message,
     }))
+}
+
+/// Whether a compaction entry projects its `firstUserMessage` pin as a context message; the
+/// projection and the transcript replay count both read this.
+pub fn compaction_pins_brief(entry: &Value) -> bool {
+    entry
+        .get("firstUserMessage")
+        .and_then(|pin| {
+            if !pin.get("message")?.is_object() {
+                return None;
+            }
+            pin.get("entryId")?.as_str()?;
+            Some(())
+        })
+        .is_some()
 }
 
 #[cfg(test)]

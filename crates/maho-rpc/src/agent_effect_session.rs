@@ -3,9 +3,9 @@
 //! (senpi reads `AgentSession` directly). [`AgentEffectSession::observe`] forwards the session events the
 //! ledgers react to, narrowed to [`EffectSessionEvent`].
 //!
-//! Gaps against upstream, named where they sit: `restore_queued_input` re-queues text and images only, under a
-//! fresh `queuedId`. Tracked model selections carry their `effectId` through `ModelChanged` and
-//! `ModelChangeCancelled`, which `narrow` forwards so the ledger settles the matching `set_model` receipt.
+//! Gaps against upstream, named where they sit: restored queue entries retain their client identity and
+//! order, under a fresh `queuedId`. Tracked model selections carry their `effectId` through `ModelChanged`
+//! and `ModelChangeCancelled`, which `narrow` forwards so the ledger settles the matching `set_model` receipt.
 use crate::client_admission_record::{PreparedAdmissionInput, PreparedInputMode};
 use crate::client_admissions::{ClientAdmissions, DeliveryAdmission};
 use crate::effect_ledger::EffectLedger;
@@ -14,9 +14,7 @@ use crate::effect_session::{
     QueuedInputView, SetModelError,
 };
 use futures::future::BoxFuture;
-use maho_core::agent_session::{
-    AgentSession, AgentSessionSubscription, QueuedInputChange, QueuedInputOptions,
-};
+use maho_core::agent_session::{AgentSession, AgentSessionSubscription, QueuedInputChange};
 use maho_ext_api::{AbortSource, AgentEvent, AgentSessionEvent, InputSource};
 use serde_json::Value;
 use std::sync::Arc;
@@ -193,8 +191,7 @@ impl EffectSession for AgentEffectSession {
     }
 
     fn streaming_client_message_id(&self) -> Option<String> {
-        // Core's streaming message carries no client identity.
-        None
+        self.session.streaming_client_message_id()
     }
 
     fn restore_queued_input(
@@ -232,21 +229,28 @@ impl EffectSession for AgentEffectSession {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let options = QueuedInputOptions {
-                source: Some(InputSource::Rpc),
-                media,
-                ..Default::default()
-            };
-            match prepared.mode {
-                PreparedInputMode::Steer => {
-                    self.session.steer(&prepared.text, images, options).await
-                }
-                PreparedInputMode::FollowUp => {
-                    self.session
-                        .follow_up(&prepared.text, images, options)
-                        .await
-                }
-            }
+            self.session.restore_prepared_input(
+                maho_core::client_message_identity::PreparedClientInput {
+                    identity: maho_core::client_message_identity::ClientMessageIdentity {
+                        client_message_id: prepared.client_message_id,
+                        client_turn_id: prepared.client_turn_id,
+                    },
+                    text: prepared.text,
+                    images,
+                    media,
+                    mode: match prepared.mode {
+                        PreparedInputMode::Steer => {
+                            maho_core::client_message_identity::QueueMode::Steer
+                        }
+                        PreparedInputMode::FollowUp => {
+                            maho_core::client_message_identity::QueueMode::FollowUp
+                        }
+                    },
+                    enqueue_order: prepared.enqueue_order as u64,
+                    source: Some(InputSource::Rpc),
+                },
+            );
+            Ok(())
         })
     }
 

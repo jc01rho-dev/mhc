@@ -320,7 +320,7 @@ mod tests {
             "tokensBefore": 1,
             "timestamp": "2026-01-01T00:00:00Z",
             "systemMessage": { "role": "system", "content": "system" },
-            "firstUserMessage": { "message": { "role": "user", "content": "first" } }
+            "firstUserMessage": { "entryId": "first", "message": { "role": "user", "content": "first" } }
         })];
         let status = context_tail(&entries, Some("comp"), false, 1);
         let TailStatus::Closed { tail, .. } = status else {

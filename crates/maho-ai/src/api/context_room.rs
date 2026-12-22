@@ -90,6 +90,7 @@ mod tests {
                 content: UserContent::Text("x".repeat(chars)),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })],
             tools: None,

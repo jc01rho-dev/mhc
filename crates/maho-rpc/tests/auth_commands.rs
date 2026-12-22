@@ -1387,6 +1387,13 @@ fn queued_and_restored_media_reach_the_user_messages_that_follow() {
                     let handler =
                         RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new())
                             .await;
+                    let queue = |data: &str| {
+                        json!({
+                            "id":"q","type":"prompt","message":"queued","streamingBehavior":"followUp",
+                            "clientMessageId":"m1",
+                            "content":[{"type":"audio","data":data,"mimeType":"audio/wav"}]
+                        })
+                    };
                     let open_line = json!({"id":"p","type":"prompt","message":"open"}).to_string();
                     let open = handler.handle_input_line(&open_line);
                     let control = async {
@@ -1396,14 +1403,19 @@ fn queued_and_restored_media_reach_the_user_messages_that_follow() {
                         )
                         .await
                         .expect("the first turn started");
-                        let queue_line = json!({
-                            "id":"q","type":"prompt","message":"queued","streamingBehavior":"followUp",
-                            "clientMessageId":"m1",
-                            "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
-                        })
-                        .to_string();
-                        let queued = handler.handle_input_line(&queue_line).await;
+                        let queued = handler.handle_input_line(&queue("AQID").to_string()).await;
                         assert!(queued.is_ok(), "{queued:?}");
+                        // The admission record a reopen restores from holds the media too.
+                        let record = session
+                            .with_session_manager(|manager| manager.entries_of_types(&["custom"]))
+                            .into_iter()
+                            .map(|entry| entry["data"].clone())
+                            .find(|data| data["clientMessageId"] == "m1" && data["state"] == "queued")
+                            .expect("the queued admission record");
+                        assert_eq!(
+                            record["prepared"]["content"],
+                            json!([{"type":"audio","data":"AQID","mimeType":"audio/wav"}])
+                        );
                         maho_rpc::agent_effect_session::AgentEffectSession::new(
                             session.clone(),
                             "restored-media".into(),
@@ -1462,6 +1474,13 @@ fn queued_and_restored_media_reach_the_user_messages_that_follow() {
                         content_of("restored")[1],
                         json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
                     );
+                    // A resend of the same media is that admission; other media under its id is the conflict.
+                    let before = session.messages().len();
+                    let resent = send(&handler, queue("AQID")).await;
+                    assert_eq!(resent["success"], true, "{resent}");
+                    let changed = send(&handler, queue("BAUG")).await;
+                    assert_eq!(changed["errorCode"], "client_message_id_conflict", "{changed}");
+                    assert_eq!(session.messages().len(), before, "neither resend ran a turn");
                     handler.dispose().await;
                 })
         })

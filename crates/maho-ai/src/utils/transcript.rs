@@ -393,6 +393,7 @@ mod tests {
             content: UserContent::Text("hi".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         });
         let contexts = [
