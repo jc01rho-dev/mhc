@@ -203,7 +203,7 @@ async fn rg_engine_prunes_identity_directories_before_ignore_discovery() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rg_engine_refuses_identity_hard_link() {
+async fn rg_engine_skips_a_hard_link_to_an_identity_outside_the_tree() {
     let directory = tempfile::tempdir().expect("tempdir");
     let secret_dir = directory.path().join("secret");
     let tree = directory.path().join("tree");
@@ -212,10 +212,11 @@ async fn rg_engine_refuses_identity_hard_link() {
     let identity = secret_dir.join("device-identity.json");
     std::fs::write(&identity, r#"{"signing":"needle"}"#).expect("identity");
     std::fs::hard_link(&identity, tree.join("ordinary-name")).expect("hard link");
+    std::fs::write(tree.join("plain.txt"), "needle\n").expect("plain");
 
     maho_machine_ops::with_device_identity_directory(Some(secret_dir.clone()), async {
         let cwd = tree.to_string_lossy().into_owned();
-        let err = rg_engine::search(
+        let result = rg_engine::search(
             GrepEngineRequest {
                 pattern: "needle".into(),
                 cwd: cwd.clone(),
@@ -225,8 +226,10 @@ async fn rg_engine_refuses_identity_hard_link() {
             &AbortSignal::default(),
         )
         .await
-        .expect_err("hard link to identity must be refused");
-        assert!(err.to_string().contains("IDENTITY_FILE_REFUSED"), "{err}");
+        .expect("search");
+        let matched: Vec<&str> = result.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(matched, vec!["plain.txt"]);
+        assert_eq!(result.files_searched, 1);
     })
     .await;
 }

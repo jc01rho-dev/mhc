@@ -198,10 +198,7 @@ pub async fn enumerate_candidates(
             };
             // Drop protected identity files and their hard-link aliases before rg ever reads them (senpi#7528).
             if hides(&canonical, &metadata).map_err(io_error)? {
-                return Err(GrepEngineError::EngineUnavailable(format!(
-                    "IDENTITY_FILE_REFUSED {}",
-                    canonical.display()
-                )));
+                continue;
             }
             let inner = relative_path(&absolute, &root.path);
             let alias = if inner.is_empty() {
