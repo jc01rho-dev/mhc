@@ -1994,6 +1994,12 @@ impl SessionManager {
                         }
                     }
                 }
+                // The migration rewrote the entries with their ids and current shape, so the load folds
+                // start over on those (senpi foldAtLoad, #571).
+                folds = crate::session_history_reduce::LoadFolds::create();
+                for entry in &self.file_entries {
+                    folds.add(&self.resident_store.materialize_cow(entry));
+                }
             }
             self.build_index();
             // Seeded before the trim below relinks the mirror (senpi foldAtLoad, #571).
