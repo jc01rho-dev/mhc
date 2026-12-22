@@ -66,11 +66,39 @@ impl std::fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
+/// Cancels when its owner calls `cancel` or when the caller's own flag is set; that flag is only read.
+#[derive(Clone, Default)]
+pub struct CancelSignal {
+    cancelled: Arc<AtomicBool>,
+    external: Option<Arc<AtomicBool>>,
+}
+
+impl CancelSignal {
+    pub fn following(external: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled: Arc::default(),
+            external: Some(external),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            || self
+                .external
+                .as_ref()
+                .is_some_and(|external| external.load(Ordering::SeqCst))
+    }
+}
+
 /// Options for a single request: an overriding deadline and a cancellation signal.
 #[derive(Clone, Default)]
 pub struct AttachRequestOptions {
     pub deadline_ms: Option<u64>,
-    pub signal: Option<Arc<AtomicBool>>,
+    pub signal: Option<CancelSignal>,
 }
 
 type Pending = HashMap<String, mpsc::Sender<Result<Value, RequestError>>>;
@@ -326,13 +354,10 @@ impl AttachClient {
         deadline_ms: u64,
         unanswered: &str,
         record: &Value,
-        signal: Option<Arc<AtomicBool>>,
+        signal: Option<CancelSignal>,
         command_type: Option<&str>,
     ) -> Result<Value, RequestError> {
-        if signal
-            .as_ref()
-            .is_some_and(|signal| signal.load(Ordering::SeqCst))
-        {
+        if signal.as_ref().is_some_and(CancelSignal::is_cancelled) {
             return Err(RequestError::Failed("Request aborted".to_owned()));
         }
         let (sender, receiver) = mpsc::channel();
@@ -370,10 +395,7 @@ impl AttachClient {
             match receiver.recv_timeout(wait) {
                 Ok(outcome) => return outcome,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if signal
-                        .as_ref()
-                        .is_some_and(|signal| signal.load(Ordering::SeqCst))
-                    {
+                    if signal.as_ref().is_some_and(CancelSignal::is_cancelled) {
                         lock(&self.shared.pending).remove(id);
                         return Err(RequestError::Failed("Request aborted".to_owned()));
                     }
@@ -505,12 +527,12 @@ mod tests {
             ..Default::default()
         }));
         let (client, _, _) = client_for(&endpoint);
-        let signal = Arc::new(AtomicBool::new(false));
-        let trigger = Arc::clone(&signal);
+        let signal = CancelSignal::default();
+        let trigger = signal.clone();
         let waiting = Arc::clone(&endpoint);
         let canceller = std::thread::spawn(move || {
             waiting.command("get_state");
-            trigger.store(true, Ordering::SeqCst);
+            trigger.cancel();
         });
         let started = Instant::now();
         let outcome = client.request_with_options(
