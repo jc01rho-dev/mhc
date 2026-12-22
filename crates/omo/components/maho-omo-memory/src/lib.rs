@@ -120,6 +120,7 @@ pub mod projection_limits;
 pub mod projection_pin;
 pub mod prompt;
 pub mod prompt_notice;
+pub mod raw_path_segments;
 pub mod recall_consumer;
 pub mod recall_drain;
 pub mod recall_notice;

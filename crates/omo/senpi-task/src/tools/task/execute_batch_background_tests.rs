@@ -47,6 +47,7 @@ fn started(
         queue_position,
         name_warning: None,
         resolved_model: None,
+        route: None,
     })
 }
 

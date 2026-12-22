@@ -64,3 +64,8 @@ path = "examples/key-tester.rs"
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Cache accounting assertions need a process separate from other renderer tests.
+[[test]]
+name = "markdown-cache"
+path = "tests/markdown_block_cache.rs"

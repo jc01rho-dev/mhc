@@ -120,10 +120,35 @@ pub struct ScrollbarGeometry {
 }
 
 type RenderCache = HashMap<usize, Rc<RefCell<HashMap<usize, Rc<Vec<String>>>>>>;
+type FrameRenderCache = Rc<RefCell<RenderCache>>;
+
+thread_local! {
+    static ACTIVE_FRAME: RefCell<Option<FrameRenderCache>> = const { RefCell::new(None) };
+}
+
+struct ActiveFrameGuard(Option<FrameRenderCache>);
+impl Drop for ActiveFrameGuard {
+    fn drop(&mut self) {
+        ACTIVE_FRAME.with(|active| active.replace(self.0.take()));
+    }
+}
+
+/// Reads only lines already rendered by the active layout pass, never rendering or inserting.
+/// A nested pass restores the outer frame on return (including unwinding).
+pub fn layout_frame_lines(
+    component: &Rc<RefCell<dyn Component>>,
+    width: usize,
+) -> Option<Rc<Vec<String>>> {
+    ACTIVE_FRAME.with(|active| {
+        let frame = active.borrow().as_ref().cloned()?;
+        let widths = frame.borrow().get(&component_key(component)).cloned()?;
+        widths.borrow().get(&width).cloned()
+    })
+}
 
 struct LayoutContext {
     viewport: LayoutViewport,
-    render_cache: RenderCache,
+    render_cache: FrameRenderCache,
     primary_scroll_view: Option<Rc<RefCell<ScrollView>>>,
 }
 
@@ -140,8 +165,10 @@ fn render_cached(
     let key = component_key(component);
     let widths = context
         .render_cache
+        .borrow_mut()
         .entry(key)
-        .or_insert_with(|| Rc::new(RefCell::new(HashMap::new())));
+        .or_insert_with(|| Rc::new(RefCell::new(HashMap::new())))
+        .clone();
     if let Some(lines) = widths.borrow().get(&safe_width) {
         return Rc::clone(lines);
     }
@@ -757,7 +784,7 @@ pub fn render_layout_frame(
             width: safe_width,
             height: safe_height,
         },
-        render_cache: HashMap::new(),
+        render_cache: Rc::new(RefCell::new(HashMap::new())),
         primary_scroll_view: None,
     };
     let viewport_rect = LayoutRect {
@@ -766,6 +793,9 @@ pub fn render_layout_frame(
         width: safe_width,
         height: safe_height,
     };
+    let previous =
+        ACTIVE_FRAME.with(|active| active.replace(Some(Rc::clone(&context.render_cache))));
+    let guard = ActiveFrameGuard(previous);
     let root_box = layout_component(
         &mut context,
         root,
@@ -775,6 +805,7 @@ pub fn render_layout_frame(
         Some(safe_height),
         viewport_rect,
     );
+    drop(guard);
     let mut lines = vec![String::new(); safe_height];
     paint_box(&root_box, &mut lines, safe_width);
     LayoutFrame {

@@ -4421,7 +4421,9 @@ impl HostCore {
             session_env,
             holder_endpoint: Some(maho_core::session_holders::SessionHolderEndpoint {
                 host_instance: Some(instance_id.to_owned()),
-                host_socket: None,
+                // senpi `hostSessionContext(...).host_socket`: a socket host names the endpoint its sessions are
+                // reachable on, so their holder records and extensions carry it. A stdio host serves no socket.
+                host_socket: self.public_socket.get().cloned(),
                 host_daemon_dir: std::env::var(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
                     .ok()
                     .filter(|dir| !dir.is_empty()),
@@ -4786,7 +4788,8 @@ impl HostCore {
             session_context: context,
             holder_endpoint: Some(maho_core::session_holders::SessionHolderEndpoint {
                 host_instance: Some(instance_id.to_owned()),
-                host_socket: None,
+                // A park is built by this host, so it names this host's endpoint exactly as an open does.
+                host_socket: self.public_socket.get().cloned(),
                 host_daemon_dir: std::env::var(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
                     .ok()
                     .filter(|dir| !dir.is_empty()),
@@ -11044,6 +11047,69 @@ mod handoff_tests {
                 root_session_id: "r".into(),
                 task_id: "t".into(),
             })
+        );
+    }
+    /// senpi `hostSessionContext(...).host_socket`: the holder endpoint an open names carries the public socket
+    /// the session is reachable on, which is where its extensions read their own `host_socket` from.
+    #[tokio::test]
+    async fn an_open_on_a_socket_host_names_that_socket_on_its_holder_endpoint() {
+        let (profile_tx, mut profiles) = tokio::sync::mpsc::unbounded_channel();
+        let create_runtime: HostRuntimeFactory = std::sync::Arc::new(
+            move |profile: crate::session_registry::RpcSessionLaunchProfile| {
+                let _ = profile_tx.send(profile);
+                Box::pin(async { Err("the profile is all this test needs".to_owned()) })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<
+                                        maho_core::agent_session_runtime::AgentSessionRuntime,
+                                        String,
+                                    >,
+                                > + Send,
+                        >,
+                    >
+            },
+        );
+        let core = std::sync::Arc::new(HostCore::new(
+            HostCoreOptions {
+                agent_dir: std::path::PathBuf::from("/tmp"),
+                cwd: "/tmp".to_owned(),
+                create_runtime,
+                capabilities: Vec::new(),
+                close_grace_ms: 0,
+                on_telemetry_containment_lost: None,
+            },
+            std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
+                tokio::io::sink(),
+            )),
+        ));
+        let _client = peer(&core, "c");
+        let open =
+            |id: &str| serde_json::json!({"id":id,"type":"open_session","cwd":"/tmp"}).to_string();
+        // A host that serves no socket names none, so its sessions carry no `host_socket`.
+        core.handle(Some("c"), &open("o")).await.unwrap();
+        let stdio = profiles
+            .try_recv()
+            .expect("the open reached the runtime factory");
+        assert_eq!(
+            stdio
+                .holder_endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.host_socket.as_deref()),
+            None
+        );
+        // A socket host names the endpoint its sessions are reachable on.
+        let _ = core.public_socket.set("/run/host.sock".to_owned());
+        core.handle(Some("c"), &open("o2")).await.unwrap();
+        let hosted = profiles
+            .try_recv()
+            .expect("the second open reached the runtime factory");
+        assert_eq!(
+            hosted
+                .holder_endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.host_socket.as_deref()),
+            Some("/run/host.sock")
         );
     }
     /// A worker host runs each session in a child that takes that session's holder lease itself, so

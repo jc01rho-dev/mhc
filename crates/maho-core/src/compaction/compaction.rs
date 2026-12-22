@@ -30,6 +30,9 @@ use serde_json::Value;
 
 use super::settings::CompactionSettings;
 use super::utils::{FileOperations, create_file_ops, extract_file_ops_from_message};
+use crate::delivery_timing::{
+    DeliveryOperation, begin_delivery_operation, observe_summary_retries,
+};
 use crate::messages::{filter_context_excluded_messages, is_context_excluded_custom_message};
 use crate::session_manager::{build_session_context, session_entry_to_context_messages};
 
@@ -1151,6 +1154,7 @@ pub async fn complete_summarization(
     context: &Context,
     options: SimpleStreamOptions,
     request: &SummarizationRequest<'_>,
+    operation: DeliveryOperation,
 ) -> Result<AssistantMessage, String> {
     use super::stream_watchdog::{
         DEFAULT_SUMMARIZATION_IDLE_TIMEOUT_MS, consume_stream_with_idle_timeout,
@@ -1191,6 +1195,7 @@ pub async fn complete_summarization(
                 listener
             });
             options.stream.request.signal = Some(controller.signal());
+            let _summary = begin_delivery_operation(operation);
             let stream = match request.stream_fn {
                 Some(stream_fn) => stream_fn(model, context, options),
                 None => maho_ai::stream::stream_simple(model, context, Some(options)),
@@ -1219,8 +1224,14 @@ pub async fn complete_summarization(
             }
         }
     };
-    let response =
-        retry_assistant_call(produce, request.retry, caller.as_ref(), request.callbacks).await;
+    let observed = observe_summary_retries(request.callbacks);
+    let response = retry_assistant_call(
+        produce,
+        request.retry,
+        caller.as_ref(),
+        observed.as_ref().or(request.callbacks),
+    )
+    .await;
     if let Some(error) = failure
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1460,6 +1471,7 @@ pub async fn generate_summary_with_usage(
             &build_summarization_context(&prompt_text, source_context),
             options,
             request,
+            DeliveryOperation::SummaryHistory,
         )
         .await?;
         if !bounds_history
@@ -1691,6 +1703,7 @@ pub async fn generate_turn_prefix_summary(
             &build_summarization_context(&prompt_text, source_context),
             options,
             request,
+            DeliveryOperation::SummaryPrefix,
         )
         .await?;
         if !bounds_turn

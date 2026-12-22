@@ -251,3 +251,196 @@ fn a_block_is_cached_per_expiry_slot() {
     clock.store(expires - 1000, Ordering::SeqCst);
     assert_eq!(cache.compile(&repo, "template", &options).unwrap(), live);
 }
+
+struct FailFirstShowExec {
+    inner: std::sync::Arc<dyn crate::git::GitExec>,
+    suffix: String,
+    fail_once: std::sync::atomic::AtomicBool,
+}
+
+impl crate::git::GitExec for FailFirstShowExec {
+    fn run(
+        &self,
+        argv: &[String],
+        options: &crate::git::GitExecOptions,
+    ) -> std::io::Result<crate::git::GitExecResult> {
+        if argv.iter().any(|arg| arg == "show")
+            && argv.iter().any(|arg| arg.ends_with(&self.suffix))
+            && self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(crate::git::GitExecResult {
+                code: 1,
+                stdout: String::new(),
+                stderr: "git show timed out".to_string(),
+                termination: None,
+            });
+        }
+        self.inner.run(argv, options)
+    }
+}
+
+#[test]
+fn given_first_compile_with_failed_expiring_file_read_when_compiled_again_before_and_after_expiry_then_expiry_still_applies()
+ {
+    use crate::compile::cache::MemoryBlockCacheOptions;
+    use crate::git::{GitMemoryRepo, GitMemoryRepoOptions, system_git_exec};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let outage = memory("Outage", "outage body\n").replacen(
+        "description: Outage",
+        "description: Outage\nexpires: 2026-10-27T06:33Z",
+        1,
+    );
+    let freeze = memory("Freeze", "freeze body\n").replacen(
+        "description: Freeze",
+        "description: Freeze\nexpires: 2026-10-27T06:35Z",
+        1,
+    );
+    let (_temp, seed_repo) = repo_with(vec![
+        ("system/outage.md", &outage),
+        ("system/freeze.md", &freeze),
+    ])
+    .expect("repo init");
+    let revision = seed_repo.head().expect("head").expect("commit");
+    let flaky_repo = GitMemoryRepo::new(GitMemoryRepoOptions {
+        dir: seed_repo.dir.clone(),
+        agent_id: "fixture-agent".to_string(),
+        exec: Some(Arc::new(FailFirstShowExec {
+            inner: system_git_exec(),
+            suffix: ":system/outage.md".to_string(),
+            fail_once: AtomicBool::new(true),
+        })),
+        install_hooks: None,
+    })
+    .expect("flaky repo");
+
+    let first_expiry = 20_753 * 86_400_000 + (6 * 60 + 33) * 60_000;
+    let degraded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let degraded_sink = Arc::clone(&degraded);
+    let cache = MemoryBlockCache::with_options(MemoryBlockCacheOptions {
+        on_degraded: Some(Arc::new(move |_dir, _rev, reasons| {
+            degraded_sink
+                .lock()
+                .expect("degraded lock")
+                .push(reasons.to_vec());
+        })),
+        ..Default::default()
+    });
+    let options = CompileMemoryBlockOptions {
+        agent_id: "agent-expiry-degraded".to_string(),
+        projection: None,
+    };
+
+    let partial = cache
+        .compile_with_expiries(
+            &flaky_repo,
+            Some(&revision),
+            "template",
+            &options,
+            Some(first_expiry - 10),
+        )
+        .expect("partial compile");
+    let before = cache
+        .compile_with_expiries(
+            &flaky_repo,
+            Some(&revision),
+            "template",
+            &options,
+            Some(first_expiry - 5),
+        )
+        .expect("retry before expiry");
+    let after = cache
+        .compile_with_expiries(
+            &flaky_repo,
+            Some(&revision),
+            "template",
+            &options,
+            Some(first_expiry),
+        )
+        .expect("compile after expiry");
+
+    let recorded = degraded.lock().expect("degraded lock");
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0][0].contains("system/outage.md unread"));
+    assert!(!partial.block.contains("outage body"));
+    assert!(partial.block.contains("freeze body"));
+    assert!(before.block.contains("outage body"));
+    assert!(before.block.contains("freeze body"));
+    assert!(!after.block.contains("outage body"));
+    assert!(after.block.contains("freeze body"));
+}
+
+#[test]
+fn given_degraded_compile_at_pinned_revision_when_compiled_again_at_same_instant_then_cache_retries_and_recovers()
+ {
+    use crate::compile::cache::MemoryBlockCacheOptions;
+    use crate::git::{GitMemoryRepo, GitMemoryRepoOptions, system_git_exec};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let (_temp, seed_repo) = repo_with(vec![
+        ("system/persona.md", &memory("PERSONA", "PERSONA_BODY\n")),
+        ("system/human.md", &memory("HUMAN", "HUMAN_BODY\n")),
+    ])
+    .expect("repo init");
+    let revision = seed_repo.head().expect("head").expect("commit");
+    let flaky_repo = GitMemoryRepo::new(GitMemoryRepoOptions {
+        dir: seed_repo.dir.clone(),
+        agent_id: "fixture-agent".to_string(),
+        exec: Some(Arc::new(FailFirstShowExec {
+            inner: system_git_exec(),
+            suffix: ":system/human.md".to_string(),
+            fail_once: AtomicBool::new(true),
+        })),
+        install_hooks: None,
+    })
+    .expect("flaky repo");
+
+    let degraded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let degraded_sink = Arc::clone(&degraded);
+    let cache = MemoryBlockCache::with_options(MemoryBlockCacheOptions {
+        on_degraded: Some(Arc::new(move |_dir, _rev, reasons| {
+            degraded_sink
+                .lock()
+                .expect("degraded lock")
+                .push(reasons.to_vec());
+        })),
+        ..Default::default()
+    });
+    let options = CompileMemoryBlockOptions {
+        agent_id: "agent-degraded-retry".to_string(),
+        projection: None,
+    };
+
+    let first = cache
+        .compile_with_expiries(
+            &flaky_repo,
+            Some(&revision),
+            "template",
+            &options,
+            Some(1_000),
+        )
+        .expect("degraded compile");
+    assert_eq!(cache.size(), 0);
+    let next = cache
+        .compile_with_expiries(
+            &flaky_repo,
+            Some(&revision),
+            "template",
+            &options,
+            Some(1_000),
+        )
+        .expect("retried compile");
+    assert_eq!(cache.size(), 1);
+
+    let recorded = degraded.lock().expect("degraded lock");
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0][0].contains("system/human.md unread"));
+    assert!(first.block.contains("PERSONA_BODY"));
+    assert!(!first.block.contains("HUMAN_BODY"));
+    assert!(next.block.contains("PERSONA_BODY"));
+    assert!(next.block.contains("HUMAN_BODY"));
+}

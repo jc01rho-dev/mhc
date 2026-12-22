@@ -72,39 +72,40 @@ pub fn without_excluded_fallbacks(
     spec: &ManagedStartSpec,
     patterns: &[String],
 ) -> ManagedStartSpec {
+    without_excluded_fallbacks_with_allowed(spec, patterns, None)
+}
+
+pub fn without_excluded_fallbacks_with_allowed(
+    spec: &ManagedStartSpec,
+    patterns: &[String],
+    allowed_providers: Option<&[String]>,
+) -> ManagedStartSpec {
     let mut filtered = spec.clone();
     if let Some(models) = &mut filtered.fallback_models {
         models.retain(|m| {
-            !crate::model_exclusion::is_excluded_model(
-                &format!("{}/{}", m.provider, m.model_id),
-                patterns,
-            )
+            let selector = format!("{}/{}", m.provider, m.model_id);
+            !crate::model_exclusion::is_excluded_model(&selector, patterns)
+                && omo_config_core::is_provider_allowed(&selector, allowed_providers)
         });
     }
     filtered
 }
 
 pub fn without_excluded_selectors(selectors: &[String], patterns: &[String]) -> Vec<String> {
+    without_excluded_selectors_with_allowed(selectors, patterns, None)
+}
+
+pub fn without_excluded_selectors_with_allowed(
+    selectors: &[String],
+    patterns: &[String],
+    allowed_providers: Option<&[String]>,
+) -> Vec<String> {
     selectors
         .iter()
         .filter(|s| {
-            let base = s
-                .rsplit_once(':')
-                .filter(|(_, suffix)| {
-                    matches!(
-                        *suffix,
-                        "off"
-                            | "minimal"
-                            | "low"
-                            | "medium"
-                            | "high"
-                            | "xhigh"
-                            | "max"
-                            | "persistent"
-                    )
-                })
-                .map_or(s.as_str(), |(base, _)| base);
-            !crate::model_exclusion::is_excluded_model(base, patterns)
+            let base = crate::senpi::split_model_decorators(s, false).base;
+            !crate::model_exclusion::is_excluded_model(&base, patterns)
+                && omo_config_core::is_provider_allowed(&base, allowed_providers)
         })
         .cloned()
         .collect()
@@ -326,6 +327,8 @@ pub fn to_child_spec(spec: &ManagedStartSpec, context: InProcessSessionContext) 
         workpool_run_epoch: spec.workpool_run_epoch,
         workpool_state_dir,
         session_dir: Some(resolve_child_session_dir(&spec.state_dir, &spec.task_id)),
+        // A manager-routed child is a revivable task: its session is always persisted.
+        ephemeral_session: false,
         depth: spec.depth,
         parent_session_id: spec.parent_session_id.clone(),
         root_session_id: spec.root_session_id.clone(),
@@ -414,6 +417,40 @@ mod parity_tests {
                 &patterns
             ),
             vec!["allowed/model-v2:0"]
+        );
+    }
+    #[test]
+    fn allowed_providers_filters_fallback_records_and_decorated_selectors() {
+        let unlisted = crate::state::ResolvedModelRecord::new(
+            crate::state::ResolvedModelSource::Category,
+            "opengateway",
+            "deepseek/deepseek-v4-pro",
+        );
+        let listed = crate::state::ResolvedModelRecord::new(
+            crate::state::ResolvedModelSource::Category,
+            "opencodex",
+            "glm-5.3",
+        );
+        let spec = ManagedStartSpec {
+            fallback_models: Some(vec![unlisted, listed.clone()]),
+            ..Default::default()
+        };
+        let allowed = vec!["opencodex".to_string()];
+        assert_eq!(
+            without_excluded_fallbacks_with_allowed(&spec, &[], Some(&allowed)).fallback_models,
+            Some(vec![listed])
+        );
+        assert_eq!(
+            without_excluded_selectors_with_allowed(
+                &[
+                    "opengateway/deepseek/deepseek-v4-pro:high".into(),
+                    "opencodex/glm-5.3".into(),
+                    "deepseek-v4".into(),
+                ],
+                &[],
+                Some(&allowed),
+            ),
+            vec!["opencodex/glm-5.3"]
         );
     }
     #[test]

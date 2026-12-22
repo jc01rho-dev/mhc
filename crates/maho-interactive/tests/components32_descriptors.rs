@@ -163,3 +163,53 @@ fn a_refused_account_pool_renders_a_calm_notice_and_an_invalid_pool_falls_back_t
             .any(|(kind, _)| *kind == DescriptorKind::ErrorText)
     );
 }
+
+#[test]
+fn a_compact_thought_inside_text_renders_the_text_once_after_the_thought() {
+    // senpi#16798: an interrupted Markdown answer paints once, below the reasoning.
+    let message = serde_json::json!({
+        "role": "assistant",
+        "content": [
+            { "type": "text", "text": "**Final " },
+            { "type": "thinking", "thinking": "Check", "startedAt": 1, "endedAt": 1 },
+            { "type": "text", "text": "an" },
+            { "type": "thinking", "thinking": "Confirm", "startedAt": 2, "endedAt": 1001 },
+            { "type": "text", "text": "swer.**" }
+        ],
+        "stopReason": "stop"
+    });
+    assert_eq!(
+        render_turn(&message),
+        vec![
+            (DescriptorKind::Spacer, String::new()),
+            (DescriptorKind::ThinkingMarkdown, "Check".to_string()),
+            (DescriptorKind::Spacer, String::new()),
+            (DescriptorKind::ThinkingMarkdown, "Confirm".to_string()),
+            (DescriptorKind::Spacer, String::new()),
+            (
+                DescriptorKind::TextMarkdown,
+                "**Final answer.**".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_compact_thought_between_text_blocks_still_joins_them() {
+    let message = serde_json::json!({
+        "role": "assistant",
+        "content": [
+            { "type": "text", "text": "A" },
+            { "type": "thinking", "thinking": "", "startedAt": 0, "endedAt": 10 },
+            { "type": "text", "text": "B" }
+        ],
+        "stopReason": "stop"
+    });
+    assert_eq!(
+        render_turn(&message),
+        vec![
+            (DescriptorKind::Spacer, String::new()),
+            (DescriptorKind::TextMarkdown, "AB".to_string()),
+        ]
+    );
+}

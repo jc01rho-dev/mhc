@@ -213,6 +213,7 @@ fn run_git(
     command
         .args(args)
         .current_dir(repo)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -13,7 +13,7 @@ pub const AGENTS_DIRNAME: &str = "agents";
 pub const REPO_DIRNAME: &str = "repo";
 pub const RUNTIME_DIRNAME: &str = "runtime";
 
-pub const RUNTIME_SUBDIRNAMES: [&str; 14] = [
+pub const RUNTIME_SUBDIRNAMES: [&str; 15] = [
     "locks",
     "transcripts",
     "reflection",
@@ -28,6 +28,7 @@ pub const RUNTIME_SUBDIRNAMES: [&str; 14] = [
     "recall",
     "memory-usage",
     "memory-maintenance",
+    "child-work",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +53,10 @@ pub struct MemoryIdentityPaths {
     pub recall_pending: PathBuf,
     pub memory_usage: PathBuf,
     pub memory_maintenance: PathBuf,
+    /// The one stable working directory every background memory child runs in (senpi#8850). A
+    /// per-run cwd made each run a never-seen folder to harnesses that key sessions and folder
+    /// trust by directory.
+    pub child_work: PathBuf,
 }
 
 /// `<OMO_HOME>/memory` when `OMO_HOME` is set, else `~/.omo/memory` (Windows: `%USERPROFILE%\.omo\memory`).
@@ -119,6 +124,7 @@ pub fn build_identity_paths(memory_root: &Path, id: &str) -> MemoryIdentityPaths
         recall_pending: runtime.join("recall").join("pending"),
         memory_usage: runtime.join("memory-usage"),
         memory_maintenance: runtime.join("memory-maintenance"),
+        child_work: runtime.join("child-work"),
         runtime,
         root,
     }

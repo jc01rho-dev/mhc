@@ -367,7 +367,21 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_none()
         );
         assert!(gated.registered.tools.is_empty());
-        assert!(gated.registered.handlers.is_empty());
+        // A member process and a disabled task component still wire only the task.allowedProviders
+        // dispatch gate (omo#10378, #16403): every provider request is held, and any compaction the
+        // engine could not refuse is cancelled (omo c9f0e76339, d01866b7ef).
+        assert_eq!(
+            gated
+                .registered
+                .handlers
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([
+                EventKind::BeforeProviderRequest,
+                EventKind::SessionBeforeCompact,
+            ])
+        );
     }
     println!("PASS member early return and disabled component register no task surfaces");
     let engine = compose_task_engine(ComposeTaskEngineDeps {

@@ -483,14 +483,30 @@ fn load_conversations(
             return Ok(None);
         }
         let journal_dir = dir.join(&conversation_id);
-        let Some(raw) = read_journal_raw(&journal_dir)? else {
-            continue;
+        let transcript_size = match std::fs::metadata(journal_dir.join("transcript.jsonl")) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
+        if transcript_size == 0 {
+            continue;
+        }
         let value = match std::fs::read(journal_dir.join("state.json")) {
             Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
                 .unwrap_or(serde_json::Value::Null),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
             Err(error) => return Err(error.into()),
+        };
+        // A cursor at or past the transcript's end proves a journal exhausted, so skip it before
+        // reading the transcript (omo #16725).
+        let reflected_through_byte_offset = value
+            .get("reflected_through_byte_offset")
+            .and_then(serde_json::Value::as_u64);
+        if reflected_through_byte_offset.is_some_and(|offset| transcript_size <= offset) {
+            continue;
+        }
+        let Some(raw) = read_journal_raw(&journal_dir)? else {
+            continue;
         };
         let reflected_through = value
             .get("reflected_through_message_id")
@@ -1014,5 +1030,69 @@ mod tests {
         assert_eq!(fast[0].last_activity, full[0].last_activity);
         assert_eq!(fast[0].total_bytes, full[0].total_bytes);
         assert_eq!(fast[0].distinct_sources, full[0].distinct_sources);
+    }
+    fn write_ordered_journals(dir: &Path, count: usize, pending_index: Option<usize>) {
+        // Journal 0 is the newest; every journal but `pending_index` has a cursor at its last byte.
+        let base = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(activity("2026-08-10T12:00:00.000Z") as u64);
+        for index in 0..count {
+            let conversation_id = format!("journal-{index:02}");
+            let entries = [text(
+                &conversation_id,
+                "user",
+                &format!("note {index}"),
+                "2026-08-10T09:00:00.000Z",
+            )];
+            journal(dir, &conversation_id, &entries, serde_json::json!({}));
+            let transcript_path = dir.join(&conversation_id).join("transcript.jsonl");
+            if pending_index != Some(index) {
+                let size = std::fs::metadata(&transcript_path).unwrap().len();
+                let state = serde_json::json!({
+                    "reflected_through_message_id": format!("{conversation_id}:message"),
+                    "reflected_through_byte_offset": size,
+                });
+                std::fs::write(
+                    dir.join(&conversation_id).join("state.json"),
+                    format!("{state}\n"),
+                )
+                .unwrap();
+            }
+            let mtime = base - std::time::Duration::from_secs(((index + 1) * 60) as u64);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&transcript_path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+    }
+    #[test]
+    fn pending_journal_older_than_window_of_fully_reflected_journals_is_still_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_ordered_journals(dir.path(), 21, Some(20));
+        let options = DreamSelectorOptions {
+            auto_select_max: 5,
+            ..options(dir.path())
+        };
+        let result = select_dream_conversations(&options, None).unwrap();
+        assert_eq!(result.conversation_ids, vec!["journal-20"]);
+        assert_eq!(result.total_bytes, "note 20".len());
+    }
+    #[test]
+    fn every_journal_fully_reflected_selects_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_ordered_journals(dir.path(), 21, None);
+        let options = DreamSelectorOptions {
+            auto_select_max: 5,
+            ..options(dir.path())
+        };
+        let result = select_dream_conversations(&options, None).unwrap();
+        assert_eq!(
+            result,
+            DreamSelection {
+                conversation_ids: Vec::new(),
+                total_bytes: 0,
+            }
+        );
     }
 }

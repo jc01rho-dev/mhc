@@ -325,10 +325,7 @@ fn session_row(session: &AgentSession) -> Value {
                 .header()
                 .and_then(|header| header.get("timestamp").cloned())
                 .unwrap_or(Value::Null),
-            manager
-                .entries()
-                .last()
-                .and_then(|entry| entry.get("timestamp").cloned()),
+            manager.last_entry_timestamp().cloned(),
         )
     });
     json!({

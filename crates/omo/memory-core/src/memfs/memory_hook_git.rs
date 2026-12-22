@@ -20,7 +20,8 @@ pub fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .args(args)
         .current_dir(cwd)
         .env("GIT_GLOB_PATHSPECS", "0")
-        .env("GIT_ICASE_PATHSPECS", "0");
+        .env("GIT_ICASE_PATHSPECS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
 
     let output = cmd.output().ok()?;
     if output.status.success() {

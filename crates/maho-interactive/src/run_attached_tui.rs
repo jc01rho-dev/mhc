@@ -55,13 +55,16 @@ pub fn run_attached_tui(options: RunAttachedTuiOptions) -> Result<(), String> {
     let telemetry_consent = maho_core::telemetry_consent::TelemetryConsent::from_permitted(
         maho_core::telemetry::is_install_telemetry_enabled(&telemetry_settings, None, None),
     );
-    let view = Rc::new(RefCell::new(AttachedTui::with_telemetry_consent(
-        &options.theme,
-        Arc::new(manager),
-        host.clone(),
-        None,
-        Some(telemetry_consent),
-    )));
+    let view = Rc::new(RefCell::new(
+        AttachedTui::with_telemetry_consent(
+            &options.theme,
+            Arc::new(manager),
+            host.clone(),
+            None,
+            Some(telemetry_consent),
+        )
+        .with_cancel_signal(options.interrupted.clone()),
+    ));
     view.borrow_mut().connect_with_startup(
         &options.address,
         &options.session,

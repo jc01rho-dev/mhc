@@ -7,12 +7,14 @@ pub mod address_book;
 pub mod agentd;
 pub mod attach_pool;
 pub mod closed_rows;
+pub mod context_tail;
 pub mod cross_device;
 pub mod device_service;
 pub mod far_request;
 pub mod lookup_gate;
 pub mod monitor_source;
 pub mod outcome;
+pub mod parked_times;
 pub mod ports;
 pub mod receipt;
 pub mod remote_ops;
@@ -26,6 +28,7 @@ use maho_thread_address_core::{HERE, ParsedAddress, parse_address};
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
+use super::control::operations::error_json;
 use super::errors::{
     UNEXPECTED_FAILURE_MESSAGE, UnexpectedPort, report_unexpected, thread_tool_failure,
     with_unexpected_log,
@@ -36,7 +39,7 @@ use super::store_tool_receipts::{
     REMOTE_SEND_OPERATION, ToolReceiptBegin, ToolReceiptBeginRequest, ToolReceiptScope,
     ToolReceiptSettleRequest, ToolReceiptSettlement,
 };
-use super::tools::ThreadTool;
+use super::tools::{ThreadTool, parse_send_args};
 use super::types::GatewayDeliveryMode;
 
 pub use device_service::{DeviceServicePort, device_service_available};
@@ -129,6 +132,26 @@ pub(crate) fn route_address(address: &str) -> Option<RemoteAddress> {
     }
 }
 
+fn parse_remote_send(args: &Value) -> Result<(String, RemoteSendOptions), Value> {
+    let parsed = parse_send_args(args).map_err(|failure| error_json(*failure))?;
+    let idempotency_key = parsed
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+    Ok((
+        parsed.message,
+        RemoteSendOptions {
+            mode: parsed.mode,
+            expected_turn_id: parsed.expected_turn_id,
+            collapse_key: parsed.collapse_key,
+            notice: None,
+            idempotency_key,
+        },
+    ))
+}
+
 /// Routes `<device>/<session>` (excluding `here/...`) on `thread_send` and `thread_handoff` to `port`.
 pub fn with_remote_thread_tools(
     tools: Vec<ThreadTool>,
@@ -151,37 +174,11 @@ pub fn with_remote_thread_tools(
                     let Some(address) = address else {
                         return local(call_id, args);
                     };
-                    let message = args
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let mode = args
-                        .get("delivery")
-                        .and_then(Value::as_str)
-                        .and_then(GatewayDeliveryMode::parse);
-                    let expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
-                    let collapse_key = args
-                        .get("collapse_key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let idempotency_key = args
-                        .get("idempotency_key")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|key| !key.is_empty())
-                        .map(str::to_owned);
-                    port.send_with_options(
-                        address,
-                        message,
-                        RemoteSendOptions {
-                            mode,
-                            expected_turn_id,
-                            collapse_key,
-                            notice: None,
-                            idempotency_key,
-                        },
-                    )
+                    let (message, options) = match parse_remote_send(&args) {
+                        Ok(parsed) => parsed,
+                        Err(failure) => return Box::pin(async move { failure }),
+                    };
+                    port.send_with_options(address, message, options)
                 }),
                 ..tool
             }
@@ -256,34 +253,14 @@ pub fn with_remote_thread_tools_receipted(
                     let Some(address) = address else {
                         return local(call_id, args);
                     };
-                    let message = args
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let mode = args
-                        .get("delivery")
-                        .and_then(Value::as_str)
-                        .and_then(GatewayDeliveryMode::parse);
-                    let expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
-                    let collapse_key = args
-                        .get("collapse_key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let idempotency_key = args
-                        .get("idempotency_key")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|key| !key.is_empty())
-                        .map(str::to_owned);
-                    let options = RemoteSendOptions {
-                        mode,
-                        expected_turn_id,
-                        collapse_key: collapse_key.clone(),
-                        notice: None,
-                        idempotency_key: idempotency_key.clone(),
+                    let (message, options) = match parse_remote_send(&args) {
+                        Ok(parsed) => parsed,
+                        Err(failure) => return Box::pin(async move { failure }),
                     };
-                    let Some(key) = idempotency_key else {
+                    let mode = options.mode;
+                    let expected_turn_id = options.expected_turn_id;
+                    let collapse_key = options.collapse_key.clone();
+                    let Some(key) = options.idempotency_key.clone() else {
                         return port.send_with_options(address, message, options);
                     };
                     let port = Arc::clone(&port);
@@ -416,5 +393,24 @@ mod tests {
             *seen.lock().expect("lock"),
             vec!["sqlite /secret/gateway.db failed".to_owned()]
         );
+    }
+
+    #[test]
+    fn parse_remote_send_rejects_bad_argument_types_before_size_limit() {
+        let over = "x".repeat(crate::thread::contracts_create_params::THREAD_MESSAGE_MAX_BYTES + 1);
+        for bad in [
+            json!({ "thread": "peer/s", "message": over, "expected_turn_id": "bad" }),
+            json!({ "thread": "peer/s", "message": over, "all_scope": "yes" }),
+            json!({ "thread": "peer/s", "message": over, "idempotency_key": 123 }),
+            json!({ "thread": "peer/s", "message": over, "collapse_key": "" }),
+            json!({ "thread": "peer/s", "message": over, "delivery": 99 }),
+        ] {
+            let err = parse_remote_send(&bad).expect_err("invalid_arguments");
+            assert_eq!(err["kind"], "error", "{err}");
+            assert_eq!(err["error"]["code"], "invalid_arguments", "{err}");
+        }
+        let over_err = parse_remote_send(&json!({ "thread": "peer/s", "message": over }))
+            .expect_err("message_too_large");
+        assert_eq!(over_err["error"]["code"], "message_too_large");
     }
 }

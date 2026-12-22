@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use serde_json::{Value, json};
 
@@ -333,11 +333,13 @@ pub fn create_carrier(options: CarrierOptions) -> Carrier {
 
 impl Carrier {
     pub fn wake(&self, durable_id: &str) -> Result<CarrierWakeOutcome, CarrierError> {
-        self.inner.serial(durable_id, || {
-            // A wake leaves a row the timer must tend (a retry, a carried session's lease).
-            self.inner.arm();
-            self.inner.wake_now(durable_id)
-        })
+        let outcome = self
+            .inner
+            .serial(durable_id, || self.inner.wake_now(durable_id));
+        // A wake leaves a row the timer must tend (a retry, a carried session's lease); arm outside the
+        // serial mutex so a schedule callback that synchronously calls `stop()` never deadlocks on it.
+        self.inner.arm();
+        outcome
     }
 
     pub fn evaluate(&self, durable_id: &str) -> Result<CarrierEvaluation, CarrierError> {
@@ -352,14 +354,49 @@ impl Carrier {
     pub fn stop(&self) {
         self.inner.stop();
     }
+
+    /// How many serial chains the carrier still holds; a settled chain is evicted, so this drops back to zero.
+    #[doc(hidden)]
+    pub fn serial_chain_count(&self) -> usize {
+        lock(&self.inner.chains).len()
+    }
+}
+
+/// Evicts a settled serial chain from the carrier's map: once this turn is over and no other caller waits on the
+/// chain (the map holds the only other reference), the entry goes. A waiter that already cloned the chain keeps it.
+struct ChainEviction<'a> {
+    chains: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    durable_id: &'a str,
+    chain: Weak<Mutex<()>>,
+}
+
+impl Drop for ChainEviction<'_> {
+    fn drop(&mut self) {
+        let mut chains = lock(self.chains);
+        if chains
+            .get(self.durable_id)
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), self.chain.as_ptr()))
+            && Weak::strong_count(&self.chain) == 1
+        {
+            chains.remove(self.durable_id);
+        }
+    }
 }
 
 impl CarrierInner {
     fn serial<T>(&self, durable_id: &str, work: impl FnOnce() -> T) -> T {
+        // Declared first so drop order is `_turn` -> `chain` -> `_evict` (even on panic);
+        // when `_evict` drops, no local `Arc` remains for this call.
+        let mut _evict = ChainEviction {
+            chains: &self.chains,
+            durable_id,
+            chain: Weak::new(),
+        };
         let chain = lock(&self.chains)
             .entry(durable_id.to_owned())
             .or_default()
             .clone();
+        _evict.chain = Arc::downgrade(&chain);
         let _turn = lock(&chain);
         work()
     }
@@ -756,7 +793,7 @@ impl CarrierInner {
         Ok(
             match store
                 .woken()
-                .end(&WokenSessionFence::new(durable_id, record.generation))?
+                .end(&WokenSessionFence::queued(durable_id, record.generation))?
             {
                 Ok(()) => CarrierWakeOutcome::NothingQueued,
                 Err(_) => busy_in_progress(),
@@ -839,8 +876,20 @@ impl CarrierInner {
                 return Ok(busy_in_progress());
             }
         };
-        let fence = WokenSessionFence::new(durable_id, row.generation);
-        let opened = match self.open(&session_path, &cwd) {
+        self.finish_opening(durable_id, row.generation, &session_path, &cwd)
+    }
+
+    /// Taking over an unfinished open changes its owner, not the gate the receiver is waiting on.
+    fn finish_opening(
+        self: &Arc<Self>,
+        durable_id: &str,
+        generation: i64,
+        session_path: &str,
+        cwd: &str,
+    ) -> Result<CarrierWakeOutcome, CarrierError> {
+        let store = &self.options.store;
+        let fence = WokenSessionFence::new(durable_id, generation);
+        let opened = match self.open(session_path, cwd) {
             OpenOutcome::Opened(opened) => opened,
             OpenOutcome::Refused { code }
                 if HELD_ELSEWHERE.contains(&code.as_str())
@@ -870,14 +919,20 @@ impl CarrierInner {
             attached,
             view,
         } = opened;
-        let entry = self.carry(durable_id, connection, session_id, row.generation);
+        let entry = self.carry(durable_id, connection, session_id, generation);
+        // The host call can outlast the lease. Check ownership before changing wait state or wake counts.
+        if store.woken().renew(&fence)?.is_err() {
+            self.release_own(&entry);
+            self.forget(&entry);
+            return Ok(busy_in_progress());
+        }
         if view.held {
             if attached {
                 self.release_own(&entry);
             } else {
                 self.quiet_release(&entry, true)?;
             }
-            self.record_held(durable_id, &session_path, &view)?;
+            self.record_held(durable_id, session_path, &view)?;
             let _ = store.woken().end(&fence)?;
             self.forget(&entry);
             return Ok(CarrierWakeOutcome::Held);
@@ -887,7 +942,7 @@ impl CarrierInner {
                 durable_id: durable_id.to_owned(),
                 wait: SessionWaitKind::Waiting,
                 hold_kinds: Vec::new(),
-                file_size: file_size(Path::new(&session_path)),
+                file_size: file_size(Path::new(session_path)),
             })?;
             self.release_own(&entry);
             let _ = store.woken().end(&fence)?;
@@ -939,6 +994,10 @@ impl CarrierInner {
             };
         if self.open_allowance(durable_id, &cwd, closed_at)? != Allowance::Open {
             let _ = store.woken().end(&fence)?;
+            return Ok(());
+        }
+        if row.state == WokenSessionState::Opening {
+            self.finish_opening(durable_id, row.generation, &session_path, &cwd)?;
             return Ok(());
         }
         let OpenOutcome::Opened(opened) = self.open(&session_path, &cwd) else {
@@ -1033,9 +1092,17 @@ impl CarrierInner {
             }),
             CARRIER_TICK_MS,
         );
-        let mut timer = lock(&self.timer);
-        if timer.armed {
-            timer.cancel = Some(cancel);
+        let cancel_unused = {
+            let mut timer = lock(&self.timer);
+            if timer.armed && !self.stopped.load(Ordering::SeqCst) {
+                timer.cancel = Some(cancel);
+                None
+            } else {
+                Some(cancel)
+            }
+        };
+        if let Some(cancel) = cancel_unused {
+            cancel();
         }
     }
 
@@ -1058,7 +1125,11 @@ impl CarrierInner {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let cancel = lock(&self.timer).cancel.take();
+        let cancel = {
+            let mut timer = lock(&self.timer);
+            timer.armed = false;
+            timer.cancel.take()
+        };
         if let Some(cancel) = cancel {
             cancel();
         }

@@ -75,6 +75,7 @@ pub fn join_fields(fields: &[Option<&str>]) -> String {
         .collect::<Vec<_>>()
         .join(FIELD_SEPARATOR)
 }
+#[derive(Debug)]
 pub struct NoticeExtraLine {
     pub text: String,
     pub tone: Option<String>,
