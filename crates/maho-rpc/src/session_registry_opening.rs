@@ -91,6 +91,7 @@ pub fn build_opening_entry(input: OpeningInput<'_>) -> OpeningEntry {
         // the header's id, not the requested one.
         durable_session_id: requested_durable_id,
         session_path,
+        session_file_key: None,
         last_command_at: now,
         context_overlay: None,
         acceptance: None,

@@ -178,7 +178,12 @@ impl HostRpcClient for LiveClient {
                     .map(|_| ()),
                 "steer" => {
                     client
-                        .steer(command["message"].as_str().unwrap_or_default(), None, None)
+                        .steer(
+                            command["message"].as_str().unwrap_or_default(),
+                            None,
+                            None,
+                            None,
+                        )
                         .await
                 }
                 "followUp" => {

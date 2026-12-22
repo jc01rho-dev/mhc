@@ -70,10 +70,14 @@ pub enum EffectSessionEvent {
         assistant_error: Option<Option<String>>,
     },
     AgentIdle,
+    /// `session_abort`: aborts the active turn and cancels any queued tracked model selection.
+    SessionAbort,
     /// `queue_update`, reduced to the `clientMessageId` of every still-queued input.
     QueueUpdate {
         queued_ids: Vec<Option<String>>,
     },
+    /// `model_change_pending`: a held switch superseded any queued idle model selection.
+    ModelChangePending,
     ModelChanged {
         effect_id: Option<String>,
     },
@@ -120,6 +124,18 @@ pub trait EffectSession: Send + Sync {
     fn session_file(&self) -> Option<String>;
     /// `isStreaming`.
     fn is_streaming(&self) -> bool;
+    /// Whether a model switch is currently held for compaction.
+    fn has_pending_model_switch(&self) -> bool {
+        false
+    }
+    /// Whether an availability snapshot has been published.
+    fn has_availability_snapshot(&self) -> bool {
+        true
+    }
+    /// Wait for a cold availability refresh to complete.
+    fn refresh_availability(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// `currentAbortSource`.
     fn current_abort_source(&self) -> Option<String>;
     /// `clientMessageId` of `agent.state.streamingMessage`.

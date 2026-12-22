@@ -273,6 +273,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .filter(|value| !value.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| crate::protocol_identity::resolve_instance_id(None));
+    // senpi#8515: name this supervisor's generation for the shared stderr.log before any diagnostics.
+    crate::host_supervisor_log::install_host_log_prefix(&instance_id, std::process::id());
     let settings = crate::host_daemon_state::read_host_settings(&paths)?;
     let policy = resolve_host_policy(
         &settings
@@ -293,7 +295,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     } else {
         None
     };
-    // senpi `prepareInternalHop`: a Windows pipe secret, or a fresh memory-only POSIX key the child gets on stdin.
+    // senpi `prepareInternalHop`: a Windows pipe secret, or a fresh memory-only POSIX key the child gets on a pipe of
+    // its own.
     let hop = crate::host_lifecycle_internal_key::prepare_internal_hop(&paths.dir, platform)?;
     let internal = hop.internal;
     let internal_secret = hop.internal_secret;
@@ -327,6 +330,20 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // Linux: supervisor death reaches the child as FIFO EOF; the held writer is never closed by this process.
     let _lifetime_binding = hop.lifetime_binding;
     let daemon_dir = paths.dir.to_string_lossy().into_owned();
+    // senpi#4839: the internal key travels on a pipe of its own, never on fd 0. The child inherits the read end at the
+    // descriptor SENPI_RPC_INTERNAL_KEY_FD names; the write end stays in this supervisor until it exits.
+    #[cfg(unix)]
+    let key_pipe = internal_key.as_ref().map(internal_key_pipe).transpose()?;
+    #[cfg(unix)]
+    let internal_key_fd = key_pipe.as_ref().map(|(read_end, _)| {
+        use std::os::fd::AsRawFd;
+        read_end.as_raw_fd().unsigned_abs()
+    });
+    // win32 hops carry a pipe secret instead of a key.
+    #[cfg(not(unix))]
+    let internal_key_fd = None;
+    // senpi `loadHostChildTrustHandOff`: the engine trust generation this supervisor adopted, if any (senpi#6312).
+    let adopted_trust = crate::engine_trust::adopted_engine_trust();
     // senpi `spawnHostChild`: the environment that binds the child to this supervisor and its generation.
     let child_env = crate::host_lifecycle_launch::host_child_env(
         env.clone(),
@@ -338,7 +355,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             public_socket: &public_socket,
             internal: &internal,
             internal_secret: internal_secret.is_some(),
-            internal_key: internal_key.is_some(),
+            internal_key_fd,
+            trust_hand_off: adopted_trust.as_ref(),
             supervisor_start: hop.supervisor_start.as_ref(),
             lifetime_fifo: _lifetime_binding
                 .as_ref()
@@ -381,9 +399,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         _ => None,
     };
     #[cfg(unix)]
-    let mut child = {
-        // POSIX stdin is the key pipe, so the presenter channel rides the shell's stdout slot: the target's stdout is
-        // /dev/null either way.
+    let child = {
+        // The presenter channel rides the shell's stdout slot: the target's stdout is /dev/null either way.
         let mut command = match &presenter {
             Some((_, channel)) => {
                 let mut command = channel.command(
@@ -402,13 +419,10 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         command
             .env_clear()
             .envs(child_env)
-            // POSIX stdin is the key pipe: one write, and its write end stays alive until this supervisor exits.
-            // The presenter `/bin/sh` wrapper execs the target in place, so stdin reaches it unchanged.
-            .stdin(if internal_key.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
+            // stdin is /dev/null from the start: the key rides its own inherited descriptor and the child never
+            // touches fd 0 (senpi#4839). The presenter `/bin/sh` wrapper execs the target in place, so the key
+            // descriptor reaches it unchanged.
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
             .process_group(0);
@@ -421,15 +435,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         command.spawn()?
     };
     #[cfg(unix)]
-    let _key_pipe = match (internal_key, child.stdin.take()) {
-        (Some(key), Some(mut stdin)) => {
-            use tokio::io::AsyncWriteExt;
-            // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
-            let _ = stdin.write_all(&key).await;
-            Some(stdin)
-        }
-        (_, stdin) => stdin,
-    };
+    let _key_pipe = key_pipe.map(|(_, write_end)| write_end);
     // The opt-in relay runs beside the supervisor; the child's copy of the channel was handed over at spawn.
     #[cfg(unix)]
     let _presenter_relay = presenter.and_then(|(adopted, channel)| {
@@ -1393,6 +1399,34 @@ fn write_child_pid_record(
     }
     result
 }
+/// The pipe the internal key travels on (senpi#4839). The 32-byte key is written once, which fits the pipe buffer so
+/// it never blocks; the read end is left inheritable so the host child finds it at the same descriptor, and the
+/// write end stays close-on-exec in this supervisor, whose exit the child reads as EOF on its lifetime reopen.
+#[cfg(unix)]
+fn internal_key_pipe(
+    key: &[u8; 32],
+) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    #[cfg(not(target_vendor = "apple"))]
+    let (read_end, write_end) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    #[cfg(target_vendor = "apple")]
+    let (read_end, write_end) = {
+        let (read_end, write_end) = rustix::pipe::pipe()?;
+        rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)?;
+        (read_end, write_end)
+    };
+    // Place the inherited read end strictly above every fixed inherited slot (stdio 0..=2,
+    // HOST_CHILD_WATCH_FD 3, and MCP_PRESENTER_BOOTSTRAP_FD 4 which the presenter `/bin/sh`
+    // wrapper rebinds at `exec` time). Mirrors `OwnerPipe::new`.
+    let read_end =
+        rustix::io::fcntl_dupfd_cloexec(&read_end, crate::internal_bootstrap::INTERNAL_KEY_MIN_FD)?;
+    // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
+    if let Ok(writer) = write_end.try_clone() {
+        let _ = std::io::Write::write_all(&mut std::fs::File::from(writer), key);
+    }
+    rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::empty())?;
+    Ok((read_end, write_end))
+}
 /// The pid is recorded at once and its start time added when it can be read: a bounded wait of 1 s probes, then
 /// one unhurried read (#3658). An identity read after the child exited is never recorded: its pid may already
 /// name an unrelated process (senpi `recordChildPid`). Best-effort, 0600, by rename; released with the generation.
@@ -1934,6 +1968,33 @@ pub mod win32_pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// senpi#4839: the child inherits a key pipe read end that already holds the key, while the write end stays
+    /// close-on-exec in the supervisor.
+    #[cfg(unix)]
+    #[test]
+    fn the_internal_key_pipe_hands_the_child_an_inheritable_read_end_holding_the_key() {
+        use std::os::fd::AsRawFd;
+        let key = [9u8; 32];
+        let (read_end, write_end) = internal_key_pipe(&key).unwrap();
+        assert!(
+            read_end.as_raw_fd() >= crate::internal_bootstrap::INTERNAL_KEY_MIN_FD,
+            "key pipe fd {} must sit above stdio (0..=2), child watch (3), and presenter (4)",
+            read_end.as_raw_fd()
+        );
+        assert!(
+            !rustix::io::fcntl_getfd(&read_end)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&write_end)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        let mut read = [0u8; 32];
+        std::io::Read::read_exact(&mut std::fs::File::from(read_end), &mut read).unwrap();
+        assert_eq!(read, key);
+    }
     #[tokio::test(start_paused = true)]
     async fn the_hard_exit_bound_fires_only_on_win32_and_is_disarmed_by_dropping_it() {
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

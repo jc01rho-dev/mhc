@@ -38,7 +38,9 @@ pub async fn check_tool_identity_path(
     };
     let expanded = expand_home_prefix(raw);
     let target = if name == "read" {
-        maho_tools::path_utils::resolve_read_path_async(&expanded, root).await
+        maho_tools::path_utils::resolve_read_path_async(&expanded, root)
+            .await
+            .map_err(|error| error.to_string())?
     } else {
         maho_machine_ops::node_path::resolve(root, Path::new(&expanded))
     };

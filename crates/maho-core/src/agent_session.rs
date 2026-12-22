@@ -644,6 +644,8 @@ pub struct PendingModelSwitch {
     pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
     pub switch_token_scale: f64,
+    /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
+    pub effect_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -5014,6 +5016,7 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     false,
                     Some(thinking),
                     None,
+                    None,
                 )
                 .await?;
             session.record_model_switch_marker(
@@ -8852,6 +8855,46 @@ impl AgentSession {
         })
     }
 
+    /// senpi `engineTurnCap` getter (senpi#7138): the cap that pauses automatic turns now, if any.
+    pub fn engine_turn_cap(&self) -> Option<serde_json::Value> {
+        if self
+            .agent_run_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self.state().prompt_start_pending
+        {
+            return None;
+        }
+        let history = self.with_session_manager(|manager| {
+            manager.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY)
+        });
+        let settings = self.with_settings_manager(|manager| manager.get_engine_turn_settings());
+        let bound = |value: i64| usize::try_from(value).unwrap_or(0);
+        let resume_window = self
+            .engine_resume_window
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let limits = crate::engine_turn_limit::EngineTurnLimits {
+            max_per_user_input: bound(settings.max_per_user_input),
+            max_tool_free_per_minute: bound(settings.max_tool_free_per_minute),
+            max_per_resume_window: resume_window.then(|| bound(settings.max_per_resume_window)),
+        };
+        let now = maho_ai::utils::diagnostics::now_ms();
+        let starts = lock(&self.engine_turn_starts).clone();
+        crate::engine_turn_limit::engine_turn_stop(&history, now, &limits, &starts).map(|stop| {
+            let (reason, count) = match stop.reason {
+                crate::engine_turn_limit::EngineTurnStopReason::ResumeWindow => {
+                    ("cap-per-resume-window", stop.since_user_input)
+                }
+                crate::engine_turn_limit::EngineTurnStopReason::PerUserInput => {
+                    ("cap-per-message", stop.since_user_input)
+                }
+                crate::engine_turn_limit::EngineTurnStopReason::ToolFreeRate => {
+                    ("cap-per-minute", stop.tool_free_in_window)
+                }
+            };
+            serde_json::json!({"reason": reason, "count": count})
+        })
+    }
+
     fn stop_engine_turn_with_release(&self, custom_type: &str, released: bool) -> bool {
         use crate::engine_turn_limit::{
             ENGINE_TURN_LIMIT_ENTRY_TYPE, ENGINE_TURN_LIMIT_EVENT, EngineTurnStopReason,
@@ -10596,9 +10639,17 @@ impl AgentSession {
                 },
             )?;
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
+            let landing_effect_id = pending.effect_id.clone();
             self.state().pending_model_switch = None;
-            self.assert_model_usable_for_switch(&pending.model, admitted)?;
             let requested_thinking_level = pending.requested_thinking_level;
+            if let Err(error) = self.assert_model_usable_for_switch(&pending.model, admitted) {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "context-budget".to_owned(),
+                    detail: Some(error.clone()),
+                });
+                return Err(error);
+            }
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
@@ -10609,14 +10660,27 @@ impl AgentSession {
                         false,
                         None,
                         requested_thinking_level.map(|level| (Some(level), None)),
+                        landing_effect_id.as_deref(),
                     )
                 }),
             )
             .await
             else {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "error".to_owned(),
+                    detail: Some("Aborted before held model switch landed".to_owned()),
+                });
                 return prep_cancelled_result(&options.signal);
             };
-            switch_res?;
+            if let Err(error) = switch_res {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "error".to_owned(),
+                    detail: Some(error.clone()),
+                });
+                return Err(error);
+            }
         }
         if let Some(level) = options.thinking_level {
             self.set_session_thinking_level(match level {
@@ -15682,17 +15746,41 @@ impl AgentSession {
 
     pub async fn set_model(&self, model: Model) -> Result<Option<SystemPromptChangeEvent>, String> {
         self.cancel_probe_back();
-        self.set_model_internal(model, true, maho_ext_api::ModelSelectSource::Set, true)
-            .await
+        self.set_model_internal(
+            model,
+            true,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            None,
+        )
+        .await
     }
 
     pub async fn set_session_model(
         &self,
         model: Model,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        self.set_session_model_tracked(model, None).await
+    }
+
+    /// Session-scoped RPC selection stamped with the durable `effect_id` (senpi#8714). Like
+    /// [`Self::set_session_model`], an RPC switch never rewrites the machine-wide default, but the
+    /// id rides along on the `model_changed` event and any compaction-held switch so the effect
+    /// ledger settles the matching receipt end to end.
+    pub async fn set_session_model_tracked(
+        &self,
+        model: Model,
+        effect_id: Option<&str>,
+    ) -> Result<Option<SystemPromptChangeEvent>, String> {
         self.cancel_probe_back();
-        self.set_model_internal(model, false, maho_ext_api::ModelSelectSource::Set, true)
-            .await
+        self.set_model_internal(
+            model,
+            false,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            effect_id,
+        )
+        .await
     }
 
     /// Session-only model selection with an optional requested reasoning effort (senpi#8700).
@@ -15709,6 +15797,7 @@ impl AgentSession {
             true,
             None,
             requested_thinking_level.map(|level| (Some(level), None)),
+            None,
         )
         .await
     }
@@ -15942,19 +16031,47 @@ impl AgentSession {
         });
     }
 
+    fn replace_pending_model_switch(
+        &self,
+        next: Option<PendingModelSwitch>,
+        replacing_effect_id: Option<&str>,
+    ) {
+        let previous = std::mem::replace(&mut self.state().pending_model_switch, next);
+        if let Some(previous) = previous
+            && previous.effect_id.is_some()
+            && previous.effect_id.as_deref() != replacing_effect_id
+        {
+            self.emit(AgentSessionEvent::ModelChangeCancelled {
+                effect_id: previous.effect_id,
+                reason: "superseded".to_owned(),
+                detail: None,
+            });
+        }
+    }
+
     async fn set_model_internal(
         &self,
         model: Model,
         persist_default: bool,
         source: maho_ext_api::ModelSelectSource,
         allow_deferral: bool,
+        effect_id: Option<&str>,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
-        self.switch_model_with_thinking(model, persist_default, source, allow_deferral, None, None)
-            .await
+        self.switch_model_with_thinking(
+            model,
+            persist_default,
+            source,
+            allow_deferral,
+            None,
+            None,
+            effect_id,
+        )
+        .await
     }
 
     /// `thinking` is the ephemeral (fallback) level; `favorite_thinking` is a favorite entry's own
     /// level and selection, applied through `_getThinkingForModelSwitch` like upstream's cycle.
+    #[allow(clippy::too_many_arguments)]
     async fn switch_model_with_thinking(
         &self,
         model: Model,
@@ -15963,6 +16080,7 @@ impl AgentSession {
         allow_deferral: bool,
         thinking: Option<ModelThinkingLevel>,
         favorite_thinking: Option<(Option<ModelThinkingLevel>, Option<ThinkingSelection>)>,
+        effect_id: Option<&str>,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
         if let Some(refusal) =
             maho_ai::model_execution_gate::execution_refusal(&model.provider, &model.id)
@@ -16005,14 +16123,18 @@ impl AgentSession {
                 "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                 model.id, budget.shortfall_tokens
             );
-            self.state().pending_model_switch = Some(PendingModelSwitch {
-                model: model.clone(),
-                budget: budget.clone(),
-                persist_default,
-                requested_thinking_level,
-                notice: notice.clone(),
-                switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-            });
+            self.replace_pending_model_switch(
+                Some(PendingModelSwitch {
+                    model: model.clone(),
+                    budget: budget.clone(),
+                    persist_default,
+                    requested_thinking_level,
+                    notice: notice.clone(),
+                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    effect_id: effect_id.map(str::to_owned),
+                }),
+                effect_id,
+            );
             self.emit(AgentSessionEvent::ModelChangePending {
                 model,
                 budget,
@@ -16137,14 +16259,18 @@ impl AgentSession {
                         "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                         model.id, post_hook_budget.shortfall_tokens
                     );
-                    self.state().pending_model_switch = Some(PendingModelSwitch {
-                        model: model.clone(),
-                        budget: post_hook_budget.clone(),
-                        persist_default,
-                        requested_thinking_level,
-                        notice: notice.clone(),
-                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-                    });
+                    self.replace_pending_model_switch(
+                        Some(PendingModelSwitch {
+                            model: model.clone(),
+                            budget: post_hook_budget.clone(),
+                            persist_default,
+                            requested_thinking_level,
+                            notice: notice.clone(),
+                            switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                            effect_id: effect_id.map(str::to_owned),
+                        }),
+                        effect_id,
+                    );
                     self.emit(AgentSessionEvent::ModelChangePending {
                         model,
                         budget: post_hook_budget,
@@ -16212,7 +16338,7 @@ impl AgentSession {
                 )
             })?;
         }
-        self.state().pending_model_switch = None;
+        self.replace_pending_model_switch(None, effect_id);
         // A model the retry engine did not pick (the person's, an extension's or a restored one) now
         // answers, so a pending switch note would name the wrong model.
         if !models_are_equal(Some(&previous), Some(&model))
@@ -16238,6 +16364,7 @@ impl AgentSession {
             thinking_level: thinking_level_from_model_level(self.thinking_level())
                 .unwrap_or(ThinkingLevel::Minimal),
             source,
+            effect_id: effect_id.map(str::to_owned),
         });
         if old_tier != self.service_tier() {
             self.emit(AgentSessionEvent::ServiceTierChanged {
@@ -16314,6 +16441,7 @@ impl AgentSession {
                     true,
                     None,
                     Some(favorite_thinking),
+                    None,
                 )
                 .await?;
             return Ok(Some(ModelCycleResult {
@@ -16359,14 +16487,18 @@ impl AgentSession {
                     "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                     model.id, budget.shortfall_tokens
                 );
-                self.state().pending_model_switch = Some(PendingModelSwitch {
-                    model: model.clone(),
-                    budget: budget.clone(),
-                    persist_default: true,
-                    requested_thinking_level: None,
-                    notice: notice.clone(),
-                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-                });
+                self.replace_pending_model_switch(
+                    Some(PendingModelSwitch {
+                        model: model.clone(),
+                        budget: budget.clone(),
+                        persist_default: true,
+                        requested_thinking_level: None,
+                        notice: notice.clone(),
+                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        effect_id: None,
+                    }),
+                    None,
+                );
                 self.emit(AgentSessionEvent::ModelChangePending {
                     model,
                     budget,
@@ -16633,14 +16765,18 @@ impl AgentSession {
             },
         )?;
         if after.live_context_tokens == live {
-            self.state().pending_model_switch = Some(PendingModelSwitch {
-                model,
-                budget,
-                persist_default: false,
-                requested_thinking_level: None,
-                notice: "Resume compaction required before the first provider request".into(),
-                switch_token_scale: 1.0,
-            });
+            self.replace_pending_model_switch(
+                Some(PendingModelSwitch {
+                    model,
+                    budget,
+                    persist_default: false,
+                    requested_thinking_level: None,
+                    notice: "Resume compaction required before the first provider request".into(),
+                    switch_token_scale: 1.0,
+                    effect_id: None,
+                }),
+                None,
+            );
         }
         Ok(())
     }

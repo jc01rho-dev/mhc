@@ -110,12 +110,54 @@ pub async fn settle_pending_claim(
     }
 }
 
+/// The canonical key last resolved for a runtime's session file spelling (`followRunningSession`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionFileKey {
+    pub path: String,
+    pub key: String,
+}
+
+/// How a sync resolves the key of a session file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionFileKeyResolution {
+    Fresh,
+    Known,
+}
+
+/// senpi `assertDurableIdAvailable`: a second live session may not share a durable id. `opening_handle`, when
+/// given, is the entry being published and is skipped, so its own (not yet authoritative) id never counts.
+pub fn assert_durable_id_available(
+    entries: &std::collections::BTreeMap<String, crate::session_registry::RpcSessionEntry>,
+    id: &str,
+    opening_handle: Option<&str>,
+) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+    for (handle, entry) in entries {
+        if opening_handle == Some(handle.as_str()) {
+            continue;
+        }
+        if entry.speculative
+            || entry.close.state == crate::session_registry::RpcSessionState::Closed
+        {
+            continue;
+        }
+        if entry.durable_session_id.as_deref() == Some(id) {
+            return Err(crate::session_registry::RpcSessionRegistryError::new(
+                "session_id_in_use",
+                None,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One entry's path and durable identity as its live runtime reports them (the fields `followRunningSession`
 /// reconciles).
 pub struct RuntimeMetadata<'a> {
     pub reservation_key: &'a mut Option<String>,
     pub session_path: &'a mut Option<String>,
     pub durable_session_id: &'a mut Option<String>,
+    pub session_file_key: &'a mut Option<SessionFileKey>,
     pub attachments: i64,
 }
 
@@ -135,8 +177,19 @@ pub fn follow_running_session(
     current_id: String,
     reservations: &mut HashSet<String>,
     mut path_reservations: Option<&mut BoundPathReservations>,
+    resolution: SessionFileKeyResolution,
 ) {
+    let known = if resolution == SessionFileKeyResolution::Known {
+        entry.session_file_key.as_ref()
+    } else {
+        None
+    };
     let current_key = current_path.as_deref().map(|path| {
+        if let Some(known) = known
+            && known.path == path
+        {
+            return known.key.clone();
+        }
         crate::session_path_key::canonical_session_path(std::path::Path::new(path))
             .to_string_lossy()
             .into_owned()
@@ -156,8 +209,16 @@ pub fn follow_running_session(
                 claims.claim(key, entry.attachments > 0);
             }
         }
-        *entry.reservation_key = current_key;
-        *entry.session_path = current_path;
+        *entry.reservation_key = current_key.clone();
+        *entry.session_path = current_path.clone();
+    }
+    if let (Some(path), Some(key)) = (&current_path, &current_key) {
+        *entry.session_file_key = Some(SessionFileKey {
+            path: path.clone(),
+            key: key.clone(),
+        });
+    } else {
+        *entry.session_file_key = None;
     }
     *entry.durable_session_id = Some(current_id);
 }
@@ -316,6 +377,88 @@ mod tests {
         assert!(lock(&pending).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_keeps_a_repointed_spelling_out_of_reservations_until_a_fresh_sync() {
+        use std::fs;
+        use std::os::unix::fs as unix_fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = std::fs::canonicalize(tmp.path()).unwrap();
+        for target in ["first", "second"] {
+            let dir = root_path.join(target);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("session.jsonl"), "").unwrap();
+        }
+        let link = root_path.join("workspace");
+        unix_fs::symlink(root_path.join("first"), &link).unwrap();
+        let session_file = link.join("session.jsonl").to_string_lossy().into_owned();
+        let (mut reservation_key, mut session_path, mut durable_id) = (None, None, None);
+        let mut session_file_key = None;
+        let mut reservations = HashSet::new();
+
+        follow_running_session(
+            RuntimeMetadata {
+                reservation_key: &mut reservation_key,
+                session_path: &mut session_path,
+                durable_session_id: &mut durable_id,
+                session_file_key: &mut session_file_key,
+                attachments: 1,
+            },
+            Some(session_file.clone()),
+            "durable".into(),
+            &mut reservations,
+            None,
+            SessionFileKeyResolution::Fresh,
+        );
+        let first_key = crate::session_path_key::canonical_session_path(
+            &root_path.join("first").join("session.jsonl"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        assert_eq!(reservation_key.as_deref(), Some(first_key.as_str()));
+
+        fs::remove_file(&link).unwrap();
+        unix_fs::symlink(root_path.join("second"), &link).unwrap();
+        follow_running_session(
+            RuntimeMetadata {
+                reservation_key: &mut reservation_key,
+                session_path: &mut session_path,
+                durable_session_id: &mut durable_id,
+                session_file_key: &mut session_file_key,
+                attachments: 1,
+            },
+            Some(session_file.clone()),
+            "durable".into(),
+            &mut reservations,
+            None,
+            SessionFileKeyResolution::Known,
+        );
+        assert_eq!(reservation_key.as_deref(), Some(first_key.as_str()));
+        assert_eq!(reservations, HashSet::from([first_key.clone()]));
+
+        follow_running_session(
+            RuntimeMetadata {
+                reservation_key: &mut reservation_key,
+                session_path: &mut session_path,
+                durable_session_id: &mut durable_id,
+                session_file_key: &mut session_file_key,
+                attachments: 1,
+            },
+            Some(session_file.clone()),
+            "durable".into(),
+            &mut reservations,
+            None,
+            SessionFileKeyResolution::Fresh,
+        );
+        let second_key = crate::session_path_key::canonical_session_path(
+            &root_path.join("second").join("session.jsonl"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        assert_eq!(reservation_key.as_deref(), Some(second_key.as_str()));
+        assert_eq!(reservations, HashSet::from([second_key]));
+    }
+
     // senpi#1850: a pathless session's created file is reserved once the runtime reports it.
     #[test]
     fn a_pathless_session_reserves_the_file_its_runtime_created() {
@@ -332,12 +475,14 @@ mod tests {
                 reservation_key: &mut key,
                 session_path: &mut path,
                 durable_session_id: &mut id,
+                session_file_key: &mut None,
                 attachments: 1,
             },
             Some(created.clone()),
             "durable".into(),
             &mut reservations,
             None,
+            crate::session_registry_claims::SessionFileKeyResolution::Fresh,
         );
         let canonical =
             crate::session_path_key::canonical_session_path(std::path::Path::new(&created))
@@ -366,12 +511,14 @@ mod tests {
                 reservation_key: &mut key,
                 session_path: &mut path,
                 durable_session_id: &mut id,
+                session_file_key: &mut None,
                 attachments: 0,
             },
             Some(new.clone()),
             "next".into(),
             &mut reservations,
             None,
+            crate::session_registry_claims::SessionFileKeyResolution::Fresh,
         );
         assert_eq!(reservations, HashSet::from([new.clone()]));
         assert_eq!(key, Some(new.clone()));
@@ -384,12 +531,14 @@ mod tests {
                 reservation_key: &mut key,
                 session_path: &mut path,
                 durable_session_id: &mut id,
+                session_file_key: &mut None,
                 attachments: 0,
             },
             same_path,
             "next".into(),
             &mut reservations,
             None,
+            crate::session_registry_claims::SessionFileKeyResolution::Fresh,
         );
         assert_eq!(reservations, before);
     }

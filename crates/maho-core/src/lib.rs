@@ -208,6 +208,7 @@ pub mod session_lifecycle_types;
 pub mod session_loaded_tail;
 pub mod session_log;
 pub mod session_move;
+pub mod session_quiescence;
 pub mod session_record;
 pub mod session_recovery_identity;
 pub mod session_relocation;

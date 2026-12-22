@@ -40,6 +40,7 @@ pub struct RuntimeBuildIdInput {
     pub extensions: Vec<String>,
     pub multi_session: bool,
     pub session_runtime: Option<SessionRuntimeKind>,
+    pub no_extensions: bool,
     /// Defaults to the runtime this process was loaded from.
     pub source: Option<RuntimeSource>,
     pub platform: Option<String>,
@@ -56,6 +57,7 @@ impl RuntimeBuildIdInput {
             extensions: profile.extensions.clone(),
             multi_session: profile.multi_session,
             session_runtime: Some(profile.session_runtime),
+            no_extensions: profile.no_extensions,
             ..Self::default()
         }
     }
@@ -113,6 +115,8 @@ struct ManifestProfile {
     multi_session: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_runtime: Option<SessionRuntimeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_extensions: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +173,7 @@ fn compute_runtime_build_id_with_clock(
         plugins,
         profile: ManifestProfile {
             multi_session: input.multi_session,
+            no_extensions: input.no_extensions.then_some(true),
             session_runtime: input.session_runtime,
         },
     };
@@ -275,6 +280,7 @@ mod tests {
         RuntimeBuildIdInput {
             extensions,
             multi_session: true,
+            no_extensions: false,
             session_runtime: Some(SessionRuntimeKind::Worker),
             source: Some(RuntimeSource {
                 flavour: RuntimeFlavour::Packaged,
@@ -391,6 +397,19 @@ mod tests {
             compute_runtime_build_id_with_clock(&input(root.path(), vec![]), an_hour_later)
                 .expect("id"),
             first
+        );
+    }
+
+    #[test]
+    fn no_extensions_changes_the_runtime_build_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.js"), "a").expect("write");
+        let discovering = input(root.path(), vec![]);
+        let mut isolated = input(root.path(), vec![]);
+        isolated.no_extensions = true;
+        assert_ne!(
+            compute_runtime_build_id(&discovering).expect("discovering"),
+            compute_runtime_build_id(&isolated).expect("isolated")
         );
     }
 }

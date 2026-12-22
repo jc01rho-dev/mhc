@@ -194,6 +194,18 @@ impl ExternalAdmission {
             .holds
             .is_empty()
     }
+
+    /// senpi `hasPendingDeliveries`: a queued or restored delivery is still waiting.
+    pub fn has_pending_deliveries(&self) -> bool {
+        let ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ledger.pending.values().any(|lane| !lane.is_empty()) {
+            return true;
+        }
+        ledger.restored.values().any(|owned| owned())
+    }
     pub fn begin_input(&self, command: bool, submitted_by_command: bool) -> InputHold {
         let mut s = self
             .input
