@@ -68,6 +68,33 @@ impl fmt::Display for ChildModelScopeEmptyError {
 
 impl std::error::Error for ChildModelScopeEmptyError {}
 
+/// `task.allowedProviders` is set, but the parent session provides no available-models source,
+/// so a delegated child's model scope cannot be computed (mhc c97d1b05de).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildModelScopeUnknownError {
+    pub allowed_providers: Vec<String>,
+}
+
+impl fmt::Display for ChildModelScopeUnknownError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let listed = if self.allowed_providers.is_empty() {
+            "no provider".to_string()
+        } else {
+            self.allowed_providers
+                .iter()
+                .map(|provider| format!("\"{provider}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(
+            formatter,
+            "{ALLOWED_PROVIDERS_SETTING} in omo.json (allowing {listed}) scopes a delegated child to the models available to the session that starts it, but this session has no way to list them, so the child's model scope cannot be computed; an empty scope means every model, so the task was refused."
+        )
+    }
+}
+
+impl std::error::Error for ChildModelScopeUnknownError {}
+
 /// A child engine did not take the scope it was sent, so the child would pick models outside the
 /// list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,9 +125,10 @@ pub fn child_model_scope(
     let Some(allowed) = allowed else {
         return Ok(None);
     };
-    let models = registry
-        .map(ChildModelScopeRegistry::get_available)
-        .unwrap_or_default();
+    let Some(registry) = registry else {
+        return Err(unknown_scope_error(allowed));
+    };
+    let models = registry.get_available();
     // One entry per `(provider, id)`: the readback compares the child's scope as a set.
     let mut seen = BTreeSet::new();
     let scope: Vec<ChildScopedModel> = models
@@ -132,6 +160,20 @@ fn empty_scope_error(allowed: &[String]) -> RunnerError {
         message.clone(),
         HostError {
             message: format!("ChildModelScopeEmptyError: {message}"),
+        },
+    )
+}
+
+fn unknown_scope_error(allowed: &[String]) -> RunnerError {
+    let unknown = ChildModelScopeUnknownError {
+        allowed_providers: allowed.to_vec(),
+    };
+    let message = unknown.to_string();
+    RunnerError::caused_by(
+        RunnerFailureKind::ModelUnavailable,
+        message.clone(),
+        HostError {
+            message: format!("ChildModelScopeUnknownError: {message}"),
         },
     )
 }
@@ -333,6 +375,24 @@ mod tests {
             vec![ChildScopedModel {
                 model: model("opencodex", "gpt-6"),
             }]
+        );
+    }
+
+    #[test]
+    fn missing_registry_reports_unknown_scope_error() {
+        let error = child_model_scope(None, Some(allowed().as_slice()))
+            .expect_err("missing models source must refuse");
+        assert_eq!(error.kind(), RunnerFailureKind::ModelUnavailable);
+        assert!(
+            error.to_string().contains("has no way to list them"),
+            "{error}"
+        );
+        assert!(
+            error
+                .cause
+                .as_ref()
+                .is_some_and(|cause| cause.message.contains("ChildModelScopeUnknownError")),
+            "{error:?}"
         );
     }
 

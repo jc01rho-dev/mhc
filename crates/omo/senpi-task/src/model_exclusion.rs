@@ -3,9 +3,12 @@
 //! Also the crate's home for the `excluded-models.ts` matcher: `withoutExcludedModels` is the only
 //! thing that needs it, and both the category and agent resolvers walk registries through it.
 
+use std::sync::Arc;
+
 use maho_ai::model_execution_gate::{
     blocked_model_message, fable_blocked, fable_blocked_in, is_execution_blocked,
 };
+use omo_config_core::is_provider_allowed;
 use serde_json::Value;
 
 use crate::host::{HostError, SenpiModelRegistry};
@@ -168,5 +171,139 @@ pub fn without_kept_out_models(
         inner: registry,
         patterns,
         block_fable,
+    }
+}
+
+/// The registry as `task.allowedProviders` (`omo#10378`) leaves it for a task child: a model whose
+/// provider is not listed is neither available nor found, so every category and agent chain walk
+/// skips it like a model with no login.
+pub struct AllowedProvidersRegistry<'a> {
+    inner: &'a dyn SenpiModelRegistry,
+    allowed: Vec<String>,
+}
+
+fn filter_available_by_allowed_providers(available: Value, allowed: &[String]) -> Value {
+    let Value::Array(models) = available else {
+        return available;
+    };
+    Value::Array(
+        models
+            .into_iter()
+            .filter(|model| {
+                registry_model_key(model)
+                    .is_some_and(|key| is_provider_allowed(&key, Some(allowed)))
+            })
+            .collect(),
+    )
+}
+
+impl SenpiModelRegistry for AllowedProvidersRegistry<'_> {
+    fn get_available(&self) -> Result<Value, HostError> {
+        Ok(filter_available_by_allowed_providers(
+            self.inner.get_available()?,
+            &self.allowed,
+        ))
+    }
+
+    fn find(&self, provider: &str, model_id: &str) -> Option<Value> {
+        if is_provider_allowed(&format!("{provider}/{model_id}"), Some(&self.allowed)) {
+            self.inner.find(provider, model_id)
+        } else {
+            None
+        }
+    }
+}
+
+/// `withinAllowedProviders`: borrowed registry view holding every lookup to `allowed`.
+pub fn within_allowed_providers<'a>(
+    registry: &'a dyn SenpiModelRegistry,
+    allowed: &[String],
+) -> AllowedProvidersRegistry<'a> {
+    AllowedProvidersRegistry {
+        inner: registry,
+        allowed: allowed.to_vec(),
+    }
+}
+
+/// Owned `Arc` counterpart to [`AllowedProvidersRegistry`] for callers that return
+/// `Arc<dyn SenpiModelRegistry>` (such as `ResolveModelRegistry` in the planner).
+pub struct SharedAllowedProvidersRegistry {
+    inner: Arc<dyn SenpiModelRegistry>,
+    allowed: Vec<String>,
+}
+
+impl SenpiModelRegistry for SharedAllowedProvidersRegistry {
+    fn get_available(&self) -> Result<Value, HostError> {
+        Ok(filter_available_by_allowed_providers(
+            self.inner.get_available()?,
+            &self.allowed,
+        ))
+    }
+
+    fn find(&self, provider: &str, model_id: &str) -> Option<Value> {
+        if is_provider_allowed(&format!("{provider}/{model_id}"), Some(&self.allowed)) {
+            self.inner.find(provider, model_id)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn within_allowed_providers_shared(
+    registry: Arc<dyn SenpiModelRegistry>,
+    allowed: Vec<String>,
+) -> Arc<dyn SenpiModelRegistry> {
+    Arc::new(SharedAllowedProvidersRegistry {
+        inner: registry,
+        allowed,
+    })
+}
+
+#[cfg(test)]
+mod allowed_provider_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct StaticRegistry(Vec<Value>);
+
+    impl SenpiModelRegistry for StaticRegistry {
+        fn get_available(&self) -> Result<Value, HostError> {
+            Ok(Value::Array(self.0.clone()))
+        }
+
+        fn find(&self, provider: &str, model_id: &str) -> Option<Value> {
+            self.0
+                .iter()
+                .find(|entry| {
+                    entry.get("provider").and_then(Value::as_str) == Some(provider)
+                        && entry.get("id").and_then(Value::as_str) == Some(model_id)
+                })
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn filters_available_and_find_fail_closed_to_listed_providers() {
+        let registry = StaticRegistry(vec![
+            json!({ "provider": "opengateway", "id": "deepseek/deepseek-v4-pro" }),
+            json!({ "provider": "opencodex", "id": "deepseek/deepseek-v4-pro" }),
+            json!({ "id": "no-provider" }),
+        ]);
+        let filtered = within_allowed_providers(&registry, &["opencodex".to_string()]);
+        let available = filtered.get_available().expect("available");
+        assert_eq!(
+            available,
+            json!([{ "provider": "opencodex", "id": "deepseek/deepseek-v4-pro" }])
+        );
+        assert!(
+            filtered
+                .find("opencodex", "deepseek/deepseek-v4-pro")
+                .is_some()
+        );
+        assert!(
+            filtered
+                .find("opengateway", "deepseek/deepseek-v4-pro")
+                .is_none()
+        );
     }
 }

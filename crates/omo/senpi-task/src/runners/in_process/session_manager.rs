@@ -17,6 +17,8 @@ pub struct ChildSessionManager {
     session_file: PathBuf,
     session_id: String,
     spawned_by: Option<crate::runners::child_ancestry::SpawnedBy>,
+    provider_request_gate:
+        Option<crate::runners::in_process::child_loader::ChildResourceLoaderConfig>,
     header_written: Mutex<bool>,
 }
 
@@ -46,6 +48,7 @@ impl ChildSessionManager {
             session_file: Path::new(session_dir).join(format!("{stamp}_{session_id}.jsonl")),
             session_id,
             spawned_by,
+            provider_request_gate: None,
             header_written: Mutex::new(false),
         })
     }
@@ -58,6 +61,7 @@ impl ChildSessionManager {
             session_file: session_path.to_path_buf(),
             session_id: String::new(),
             spawned_by: None,
+            provider_request_gate: None,
             header_written: Mutex::new(true),
         }
     }
@@ -72,6 +76,20 @@ impl ChildSessionManager {
 
     pub fn session_file(&self) -> &Path {
         &self.session_file
+    }
+
+    pub fn with_provider_request_gate(
+        mut self,
+        gate: crate::runners::in_process::child_loader::ChildResourceLoaderConfig,
+    ) -> Self {
+        self.provider_request_gate = Some(gate);
+        self
+    }
+
+    pub fn provider_request_gate(
+        &self,
+    ) -> Option<&crate::runners::in_process::child_loader::ChildResourceLoaderConfig> {
+        self.provider_request_gate.as_ref()
     }
 
     pub fn append_message(&self, message: &Value) -> io::Result<()> {

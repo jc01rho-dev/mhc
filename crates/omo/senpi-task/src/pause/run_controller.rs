@@ -1,6 +1,7 @@
 //! Whole-run pause transaction coordinator (`pause/run-controller.ts`).
 use super::{
     admission_barrier::{AdmissionParticipant, AdmissionState, ResumeCredential},
+    native_child_pause::NativePauseError,
     ports::{ObservedHold, RunPauseOwner, RunRef},
     registry::*,
 };
@@ -90,9 +91,54 @@ struct ResumeTransaction {
     credential: ResumeCredential,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantFailure {
+    pub key: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeFailure {
     pub key: String,
     pub reason: String,
+    pub code: &'static str,
+}
+/// The failure code a Resume warning names (`ResumeFailure["code"]`). Only the typed native
+/// refusals keep their own code; the raw reason is never shown to the person.
+fn resume_failure_code(error: &PauseError) -> &'static str {
+    match error {
+        PauseError::Native(native) => match native {
+            NativePauseError::Unavailable { .. } | NativePauseError::Refused { .. } => {
+                native.code()
+            }
+            NativePauseError::Engine(_) => "resume_failed",
+        },
+        // The fork's pause ports answer failures as messages; name the code the message carries
+        // when it is one of the refusals upstream reports as its own type.
+        PauseError::Message(text) => {
+            if text.contains("native_pause_unavailable")
+                || text.contains("without native run pause")
+            {
+                "native_pause_unavailable"
+            } else if text.contains("native_resume_refused")
+                || text.contains("refused the run Resume")
+            {
+                "native_resume_refused"
+            } else if text.contains("paused_child_owned_elsewhere")
+                || text.contains("owner is still alive")
+            {
+                "paused_child_owned_elsewhere"
+            } else if text.contains("paused_child_lost")
+                || text.contains("transcript unavailable")
+                || text.contains("paused ownership changed")
+            {
+                "paused_child_lost"
+            } else if text.contains("respawn_failed") {
+                "respawn_failed"
+            } else {
+                "resume_failed"
+            }
+        }
+        _ => "resume_failed",
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunResumeResult {
@@ -359,7 +405,11 @@ impl RunPauseController {
     }
     /// After the bounded retries a released Resume still could not reach these participants: each
     /// run ends with its reason, so no child stays paused under a Stop nobody holds any more (#12249).
-    pub async fn end_lost(&self, parent: &str, seq: u64) -> Result<Vec<ResumeFailure>, PauseError> {
+    pub async fn end_lost(
+        &self,
+        parent: &str,
+        seq: u64,
+    ) -> Result<Vec<ParticipantFailure>, PauseError> {
         let mut failures = vec![];
         let Some(record) = self.registry.load(parent)? else {
             return Ok(failures);
@@ -380,7 +430,7 @@ impl RunPauseController {
                     self.registry.drop(parent, seq, &participant.key)?;
                 }
                 Ok(false) => {}
-                Err(error) => failures.push(ResumeFailure {
+                Err(error) => failures.push(ParticipantFailure {
                     key: participant.key.clone(),
                     reason: format!("ending the lost run failed: {error}"),
                 }),
@@ -455,6 +505,7 @@ impl RunPauseController {
         let result = match self.effects.resume(participant, request, credential).await {
             Ok(result) => result,
             Err(error) => {
+                let code = resume_failure_code(&error);
                 let reason = format!("resume failed: {error}");
                 eprintln!(
                     "[senpi-task] run resume failed for a lost participant: {parent} {}: {reason}",
@@ -468,6 +519,7 @@ impl RunPauseController {
                     ResumeOne::Failure(ResumeFailure {
                         key: participant.key.clone(),
                         reason,
+                        code,
                     })
                 } else {
                     ResumeOne::Superseded

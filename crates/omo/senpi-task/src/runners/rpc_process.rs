@@ -17,7 +17,7 @@ use crate::runners::rpc::process::{RpcChildProcess, RpcSpawnDescriptor};
 use crate::runners::rpc::protocol_client::{
     MalformedLineHandler, RpcClientPort, RpcProtocolClient, RpcProtocolClientOptions,
 };
-use crate::runners::rpc::spawn::{RpcSpawnRuntime, build_rpc_spawn};
+use crate::runners::rpc::spawn::{RpcSpawnRuntime, try_build_rpc_spawn};
 use crate::runners::types::{ChildExitOutcome, RpcRunnerSpec, RpcSpawnSpec};
 use crate::runners::{RunnerFailure, RunnerFailureKind};
 
@@ -68,6 +68,7 @@ pub struct RpcProcessRunnerOptions {
     pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// omo.json `task.allowedProviders` (live): when set, the child gets its model scope from it.
     pub allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    pub engine_refuses_provider_requests: Option<crate::provider_request_gate::EngineRefusalProbe>,
     /// The parent's available model values at launch, for the allowedProviders scope.
     pub model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
@@ -77,6 +78,8 @@ type StartRefusal = (
     String,
     Option<crate::manager::start_failure_cause::StartCause>,
 );
+type CheckedBuildSpawn =
+    Arc<dyn Fn(&RpcRunnerSpec) -> Result<RpcSpawnDescriptor, RunnerFailure> + Send + Sync>;
 
 pub struct RpcProcessRunner {
     fallback_chain_deadline_ms: u64,
@@ -85,7 +88,7 @@ pub struct RpcProcessRunner {
     exclude_models: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     pending_teardowns: Mutex<Vec<JoinHandle<()>>>,
     spawn_child: SpawnChild,
-    build_spawn: BuildSpawn,
+    build_spawn: CheckedBuildSpawn,
     heartbeat_interval_ms: u64,
     on_malformed_line: Option<MalformedLineHandler>,
     now: Clock,
@@ -93,6 +96,7 @@ pub struct RpcProcessRunner {
     inherited_extensions: Vec<String>,
     designated_chain_only: bool,
     allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    engine_refuses_provider_requests: Option<crate::provider_request_gate::EngineRefusalProbe>,
     model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
 
@@ -122,14 +126,30 @@ impl RpcProcessRunner {
             spawn_child: options.spawn_child.unwrap_or_else(|| {
                 Arc::new(|descriptor| Arc::new(RpcChildProcess::spawn(descriptor)))
             }),
-            build_spawn: options.build_spawn.unwrap_or_else(|| {
-                // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
-                let runtime = RpcSpawnRuntime {
-                    on_warning: options.on_warning.clone(),
-                    ..Default::default()
-                };
-                Arc::new(move |spec| build_rpc_spawn(spec, &runtime))
-            }),
+            build_spawn: match options.build_spawn {
+                Some(build_spawn) => Arc::new(move |spec: &RpcRunnerSpec| {
+                    let descriptor = build_spawn(spec);
+                    if spec.require_ancestry
+                        && !descriptor.args.iter().any(|arg| arg == "--spawned-by")
+                    {
+                        return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+                            "the child spawn command does not pass --spawned-by",
+                        )
+                        .failure);
+                    }
+                    Ok(descriptor)
+                }),
+                None => {
+                    // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
+                    let runtime = RpcSpawnRuntime {
+                        on_warning: options.on_warning.clone(),
+                        ..Default::default()
+                    };
+                    Arc::new(move |spec: &RpcRunnerSpec| {
+                        try_build_rpc_spawn(spec, &runtime).map_err(|error| error.failure)
+                    })
+                }
+            },
             heartbeat_interval_ms: options
                 .heartbeat_interval_ms
                 .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS),
@@ -143,6 +163,7 @@ impl RpcProcessRunner {
             inherited_extensions: options.inherited_extensions,
             designated_chain_only: options.designated_chain_only,
             allowed_providers: options.allowed_providers,
+            engine_refuses_provider_requests: options.engine_refuses_provider_requests,
             model_scope_source: options.model_scope_source,
         }
     }
@@ -169,6 +190,24 @@ impl RpcProcessRunner {
     pub fn start(&self, spec_input: &RpcRunnerSpec) -> Result<Arc<RpcChildHandle>, RunnerFailure> {
         let mut spec = spec_input.clone();
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        crate::provider_request_gate::refuse_child_when_engine_cannot_enforce(
+            allowed.as_deref(),
+            self.engine_refuses_provider_requests.as_ref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
+        if allowed.is_some() {
+            spec.require_ancestry = true;
+        }
+        crate::provider_request_gate::refuse_launch_outside_allowed_providers(
+            spec.model.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
+        crate::provider_request_gate::refuse_ungated_dag_child(
+            allowed.is_some() && crate::runners::rpc::spawn::is_dag_owned_child(&spec),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
         crate::child_model_scope::scope_rpc_spec(&mut spec, allowed.as_deref(), || {
             self.model_scope_source
                 .as_ref()
@@ -188,7 +227,7 @@ impl RpcProcessRunner {
             spec.extensions = Some(self.inherited_extensions.clone());
         }
         (self.model_admission)(&spec)?;
-        let descriptor = (self.build_spawn)(&spec);
+        let descriptor = (self.build_spawn)(&spec)?;
         let child = (self.spawn_child)(&descriptor);
         let protocol = Arc::new(RpcProtocolClient::new(
             child,

@@ -432,6 +432,17 @@ impl RunPauseEffects for EngineRunPauseEffects {
     }
 }
 
+/// The host a Resume-failure warning is delivered through (upstream run-pause-bridge
+/// `native.getPauseState` + `native.notifyResumeFailure`): the live hold projection and the
+/// owning parent's own warning channel. Implemented by the task runtime context.
+pub trait ResumeFailureNotifier: Send + Sync {
+    /// The host's pause projection right now, `None` when it reports none.
+    fn pause_state(&self) -> Option<crate::engine_hold_reader::EngineHoldState>;
+    /// Shows a warning to `parent_session_id` only when it is this context's session; returns
+    /// whether it was shown.
+    fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool;
+}
+
 /// The engine's pause controller: the registry, the controller, and the barrier they share.
 pub struct EngineRunPause {
     pub registry: Arc<PauseRegistry>,
@@ -554,6 +565,7 @@ impl EngineRunPause {
                 vec![senpi_task::pause::run_controller::ResumeFailure {
                     key: parent_session_id.into(),
                     reason: error.to_string(),
+                    code: "resume_failed",
                 }]
             }
         }
@@ -569,10 +581,10 @@ impl EngineRunPause {
         &self,
         parent_session_id: &str,
         pause_seq: u64,
-    ) -> Vec<senpi_task::pause::run_controller::ResumeFailure> {
+    ) -> Vec<senpi_task::pause::run_controller::ParticipantFailure> {
         match block_on_nested(self.controller.end_lost(parent_session_id, pause_seq)) {
             Ok(failures) => failures,
-            Err(error) => vec![senpi_task::pause::run_controller::ResumeFailure {
+            Err(error) => vec![senpi_task::pause::run_controller::ParticipantFailure {
                 key: parent_session_id.into(),
                 reason: error.to_string(),
             }],
