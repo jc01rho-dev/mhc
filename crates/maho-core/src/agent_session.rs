@@ -23513,14 +23513,13 @@ impl AgentSession {
         let release_runner = runner.clone();
         let handler_session = self.clone();
         let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
-            if let Some(mut runner) = runner {
-                if let Err(error) =
+            if let Some(mut runner) = runner
+                && let Err(error) =
                     Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
-                {
-                    handler_session.emit(AgentSessionEvent::ContinuationError {
-                        error_message: error.to_string(),
-                    });
-                }
+            {
+                handler_session.emit(AgentSessionEvent::ContinuationError {
+                    error_message: error.to_string(),
+                });
             }
         }));
         let yielded = async move {
