@@ -364,7 +364,7 @@ impl AgentDeadlineTracker {
     }
 
     async fn expire(&self, kind: TurnDeadlineKind, generation: u64) -> Result<(), String> {
-        let (deadline, turn) = {
+        let (deadline, turn, scope) = {
             let mut state = self.state.lock().map_err(|error| error.to_string())?;
             let current_generation = match kind {
                 TurnDeadlineKind::Inactivity => state.inactivity_generation,
@@ -403,7 +403,9 @@ impl AgentDeadlineTracker {
                 elapsed_ms: (self.now)().saturating_sub(state.started_at_ms),
             };
             state.deadline = Some(deadline);
-            (deadline, state.turn)
+            // The scope is read with the turn: a turn armed while the stop is recorded replaces it,
+            // and this stop must not end that turn.
+            (deadline, state.turn, state.handler_scope)
         };
         if let Err(error) = self.session.record_deadline_stop(&deadline) {
             // The stop still happens; only its durable hold entry is missing.
@@ -416,9 +418,6 @@ impl AgentDeadlineTracker {
             return Ok(());
         }
         let abort_started_at = (self.now)();
-        // The scope token fixed when this tracker armed: the turn this stop belongs to, not whatever
-        // turn is current by the time the abort or the handler release runs.
-        let scope = self.state.lock().ok().and_then(|state| state.handler_scope);
         let abort_turn = scope.unwrap_or(turn);
         let mut aborting = tokio::spawn(self.session.abort_turn_for_deadline(abort_turn));
         let grace = Duration::from_millis(TURN_DEADLINE_GRACE_MS);

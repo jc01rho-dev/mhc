@@ -1909,9 +1909,14 @@ impl SessionManager {
                 self.reset_to_new_session(with_file_name_id(&current, options));
                 self.sync_session_file_ownership();
                 self.check_session_hold()?;
-                self.rewrite_file();
-                self.deferred_migration = None;
-                self.flushed = true;
+                if self.rewrite_file() == RewriteOutcome::Written {
+                    self.deferred_migration = None;
+                    self.flushed = true;
+                } else {
+                    // No header reached the disk: an append now would leave a headerless file.
+                    self.deferred_migration = Some(current);
+                    self.flushed = false;
+                }
                 return Ok(());
             }
             // Repair a torn tail only after the loader accepted the header (senpi#8483): even adding a newline
@@ -7027,6 +7032,24 @@ mod tests {
             std::fs::read_to_string(&corrupt).expect("unchanged"),
             "not json\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_file_whose_header_cannot_be_written_takes_no_append() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let empty = tmp.path().join("empty.jsonl");
+        std::fs::write(&empty, "").expect("write");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("read-only dir");
+        let mut manager =
+            SessionManager::open(&empty.to_string_lossy(), Some(&dir), None, None).expect("open");
+        manager.append_message(json!({"role": "user", "content": "hi"}));
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore");
+        assert_eq!(std::fs::read_to_string(&empty).expect("unchanged"), "");
     }
 
     #[test]
