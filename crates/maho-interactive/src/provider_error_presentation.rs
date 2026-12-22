@@ -470,6 +470,7 @@ mod retry_episode_tests {
         excluded = message.clone();
         excluded.error_cause = Some(AssistantErrorCause::ModelConfig {
             model: "fixture".into(),
+            pool_empty: None,
         });
         assert!(!is_retryable_provider_message(&excluded, 128_000));
 

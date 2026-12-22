@@ -262,7 +262,7 @@ mod tests {
         // Given
         let totals = Arc::new(Mutex::new(Totals::default()));
         let mut first = ToolExecutionCacheMemory::new(Arc::clone(&totals));
-        let mut second = ToolExecutionCacheMemory::new(Arc::clone(&totals));
+        let second = ToolExecutionCacheMemory::new(Arc::clone(&totals));
         first.store_lines(80, &["first".into()]);
         first.finalize_result(99);
         first.set_images(3);
