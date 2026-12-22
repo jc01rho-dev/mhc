@@ -31766,6 +31766,22 @@ mod retry_cancellation_queue {
     }
 
     #[tokio::test]
+    async fn a_refused_retry_continuation_does_not_leave_the_next_start_reading_retry() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        session.state().pending_agent_end = Some(PendingAgentEnd { retry: true });
+        session.settle_refused_continuation(maho_agent::AgentContinueError::NoMessages);
+        assert!(
+            session
+                .state()
+                .pending_agent_end
+                .as_ref()
+                .is_some_and(|pending| !pending.retry),
+            "a continuation that never started is not a retry"
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
     async fn a_queued_start_after_a_cancelled_retry_reports_queued() {
         let (session, _requests) =
             retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);

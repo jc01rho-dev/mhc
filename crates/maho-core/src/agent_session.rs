@@ -14232,6 +14232,11 @@ impl AgentSession {
         if self.agent.signal().is_none() {
             self.clear_tool_barrier();
         }
+        // A retry continuation that never started must not make the next start read as a retry.
+        let mut state = self.state();
+        if let Some(pending) = state.pending_agent_end.as_mut() {
+            pending.retry = false;
+        }
     }
 
     /// senpi `_sessionCanContinue` (senpi#3968, senpi#8783): whether the session's own context can continue
