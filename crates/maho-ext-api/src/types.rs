@@ -1974,6 +1974,11 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_browser_engine(&self) -> Option<&'static str> {
         None
     }
+    /// senpi `AgentEndEvent.continuation` (senpi#3900): the core's decision for the last agent_end,
+    /// `"retry" | "queued" | "settled" | "required-compaction"` once decided, `None` until then.
+    fn last_agent_end_continuation(&self) -> Option<&'static str> {
+        None
+    }
     /// senpi `getTelemetryPermitted` (senpi#7446): whether telemetry attributed to this session may be collected
     /// or delivered now - the host permits it AND every caller granted it. `false` when no session backs it.
     fn get_telemetry_permitted(&self) -> bool {
@@ -3093,6 +3098,12 @@ impl ExtensionContext {
     }
     pub fn has_pending_messages(&self) -> Result<bool, ExtensionFailure> {
         Ok(self.actions()?.has_pending_messages())
+    }
+    /// senpi `AgentEndEvent.continuation` (senpi#3900): `"retry" | "queued" | "settled" |
+    /// "required-compaction"` once the core decided how the last agent_end continues; `None` while the
+    /// decision is pending.
+    pub fn last_agent_end_continuation(&self) -> Result<Option<&'static str>, ExtensionFailure> {
+        Ok(self.actions()?.last_agent_end_continuation())
     }
     pub async fn request_reload(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.request_reload().await

@@ -33,6 +33,7 @@ pub fn collect_turn_end_liveness_input(
     stop_and_pending: (bool, bool),
     monitor: &MonitorAwareGoalContinuation,
     now: i64,
+    continuation: Option<&str>,
 ) -> Result<TurnEndLivenessInput, ExtensionFailure> {
     let (event, branch) = end;
     let (deadline_stop, pending) = stop_and_pending;
@@ -64,7 +65,7 @@ pub fn collect_turn_end_liveness_input(
     if monitor.has_staged_recovery() {
         expectations.push(WakeExpectation::RecoveryStaged);
     }
-    if ctx.has_pending_messages()? {
+    if matches!(continuation, None | Some("queued")) && ctx.has_pending_messages()? {
         expectations.push(if ctx.has_queued_person_input()? {
             WakeExpectation::UserInputQueued
         } else {
@@ -89,10 +90,23 @@ pub fn collect_turn_end_liveness_input(
     Ok(TurnEndLivenessInput {
         is_child_session: ctx.session_manager.is_child_session(),
         mode: ctx.mode,
-        ended_by: classify_turn_end(event),
+        ended_by: match continuation {
+            None => classify_turn_end(event),
+            Some(_) => {
+                // A decided continuation classifies the end as settled, not as a retry (senpi#3900).
+                let mut classified = event.clone();
+                classified.will_retry = false;
+                classify_turn_end(&classified)
+            }
+        },
         ledger_hold,
-        will_retry: event.will_retry,
+        will_retry: match continuation {
+            None => event.will_retry,
+            Some("retry") => true,
+            Some(_) => false,
+        },
         deadline_stop,
+        required_compaction: continuation == Some("required-compaction"),
         goal_stopped: goal
             .is_some_and(|goal| matches!(goal.status, GoalStatus::Paused | GoalStatus::Blocked)),
         open_work,
@@ -323,6 +337,7 @@ mod tests {
             (false, false),
             &monitor,
             1000,
+            None,
         )
         .unwrap();
         assert_eq!(input.ended_by, "clean");
@@ -363,12 +378,64 @@ mod tests {
             (true, false),
             &monitor,
             1000,
+            None,
         )
         .unwrap();
         assert_eq!(input.ended_by, "provider-error");
         assert!(!input.will_retry);
         assert!(input.deadline_stop);
         assert_eq!(input.open_work, OpenWork::None);
+    }
+
+    /// senpi#3900: before the host decides, the turn-end input keeps the predicted retry; a decided
+    /// continuation overrides it (`retry`, `queued`, `settled`, `required-compaction`).
+    #[test]
+    fn a_decided_continuation_overrides_the_predicted_retry() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let mut ctx = crate::test_context::context();
+        ctx.cwd = dir.path().into();
+        ctx.agent_dir = dir.path().join("agent");
+        let _session = crate::test_context::bind_session(&mut ctx);
+        let monitor = MonitorAwareGoalContinuation::default();
+        let predicted = faux_end_event("completed step", true);
+        let pending = collect_turn_end_liveness_input(
+            &ctx,
+            (&predicted, &[]),
+            None,
+            None,
+            (false, false),
+            &monitor,
+            1000,
+            None,
+        )
+        .unwrap();
+        assert!(pending.will_retry);
+        assert!(!pending.required_compaction);
+        assert_eq!(pending.ended_by, "clean");
+        for (continuation, will_retry, required_compaction) in [
+            ("retry", true, false),
+            ("queued", false, false),
+            ("settled", false, false),
+            ("required-compaction", false, true),
+        ] {
+            let decided = collect_turn_end_liveness_input(
+                &ctx,
+                (&predicted, &[]),
+                None,
+                None,
+                (false, false),
+                &monitor,
+                1000,
+                Some(continuation),
+            )
+            .unwrap();
+            assert_eq!(decided.will_retry, will_retry, "{continuation}");
+            assert_eq!(
+                decided.required_compaction, required_compaction,
+                "{continuation}"
+            );
+            assert_eq!(decided.ended_by, "clean", "{continuation}");
+        }
     }
 
     #[test]
@@ -394,6 +461,7 @@ mod tests {
             ledger_hold: None,
             will_retry: false,
             deadline_stop: false,
+            required_compaction: false,
             goal_stopped: false,
             open_work: OpenWork::None,
             continuation_queued: None,
@@ -451,6 +519,7 @@ mod tests {
             (false, false),
             &MonitorAwareGoalContinuation::default(),
             1000,
+            None,
         )
         .unwrap();
         assert_eq!(input.open_work, OpenWork::OpenTodos { count: 2 });
@@ -465,6 +534,7 @@ mod tests {
             ledger_hold: None,
             will_retry: false,
             deadline_stop: false,
+            required_compaction: false,
             goal_stopped: false,
             open_work: OpenWork::OpenTodos { count: 1 },
             continuation_queued: None,
@@ -547,6 +617,7 @@ mod tests {
             ledger_hold: None,
             will_retry: false,
             deadline_stop: false,
+            required_compaction: false,
             goal_stopped: false,
             open_work: OpenWork::None,
             continuation_queued: None,

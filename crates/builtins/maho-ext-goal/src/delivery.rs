@@ -11,6 +11,14 @@ use std::sync::{
 
 pub const TODO_WAITING_STATUS_KEY: &str = "todo-waiting";
 
+/// A turn-end liveness report deferred until the host decides how the agent_end continues (senpi#3900).
+struct PendingTurnEndReport {
+    goal: Option<Goal>,
+    todo_outcome: Option<String>,
+    deadline_stop: bool,
+    continuation_pending: bool,
+}
+
 pub struct GoalDelivery {
     runtime: Arc<GoalRuntime>,
     reference: crate::accounting_hooks::GoalStoreReference,
@@ -31,6 +39,7 @@ pub struct GoalDelivery {
     /// The id of an entry such that no entry on the branch up to and including it holds a
     /// non-empty todo state, as of the last `agent_end` (see `agent_end_branch`).
     todo_free_through: Mutex<Option<String>>,
+    pending_report: Mutex<Option<PendingTurnEndReport>>,
 }
 impl GoalDelivery {
     pub fn new(
@@ -71,6 +80,7 @@ impl GoalDelivery {
             last_agent_end: Default::default(),
             last_todo_outcome: Default::default(),
             todo_free_through: Mutex::new(None),
+            pending_report: Mutex::new(None),
         }
     }
     /// `session_tree` in goal/index.ts: a tree move restarts the todo-owed reminder chain.
@@ -458,6 +468,54 @@ impl GoalDelivery {
             ));
         }
     }
+    /// senpi `reportPendingEnd`: an agent_end whose continuation the host decided reports its liveness now
+    /// (senpi#3900). An earlier `agent_settled` walk can run detached (omo#11419), so only a decided end is
+    /// consumed.
+    async fn report_pending_turn_end(
+        &self,
+        ctx: &ExtensionContext,
+    ) -> Result<(), ExtensionFailure> {
+        if self.pending_report.lock().map_err(failure)?.is_none() {
+            return Ok(());
+        }
+        let Some(continuation) = ctx.last_agent_end_continuation()? else {
+            return Ok(());
+        };
+        let Some(state) = self.pending_report.lock().map_err(failure)?.take() else {
+            return Ok(());
+        };
+        let ended = self
+            .last_agent_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(ended) = ended else {
+            return Ok(());
+        };
+        let branch = ctx.session_manager.get_branch();
+        let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
+            ctx,
+            (&ended, &branch),
+            state.goal.as_ref(),
+            state.todo_outcome.as_deref(),
+            (state.deadline_stop, state.continuation_pending),
+            &*self.runtime.monitor.lock().map_err(failure)?,
+            (self.now)() as i64,
+            Some(continuation),
+        )?;
+        crate::turn_end_liveness_report::report_turn_end_liveness(&self.api, ctx, &input, &branch);
+        if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref() {
+            service.turn_end(serde_json::to_value(&input).map_err(failure)?);
+        }
+        *self.last_facts.lock().map_err(failure)? =
+            Some(crate::lifecycle_facts::GoalLifecycleFacts {
+                goal: state.goal,
+                input: Some(input),
+                todo_outcome: state.todo_outcome,
+            });
+        Ok(())
+    }
+
     pub async fn event(
         self: &Arc<Self>,
         event: &ExtensionEvent,
@@ -529,6 +587,7 @@ impl GoalDelivery {
                     .last_facts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *self.pending_report.lock().map_err(failure)? = None;
                 let reference = self.reference.clone();
                 let context = ctx.clone();
                 let monitor = self.runtime.monitor.clone();
@@ -567,6 +626,8 @@ impl GoalDelivery {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let branch = context.session_manager.get_branch();
+                            let continuation =
+                                context.last_agent_end_continuation().unwrap_or(None);
                             match crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                                 &context,
                                 (end_event, &branch),
@@ -578,6 +639,7 @@ impl GoalDelivery {
                                 ),
                                 &monitor,
                                 now() as i64,
+                                continuation,
                             ) {
                                 Ok(input) => Some(input),
                                 Err(error) => {
@@ -657,12 +719,16 @@ impl GoalDelivery {
                     }
                 }
             }
-            ExtensionEvent::AgentStart if self.pending.swap(false, Ordering::AcqRel) => {
-                self.runtime
-                    .monitor
-                    .lock()
-                    .map_err(failure)?
-                    .note_continuation_started();
+            ExtensionEvent::AgentStart => {
+                // senpi `reportPendingEnd`: the decided end reports before this run's own start clears it.
+                self.report_pending_turn_end(ctx).await?;
+                if self.pending.swap(false, Ordering::AcqRel) {
+                    self.runtime
+                        .monitor
+                        .lock()
+                        .map_err(failure)?
+                        .note_continuation_started();
+                }
             }
             ExtensionEvent::AgentEnd {
                 messages,
@@ -792,24 +858,14 @@ impl GoalDelivery {
                         (self.pending.load(Ordering::Acquire), &sources),
                         ctx.todo_turn_end_backstop_enabled()?,
                     )?;
-                let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
-                    ctx,
-                    (&ended, &branch),
-                    goal,
-                    Some(&outcome),
-                    (
-                        crate::turn_end_liveness_report::deadline_stop_pending(&branch),
-                        self.pending.load(Ordering::Acquire),
-                    ),
-                    &*self.runtime.monitor.lock().map_err(failure)?,
-                    (self.now)() as i64,
-                )?;
-                crate::turn_end_liveness_report::report_turn_end_liveness(
-                    &self.api, ctx, &input, &branch,
-                );
-                if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref() {
-                    service.turn_end(serde_json::to_value(&input).map_err(failure)?);
-                }
+                let deadline_stop = crate::turn_end_liveness_report::deadline_stop_pending(&branch);
+                let continuation_pending = self.pending.load(Ordering::Acquire);
+                // An agent_end prediction can still be cancelled or refused. The host decides whether a queued
+                // input or retry actually continues the run after these handlers return (senpi#3900).
+                let defer_report = ended.will_retry
+                    || (ctx.has_pending_messages()?
+                        && !continuation_pending
+                        && outcome != "delivered");
                 *self
                     .last_agent_end
                     .lock()
@@ -818,12 +874,39 @@ impl GoalDelivery {
                     .last_todo_outcome
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.clone());
-                *self.last_facts.lock().map_err(failure)? =
-                    Some(crate::lifecycle_facts::GoalLifecycleFacts {
+                if defer_report {
+                    *self.pending_report.lock().map_err(failure)? = Some(PendingTurnEndReport {
                         goal: goal.cloned(),
-                        input: Some(input),
-                        todo_outcome: Some(outcome.clone()),
+                        todo_outcome: Some(outcome),
+                        deadline_stop,
+                        continuation_pending,
                     });
+                } else {
+                    let continuation = ctx.last_agent_end_continuation()?;
+                    let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
+                        ctx,
+                        (&ended, &branch),
+                        goal,
+                        Some(&outcome),
+                        (deadline_stop, continuation_pending),
+                        &*self.runtime.monitor.lock().map_err(failure)?,
+                        (self.now)() as i64,
+                        continuation,
+                    )?;
+                    crate::turn_end_liveness_report::report_turn_end_liveness(
+                        &self.api, ctx, &input, &branch,
+                    );
+                    if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref()
+                    {
+                        service.turn_end(serde_json::to_value(&input).map_err(failure)?);
+                    }
+                    *self.last_facts.lock().map_err(failure)? =
+                        Some(crate::lifecycle_facts::GoalLifecycleFacts {
+                            goal: goal.cloned(),
+                            input: Some(input),
+                            todo_outcome: Some(outcome),
+                        });
+                }
                 self.lifecycle.goal_lifecycle_changed(goal);
             }
             ExtensionEvent::HeldWakesReleased { sources } => {
@@ -862,6 +945,8 @@ impl GoalDelivery {
                 .await?;
             }
             ExtensionEvent::AgentSettled => {
+                // senpi `reportPendingEnd`: a settled end with a decided continuation reports here (senpi#3900).
+                self.report_pending_turn_end(ctx).await?;
                 // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
                 let due = {
                     let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
@@ -900,6 +985,7 @@ impl GoalDelivery {
             }
             ExtensionEvent::SessionShutdown(_) => {
                 self.lifecycle.retire();
+                *self.pending_report.lock().map_err(failure)? = None;
                 self.neutral_lifecycle.lock().map_err(failure)?.take();
                 *self.last_facts.lock().map_err(failure)? = None;
                 *self.todo_free_through.lock().map_err(failure)? = None;

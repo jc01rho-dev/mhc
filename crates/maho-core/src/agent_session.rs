@@ -355,6 +355,21 @@ enum ContinuationBoundary {
     AgentBeforeSettle,
 }
 
+/// senpi `_pendingAgentEnd`: the agent_end still awaiting the host's continuation decision, and whether the
+/// continuation that starts its next run is a retry (senpi#3900).
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingAgentEnd {
+    retry: bool,
+}
+
+/// senpi `retryOutcome` for one agent_end: the retry loop settled the run, or its retry was cancelled
+/// (`auto_retry_end` "Retry cancelled") with a queued input still admitted by the queue decision (senpi#3900).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnRetryOutcome {
+    Settled,
+    RetryCancelled,
+}
+
 /// senpi#7985 `StopKeptPersonInput` pending state: the kept input runs once the stopped run ended AND the
 /// caller's Stop work released it.
 pub struct KeptPersonPending {
@@ -373,6 +388,10 @@ impl KeptPersonPending {
     fn run_ended(&self) {
         self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
         self.maybe_run();
+    }
+    /// senpi `StopKeptPersonInput.hasKeptInput` (the pending half): the stopped run has not ended yet.
+    fn has_kept_input(&self) -> bool {
+        !self.ended.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn maybe_run(&self) {
         if !self.ended.load(std::sync::atomic::Ordering::SeqCst)
@@ -1063,6 +1082,13 @@ struct AgentSessionState {
     user_aborted: bool,
     abort_source: Option<maho_ext_api::AbortSource>,
     abort_provenance: crate::agent_abort_provenance::AgentAbortProvenance,
+    /// senpi `_pendingAgentEnd`: an agent_end awaiting the host's continuation decision (senpi#3900).
+    pending_agent_end: Option<PendingAgentEnd>,
+    /// senpi `AgentEndEvent.continuation`: how the last agent_end continues, decided before the next
+    /// `agent_start` or `agent_settled`; `None` until then.
+    agent_end_continuation: Option<&'static str>,
+    /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
+    resume_queue_after_abort: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
     hint_deadline_ms: Option<f64>,
     cumulative_hinted_wait_ms: f64,
@@ -3196,6 +3222,11 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         // A parked wake is drained by `resume_parked_engine_wakes` once the replacement is live.
         self.session()
             .is_ok_and(|session| session.pending_message_count() > 0)
+    }
+    fn last_agent_end_continuation(&self) -> Option<&'static str> {
+        self.session()
+            .ok()
+            .and_then(|session| session.state().agent_end_continuation)
     }
     fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
         Box::pin(async move {
@@ -5779,6 +5810,9 @@ impl AgentSession {
             user_aborted: false,
             abort_source: None,
             abort_provenance: Default::default(),
+            pending_agent_end: None,
+            agent_end_continuation: None,
+            resume_queue_after_abort: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
             cumulative_hinted_wait_ms: 0.0,
@@ -6267,6 +6301,12 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    if let Some(pending) = state.pending_agent_end.take() {
+                        // senpi `_emitExtensionEvent`: a retry continuation reads `retry`, any other start
+                        // `queued` (senpi#3900).
+                        state.agent_end_continuation =
+                            Some(if pending.retry { "retry" } else { "queued" });
+                    }
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
                     state.queued_input_ages.note_run_started();
                     *lock(&self.stop_interrupt) = None;
@@ -6939,6 +6979,12 @@ impl AgentSession {
     ) {
         use maho_agent::types::AgentEvent;
         use maho_ext_api::{EventKind, ExtensionEvent};
+        if matches!(event, AgentEvent::AgentEnd { .. }) {
+            // senpi `_pendingAgentEnd`: an agent_end awaits the host's continuation decision (senpi#3900).
+            let mut state = self.state();
+            state.pending_agent_end = Some(PendingAgentEnd::default());
+            state.agent_end_continuation = None;
+        }
         let kind = match event {
             AgentEvent::AgentStart => EventKind::AgentStart,
             AgentEvent::AgentEnd { .. } => EventKind::AgentEnd,
@@ -11203,15 +11249,27 @@ impl AgentSession {
         }
     }
 
-    /// senpi#7985 `_canRunKeptQueue`: the kept person input may run when nothing is streaming, no run is
-    /// active, no automatic hold is live beyond the Stop's own, no human continuation is required, and the
-    /// agent still holds queued messages, a person's among them.
+    /// senpi#7985 `_canRunKeptQueue` as the kept person input uses it: a person's input is among the queued.
     fn can_run_kept_person_queue(&self) -> bool {
+        self.can_run_kept_queue() && self.person_input_queued()
+    }
+
+    /// senpi `_canRunKeptQueue`: a kept queue starts a run when nothing is streaming, no run is active, no
+    /// automatic hold is live beyond the Stop's own, no human continuation is required, and input is queued.
+    fn can_run_kept_queue(&self) -> bool {
         !self.is_streaming()
             && !self.agent_run_active.load(Ordering::SeqCst)
             && !self.automatic_input_hold_live_after_stop()
             && !self.requires_human_continuation()
             && self.agent.has_queued_messages()
+    }
+
+    /// senpi `StopKeptPersonInput.hasKeptInput`: the kept input has not run yet and a person's input is still
+    /// queued (senpi#3900).
+    fn stop_kept_person_input_has_kept_input(&self) -> bool {
+        lock(&self.stop_kept_person_input)
+            .as_ref()
+            .is_some_and(|pending| pending.has_kept_input())
             && self.person_input_queued()
     }
 
@@ -11706,6 +11764,10 @@ impl AgentSession {
         let prep_abort = self.state().prompt_prep_abort.clone();
         let had_prompt_prep = prep_abort.is_some();
         let was_mid_run = streaming && !had_retry_backoff;
+        if keep_queued && (was_mid_run || had_retry_backoff) {
+            // Settlement can run inside the abort, before the idle callback below is attached (senpi#3900).
+            self.state().resume_queue_after_abort = true;
+        }
         let has_pending_trigger_turn_admission =
             self.state().trigger_turn_admission_abort_generation
                 == Some(self.user_abort_generation.load(Ordering::SeqCst));
@@ -13948,7 +14010,7 @@ impl AgentSession {
         loop {
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
-            outcome?;
+            let retry_cancelled = outcome? == TurnRetryOutcome::RetryCancelled;
             // senpi#8758: the turn ended in a provider error neither retry nor fallback handled. On a model no
             // chain governs, a usage limit there ends every later turn the same way, so it is reported before
             // the run settles instead of staying a debug line. A run whose fallback walk already reported an
@@ -14042,11 +14104,13 @@ impl AgentSession {
                 .find_map(AgentMessage::as_assistant)
                 .cloned();
             let allows_queued_continuation = !self.state().user_aborted
-                && tail.as_ref().is_some_and(|tail| {
-                    matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
-                        && !(tail.stop_reason == StopReason::Error && Self::is_local_failure(tail))
-                })
-                && self.agent.has_queued_messages();
+                && self.agent.has_queued_messages()
+                && (retry_cancelled
+                    || tail.as_ref().is_some_and(|tail| {
+                        matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
+                            && !(tail.stop_reason == StopReason::Error
+                                && Self::is_local_failure(tail))
+                    }));
             // A concurrent prompt already owns the agent: a benign takeover (senpi "taken-over").
             if !allows_queued_continuation || self.agent.signal().is_some() {
                 if self.agent.signal().is_none() {
@@ -14096,14 +14160,14 @@ impl AgentSession {
     }
 
     /// The retry loop of senpi's `agent_end` handling.
-    async fn finish_provider_turn_retrying(&self) -> Result<(), String> {
+    async fn finish_provider_turn_retrying(&self) -> Result<TurnRetryOutcome, String> {
         use crate::retry_fallback::controller::FallbackReason;
         use maho_ai::utils::retry_hint::parse_retry_after_ms_marker;
         let mut overflow_compacted = false;
         'turn: loop {
             self.agent.wait_for_idle().await;
             let Some(message) = self.last_runtime_assistant() else {
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             };
             let assistant_pending_persistence = {
                 let state = self.state();
@@ -14116,7 +14180,7 @@ impl AgentSession {
             let assistant_before_compaction = !assistant_pending_persistence
                 && self.is_assistant_from_before_latest_compaction(&message);
             if assistant_before_compaction && !self.exceeds_policy_by_content_estimate()? {
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             if message.stop_reason == StopReason::Stop && !overflow_compacted {
                 let exempt = self.consume_post_compaction_usage_exemption();
@@ -14130,11 +14194,11 @@ impl AgentSession {
                         .await
                         {
                             self.settle_refused_continuation(error);
-                            return Ok(());
+                            return Ok(TurnRetryOutcome::Settled);
                         }
                         continue;
                     }
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::Settled);
                 }
             }
             let model = self.model();
@@ -14207,7 +14271,7 @@ impl AgentSession {
                             rejection_cause: None,
                             error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
                         });
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     overflow_compacted |= will_retry;
                     let keep_recent_tokens_override = if will_retry {
@@ -14232,7 +14296,7 @@ impl AgentSession {
                         .await
                     };
                     if self.is_compaction_delegated() {
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     // A first rung whose kept tail would itself still overflow is the case the second rung
                     // exists for: climb to it now instead of failing the turn, within the same rung bound
@@ -14273,7 +14337,7 @@ impl AgentSession {
                         return Err(error);
                     }
                     if !will_retry {
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     // Every failed attempt of this episode left the retry context once, but a rebuild
                     // after compaction can bring the earlier ones back: a second rung that keeps from
@@ -14294,6 +14358,14 @@ impl AgentSession {
                         self.agent.set_messages(messages);
                         self.state().message_revision += 1;
                     }
+                    {
+                        // senpi `_scheduleContinuationAfterCurrentEvent({}, false, undefined, true)`:
+                        // the recovery run repeats this turn, so its continuation reads as a retry.
+                        let mut state = self.state();
+                        if let Some(pending) = state.pending_agent_end.as_mut() {
+                            pending.retry = true;
+                        }
+                    }
                     if let Err(error) = heap_future(|| {
                         self.agent
                             .continue_run(maho_agent::agent::AgentContinuationOptions {
@@ -14304,7 +14376,7 @@ impl AgentSession {
                     .await
                     {
                         self.settle_refused_continuation(error);
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     continue 'turn;
                 }
@@ -14330,7 +14402,7 @@ impl AgentSession {
                     .is_ok()
                 };
                 if self.is_compaction_delegated() {
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::Settled);
                 }
                 if compacted {
                     self.state().required_compaction_admission_error = None;
@@ -14350,7 +14422,7 @@ impl AgentSession {
                             .await
                     {
                         self.settle_refused_continuation(error);
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     continue;
                 }
@@ -14360,7 +14432,7 @@ impl AgentSession {
                     self.state().required_compaction_admission_error =
                         Some(RequiredCompactionError.to_string());
                 }
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             // senpi `_handleRequestShapeRejection`: a request-shape 400 is ours to fix, not the model's. It is
             // recovered once on the same model and never walks the fallback chain (senpi#3727). A local failure is
@@ -14464,11 +14536,11 @@ impl AgentSession {
                         .await
                         {
                             self.settle_refused_continuation(error);
-                            return Ok(());
+                            return Ok(TurnRetryOutcome::Settled);
                         }
                         continue;
                     }
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::Settled);
                 }
                 if self.auto_compaction_enabled()
                     && !self.is_compaction_delegated()
@@ -14513,7 +14585,7 @@ impl AgentSession {
                         }
                     }
                 }
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             if self.auto_compaction_enabled() && !self.is_compaction_delegated() {
                 let raw =
@@ -14556,7 +14628,7 @@ impl AgentSession {
                             attempt,
                             final_error: Some(error),
                         });
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                 }
             }
@@ -14623,7 +14695,7 @@ impl AgentSession {
                 // every policy-refused turn out, so rebuilding the live context from it is what keeps the
                 // refused exchange out of the next request.
                 self.rebuild_session_context()?;
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             let same_model_remint =
                 maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(
@@ -14651,7 +14723,7 @@ impl AgentSession {
                         final_error: Some(error),
                     });
                 }
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             let rate_limited = !same_model_remint
                 && !quota_exhausted
@@ -14816,7 +14888,7 @@ impl AgentSession {
                         attempt,
                         final_error,
                     });
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::Settled);
                 }
             }
             if let Some(selector) = probe_selector {
@@ -14856,10 +14928,15 @@ impl AgentSession {
                     self.state().retry_abort_controller = None;
                     self.state().retry_attempt = 0;
                     self.reset_hint_tier_state();
-                    // senpi: abort during the retry sleep settles the run before auto_retry_end.
-                    heap_future(|| self.emit_agent_settled()).await;
+                    // senpi#3900: a queued follow-up starts its own turn. Drop the retry's tool barrier,
+                    // but leave settlement to the queue decision after the abort generation is checked.
+                    if self.agent.has_queued_messages() {
+                        self.clear_tool_barrier();
+                    } else {
+                        heap_future(|| self.emit_agent_settled()).await;
+                    }
                     self.emit(AgentSessionEvent::AutoRetryEnd { success: false, attempt, final_error: Some("Retry cancelled".to_owned()) });
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::RetryCancelled);
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
             }
@@ -14920,7 +14997,7 @@ impl AgentSession {
                         attempt,
                         final_error: Some(RequiredCompactionError.to_string()),
                     });
-                    return Ok(());
+                    return Ok(TurnRetryOutcome::Settled);
                 }
             }
             if let Err(error) = heap_future(|| self.revalidate_continuation_admission(false)).await
@@ -14932,7 +15009,7 @@ impl AgentSession {
                     attempt,
                     final_error: Some(error),
                 });
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
             let plan = crate::provider_timeout_retry::create_provider_timeout_retry_plan(
                 &message,
@@ -14949,6 +15026,14 @@ impl AgentSession {
             // senpi `_continueAgentAfterCurrentRun` (senpi#6524): the fallback switch this retry made is
             // written before the request the fallback model answers.
             self.flush_model_switch_markers();
+            {
+                // senpi `_runContinuation` (`keepsTurnOrigin`): this retry keeps the turn's origin, so the
+                // continuation the next agent_start reads is `retry` (senpi#3900).
+                let mut state = self.state();
+                if let Some(pending) = state.pending_agent_end.as_mut() {
+                    pending.retry = true;
+                }
+            }
             // Match the primary prompt's heap boundary: retry continuations also embed the
             // large agent loop future. Keep ownership here so the watchdog still aborts and
             // awaits this same run rather than dropping it or detaching its completion.
@@ -14988,7 +15073,7 @@ impl AgentSession {
             };
             if let Err(error) = started {
                 self.settle_refused_continuation(error);
-                return Ok(());
+                return Ok(TurnRetryOutcome::Settled);
             }
         }
     }
@@ -23504,6 +23589,23 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
+        // run, so this end resolves as `queued`; a required-compaction refusal still holds it.
+        let resume_queue = std::mem::take(&mut self.state().resume_queue_after_abort);
+        let kept = (resume_queue && self.can_run_kept_queue())
+            || self.stop_kept_person_input_has_kept_input();
+        {
+            let mut state = self.state();
+            if state.pending_agent_end.take().is_some() {
+                state.agent_end_continuation = Some(if kept {
+                    "queued"
+                } else if state.required_compaction_admission_error.is_some() {
+                    "required-compaction"
+                } else {
+                    "settled"
+                });
+            }
+        }
         // senpi `_takeRunFallbackExhaustion`: the run's fallback-exhausted report belongs to that run only.
         self.state().run_fallback_exhausted = false;
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
