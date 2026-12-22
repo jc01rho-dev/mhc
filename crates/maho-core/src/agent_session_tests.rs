@@ -22492,9 +22492,12 @@ async fn held_session_model_switch_keeps_requested_thinking_level_without_mutati
             serde_json::json!({"keepRecentTokens": 8000}),
         )]))
     });
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"x".repeat(200_000),
+        None,
+        None,
+        None,
+    )]);
     let before = session.thinking_level();
     let mut model = test_model();
     model.id = "smaller".to_owned();
