@@ -1,8 +1,10 @@
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
+pub use maho_tools::media_file::mentioned_media;
 use std::path::Path;
 pub struct ProcessedFiles {
     pub text: String,
     pub images: Vec<ImageContent>,
+    pub content: Vec<ContentBlock>,
 }
 pub async fn process_file_arguments(
     file_args: &[String],
@@ -11,6 +13,7 @@ pub async fn process_file_arguments(
 ) -> Result<ProcessedFiles, String> {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut content = Vec::new();
     for file in file_args {
         let path = maho_tools::path_utils::resolve_read_path_async(file, cwd)
             .await
@@ -24,10 +27,26 @@ pub async fn process_file_arguments(
         let mime = crate::utils::mime::detect_supported_image_mime_type_from_file(&path)
             .await
             .map_err(|error| error.to_string())?;
+        let media_type = if mime.is_none() {
+            maho_tools::media_file::media_mime_type(&path.to_string_lossy())
+        } else {
+            None
+        };
+        // Checked before the read, so an oversized file is refused without loading it.
+        if media_type.is_some()
+            && (!metadata.is_file()
+                || metadata.len() > maho_tools::media_file::MAX_MEDIA_BYTES as u64)
+        {
+            return Err("Expected a media file up to 100 MiB.".into());
+        }
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|error| format!("Error: Could not read file {}: {error}", path.display()))?;
-        if let Some(mime) = mime {
+        if let Some(media_type) = media_type {
+            content
+                .push(maho_tools::media_file::media_part(media_type, &bytes)?.into_content_block());
+            text.push_str(&format!("<file name=\"{}\"></file>\n", path.display()));
+        } else if let Some(mime) = mime {
             match crate::utils::image_process::process_image(
                 &bytes,
                 mime,
@@ -66,5 +85,9 @@ pub async fn process_file_arguments(
             }
         }
     }
-    Ok(ProcessedFiles { text, images })
+    Ok(ProcessedFiles {
+        text,
+        images,
+        content,
+    })
 }

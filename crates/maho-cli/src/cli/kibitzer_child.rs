@@ -571,7 +571,7 @@ impl CliKibitzerChild {
                     );
                     None
                 }
-                maho_ext_api::AgentSessionEvent::SessionAbort => {
+                maho_ext_api::AgentSessionEvent::SessionAbort { .. } => {
                     observe(
                         &settle_out,
                         JudgeSettle {

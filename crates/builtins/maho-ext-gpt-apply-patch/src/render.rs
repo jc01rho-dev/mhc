@@ -169,10 +169,7 @@ pub fn renderers() -> ToolRenderers<ApplyPatchRenderState, Value> {
                 let (title, body) = if let Some(error) = &streaming.error {
                     ("Invalid patch stream", error.clone())
                 } else if !streaming.hunks.is_empty() {
-                    (
-                        "Applying patch",
-                        crate::streaming_render::format_streaming_hunks(&streaming.hunks),
-                    )
+                    ("Applying patch", streaming.format_hunks())
                 } else {
                     (
                         "Applying patch",

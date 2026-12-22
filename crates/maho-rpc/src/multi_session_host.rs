@@ -207,6 +207,12 @@ type SessionBindings = tokio::sync::Mutex<
     std::collections::BTreeMap<String, std::sync::Arc<crate::session_binding::RpcSessionBinding>>,
 >;
 
+/// Drains the host's shared MCP registry once its sessions are disposed on shutdown (senpi
+/// `disposeSessions` -> `mcpRegistry.dispose("exit")`). The registry belongs to the crate that builds the host.
+pub type HostMcpDrainer = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
 /// registered with (senpi `SessionEventWriter`'s `SessionEventFanout`).
@@ -239,19 +245,27 @@ pub struct HostCore {
     /// Advertised as `tool_runtime:<value>`.
     tool_runtime: crate::host_capabilities::ToolRuntimeKind,
     /// Set only where a SIGUSR1 drain handler is actually installed (senpi `runSocketHost`): the
-    /// `generation_handoff` capability is the proof a handler exists and is advertised with it.
+    /// `handoff_admission` capability is the proof a handler exists and is advertised with it.
     handoff_enabled: std::sync::atomic::AtomicBool,
+    /// The handoff admissions this host issued (senpi `HostCoreHooks.admission`), one grant per connection
+    /// (senpi#7044). Unset, `admit_handoff`/`drain_for_handoff` are refused `handoff_unsupported`.
+    admission: std::sync::OnceLock<crate::host_handoff_admission::HostHandoffAdmissions>,
     drain: std::sync::Mutex<crate::session_command_router::HandoffDrain>,
     /// Sessions a drain has already claimed, so a later sweep never parks one twice.
     handoff_closed: std::sync::Mutex<std::collections::BTreeSet<String>>,
     drain_held_sessions: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// In-flight parks, so the drain exit waits for them (senpi `handoffParks`).
     handoff_parks: std::sync::atomic::AtomicUsize,
+    /// Woken whenever an in-flight park finishes, so shutdown can join them (senpi#8634).
+    handoff_parks_settled: tokio::sync::Notify,
     /// Set when the host runs every session in its own worker process (senpi `createHostCore` selects
     /// `WorkerSessionRegistry` when a `workerConfiguration` is passed); `None` is the in-process registry.
     pub(crate) workers:
         Option<std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>>,
     warm: Option<crate::host_warm::HostWarm>,
+    /// Occupancy watch state for `watch_host_occupancy` (senpi `host-occupancy-watch.ts`, oh-my-openagent#14272).
+    pub occupancy: std::sync::Mutex<crate::host_occupancy_watch::HostOccupancyWatch>,
+    occupancy_clients: std::sync::Mutex<crate::host_client_occupancy::ClientOccupancy<String>>,
     session_owner: Option<String>,
     session_takeover: Option<std::sync::Arc<dyn crate::attach_ledger::AttachLedger>>,
     /// Who each connection speaks for (senpi `SessionCommandRouter.connectionRoles`, senpi#3811).
@@ -259,6 +273,8 @@ pub struct HostCore {
     /// `<daemonDir>` the handoff-parked record lives under (senpi `handoverParkedDir`); set once a socket host
     /// knows its endpoint.
     handover_parked_dir: std::sync::OnceLock<std::path::PathBuf>,
+    /// Drains the host's shared MCP registry once sessions are disposed (senpi `disposeSessions`).
+    mcp_drainer: std::sync::OnceLock<HostMcpDrainer>,
     /// Requests in flight per session routing handle, the release itself included (senpi `activeRequests`).
     active_requests: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
     /// Woken whenever a request settles (senpi `requestSettledListeners`).
@@ -317,6 +333,9 @@ pub struct HostCore {
     /// The handles this generation gave the parked sessions it listed (senpi `dormantHandles`): a listed dormant
     /// row's handle is the one the open that loads it uses, so the session keeps the handle it was listed under.
     dormant_handles: std::sync::Mutex<crate::session_dormant::DormantHandles>,
+    /// The session headers this host's listings read (senpi `listedHeaders`, senpi#8730): each listing replaces the
+    /// map, and an unchanged session file version reuses the header it already read.
+    listed_headers: std::sync::Mutex<crate::session_dormant::ListedHeaderCache>,
     /// The one host reading a `list_sessions` reply is built from (senpi#8657); `ListingMemory::read` unless a
     /// test installs its own reader to count readings.
     listing_memory_reader:
@@ -485,16 +504,26 @@ impl HostCore {
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
             handoff_enabled: std::sync::atomic::AtomicBool::new(false),
+            admission: std::sync::OnceLock::new(),
             drain: std::sync::Mutex::new(crate::session_command_router::HandoffDrain::default()),
             handoff_closed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             drain_held_sessions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             handoff_parks: std::sync::atomic::AtomicUsize::new(0),
+            handoff_parks_settled: tokio::sync::Notify::new(),
             workers: None,
             warm: None,
+            occupancy: std::sync::Mutex::new(crate::host_occupancy_watch::HostOccupancyWatch::new()),
+            occupancy_clients: std::sync::Mutex::new(
+                crate::host_client_occupancy::ClientOccupancy::new(
+                    || {},
+                    Some(crate::protocol_identity::host_instance_id().to_owned()),
+                ),
+            ),
             session_owner: None,
             session_takeover: None,
             connection_roles: Default::default(),
             handover_parked_dir: std::sync::OnceLock::new(),
+            mcp_drainer: std::sync::OnceLock::new(),
             active_requests: Default::default(),
             request_settled: tokio::sync::Notify::new(),
             presenters,
@@ -519,6 +548,9 @@ impl HostCore {
             parks: std::sync::OnceLock::new(),
             dormant_handles: std::sync::Mutex::new(
                 crate::session_dormant::DormantHandles::default(),
+            ),
+            listed_headers: std::sync::Mutex::new(
+                crate::session_dormant::ListedHeaderCache::default(),
             ),
             listing_memory_reader: std::sync::Mutex::new(std::sync::Arc::new(
                 ListingMemory::read as fn() -> ListingMemory,
@@ -718,6 +750,17 @@ impl HostCore {
     pub fn set_handover_parked_dir(&self, dir: std::path::PathBuf) {
         let _ = self.handover_parked_dir.set(dir);
     }
+    /// The host builder owns the shared MCP registry; the host calls this drainer after its sessions
+    /// are disposed on shutdown (senpi `disposeSessions` -> `mcpRegistry.dispose("exit")`).
+    pub fn set_host_mcp_drainer(&self, drainer: HostMcpDrainer) {
+        let _ = self.mcp_drainer.set(drainer);
+    }
+    /// Only host shutdown drains the shared MCP registry; a session close releases just its leases.
+    pub async fn drain_host_mcp(&self) {
+        if let Some(drain) = self.mcp_drainer.get() {
+            drain().await;
+        }
+    }
     /// senpi `createHostCore` `pathReservations`: the cross-generation claims the in-process registry publishes for
     /// its sessions' files, in the daemon directory of the endpoint clients dial (a told
     /// `SENPI_RPC_HOST_DAEMON_DIR` wins). Two generations of this daemon can be alive at once during a handoff; these
@@ -789,12 +832,16 @@ impl HostCore {
             .unwrap_or(0)
     }
     /// The successor's reopen of a handoff-parked session (senpi `reopenParked`): the same open as an
-    /// `open_session`, with no requesting connection and nothing to reply to.
+    /// `open_session`, with no requesting connection and nothing to reply to. A session that was live when its host
+    /// ended continues as that host left it (senpi#7020); any other park reopens unattended, holding automatic turns.
+    /// A `wake` is a client asking for the session (senpi#7609): it opens attended and continues, so a park the
+    /// restore left parked releases the restart's own holds, such as the drain hold a handoff wrote into it, once it
+    /// loads (senpi#8551).
     pub async fn reopen_parked(
         self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
-        self.reopen_parked_under_handle(entry, None).await
+        self.reopen_parked_under_handle(entry, None, false).await
     }
     /// [`Self::reopen_parked`] under a handle this generation already listed the session with (senpi
     /// `openUnderDormantHandle`): a wake of a listed dormant row keeps the handle the client listed.
@@ -802,12 +849,16 @@ impl HostCore {
         self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
         reserved_handle: Option<String>,
+        wake: bool,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
         let refused = |message: String, code: Option<String>| {
             crate::host_handover_reopen::ReopenError { code, message }
         };
+        let continued = entry.live == Some(true) || wake;
         let mut wire = crate::host_handover_parked_open::parked_open_command(&entry);
-        wire["attended"] = false.into();
+        if !continued {
+            wire["attended"] = false.into();
+        }
         let command = serde_json::from_value::<crate::rpc_types::RpcCommand>(wire)
             .map_err(|error| refused(format!("open_failed: {error}"), None))?;
         let designated = entry.designated_answerer == Some(true);
@@ -816,6 +867,7 @@ impl HostCore {
             &command.body,
             entry.context_overlay.as_ref(),
             reserved_handle,
+            continued,
         )
         .await
         .map(|reply| {
@@ -832,45 +884,56 @@ impl HostCore {
         .map_err(|refusal| refused(refusal.message, refusal.code))
     }
     /// senpi `wakeForCommand`: a command naming a listed dormant row's handle loads that session first (senpi#7609).
-    /// Returns the refusal that answered the command when the wake failed, `None` when there is nothing to wake (a
-    /// read, a handle nothing listed, a concurrency the caller keeps) or the session is loaded now.
+    /// `Err` is the refusal that answered the command when the wake failed; `Ok(None)` when there is nothing to wake
+    /// (a read, a handle nothing listed, a concurrency the caller keeps) or the session is loaded now. A teardown
+    /// (`close_session`, `unload_session`) never starts a runtime: it answers `Ok(Some)` with the unloaded park it
+    /// ends (senpi#8554).
     async fn wake_for_command(
         self: &std::sync::Arc<Self>,
         command: &crate::rpc_types::RpcCommand,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<crate::session_dormant::DormantEnd>, serde_json::Value> {
         if self.workers.is_some() || self.is_draining() {
-            return None;
+            return Ok(None);
         }
-        let handle = command.session_id.clone()?;
+        let Some(handle) = command.session_id.clone() else {
+            return Ok(None);
+        };
         let kind = match &command.body {
             crate::rpc_types::RpcCommandBody::ParkSession { .. }
             | crate::rpc_types::RpcCommandBody::ClaimSession { .. }
-            | crate::rpc_types::RpcCommandBody::Warm { .. } => return None,
+            | crate::rpc_types::RpcCommandBody::Warm { .. } => return Ok(None),
             crate::rpc_types::RpcCommandBody::AttachSession { .. }
             | crate::rpc_types::RpcCommandBody::ReclaimSession { .. }
-            | crate::rpc_types::RpcCommandBody::ReleaseAttachment => return None,
+            | crate::rpc_types::RpcCommandBody::ReleaseAttachment => return Ok(None),
             crate::rpc_types::RpcCommandBody::ListSessions { .. }
-            | crate::rpc_types::RpcCommandBody::RetireSession { .. } => return None,
-            _ => serde_json::to_value(command)
+            | crate::rpc_types::RpcCommandBody::RetireSession { .. } => return Ok(None),
+            _ => match serde_json::to_value(command)
                 .ok()
-                .and_then(|value| value["type"].as_str().map(str::to_owned))?,
+                .and_then(|value| value["type"].as_str().map(str::to_owned))
+            {
+                Some(kind) => kind,
+                None => return Ok(None),
+            },
         };
         // A read does not load the session: it answers as for any handle nothing is loaded under.
         if crate::session_attachment_gate::ATTACH_GATE_EXEMPT.contains(&kind.as_str())
             && crate::method_effects::method_effect(&kind)
                 == Some(crate::method_effects::MethodEffect::Read)
         {
-            return None;
+            return Ok(None);
         }
         if self.registry.lock().await.get(&handle).is_some() {
-            return None;
+            return Ok(None);
         }
-        let path = self
+        let Some(path) = self
             .dormant_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .path_of(&handle)
-            .map(std::path::Path::to_path_buf)?;
+            .map(std::path::Path::to_path_buf)
+        else {
+            return Ok(None);
+        };
         let park = crate::session_dormant::listable_parks(
             self.handover_parked_dir
                 .get()
@@ -878,6 +941,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default()
@@ -886,13 +950,45 @@ impl HostCore {
             crate::session_path_key::canonical_session_path(std::path::Path::new(
                 &listed.park.session_path,
             )) == path
-        })?
-        .park;
+        });
+        let Some(park) = park.map(|listed| listed.park) else {
+            return Ok(None);
+        };
+        if matches!(
+            command.body,
+            crate::rpc_types::RpcCommandBody::CloseSession { .. }
+                | crate::rpc_types::RpcCommandBody::UnloadSession { .. }
+        ) {
+            // senpi `parksNotLoaded` + the recheck after it: a handle an open took meanwhile, a listing rebound, or a
+            // park a loaded row names gets the normal gates instead.
+            let mut registry = self.registry.lock().await;
+            let still_listed = self
+                .dormant_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .path_of(&handle)
+                == Some(path.as_path());
+            let rows = registry.list_sessions(true);
+            let loaded = rows.iter().any(|row| {
+                row["sessionPath"].as_str().is_some_and(|loaded| {
+                    crate::session_path_key::canonical_session_path(std::path::Path::new(loaded))
+                        == path
+                })
+            });
+            if registry.get(&handle).is_some() || !still_listed || loaded {
+                return Ok(None);
+            }
+            return Ok(Some(crate::session_dormant::DormantEnd {
+                path,
+                park,
+                rows,
+            }));
+        }
         // Boxed: the open seam's future is large, and inlining it into every caller's state (`handle` runs this on
         // each command) would overflow a test thread's stack in debug builds.
-        match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()))).await {
-            Ok(()) => None,
-            Err(failure) => Some(serde_json::json!({
+        match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()), true)).await {
+            Ok(()) => Ok(None),
+            Err(failure) => Err(serde_json::json!({
                 "type": "response",
                 "command": kind,
                 "success": false,
@@ -902,6 +998,201 @@ impl HostCore {
                 "id": command.id,
             })),
         }
+    }
+    /// senpi `claimDormantEnd` and the dormant arms of `close` and `unload_session` (senpi#8554): a dormant handle
+    /// owns only a park, so ending it never opens the session's working directory. The listing is claimed against a
+    /// concurrent open or a second close before any write, an explicit retirement still applies to the parked file,
+    /// open children still refuse an unload, and only a park unchanged since it was read is removed.
+    async fn end_dormant(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        command: &crate::rpc_types::RpcCommand,
+        value: &serde_json::Value,
+        end: crate::session_dormant::DormantEnd,
+    ) {
+        let handle = command.session_id.clone().unwrap_or_default();
+        let retire = match &command.body {
+            crate::rpc_types::RpcCommandBody::CloseSession { retire } => {
+                Some(retire.unwrap_or(false))
+            }
+            _ => None,
+        };
+        let kind = if retire.is_some() {
+            "close_session"
+        } else {
+            "unload_session"
+        };
+        let response = |result: crate::rpc_types::RpcResponseResult| {
+            serde_json::to_value(crate::rpc_types::RpcResponse {
+                id: command.id.clone(),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: kind.into(),
+                session_id: Some(handle.clone()),
+                result,
+            })
+            .unwrap_or_default()
+        };
+        let refusal = |code: &str| {
+            response(crate::rpc_types::RpcResponseResult::Error {
+                error: code.into(),
+                error_code: None,
+                error_data: None,
+            })
+        };
+        let Some(dir) = self.handover_parked_dir.get().cloned() else {
+            self.respond_record(
+                connection,
+                &handle,
+                refusal(crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION),
+            );
+            return;
+        };
+        if self.is_draining() {
+            self.respond_record(
+                connection,
+                &handle,
+                refusal(crate::rpc_types::RPC_ERROR_HOST_DRAINING),
+            );
+            return;
+        }
+        let claim = self
+            .dormant_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim_close(&end.park.session_path, &handle);
+        let refused = match claim {
+            crate::session_dormant::DormantCloseClaim::Claimed => None,
+            crate::session_dormant::DormantCloseClaim::Busy => {
+                Some(crate::rpc_types::RPC_ERROR_SESSION_BUSY)
+            }
+            crate::session_dormant::DormantCloseClaim::Closing => {
+                Some(crate::rpc_types::RPC_ERROR_SESSION_CLOSING)
+            }
+        };
+        if let Some(code) = refused {
+            self.respond_record(connection, &handle, refusal(code));
+            return;
+        }
+        // If this future is dropped while it awaits, the claim must not stay in Closing.
+        struct FinishCloseOnDrop<'a> {
+            handles: &'a std::sync::Mutex<crate::session_dormant::DormantHandles>,
+            path: &'a str,
+            handle: &'a str,
+            armed: bool,
+        }
+        impl Drop for FinishCloseOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .finish_close(self.path, self.handle, false);
+                }
+            }
+        }
+        let mut close_guard = FinishCloseOnDrop {
+            handles: &self.dormant_handles,
+            path: &end.park.session_path,
+            handle: &handle,
+            armed: true,
+        };
+        let (answer, cleared) = if let Some(retire) = retire {
+            match self.retire_dormant(retire, &end.park).await {
+                Err(Some(failure)) => {
+                    // Raw error text names host paths: the host log keeps it, the client reads the typed fault.
+                    eprintln!(
+                        "senpi rpc close_session {handle} kept no retirement: {}",
+                        failure.host_log
+                    );
+                    let answer = response(crate::rpc_types::RpcResponseResult::Error {
+                        error: "retirement_failed".into(),
+                        error_code: Some("retirement_failed".into()),
+                        error_data: Some(failure.error_data),
+                    });
+                    (answer, false)
+                }
+                Err(None) => (refusal("retirement_failed"), false),
+                Ok(()) => {
+                    if crate::host_handover_parked::clear_parked_session_if_unchanged(
+                        &dir, &end.park,
+                    )
+                    .await
+                    {
+                        let answer =
+                            response(crate::rpc_types::RpcResponseResult::Success { data: None });
+                        (answer, true)
+                    } else {
+                        (refusal(crate::rpc_types::RPC_ERROR_SESSION_BUSY), false)
+                    }
+                }
+            }
+        } else {
+            let children = end
+                .park
+                .durable_session_id
+                .as_deref()
+                .map(|parent| open_child_session_ids(&end.rows, parent))
+                .unwrap_or_default();
+            let answer = crate::session_unload::dormant_unload_answer(
+                value,
+                &children,
+                &end.park.session_path,
+            );
+            if answer["data"]["outcome"] != "unloaded" {
+                (answer, false)
+            } else if crate::host_handover_parked::clear_parked_session_if_unchanged(
+                &dir, &end.park,
+            )
+            .await
+            {
+                (answer, true)
+            } else {
+                (refusal(crate::rpc_types::RPC_ERROR_SESSION_BUSY), false)
+            }
+        };
+        close_guard.armed = false;
+        self.dormant_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_close(&end.park.session_path, &handle, cleared);
+        self.respond_record(connection, &handle, answer);
+    }
+    /// An explicit retirement of a parked file (senpi#8554): under the id its header names, else the park's own.
+    /// `Err(None)` when neither names one.
+    async fn retire_dormant(
+        &self,
+        retire: bool,
+        park: &crate::host_handover_parked::HandoverParkedEntry,
+    ) -> Result<(), Option<maho_core::session_retirement::RetirementFailure>> {
+        if !retire {
+            return Ok(());
+        }
+        if maho_core::session_retirement::session_id_from_file(&park.session_path).is_some() {
+            return self
+                .record_retirement(&park.session_path)
+                .await
+                .map_err(Some);
+        }
+        let Some(id) = park.durable_session_id.clone() else {
+            return Err(None);
+        };
+        let lock = maho_core::session_retirement::RetirementLock::acquire(
+            self.options.agent_dir.clone(),
+            id,
+        )
+        .await
+        .map_err(|fault| {
+            Some(maho_core::session_retirement::describe_retirement_failure(
+                &fault,
+            ))
+        })?;
+        let recorded = lock.record(maho_core::session_retirement::RetirementReason::Requested);
+        let _released = lock.release();
+        recorded.map(|_| ()).map_err(|fault| {
+            Some(maho_core::session_retirement::describe_retirement_failure(
+                &fault,
+            ))
+        })
     }
     /// A client's `open_session` of a parked path with the park record's launch choices wherever the request names
     /// none (senpi#7380 `withParkedChoices`); the open then clears the record as before.
@@ -968,6 +1259,37 @@ impl HostCore {
         let (Some(entry), Some(dir)) = (entry, self.handover_parked_dir.get()) else {
             return;
         };
+        // oh-my-openagent#16533 (senpi `recordRetainedSession`): a park of a session a live standalone process (a TUI)
+        // holds is that process's, and would make every later start of this endpoint adopt the session again. Its
+        // entry goes, and nothing is written in its place.
+        match crate::session_held::held_by_standalone_process(
+            &entry.session_path,
+            entry.durable_session_id.as_deref(),
+            || self.holder_pids(),
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::host_handover_parked::clear_handover_parked_session(
+                    dir,
+                    &entry.session_path,
+                )
+                .await;
+                eprintln!(
+                    "senpi rpc retained session {} not recorded: a live standalone process holds it",
+                    entry.session_path
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!(
+                    "senpi rpc handover park record {} failed: unable to inspect session holders: {error}",
+                    entry.session_path
+                );
+                return;
+            }
+        }
         if let Err(error) =
             crate::host_handover_parked::record_handover_parked_session(dir, &entry).await
         {
@@ -1124,6 +1446,10 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register(connection, actor);
+        self.occupancy_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit(connection.to_owned());
         // A private frame is written raw on the connection's control lane, never through a session queue.
         let fanout = std::sync::Arc::downgrade(&self.fanout);
         let id = connection.to_owned();
@@ -1139,6 +1465,103 @@ impl HostCore {
             }),
         );
     }
+    /// Process one occupancy change against a single snapshot, and write records on the JSONL control lane.
+    fn occupancy_change(&self, change: OccupancyChange<'_>) -> bool {
+        let mut watch = self
+            .occupancy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut clients = self
+            .occupancy_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match change {
+            OccupancyChange::Begin(connection, line) | OccupancyChange::Watch(connection, line) => {
+                clients.data(&connection.to_owned(), format!("{line}\n").as_bytes());
+            }
+            OccupancyChange::Forget(connection) => {
+                clients.release(&connection.to_owned());
+            }
+            _ => {}
+        }
+        let connections = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_ids();
+        if let OccupancyChange::End(connection) = change
+            && !connections.iter().any(|id| id == connection)
+        {
+            return false;
+        }
+        let attached: std::collections::BTreeSet<_> = connections
+            .iter()
+            .filter(|id| clients.is_attached(id))
+            .cloned()
+            .collect();
+        drop(clients);
+        let holds: std::collections::BTreeSet<_> = {
+            let attachments = self
+                .attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            connections
+                .iter()
+                .filter(|id| !attachments.owned_by(id).is_empty())
+                .cloned()
+                .collect()
+        };
+        let opens: std::collections::BTreeSet<_> = self
+            .opens_by_connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let is_attached = |c: &str| attached.contains(c);
+        let holds_sessions = |c: &str| holds.contains(c) || opens.contains(c);
+        let send = |id: &str, value| {
+            if let Err(error) = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .enqueue_control(id, &value)
+            {
+                eprintln!("senpi rpc connection {id} occupancy write failed: {error}");
+            }
+        };
+        let ids = || connections.iter().map(String::as_str);
+        match change {
+            OccupancyChange::Watch(connection, _) => {
+                watch.watch(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Begin(connection, line) => {
+                watch.begin(connection, line, ids(), is_attached, holds_sessions, send)
+            }
+            OccupancyChange::End(connection) => {
+                watch.end(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Forget(connection) => {
+                watch.forget(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Refresh => {
+                watch.refresh(ids(), is_attached, holds_sessions, send);
+                false
+            }
+        }
+    }
+
+    pub fn occupancy_begin(&self, connection: &str, line: &str) -> bool {
+        self.occupancy_change(OccupancyChange::Begin(connection, line))
+    }
+
+    pub fn occupancy_end(&self, connection: &str) {
+        self.occupancy_change(OccupancyChange::End(connection));
+    }
+
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
         // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
@@ -1148,6 +1571,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister(connection);
+        self.occupancy_change(OccupancyChange::Forget(connection));
         self.pending_capabilities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1164,6 +1588,9 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .release(connection);
+        if let Some(admissions) = self.admission.get() {
+            admissions.release(connection);
+        }
         for session_id in sessions {
             self.sync_answerer_presence(&session_id);
         }
@@ -1192,12 +1619,24 @@ impl HostCore {
             )
     }
 
-    /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
+    /// Advertises `handoff_admission` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
     /// never signalled - SIGUSR1 would simply terminate it, sessions and all.
     pub fn enable_handoff(&self) {
         self.handoff_enabled
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Installs the host's own handoff admission hooks (senpi `HostCoreHooks.admission`, senpi#7044): the first
+    /// call wins, so a host that already judged a handoff keeps the engine it judged with.
+    pub fn enable_handoff_admission(
+        &self,
+        hooks: crate::host_handoff_admission::HandoffAdmissionHooks,
+    ) {
+        let _ = self
+            .admission
+            .set(crate::host_handoff_admission::HostHandoffAdmissions::new(
+                hooks,
+            ));
     }
     /// Host capabilities first, then the launch's client capabilities, deduplicated in order
     /// (senpi `SessionCommandRouter.dispatch` `get_protocol_info`).
@@ -1303,9 +1742,9 @@ impl HostCore {
             .load(std::sync::atomic::Ordering::SeqCst)
             && !capabilities
                 .iter()
-                .any(|capability| capability == crate::host_decision::GENERATION_HANDOFF_CAPABILITY)
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
         {
-            capabilities.push(crate::host_decision::GENERATION_HANDOFF_CAPABILITY.into());
+            capabilities.push(crate::host_decision::HANDOFF_ADMISSION_CAPABILITY.into());
         }
         capabilities
     }
@@ -1618,6 +2057,7 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         self.default_writer.forget_session(session_id);
+        self.occupancy_change(OccupancyChange::Refresh);
     }
     /// Starts the drain this host parks itself with (senpi `SessionCommandRouter.beginDrain`).
     pub async fn begin_drain(self: &std::sync::Arc<Self>) {
@@ -1793,6 +2233,7 @@ impl HostCore {
                     core.park_session(&handle).await;
                     core.handoff_parks
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    core.handoff_parks_settled.notify_waiters();
                     if core.has_session(&handle).await {
                         core.handoff_closed
                             .lock()
@@ -1816,6 +2257,35 @@ impl HostCore {
                 .step(active_open, size, parks, preflights)
         };
         matches!(step, crate::session_command_router::DrainStep::Exit)
+    }
+    /// Waits for every in-flight handoff park (senpi `dispose` joining `host.finalizations`, senpi#8634): a
+    /// shutdown that meets a park still closing must not flush and detach before its terminal record.
+    pub async fn join_handoff_parks(&self) {
+        loop {
+            let settled = self.handoff_parks_settled.notified();
+            tokio::pin!(settled);
+            // Register before the counter check, so a park that settles between the check and the await is
+            // never lost (tokio's notify_waiters stores no permit).
+            settled.as_mut().enable();
+            if self.handoff_parks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            settled.await;
+        }
+    }
+    /// Flushes what every connection still has queued, within `SOCKET_CUT_GRACE_MS` (senpi#8634): an empty host
+    /// can still have a small park record buffered for a client, which must reach it before EOF.
+    pub async fn flush_connections(&self) {
+        let drains = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_drains();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::socket_sink::SOCKET_CUT_GRACE_MS),
+            futures::future::join_all(drains),
+        )
+        .await;
     }
     /// The park teardown of `release_session` (senpi `tearDownReleased`): claimed in one synchronous step, every
     /// attachment drained, the runtime disposed and the path reservation freed before this resolves, and sealed
@@ -1962,6 +2432,13 @@ impl HostCore {
             reason
         };
         let parking = reason == HANDOFF_PARKED_REASON;
+        // senpi#6194: only a host stop carries shutdown attribution; a handoff/eviction close is
+        // an ordinary session end and must not suppress user-abort handling.
+        let host_cause = if reason == "host_shutdown" {
+            Some(maho_ext_api::HostShutdownCause::HostShutdown)
+        } else {
+            None
+        };
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
@@ -1980,6 +2457,11 @@ impl HostCore {
             let Some(retained) = workers.force_close(session_id) else {
                 return;
             };
+            if let Some(cause) = host_cause {
+                workers.with_entry(session_id, |entry| {
+                    entry.close.close_cause = Some(cause);
+                });
+            }
             self.write_park_record(record.filter(|_| retained.is_some()))
                 .await;
             let _ = workers.close_marked(session_id).await;
@@ -2024,6 +2506,7 @@ impl HostCore {
                 .filter(|_| parking);
             entry.close.attachments = 0;
             entry.close.state = crate::session_registry::RpcSessionState::Closing;
+            entry.close.close_cause = host_cause;
             (retained, record)
         };
         // Written once the claim is won and awaited before the drain proceeds, or the generation can hand over
@@ -2391,6 +2874,32 @@ impl HostCore {
             }
             return Ok(());
         }
+        // senpi `gate.intercept`: the host's own handoff admission (`admit_handoff`, `drain_for_handoff`,
+        // senpi#7044), answered with `success: true` whatever the verdict. Both records are bound to the connection
+        // they arrive on; a host without the hooks, or a record with no connection, is refused `handoff_unsupported`.
+        let handoff_record = value["type"] == crate::host_handoff_admission::ADMIT_HANDOFF_COMMAND
+            || value["type"] == crate::host_handoff_admission::DRAIN_FOR_HANDOFF_COMMAND;
+        if handoff_record && let Some(record) = value.as_object() {
+            let admit = value["type"] == crate::host_handoff_admission::ADMIT_HANDOFF_COMMAND;
+            match (self.admission.get(), connection) {
+                (Some(admissions), Some(connection)) if admit => {
+                    let answer = admissions.admit(record, connection);
+                    self.respond_record(Some(connection), "", answer);
+                }
+                (Some(admissions), Some(connection)) => {
+                    let answered = admissions.drain(record, connection).await;
+                    self.respond_record(Some(connection), "", answered.answer);
+                    if let Some(admitted) = answered.admitted {
+                        admissions.start_drain(admitted);
+                    }
+                }
+                _ => {
+                    let answer = crate::host_handoff_admission::handoff_unsupported_answer(record);
+                    self.respond_record(connection, "", answer);
+                }
+            }
+            return Ok(());
+        }
         // senpi `gate.intercept`: the conditional idle handover's own request, answered with `success: true`
         // whatever the verdict (a foreign agent dir is refused before the operation).
         if value["type"] == crate::host_handover_wire::BEGIN_HANDOVER_COMMAND
@@ -2484,7 +2993,7 @@ impl HostCore {
                                 value.get("id").and_then(serde_json::Value::as_str),
                             );
                             match self
-                                .open_session_inner(connection, &open_cmd.body, None, None)
+                                .open_session_inner(connection, &open_cmd.body, None, None, false)
                                 .await
                             {
                                 Ok(open_data) => {
@@ -2581,9 +3090,21 @@ impl HostCore {
         }
         // senpi router `handle` (`SessionCommandRouter.handle`): a command naming a listed dormant handle loads that
         // session first, so the gate and the arm below see it loaded; a refused wake is the command's own answer.
-        if let Some(refusal) = Box::pin(self.wake_for_command(&command)).await {
-            self.respond_record(connection, "", refusal);
-            return Ok(());
+        match Box::pin(self.wake_for_command(&command)).await {
+            Err(refusal) => {
+                self.respond_record(connection, "", refusal);
+                return Ok(());
+            }
+            Ok(Some(end)) => {
+                // senpi#8554: a dormant handle owns only a park, never a runtime or an attachment, so no attachment
+                // gate applies. Ending it is host work a drain waits for, though the registry names no session.
+                self.sessionless_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _sessionless = SessionlessGuard(&self.sessionless_requests);
+                Box::pin(self.end_dormant(connection, &command, &value, end)).await;
+                return Ok(());
+            }
+            Ok(None) => {}
         }
         // senpi router `handle`: socket ownership is checked before lifecycle routing and worker dispatch.
         let kind = value["type"].as_str().unwrap_or_default();
@@ -2964,6 +3485,7 @@ impl HostCore {
                     Some(&agent_dir),
                     self.is_draining(),
                     crate::session_dormant::ParkFaults::Throw,
+                    Some(&self.listed_headers),
                 )
                 .await
                 {
@@ -3290,7 +3812,10 @@ impl HostCore {
                 // Settles once the open answered (dropped at the end of this arm).
                 let _barrier = self.open_barrier(connection, command.id.as_deref());
                 let body = self.with_parked_choices(&command.body).await;
-                match self.open_session_inner(connection, &body, None, None).await {
+                match self
+                    .open_session_inner(connection, &body, None, None, false)
+                    .await
+                {
                     Ok(data) => {
                         self.success(
                             connection,
@@ -4034,6 +4559,7 @@ impl HostCore {
         body: &crate::rpc_types::RpcCommandBody,
         overlay: Option<&serde_json::Value>,
         reserved_handle: Option<String>,
+        continued: bool,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let crate::rpc_types::RpcCommandBody::OpenSession {
             session_path,
@@ -4337,6 +4863,7 @@ impl HostCore {
             memory_only: crate::session_persistence::is_memory_only(persistence.as_ref()),
             speculative: false,
             telemetry_consent: opener_consent,
+            continued,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
         // holds is refused before admission, an early, explained refusal; the holder lease taken when
@@ -4380,8 +4907,38 @@ impl HostCore {
         };
         let admitted_session_id = retirement.as_ref().and_then(|admission| admission.id());
         let opened_path = profile.session_path.clone();
-        let mut opened = self
-            .open_admitted(
+        // senpi#8554 `openUnderDormantHandle`: opening a listed park and ending it exclude each other.
+        if let Some(path) = opened_path.as_deref()
+            && !self
+                .dormant_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_open(path)
+        {
+            return Err(OpenRefusal::plain(
+                crate::rpc_types::RPC_ERROR_SESSION_CLOSING,
+            ));
+        }
+        let mut opened = {
+            // senpi `openUnderDormantHandle`'s finally: the binding goes when the open ends (loaded or refused), and
+            // a future cancelled mid-open releases it on drop too, so a listed park can never stay `Opening`.
+            struct ReleaseDormantOnDrop<'a> {
+                handles: &'a std::sync::Mutex<crate::session_dormant::DormantHandles>,
+                path: &'a str,
+            }
+            impl Drop for ReleaseDormantOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .release_path(self.path);
+                }
+            }
+            let _dormant_open = opened_path.as_deref().map(|path| ReleaseDormantOnDrop {
+                handles: &self.dormant_handles,
+                path,
+            });
+            self.open_admitted(
                 connection,
                 profile,
                 retain,
@@ -4390,15 +4947,8 @@ impl HostCore {
                 reserved_handle,
                 admitted_session_id.clone(),
             )
-            .await;
-        // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally),
-        // released once the open ended - a listing during the open still names the handle it was listed under.
-        if let Some(path) = opened_path.as_deref() {
-            self.dormant_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_path(path);
-        }
+            .await
+        };
         // senpi `open`: the marker is consumed only at the successful reply; a failed open rolls it back.
         if opened.is_ok()
             && let Some(admission) = retirement.as_mut()
@@ -6095,6 +6645,9 @@ impl HostCore {
         let deferred = self.release_connection_attachments(connection).await;
         // senpi `releaseConnection`: the release settles only after the connection's opens did.
         self.opens_settled(connection).await;
+        if let Some(admissions) = self.admission.get() {
+            admissions.release(connection);
+        }
         deferred
     }
     async fn release_connection_attachments(
@@ -6306,6 +6859,7 @@ impl HostCore {
             if let Err(error) = workers.close_marked(session_id).await {
                 eprintln!("senpi rpc close for session {session_id} failed: {error}");
             }
+            self.seal_last_detach(session_id);
             self.forget_session(session_id);
             return;
         }
@@ -6335,7 +6889,22 @@ impl HostCore {
         if let Err(error) = closed {
             eprintln!("senpi rpc close for session {session_id} failed: {error}");
         }
+        self.seal_last_detach(session_id);
         self.forget_session(session_id);
+    }
+    /// The last hold ended the handle, not the transcript (senpi#8721): sealed `session_closed { reason:
+    /// "last_detach" }` before the writer forgets the subscribers' last view. Neither a disconnect nor a release owes a
+    /// close reply.
+    fn seal_last_detach(&self, session_id: &str) {
+        if let Ok(value) =
+            serde_json::to_value(crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
+                session_id: session_id.into(),
+                reason: Some(crate::session_status::LAST_DETACH_REASON.into()),
+                session_path: None,
+            })
+        {
+            self.route(session_id, None, value);
+        }
     }
     /// Idle eviction (senpi `evictIdleSession`): drains every attachment because eviction ends the
     /// shared session. A RETAINED session with a file is PARKED - `session_parked` names the path it
@@ -6720,6 +7289,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default();
@@ -6740,7 +7310,7 @@ impl HostCore {
             }),
         };
         if let Err(failure) =
-            Box::pin(self.reopen_parked_under_handle(park.clone(), handle.clone())).await
+            Box::pin(self.reopen_parked_under_handle(park.clone(), handle.clone(), true)).await
         {
             maho_core::output_guard::maho_write_stderr(&format!(
                 "senpi rpc attach could not load parked session {}: {}\n",
@@ -7500,12 +8070,14 @@ impl HostCore {
                     }
                 }
             }
+            // Only the finalizer knows the runtime is gone and the terminal record is queued; a close it did not
+            // finalize keeps the surviving owner's view intact (senpi `finalizeClose`).
+            self.forget_session(&session_id);
         }
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .detach(owner, &session_id);
-        self.forget_session(&session_id);
         Ok(session_id)
     }
     /// senpi `connectionLeft`: whenever a connection stops attaching (owner release, socket drop, reclaim), a
@@ -7532,6 +8104,15 @@ impl HostCore {
         self.sync_answerer_presence(session_id);
     }
 }
+#[derive(Clone, Copy)]
+enum OccupancyChange<'a> {
+    Watch(&'a str, &'a str),
+    Begin(&'a str, &'a str),
+    End(&'a str),
+    Forget(&'a str),
+    Refresh,
+}
+
 type OpensByConnection =
     std::collections::BTreeMap<String, Vec<tokio::sync::watch::Receiver<bool>>>;
 /// One open's barrier (senpi `openWithBarrier`'s `finally`): dropping it settles the open and forgets it.
@@ -8191,6 +8772,109 @@ mod handoff_tests {
             writer,
         ))
     }
+    /// A host that admits handoffs, still answering its own public socket with no session, and the drains it starts.
+    fn admitting_core() -> (
+        std::sync::Arc<HostCore>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::host_handoff_admission::AdmittedDrain>,
+    ) {
+        let core = idle_core();
+        let (drains_tx, drains) = tokio::sync::mpsc::unbounded_channel();
+        core.enable_handoff_admission(crate::host_handoff_admission::HandoffAdmissionHooks {
+            engine: maho_core::engine_build_identity::engine_identity_of(
+                "2026.12.20",
+                [2026.0, 12.0, 20.0, 0.0, 0.0],
+            ),
+            drain: Box::new(move |admitted| {
+                let _ = drains_tx.send(admitted);
+            }),
+            log: Box::new(|_| {}),
+            consent: Box::new(|_| false),
+            public_owner: Box::new(|| {
+                Box::pin(async {
+                    Some((
+                        crate::host_public_owner::PublicSocketOwner {
+                            instance_id: None,
+                            engine: None,
+                        },
+                        true,
+                    ))
+                })
+            }),
+            session_count: Box::new(|| Box::pin(async { 0 })),
+            now: None,
+        });
+        (core, drains)
+    }
+    async fn ask(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        connection: &str,
+        command: serde_json::Value,
+    ) -> serde_json::Value {
+        core.handle(Some(connection), &command.to_string())
+            .await
+            .unwrap();
+        reply_to(client, command["id"].as_str().unwrap()).await
+    }
+    fn admit_handoff() -> serde_json::Value {
+        serde_json::json!({"id":"a","type":"admit_handoff","successor_engine":{"text":"2026.12.21","ordinal":[2026,12,21,0,0]}})
+    }
+    // senpi#7044: the handshake over the wire. The grant drains for the connection it was issued on, once.
+    #[tokio::test]
+    async fn an_admitted_handoff_drains_only_for_the_connection_that_asked() {
+        let (core, mut drains) = admitting_core();
+        let mut owner = peer(&core, "owner");
+        let mut other = peer(&core, "other");
+        let granted = ask(&core, &mut owner, "owner", admit_handoff()).await;
+        assert_eq!(granted["data"]["admitted"], true, "{granted}");
+        let drain = serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":granted["data"]["admission_id"]});
+
+        let refused = ask(&core, &mut other, "other", drain.clone()).await;
+        assert_eq!(refused["success"], true, "{refused}");
+        assert_eq!(refused["data"]["refused"], "unknown_admission");
+        assert!(drains.try_recv().is_err(), "a refused drain starts nothing");
+
+        let draining = ask(&core, &mut owner, "owner", drain.clone()).await;
+        assert_eq!(draining["data"]["draining"], true, "{draining}");
+        assert_eq!(
+            drains.try_recv().unwrap().id,
+            granted["data"]["admission_id"].as_str().unwrap()
+        );
+        let replayed = ask(&core, &mut owner, "owner", drain).await;
+        assert_eq!(replayed["data"]["refused"], "unknown_admission");
+        assert!(drains.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn a_connection_that_ends_takes_its_handoff_grant_with_it() {
+        let (core, mut drains) = admitting_core();
+        let mut client = peer(&core, "c");
+        let granted = ask(&core, &mut client, "c", admit_handoff()).await;
+        core.release_connection("c").await;
+
+        let mut client = peer(&core, "c");
+        let refused = ask(
+            &core,
+            &mut client,
+            "c",
+            serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":granted["data"]["admission_id"]}),
+        )
+        .await;
+        assert_eq!(refused["data"]["refused"], "unknown_admission", "{refused}");
+        assert!(drains.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn a_host_without_admission_hooks_refuses_both_handoff_records() {
+        let core = idle_core();
+        let mut client = peer(&core, "c");
+        for command in [
+            admit_handoff(),
+            serde_json::json!({"id":"d","type":"drain_for_handoff","admission_id":"x"}),
+        ] {
+            let refused = ask(&core, &mut client, "c", command).await;
+            assert_eq!(refused["success"], true, "{refused}");
+            assert_eq!(refused["data"]["refused"], "handoff_unsupported");
+        }
+    }
     #[derive(Clone, Copy)]
     enum AnswererDeparture {
         Socket,
@@ -8380,9 +9064,19 @@ mod handoff_tests {
     #[tokio::test]
     async fn handoff_is_advertised_only_after_its_handler_is_installed() {
         let core = idle_core();
-        assert!(!core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
+        assert!(
+            !core
+                .advertised_capabilities()
+                .iter()
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+        );
         core.enable_handoff();
-        assert!(core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
+        assert!(
+            core.advertised_capabilities()
+                .iter()
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+        );
+        assert!(!core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
     }
     /// senpi `HostCoreGate.answered`: shutdown waits for a `begin_handover` still being answered, and settles at once
     /// when none is.
@@ -11968,6 +12662,7 @@ async fn shut_down_stdio(core: &HostCore, mut commands: Vec<HostCommand>) {
             ()=&mut ending=>break,
         }
     }
+    core.drain_host_mcp().await;
 }
 type HostCommand = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 async fn poll_host_commands(commands: &mut Vec<HostCommand>) -> Result<(), String> {
@@ -12175,44 +12870,101 @@ async fn run_socket_host(
     let (reason_tx, reason_rx) = tokio::sync::watch::channel::<Option<String>>(None);
     // An absent watchdog is inert, not a shutdown signal when its task returns.
     let _reason_sender = reason_tx.clone();
-    // A socket host installs the SIGUSR1 drain below, so it advertises `generation_handoff` and can
-    // be handed off to a newer generation instead of being killed (senpi multi-session-host.ts:268):
-    // the capability IS the proof a handler exists, and a host without it is never signalled.
+    // A socket host installs the drain channels below, so it advertises `handoff_admission` and can be handed off to
+    // a newer generation instead of being killed (senpi multi-session-host.ts:473): it judges each handoff itself
+    // (`admit_handoff`), and does not advertise the `generation_handoff` a client from before that admission acts on
+    // without asking (senpi#7044).
     let handoff_public_socket = public_socket.clone();
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let _drain_sender = drain_tx.clone();
+    let drain_state = drain_rx.clone();
+    // The supervisor's signal-free relay is the drain channel every platform shares (senpi#3653); SIGUSR1 only wakes
+    // it, and a handoff drains this host only through the grant it issued (senpi#7044).
+    let drain_channels = crate::host_drain_channels::arm_host_drain_channels(
+        crate::host_drain_channels::HostDrainChannelHooks {
+            drain: std::sync::Arc::new({
+                let drain_tx = drain_tx.clone();
+                move || {
+                    let _ = drain_tx.send(true);
+                }
+            }),
+            draining: std::sync::Arc::new(move || *drain_state.borrow()),
+            log: std::sync::Arc::new(|line: String| eprintln!("senpi rpc host: {line}")),
+            endpoint: {
+                let watchdog_socket = handoff_public_socket.clone();
+                let own_path = path.clone();
+                std::sync::Arc::new(move || {
+                    let socket = crate::host_internal_transport::host_watchdog_binding()
+                        .and_then(|binding| binding.public_socket)
+                        .or_else(|| watchdog_socket.clone())
+                        .unwrap_or_else(|| own_path.clone());
+                    (
+                        socket,
+                        crate::protocol_identity::host_instance_id().to_owned(),
+                    )
+                })
+            },
+        },
+    );
     #[cfg(unix)]
     {
-        // Register the handler FIRST; only a successful registration may advertise the capability.
-        let mut user1 =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
         core.enable_handoff();
-        let drain_tx = drain_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                if user1.recv().await.is_none() {
-                    break;
-                }
-                if drain_tx.send(true).is_err() {
-                    break;
-                }
-            }
+        let admitted_drain = drain_channels.admitted_drain();
+        core.enable_handoff_admission(crate::host_handoff_admission::HandoffAdmissionHooks {
+            engine: maho_core::engine_build_identity::engine_build_identity().clone(),
+            drain: Box::new(
+                move |admitted: crate::host_handoff_admission::AdmittedDrain| {
+                    (admitted_drain)(admitted);
+                },
+            ),
+            log: Box::new(|line: String| eprintln!("senpi rpc host: {line}")),
+            consent: Box::new(|nonce: Option<&serde_json::Value>| {
+                let generation =
+                    crate::host_stop_intent::host_child_generation(&std::env::vars().collect());
+                crate::host_downgrade_consent::take_downgrade_consent(
+                    generation
+                        .as_ref()
+                        .map(|generation| generation.dir.as_path()),
+                    nonce,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            }),
+            public_owner: {
+                let own_path = path.clone();
+                let fallback_socket = handoff_public_socket.clone();
+                Box::new(
+                    move || -> crate::host_handoff_admission::PublicOwnerFuture {
+                        let socket = crate::host_internal_transport::host_watchdog_binding()
+                            .and_then(|binding| binding.public_socket)
+                            .or_else(|| fallback_socket.clone())
+                            .unwrap_or_else(|| own_path.clone());
+                        Box::pin(async move {
+                            let owner =
+                                crate::host_public_owner::read_public_socket_owner(&socket).await?;
+                            let self_owner = owner.instance_id.as_deref()
+                                == Some(crate::protocol_identity::host_instance_id());
+                            Some((owner, self_owner))
+                        })
+                    },
+                )
+            },
+            session_count: {
+                let core = std::sync::Arc::downgrade(&core);
+                Box::new(
+                    move || -> crate::host_handoff_admission::SessionCountFuture {
+                        let core = core.clone();
+                        Box::pin(async move {
+                            match core.upgrade() {
+                                Some(core) => core.session_count().await,
+                                None => 0,
+                            }
+                        })
+                    },
+                )
+            },
+            now: None,
         });
     }
-    // The supervisor's signal-free relay, the drain channel every platform shares (senpi#3653).
-    let _drain_request_watch = crate::host_stop_intent::host_child_drain_request_file(
-        &std::env::vars().collect(),
-    )
-    .map(|file| {
-        let relay = drain_tx.clone();
-        crate::host_stop_intent::watch_drain_request(
-            file,
-            move |_request| {
-                let _ = relay.send(true);
-            },
-            None,
-        )
-    });
     // Armed BEFORE the listen: a supervisor death during the listen transition must still end this
     // host and clean its private endpoint (senpi multi-session-host.ts:470-490).
     let watchdog_task = tokio::spawn(crate::host_watchdog::arm_host_watchdog(
@@ -12487,6 +13239,8 @@ async fn run_socket_host(
                     draining=true;
                     tick=std::time::Duration::from_millis(crate::session_command_router::DRAIN_SWEEP_MS);
                     eprintln!("senpi rpc host: draining for a generation handoff");
+                    // No successor starts from a drain this host did not admit (senpi#7044).
+                    drain_channels.retire_endpoint();
                     let superseded=endpoint_superseded(&path,&bound_identity.lock().unwrap_or_else(std::sync::PoisonError::into_inner),handoff_public_socket.as_deref(),&public_owner);
                     let announced_socket=handoff_public_socket.clone().unwrap_or_else(||path.clone());
                     let generation=crate::protocol_identity::host_generation(&std::env::vars().collect::<std::collections::HashMap<String,String>>());
@@ -12547,6 +13301,11 @@ async fn run_socket_host(
     // senpi `await handoverAnswered()`: a handover that completed at once drains this host; its caller still gets the
     // answer.
     core.handover_answered().await;
+    // senpi#8634: a park still closing is joined, and the records every connection still has buffered (a park's
+    // `session_closed` among them) are flushed while the connections are registered, before the sockets die.
+    core.join_handoff_parks().await;
+    core.flush_connections().await;
+    core.drain_host_mcp().await;
     #[cfg(unix)]
     drop(presenter_dir);
     // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
@@ -12656,9 +13415,20 @@ async fn serve_socket_connection(
             .trim_end_matches('\n')
             .trim_end_matches('\r')
             .to_owned();
+        if crate::host_observe_request::is_host_occupancy_watch(&line) {
+            core.occupancy_change(OccupancyChange::Watch(&connection, &line));
+            continue;
+        }
+        let begin = core.occupancy_begin(&connection, &line);
         let core = core.clone();
         let tag = connection.clone();
-        commands.push(Box::pin(async move { core.handle(Some(&tag), &line).await }) as HostCommand);
+        commands.push(Box::pin(async move {
+            let result = core.handle(Some(&tag), &line).await;
+            if begin {
+                core.occupancy_end(&tag);
+            }
+            result
+        }) as HostCommand);
     }
     // senpi `endAfterPeerFin` (senpi#7354): after the peer's FIN the connection still answers what the peer asked
     // before it - every command it sent settles and its replies are flushed - and only then ends, within
@@ -12727,6 +13497,147 @@ mod tests {
             writer,
         ));
         (core, client_read, directory)
+    }
+
+    #[tokio::test]
+    async fn handoff_join_waits_for_the_last_park_to_settle() {
+        use std::future::Future;
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+
+        let (core, _, _directory) = test_core();
+        core.handoff_parks.store(1, Ordering::SeqCst);
+        let waiting = core.join_handoff_parks();
+        tokio::pin!(waiting);
+        std::future::poll_fn(|cx| match waiting.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(()) => panic!("join returned before the park settled"),
+        })
+        .await;
+        core.handoff_parks.store(0, Ordering::SeqCst);
+        core.handoff_parks_settled.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("join did not observe the settled park");
+    }
+
+    #[tokio::test]
+    async fn socket_occupancy_watch_reports_classification_activity_and_disconnect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (core, _, _directory) = test_core();
+        let (observer, server) = tokio::io::duplex(8192);
+        let observer_task = tokio::spawn(serve_socket_connection(
+            core.clone(),
+            "observer".into(),
+            Box::new(server),
+        ));
+        let (read, mut write) = tokio::io::split(observer);
+        let mut lines = tokio::io::BufReader::new(read);
+        async fn record(
+            lines: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        ) -> serde_json::Value {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lines.read_line(&mut line),
+            )
+            .await
+            .expect("occupancy record timeout")
+            .expect("read");
+            serde_json::from_str(&line).expect("complete JSONL record")
+        }
+        write
+            .write_all(b"{\"type\":\"watch_host_occupancy\",\"observe\":true}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy.lock().unwrap().watching());
+
+        // Exercise classification, begin/end, and departure through a second real socket.
+        let (mut client, server) = tokio::io::duplex(8192);
+        let client_task = tokio::spawn(serve_socket_connection(
+            core.clone(),
+            "client".into(),
+            Box::new(server),
+        ));
+        client
+            .write_all(b"{\"id\":\"p\",\"type\":\"get_protocol_info\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        let mut client_lines = tokio::io::BufReader::new(client);
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_lines.read_line(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["id"],
+            "p"
+        );
+        client_lines.get_mut().shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+
+        let _worker = peer(&core, "worker");
+        // Merely connecting or sending an observing read does not create an attached holder.
+        assert!(!core.occupancy_begin("worker", r#"{"type":"get_protocol_info","observe":true}"#));
+        assert!(core.occupancy_begin("worker", r#"{"type":"open_session"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.attachments.lock().unwrap().attach("worker", "s");
+        core.occupancy_end("worker");
+        core.attachments.lock().unwrap().release("worker", "s");
+        core.occupancy_change(OccupancyChange::Refresh);
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy_begin("worker", r#"{"type":"prompt"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.occupancy_end("worker");
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy_begin("worker", r#"{"type":"prompt"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.unregister_connection("worker");
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        // A command settling after its socket left must not resurrect occupancy.
+        core.occupancy_end("worker");
+        write.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), observer_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!core.occupancy.lock().unwrap().watching());
     }
 
     // Review MEDIUM 3 (senpi#7380): an idle park whose record cannot be completed keeps the session resident (not
@@ -13216,7 +14127,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &with_path.body, None, None)
+            .open_session_inner(None, &with_path.body, None, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -13265,7 +14176,7 @@ mod tests {
         ] {
             let command: crate::rpc_types::RpcCommand = serde_json::from_value(open).unwrap();
             let refusal = core
-                .open_session_inner(None, &command.body, None, None)
+                .open_session_inner(None, &command.body, None, None, false)
                 .await
                 .unwrap_err();
             assert!(
@@ -13362,7 +14273,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -13850,7 +14761,9 @@ mod tests {
         let cmd1: crate::rpc_types::RpcCommand =
             serde_json::from_value(serde_json::json!({"type":"open_session","provider":"openai"}))
                 .unwrap();
-        let res1 = core.open_session_inner(None, &cmd1.body, None, None).await;
+        let res1 = core
+            .open_session_inner(None, &cmd1.body, None, None, false)
+            .await;
         assert_eq!(
             res1.err().unwrap().message,
             "invalid_launch_profile: provider and modelId must be given together"
@@ -13859,7 +14772,9 @@ mod tests {
         let cmd2: crate::rpc_types::RpcCommand =
             serde_json::from_value(serde_json::json!({"type":"open_session","modelId":"gpt-4"}))
                 .unwrap();
-        let res2 = core.open_session_inner(None, &cmd2.body, None, None).await;
+        let res2 = core
+            .open_session_inner(None, &cmd2.body, None, None, false)
+            .await;
         assert_eq!(
             res2.err().unwrap().message,
             "invalid_launch_profile: provider and modelId must be given together"
@@ -13877,7 +14792,7 @@ mod tests {
         }))
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err()
             .unwrap();
@@ -13909,7 +14824,7 @@ mod tests {
         }))
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err();
         let refusal = refusal.expect("a held path is refused");
@@ -13929,7 +14844,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err()
             .unwrap();
@@ -15052,7 +15967,7 @@ mod dormant_tests {
         let entry = parks(&scene).await.into_iter().next().expect("park");
         let core = scene.core.clone();
         let reopening =
-            tokio::spawn(async move { core.reopen_parked_under_handle(entry, None).await });
+            tokio::spawn(async move { core.reopen_parked_under_handle(entry, None, false).await });
         // Drive the in-flight open to registration, then list while it is still opening: the park reads of the
         // listing race the stored entry, whichever side wins the session is named once.
         let answer = send(
@@ -15133,5 +16048,390 @@ mod dormant_tests {
             unload["data"]["detail"], "unknown_session",
             "the wake loaded the session, so the handle is known: {unload}"
         );
+    }
+
+    // oh-my-openagent#16767: a rehost is neither the session's creation nor its last write.
+    #[tokio::test]
+    async fn lists_a_dormant_session_with_its_header_time_and_its_transcripts_modification_time() {
+        let mut scene = scene();
+        let created_at = "2026-12-05T10:00:00.000Z";
+        let updated_at = "2026-12-06T11:22:33.000Z";
+        let cwd = scene.cwd.clone();
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": ID,
+            "timestamp": created_at,
+            "cwd": cwd,
+        });
+        std::fs::write(scene.session.as_str(), format!("{header}\n")).expect("session header");
+        std::fs::File::options()
+            .write(true)
+            .open(scene.session.as_str())
+            .expect("open session")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_556_153))
+            .expect("transcript modification time");
+        record_park(&scene, &scene.session.clone()).await;
+
+        let rows = list(&mut scene).await;
+        let found = listed(&rows, ID);
+        assert_eq!(found.len(), 1, "{rows:?}");
+        assert_eq!(found[0]["dormant"], true);
+        assert_eq!(found[0]["createdAt"], created_at);
+        assert_eq!(found[0]["updatedAt"], updated_at);
+    }
+
+    /// Writes a transcript beside `path` with the header `timestamp` and a fixed modification time, then renames it
+    /// over `path`: a replacement whose size and mtime match the file it replaces (#8730).
+    fn replace_transcript(
+        path: &str,
+        id: &str,
+        timestamp: &str,
+        cwd: &str,
+        modified_unix_secs: u64,
+    ) {
+        let next = format!("{path}.next");
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": timestamp,
+            "cwd": cwd,
+        });
+        std::fs::write(next.as_str(), format!("{header}\n")).expect("replacement transcript");
+        std::fs::File::options()
+            .write(true)
+            .open(next.as_str())
+            .expect("open replacement")
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified_unix_secs),
+            )
+            .expect("replacement modification time");
+        std::fs::rename(next.as_str(), path).expect("replace transcript");
+    }
+
+    fn header_reads(core: &HostCore) -> usize {
+        core.listed_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .header_reads()
+    }
+
+    // #8730: an unchanged listing should not reopen each transcript to recover its creation time.
+    #[tokio::test]
+    async fn reuses_a_dormant_header_but_notices_a_replacement_with_identical_size_and_modification_time()
+     {
+        let mut scene = scene();
+        let id = "87300000-0000-4000-8000-000000000001";
+        let before = "2026-11-02T00:00:00.000Z";
+        let after = "2026-11-03T00:00:00.000Z";
+        let updated_at = "2026-11-04T00:00:00.000Z";
+        // `new Date("2026-11-04T00:00:00.000Z")` as whole seconds since the epoch, the mtime both writes keep.
+        let modified_unix_secs = 1_793_750_400;
+        let cwd = scene.cwd.clone();
+        let session = scene.session.clone();
+        replace_transcript(&session, id, before, cwd.as_str(), modified_unix_secs);
+        crate::host_handover_parked::record_handover_parked_session(
+            &scene.daemon,
+            &crate::host_handover_parked::HandoverParkedEntry {
+                session_path: session.clone(),
+                durable_session_id: Some(id.to_owned()),
+                retain_on_disconnect: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("park recorded");
+
+        // The host lists the session from its park record; the counters count the headers its listing read.
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        assert_eq!(
+            header_reads(&scene.core),
+            1,
+            "the unchanged transcript is not reopened"
+        );
+
+        replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        assert_eq!(
+            header_reads(&scene.core),
+            2,
+            "the replacement is read again"
+        );
+
+        std::fs::remove_file(session.as_str()).expect("remove transcript");
+        assert!(
+            list(&mut scene).await.is_empty(),
+            "a park without a transcript"
+        );
+        replace_transcript(&session, id, before, cwd.as_str(), modified_unix_secs);
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+
+        retire(&scene).await;
+        assert!(
+            list(&mut scene).await.is_empty(),
+            "a retired park is not listed"
+        );
+        assert!(
+            scene
+                .core
+                .registry
+                .lock()
+                .await
+                .list_sessions(true)
+                .is_empty()
+        );
+    }
+
+    /// What the dispatch reads before it ends a dormant session: its park and the registry rows beside it.
+    async fn dormant_end(
+        scene: &Scene,
+        rows: Vec<serde_json::Value>,
+    ) -> crate::session_dormant::DormantEnd {
+        crate::session_dormant::DormantEnd {
+            path: crate::session_path_key::canonical_session_path(Path::new(&scene.session)),
+            park: parks(scene).await.into_iter().next().expect("park"),
+            rows,
+        }
+    }
+
+    async fn end(
+        scene: &mut Scene,
+        command: serde_json::Value,
+        end: crate::session_dormant::DormantEnd,
+    ) -> serde_json::Value {
+        let typed: crate::rpc_types::RpcCommand =
+            serde_json::from_value(command.clone()).expect("typed command");
+        // Boxed as the dispatch boxes it: the future is large for a test thread's stack in debug builds.
+        Box::pin(scene.core.end_dormant(Some("c"), &typed, &command, end)).await;
+        let id = command["id"].as_str().expect("command id");
+        super::handoff_tests::reply_to(&mut scene.client, id).await
+    }
+
+    async fn nothing_loaded(scene: &Scene) -> bool {
+        scene
+            .core
+            .registry
+            .lock()
+            .await
+            .list_sessions(true)
+            .is_empty()
+    }
+
+    fn retirement(scene: &Scene) -> Option<maho_core::session_retirement::SessionRetirement> {
+        maho_core::session_retirement::read_session_retirement(&scene.agent, ID)
+            .expect("read marker")
+    }
+
+    // senpi#8554: closing a dormant session removes its park without starting its runtime, so it works after the
+    // session's folder is gone; the transcript stays, and nothing is retired unless the close asks for it.
+    #[tokio::test]
+    async fn closing_a_dormant_session_clears_its_park_without_loading_it() {
+        for retire in [false, true] {
+            let mut scene = scene();
+            record_park(&scene, &scene.session.clone()).await;
+            let handle = dormant_handle(&mut scene).await;
+            std::fs::remove_dir_all(&scene.cwd).expect("the worktree goes away");
+
+            let closed = send(
+                &mut scene,
+                &serde_json::json!({"id":"x","type":"close_session","sessionId":handle,"retire":retire}),
+            )
+            .await;
+            assert_eq!(closed["success"], true, "{closed}");
+            assert_eq!(closed["sessionId"], handle);
+            assert!(parks(&scene).await.is_empty(), "the park is gone");
+            assert!(nothing_loaded(&scene).await);
+            assert!(Path::new(&scene.session).exists(), "the transcript stays");
+            assert_eq!(retirement(&scene).is_some(), retire);
+            assert_eq!(
+                scene.core.dormant_handles.lock().unwrap().path_of(&handle),
+                None,
+                "a completed close consumes the handle"
+            );
+        }
+    }
+
+    // senpi#8554: an open child refuses the unload and leaves the park listed under the same handle; detaching the
+    // children lets the same handle unload.
+    #[tokio::test]
+    async fn a_dormant_unload_keeps_its_park_while_a_child_is_open() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let child = serde_json::json!({"sessionId":"rpc-7","durableSessionId":"child","context":{"parent_session_id":ID}});
+
+        let reading = dormant_end(&scene, vec![child.clone()]).await;
+        let refused = end(
+            &mut scene,
+            serde_json::json!({"id":"u1","type":"unload_session","sessionId":handle}),
+            reading,
+        )
+        .await;
+        assert_eq!(refused["data"]["outcome"], "refused", "{refused}");
+        assert_eq!(refused["data"]["reason"], "children_live");
+        assert_eq!(parks(&scene).await.len(), 1);
+        assert_eq!(dormant_handle(&mut scene).await, handle);
+
+        let reading = dormant_end(&scene, vec![child]).await;
+        let unloaded = end(
+            &mut scene,
+            serde_json::json!({"id":"u2","type":"unload_session","sessionId":handle,"children":"detach"}),
+            reading,
+        )
+        .await;
+        assert_eq!(unloaded["data"]["outcome"], "unloaded", "{unloaded}");
+        assert_eq!(unloaded["data"]["detached"], serde_json::json!(["rpc-7"]));
+        assert!(parks(&scene).await.is_empty());
+        assert!(nothing_loaded(&scene).await);
+    }
+
+    // senpi#8554: a close that loses to an open, to another close or to a host drain is refused and removes nothing.
+    #[tokio::test]
+    async fn a_dormant_close_is_refused_while_its_listing_is_held_or_the_host_drains() {
+        for code in [
+            crate::rpc_types::RPC_ERROR_SESSION_BUSY,
+            crate::rpc_types::RPC_ERROR_SESSION_CLOSING,
+            crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+        ] {
+            let mut scene = scene();
+            record_park(&scene, &scene.session.clone()).await;
+            let handle = dormant_handle(&mut scene).await;
+            let reading = dormant_end(&scene, Vec::new()).await;
+            if code == crate::rpc_types::RPC_ERROR_HOST_DRAINING {
+                scene.core.begin_drain().await;
+            } else {
+                let mut handles = scene.core.dormant_handles.lock().unwrap();
+                if code == crate::rpc_types::RPC_ERROR_SESSION_BUSY {
+                    assert!(handles.begin_open(&scene.session));
+                } else {
+                    assert_eq!(
+                        handles.claim_close(&scene.session, &handle),
+                        crate::session_dormant::DormantCloseClaim::Claimed
+                    );
+                }
+            }
+            let refused = end(
+                &mut scene,
+                serde_json::json!({"id":"x","type":"close_session","sessionId":handle}),
+                reading,
+            )
+            .await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(refused["error"], code);
+            assert_eq!(parks(&scene).await.len(), 1, "{code}: the park stays");
+        }
+    }
+
+    // senpi#8554: a park rewritten after it was read belongs to whoever rewrote it, so the close leaves it.
+    #[tokio::test]
+    async fn a_dormant_close_leaves_a_park_rewritten_after_it_was_read() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let reading = dormant_end(&scene, Vec::new()).await;
+        let mut rewritten = reading.park.clone();
+        rewritten.thinking_level = Some("high".into());
+        crate::host_handover_parked::record_handover_parked_session(&scene.daemon, &rewritten)
+            .await
+            .expect("park rewritten");
+
+        let refused = end(
+            &mut scene,
+            serde_json::json!({"id":"x","type":"close_session","sessionId":handle}),
+            reading,
+        )
+        .await;
+        assert_eq!(refused["error"], crate::rpc_types::RPC_ERROR_SESSION_BUSY);
+        let left = parks(&scene).await;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].thinking_level.as_deref(), Some("high"));
+        assert!(
+            scene
+                .core
+                .dormant_handles
+                .lock()
+                .unwrap()
+                .begin_open(&scene.session),
+            "the refused close gave its claim back"
+        );
+    }
+
+    // A close dropped while it waits (its connection went away) gives its claim back instead of leaving the listing
+    // closing forever. The retirement lock held here is what the close waits on.
+    #[tokio::test]
+    async fn a_dormant_close_dropped_mid_way_lists_the_session_again() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let reading = dormant_end(&scene, Vec::new()).await;
+        let lock = maho_core::session_retirement::RetirementLock::acquire(
+            scene.agent.clone(),
+            ID.to_owned(),
+        )
+        .await
+        .expect("retirement lock");
+        let command =
+            serde_json::json!({"id":"x","type":"close_session","sessionId":handle,"retire":true});
+        let typed: crate::rpc_types::RpcCommand =
+            serde_json::from_value(command.clone()).expect("typed command");
+        let closing = |scene: &Scene| {
+            scene
+                .core
+                .dormant_handles
+                .lock()
+                .unwrap()
+                .closing(&scene.session)
+        };
+
+        let mut close = Box::pin(scene.core.end_dormant(Some("c"), &typed, &command, reading));
+        assert!(futures::poll!(close.as_mut()).is_pending());
+        assert!(closing(&scene), "the waiting close holds the listing");
+        drop(close);
+        assert!(!closing(&scene));
+        assert_eq!(parks(&scene).await.len(), 1);
+        let _released = lock.release();
+    }
+
+    // senpi#8554: a park whose transcript names no id is retired under the id the park recorded; one that names none
+    // either cannot be retired, and a close that does not retire records nothing.
+    #[tokio::test]
+    async fn a_dormant_retirement_falls_back_to_the_id_its_park_recorded() {
+        let scene = scene();
+        let mut park = crate::host_handover_parked::HandoverParkedEntry {
+            session_path: scene
+                .agent
+                .join("gone.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            durable_session_id: Some(ID.into()),
+            ..Default::default()
+        };
+        assert!(scene.core.retire_dormant(false, &park).await.is_ok());
+        assert!(retirement(&scene).is_none());
+        assert!(scene.core.retire_dormant(true, &park).await.is_ok());
+        assert!(retirement(&scene).is_some());
+        park.durable_session_id = None;
+        assert!(matches!(
+            scene.core.retire_dormant(true, &park).await,
+            Err(None)
+        ));
     }
 }

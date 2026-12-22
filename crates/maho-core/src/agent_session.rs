@@ -454,7 +454,7 @@ pub struct ClearedQueue {
     pub ordered: Vec<QueuedInput>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct QueuedInputOptions {
     /// Audio and video attachments carried alongside input-handler images.
     pub media: Vec<maho_ai::types::ContentBlock>,
@@ -463,6 +463,12 @@ pub struct QueuedInputOptions {
     /// source says a person started it (`person_started_input`).
     pub person_started: bool,
     pub enqueue_order: Option<u64>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
+    pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
+    pub on_queue_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub source: Option<InputSource>,
     /// Internal: the input already went through `prompt()`, so a held session was already released for it.
     pub from_prompt: bool,
@@ -565,7 +571,11 @@ pub struct PromptOptions {
     /// means the start won, and an abandonment arriving afterwards finds nothing to cut short. The caller that
     /// abandons and the session that starts therefore never both act on one prompt.
     pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub enqueue_order: Option<u64>,
     pub prompt_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
     pub session_title_prompt: Option<SessionTitlePrompt>,
     /// Internal: the caller already reported this input to `on_human_input_admitted`.
     pub human_input_reported: bool,
@@ -2508,6 +2518,15 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        let inner = self.session.upgrade()?;
+        AgentSession { inner }
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn build_context_messages(&self) -> Option<Vec<Value>> {
         self.session.upgrade().map(|inner| {
             AgentSession { inner }
@@ -2523,6 +2542,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
         self.session.upgrade().map_or_else(initial, |inner| {
             AgentSession { inner }
                 .with_session_manager(|manager| manager.reduce_history_keyed(key, initial, add))
+        })
+    }
+    fn reduce_branch_history_memoized(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> Value,
+        add: fn(&mut Value, &Value),
+    ) -> Value {
+        self.session.upgrade().map_or_else(initial, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.reduce_branch_history_keyed(key, tip, initial, add)
+            })
         })
     }
     fn for_each_entry(&self, visit: &mut dyn FnMut(maho_ext_api::SessionEntry)) {
@@ -2588,6 +2620,12 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                     .collect()
             })
         })
+    }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        let inner = self.session.upgrade()?;
+        AgentSession { inner }
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
     }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         if let Some(inner) = self.session.upgrade() {
@@ -3709,6 +3747,25 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             if session.is_streaming() {
                 return reject_before_execution("Compaction did not apply: session busy");
             }
+            // senpi#5510: the revision was checked before the admission lock, so another caller on
+            // another thread may have appended a compaction before this apply took the lock. Re-check it.
+            if options
+                .expected_revision
+                .is_some_and(|revision| revision != session.message_revision())
+            {
+                return Ok(maho_ext_api::ApplyCompactionResult::Stale);
+            }
+            // senpi#5510: a feedback controller may enter execution once; a second caller sharing an
+            // executing operation must not append too.
+            let executing = matches!(
+                session.compaction_state(),
+                crate::compaction::lifecycle::CompactionLifecycleState::Running(operation)
+                    if operation.stage
+                        == crate::compaction::lifecycle::CompactionStage::Execution
+            );
+            if executing {
+                return Ok(maho_ext_api::ApplyCompactionResult::Rejected);
+            }
             let _work = session.work_barrier.begin();
             let model = session.model();
             let (request_id, owns_controller) = {
@@ -4189,6 +4246,7 @@ impl SessionExtensionActions {
                         mode,
                         None,
                         Some(InputSource::Extension),
+                        None,
                         None,
                         options.details.clone(),
                         options.ahead,
@@ -4889,6 +4947,19 @@ impl maho_ext_api::SessionManager for SessionContextManager {
             .map(session_entry_from_value)
             .collect()
     }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
+    }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        self.session
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn get_leaf_id(&self) -> Option<String> {
         self.session
             .with_session_manager(|manager| manager.leaf_id().map(str::to_owned))
@@ -5317,6 +5388,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
         client_message_id: user.client_message_id.clone(),
+        client_turn_id: user.client_turn_id.clone(),
         details: user.details.clone(),
     })
     .into()
@@ -7153,15 +7225,9 @@ impl AgentSession {
     /// because of it. A directory outside any repository records nothing, as before.
     async fn record_repository_identity(&self) {
         fn has_recorded_identity(manager: &SessionManager) -> bool {
-            let mut found = false;
-            manager.for_each_entry(
-                &|entry| entry["customType"] == "repository-identity",
-                &mut |entry| {
-                    found |= crate::session_move::bundle::parse_repository_identity(&entry["data"])
-                        .is_some();
-                },
-            );
-            found
+            manager
+                .reduce_history(&crate::repository_identity::LATEST_RECORDED_IDENTITY)
+                .is_some()
         }
         let (session_id, cwd, recorded) = self.with_session_manager(|manager| {
             (
@@ -9809,6 +9875,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
             );
@@ -9937,27 +10004,41 @@ impl AgentSession {
             }
             let mode = options.streaming_behavior.ok_or_else(||
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned())?;
-            heap_future(|| {
+            let queued_disposition = heap_future(|| {
                 self.queue_user_input(
                     text,
                     options.images,
                     mode,
                     QueuedInputOptions {
                         source: options.source,
+                        enqueue_order: options.enqueue_order,
                         from_prompt: true,
                         media: options.media,
                         client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                        on_queued_input: options.on_queued_input.clone(),
+                        preflight_abort: options.preflight_abort.clone(),
+                        preflight_claim: options.preflight_claim.clone(),
+                        on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
+                            Arc::new(move || admitted(PromptDisposition::Queued))
+                                as Arc<dyn Fn() + Send + Sync>
+                        }),
                         details: options.details.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
                         ahead: options.ahead,
-                        ..Default::default()
                     },
                 )
             })
             .await?;
+            if queued_disposition == PromptDisposition::Handled {
+                return Ok(PromptDisposition::Handled);
+            }
+            if options.prompt_admitted.is_some() {
+                *disposition_reported = true;
+            }
             // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
             // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
@@ -10155,15 +10236,47 @@ impl AgentSession {
             // a response callback there is nothing to order against, so the update goes out with the queue change
             // itself. With one, the guard flushes it after the answer and still emits it when this future is dropped
             // in between: the queue has changed either way.
+            if !preflight_claimed() {
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
+            let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+                if options.ahead {
+                    self.order_ahead_of_queued()
+                } else {
+                    self.reserve_queued_input_order()
+                }
+            });
+            if let Some(on_queued_input) = &options.on_queued_input {
+                on_queued_input(crate::client_message_identity::PreparedClientInput {
+                    identity: crate::client_message_identity::ClientMessageIdentity {
+                        client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                    },
+                    text: text.clone(),
+                    images: images.clone(),
+                    media: options.media.clone(),
+                    mode: match mode {
+                        StreamingBehavior::Steer => {
+                            crate::client_message_identity::QueueMode::Steer
+                        }
+                        StreamingBehavior::FollowUp => {
+                            crate::client_message_identity::QueueMode::FollowUp
+                        }
+                    },
+                    enqueue_order,
+                    source: options.source,
+                });
+            }
             let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             let queued_id = self.queue_expanded_input_with_announce(
                 text,
                 images,
                 options.media,
                 mode,
-                None,
+                Some(enqueue_order),
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
                 admitted.is_none(),
@@ -10428,6 +10541,7 @@ impl AgentSession {
             &text,
             images,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.media,
         );
@@ -10960,7 +11074,7 @@ impl AgentSession {
         images: Option<Vec<ImageContent>>,
         mode: StreamingBehavior,
         options: QueuedInputOptions,
-    ) -> Result<(), String> {
+    ) -> Result<PromptDisposition, String> {
         let origin = input_origin_of(options.source);
         if origin == InputOrigin::Person
             && !options.from_prompt
@@ -10981,7 +11095,7 @@ impl AgentSession {
                 },
             ))
             .await?;
-            return Ok(());
+            return Ok(PromptDisposition::Queued);
         }
         if origin == InputOrigin::Person && !options.from_prompt {
             self.begin_person_input();
@@ -11009,7 +11123,7 @@ impl AgentSession {
             )
             .await?
         else {
-            return Ok(());
+            return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
         let expand = options.expand_prompt_templates.unwrap_or(true);
@@ -11038,18 +11152,70 @@ impl AgentSession {
             .await;
             return Err(rejection.to_string());
         }
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
+        if options
+            .preflight_claim
+            .as_ref()
+            .is_some_and(|claim| !claim())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let text = expanded;
-        let queued_id = self.queue_expanded_input(
+        let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+            if options.ahead {
+                self.order_ahead_of_queued()
+            } else {
+                self.reserve_queued_input_order()
+            }
+        });
+        if let Some(on_queued_input) = &options.on_queued_input {
+            on_queued_input(crate::client_message_identity::PreparedClientInput {
+                identity: crate::client_message_identity::ClientMessageIdentity {
+                    client_message_id: options.client_message_id.clone(),
+                    client_turn_id: options.client_turn_id.clone(),
+                },
+                text: text.clone(),
+                images: images.clone(),
+                media: options.media.clone(),
+                mode: match mode {
+                    StreamingBehavior::Steer => crate::client_message_identity::QueueMode::Steer,
+                    StreamingBehavior::FollowUp => {
+                        crate::client_message_identity::QueueMode::FollowUp
+                    }
+                },
+                enqueue_order,
+                source: options.source,
+            });
+        }
+        let update = options
+            .on_queue_admitted
+            .as_ref()
+            .map(|_| QueueUpdateOnDrop::armed(self));
+        let queued_id = self.queue_expanded_input_with_announce(
             text,
             images,
             options.media,
             mode,
-            options.enqueue_order,
+            Some(enqueue_order),
             options.source,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.ahead,
+            update.is_none(),
         );
+        if let Some(admitted) = &options.on_queue_admitted {
+            admitted();
+        }
+        if let Some(update) = update {
+            update.flush();
+        }
         if person_started_input(options.source, options.person_started) {
             self.state().person_queued_ids.insert(queued_id);
         }
@@ -11058,7 +11224,7 @@ impl AgentSession {
             disposition: maho_ext_api::InputDisposition::Queued,
         })
         .await;
-        Ok(())
+        Ok(PromptDisposition::Queued)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11071,6 +11237,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
     ) -> String {
@@ -11082,6 +11249,7 @@ impl AgentSession {
             enqueue_order,
             source,
             client_message_id,
+            client_turn_id,
             details,
             ahead,
             true,
@@ -11100,6 +11268,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
         announce: bool,
@@ -11107,8 +11276,14 @@ impl AgentSession {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
-        let message =
-            make_user_message_with_media(&text, images, client_message_id, details, media);
+        let message = make_user_message_with_media(
+            &text,
+            images,
+            client_message_id,
+            client_turn_id,
+            details,
+            media,
+        );
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
@@ -11171,6 +11346,45 @@ impl AgentSession {
         queued_id
     }
 
+    /// Restore already-prepared input without running input handlers or template expansion again.
+    pub fn restore_prepared_input(
+        &self,
+        input: crate::client_message_identity::PreparedClientInput,
+    ) {
+        let mode = match input.mode {
+            crate::client_message_identity::QueueMode::Steer => StreamingBehavior::Steer,
+            crate::client_message_identity::QueueMode::FollowUp => StreamingBehavior::FollowUp,
+        };
+        self.queue_expanded_input(
+            input.text,
+            input.images,
+            input.media,
+            mode,
+            Some(input.enqueue_order),
+            input.source,
+            input.identity.client_message_id,
+            input.identity.client_turn_id,
+            None,
+            false,
+        );
+    }
+
+    pub async fn queue_rpc_input(
+        &self,
+        text: &str,
+        images: Option<Vec<ImageContent>>,
+        mode: StreamingBehavior,
+        options: QueuedInputOptions,
+    ) -> Result<PromptDisposition, String> {
+        if is_human_input(options.source) {
+            self.human_input_admitted(match mode {
+                StreamingBehavior::Steer => HumanInputKind::Steer,
+                StreamingBehavior::FollowUp => HumanInputKind::FollowUp,
+            });
+        }
+        Box::pin(self.queue_user_input(text, images, mode, options)).await
+    }
+
     pub async fn steer(
         &self,
         text: &str,
@@ -11180,7 +11394,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::Steer);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options))
+            .await
+            .map(|_| ())
     }
 
     pub async fn follow_up(
@@ -11192,7 +11408,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::FollowUp);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options))
+            .await
+            .map(|_| ())
     }
 
     pub fn fence_run(&self, run_ref: Value) -> Result<(), String> {
@@ -11671,8 +11889,23 @@ impl AgentSession {
     }
 
     pub async fn abort(&self) {
-        if let Some(pending) = self.begin_user_abort(false) {
-            self.finish_user_abort(pending).await;
+        self.abort_with_cause(None).await;
+    }
+
+    /// senpi `abort({ cause })`: a host shutdown carries `host_shutdown` attribution so an
+    /// interrupted compaction or queued follow-up emits a system `session_abort` that goal/loop
+    /// extensions do not treat as a user Stop.
+    pub async fn abort_with_cause(&self, cause: Option<maho_ext_api::HostShutdownCause>) {
+        let system = cause.is_some();
+        // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
+        // between turns emit session_abort. senpi `abortForHostShutdown`; the fork's system streaming
+        // abort is the deadline abort path.
+        if system && self.is_streaming() {
+            self.abort_for_deadline().await;
+            return;
+        }
+        if let Some(pending) = self.begin_abort(false, system) {
+            self.finish_abort(pending, cause).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
             // handler that holds the run is still released after the grace, without abort() waiting for it.
@@ -11760,9 +11993,22 @@ impl AgentSession {
     }
 
     fn begin_user_abort(&self, keep_queued: bool) -> Option<bool> {
-        *lock(&self.stop_interrupt) = Some(
-            json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
-        );
+        self.begin_abort(keep_queued, false)
+    }
+
+    /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
+    /// and no user-Stop pause-seq or `user_aborted` marker.
+    fn begin_abort(&self, keep_queued: bool, system: bool) -> Option<bool> {
+        let source = if system {
+            maho_ext_api::AbortSource::System
+        } else {
+            maho_ext_api::AbortSource::User
+        };
+        if !system {
+            *lock(&self.stop_interrupt) = Some(
+                json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
+            );
+        }
         // senpi abort(): streaming aborts are carried by agent_end provenance; only gaps need session_abort.
         let streaming = self.is_streaming();
         let had_retry_backoff = self.state().retry_abort_controller.is_some();
@@ -11788,8 +12034,10 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
-        self.state().user_aborted = true;
-        self.state().abort_source = Some(maho_ext_api::AbortSource::User);
+        if !system {
+            self.state().user_aborted = true;
+        }
+        self.state().abort_source = Some(source);
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
             signal.abort();
         }
@@ -11819,7 +12067,7 @@ impl AgentSession {
             && self
                 .state()
                 .abort_provenance
-                .join_open_boundary(maho_ext_api::AbortSource::User)
+                .join_open_boundary(source)
                 .is_some()
         {
             // senpi#4054 (ce3cc093a4): signal the raw subscriber holding the core's finalization at
@@ -11830,19 +12078,14 @@ impl AgentSession {
             return None;
         }
         if in_flight.is_some() {
-            let joined = self
-                .state()
-                .abort_provenance
-                .join(maho_ext_api::AbortSource::User, streaming);
+            let joined = self.state().abort_provenance.join(source, streaming);
             if joined.abort_current_agent {
                 self.agent.abort(None);
             }
             return Some(should_emit_abort);
         }
         if streaming {
-            self.state()
-                .abort_provenance
-                .begin(maho_ext_api::AbortSource::User);
+            self.state().abort_provenance.begin(source);
         }
         if !keep_queued {
             // A stop that drops the queue ends any kept-queue continuation an earlier abort asked for.
@@ -11859,6 +12102,16 @@ impl AgentSession {
     }
 
     async fn finish_user_abort(&self, should_emit_abort: bool) {
+        self.finish_abort(should_emit_abort, None).await;
+    }
+
+    /// `cause` is `Some` for a host shutdown; the emitted `session_abort` then carries system
+    /// provenance and the host-shutdown cause (senpi#6194).
+    async fn finish_abort(
+        &self,
+        should_emit_abort: bool,
+        cause: Option<maho_ext_api::HostShutdownCause>,
+    ) {
         let wait = lock(&self.user_abort_wait).clone();
         if let Some(wait) = wait {
             wait.clone().await;
@@ -11871,9 +12124,19 @@ impl AgentSession {
             }
         }
         if should_emit_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            let (abort_source, abort_cause) = match cause {
+                Some(cause) => (Some(maho_ext_api::AbortSource::System), Some(cause)),
+                None => (None, None),
+            };
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            });
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
         self.note_stopped_run_ended();
@@ -12785,9 +13048,16 @@ impl AgentSession {
             .cloned()
             .unwrap_or(Value::Null);
         let simulated_id = format!("simulated-{}", uuid::Uuid::new_v4());
-        branch.push(serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
+        let mut simulated = serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
             "timestamp":"1970-01-01T00:00:00.000Z","summary":result.summary,
-            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details}));
+            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details});
+        // The appended entry pins the session's first user message (oh-my-openagent#9570), so the overflow check counts it.
+        if let Some(pin) = self.with_session_manager(|manager| {
+            manager.brief_before_kept_window(&result.first_kept_entry_id)
+        }) {
+            simulated["firstUserMessage"] = pin;
+        }
+        branch.push(simulated);
         let context = crate::session_manager::build_session_context(&branch, Some(&simulated_id));
         let tokens = context
             .messages
@@ -15217,6 +15487,7 @@ impl AgentSession {
                         content: maho_ai::types::UserContent::Text("OK".to_owned()),
                         timestamp: session.fallback_now() as i64,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     })],
                     tools: None,
@@ -15701,78 +15972,71 @@ impl AgentSession {
             };
             summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
         }
-        let mut target = model.context_window.saturating_sub(overhead);
-        let mut last_cut = None;
-        while target >= 1_024 {
-            let cut = crate::compaction::compaction::find_cut_point(
-                &entries,
-                start,
-                entries.len(),
-                target as i64,
-            )
-            .first_kept_entry_index;
-            if last_cut != Some(cut) {
-                last_cut = Some(cut);
-                if let Some(id) = entries
-                    .get(cut)
-                    .and_then(|entry| entry["id"].as_str())
-                    .map(str::to_owned)
-                {
-                    let id = id.as_str();
-                    // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
-                    let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
-                        "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
-                    if let Some(pin) = crate::session_brief::pin_before_kept_window(&entries, id) {
-                        preview["firstUserMessage"] = pin;
-                    }
-                    entries.push(preview);
-                    let preview_messages = crate::session_manager::build_session_context(
-                        &entries,
-                        Some("__senpi_resume_slice_preview__"),
-                    )
-                    .messages;
-                    let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
-                    entries.pop();
-                    if after.saturating_add(overhead) <= model.context_window {
-                        // The restored context this slice replaces is the agent's, so its user turns name the reply
-                        // language (omo#11527).
-                        let restored: Vec<Value> = self
-                            .messages()
-                            .iter()
-                            .filter_map(|message| session_message_to_value(message).ok())
-                            .collect();
-                        let reply_language =
-                            crate::compaction_reply_language::compaction_reply_language_fields(
-                                &restored,
-                            );
-                        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
-                            crate::session_manager::CompactionEntryExtras {
-                                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
-                                reply_language: Some(reply_language),
-                                ..Default::default()
-                            }));
-                        let context =
-                            self.with_session_manager(|manager| manager.current_context());
-                        self.agent.set_messages(
-                            context
-                                .messages
-                                .into_iter()
-                                .map(session_message_from_value)
-                                .collect::<Result<_, _>>()
-                                .map_err(|error| error.to_string())?,
-                        );
-                        self.state().message_revision += 1;
-                        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-                            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-                        return Ok(charged(after));
-                    }
-                }
+        // `(cut, first kept entry id, tokens left)` when the slice that keeps `branch[cut..]` fits
+        // the target's window.
+        let fit = |branch: &mut Vec<Value>, cut: usize| -> Option<(usize, String, u64)> {
+            let id = branch
+                .get(cut)
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)?;
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
+            let parent_id = branch.last().map(|entry| entry["id"].clone());
+            let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
+                "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+            if let Some(pin) = crate::session_brief::pin_before_kept_window(branch.as_slice(), &id)
+            {
+                preview["firstUserMessage"] = pin;
             }
-            target /= 2;
-        }
-        Ok(charged(measured))
+            branch.push(preview);
+            let preview_messages = crate::session_manager::build_session_context(
+                branch.as_slice(),
+                Some("__senpi_resume_slice_preview__"),
+            )
+            .messages;
+            let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
+            branch.pop();
+            (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
+        };
+        let keep_budget = model.context_window.saturating_sub(overhead);
+        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
+            &mut entries,
+            start,
+            keep_budget as f64,
+            1.0,
+            fit,
+        ) else {
+            return Ok(charged(measured));
+        };
+        let id = id.as_str();
+        // The restored context this slice replaces is the agent's, so its user turns name the reply
+        // language (omo#11527).
+        let restored: Vec<Value> = self
+            .messages()
+            .iter()
+            .filter_map(|message| session_message_to_value(message).ok())
+            .collect();
+        let reply_language =
+            crate::compaction_reply_language::compaction_reply_language_fields(&restored);
+        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
+            crate::session_manager::CompactionEntryExtras {
+                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
+                reply_language: Some(reply_language),
+                ..Default::default()
+            }));
+        let context = self.with_session_manager(|manager| manager.current_context());
+        self.agent.set_messages(
+            context
+                .messages
+                .into_iter()
+                .map(session_message_from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        self.state().message_revision += 1;
+        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
+            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        Ok(charged(after))
     }
 
     /// Charges a transcript at a stored admission ratio (senpi#3447): summary tokens count at
@@ -18295,10 +18559,37 @@ impl AgentSession {
         exclude_from_context: bool,
         id: Option<String>,
     ) -> Result<maho_tools::bash_executor::BashResult, String> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, false)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// senpi connection-handler `bash` (senpi#8554): [`Self::execute_user_bash`] for an RPC client. A retained
+    /// session can outlive its worktree, so its cwd is checked first and refused typed (`missing_cwd` or
+    /// `not_directory`); operations an extension supplied may run remotely and skip the check.
+    pub async fn execute_user_bash_in_session_cwd(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, true)
+            .await
+    }
+
+    async fn run_user_bash(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+        check_cwd: bool,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
         // A session the host marked restrictive (a role policy that withholds bash) runs no terminal
         // command, client-submitted user bash included. Plain tool exclusions restrict only the model.
         if self.state().user_bash_denied {
-            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".to_owned());
+            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".into());
         }
         match self.user_bash_hook(command, exclude_from_context).await? {
             maho_ext_api::EventResult::UserBash {
@@ -18309,15 +18600,36 @@ impl AgentSession {
                 Ok(result)
             }
             maho_ext_api::EventResult::UserBash {
-                operations,
+                operations: Some(operations),
                 result: None,
-            } => {
-                self.execute_bash(command, on_chunk, exclude_from_context, id, operations)
-                    .await
-            }
+            } => self
+                .execute_bash(
+                    command,
+                    on_chunk,
+                    exclude_from_context,
+                    id,
+                    Some(operations),
+                )
+                .await
+                .map_err(SessionSwitchFailure::from),
             _ => {
+                if check_cwd {
+                    let (session_cwd, session_file) = self.with_session_manager(|manager| {
+                        (
+                            manager.cwd().to_owned(),
+                            manager.session_file().map(str::to_owned),
+                        )
+                    });
+                    crate::session_cwd::assert_session_cwd_exists_async(
+                        &session_cwd,
+                        session_file.as_deref(),
+                        &self.cwd(),
+                    )
+                    .await?;
+                }
                 self.execute_bash(command, on_chunk, exclude_from_context, id, None)
                     .await
+                    .map_err(SessionSwitchFailure::from)
             }
         }
     }
@@ -20359,6 +20671,17 @@ impl AgentSession {
 
     pub fn is_streaming(&self) -> bool {
         self.agent.is_streaming()
+    }
+
+    pub fn streaming_client_message_id(&self) -> Option<String> {
+        self.agent
+            .state()
+            .streaming_message
+            .as_ref()
+            .and_then(|message| match message.try_as_llm() {
+                Some(maho_ai::types::Message::User(user)) => user.client_message_id.clone(),
+                _ => None,
+            })
     }
 
     pub fn is_idle(&self) -> bool {
@@ -23669,9 +23992,15 @@ impl AgentSession {
         // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
         let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
         if late_user_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
         let batch =
             lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
@@ -23760,9 +24089,15 @@ impl AgentSession {
     async fn emit_late_user_abort(&self) {
         let joined = self.state().abort_provenance.take_late_user_join();
         if joined {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
     }
 
@@ -28992,13 +29327,14 @@ fn make_user_message(
     client_message_id: Option<String>,
     details: Option<Value>,
 ) -> AgentMessage {
-    make_user_message_with_media(text, images, client_message_id, details, Vec::new())
+    make_user_message_with_media(text, images, client_message_id, None, details, Vec::new())
 }
 
 fn make_user_message_with_media(
     text: &str,
     images: Option<Vec<ImageContent>>,
     client_message_id: Option<String>,
+    client_turn_id: Option<String>,
     details: Option<Value>,
     media: Vec<maho_ai::types::ContentBlock>,
 ) -> AgentMessage {
@@ -29019,6 +29355,7 @@ fn make_user_message_with_media(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),
         client_message_id,
+        client_turn_id,
         details,
     })
     .into()

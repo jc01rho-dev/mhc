@@ -176,6 +176,7 @@ fn user_message(text: &str) -> Message {
         content: UserContent::Text(text.into()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })
 }
@@ -2120,6 +2121,7 @@ fn responses_message_conversion_keeps_the_system_role_and_image_inputs() {
         ]),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })]);
 
@@ -2743,6 +2745,7 @@ fn configuration_updates_place_the_update_immediately_before_the_next_user_messa
             content: UserContent::Text("next".into()),
             timestamp: 3,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }),
     ];

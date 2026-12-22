@@ -569,7 +569,7 @@ fn register_onboarding(
                         settled_success = !release;
                     }
                     (EventKind::InputDisposition,ExtensionEvent::InputDisposition{disposition,..}) if !run.active=>release=*disposition==InputDisposition::Rejected,
-                    (EventKind::SessionAbort,ExtensionEvent::SessionAbort)|(EventKind::SessionShutdown,ExtensionEvent::SessionShutdown(_))=>release=true,
+                    (EventKind::SessionAbort,ExtensionEvent::SessionAbort { .. })|(EventKind::SessionShutdown,ExtensionEvent::SessionShutdown(_))=>release=true,
                     _=>{}
                 }
                 let owned=run.owned_marker;
@@ -791,7 +791,10 @@ mod tests {
     #[tokio::test]
     async fn pending_claim_is_released_by_abort_shutdown_and_rejection() {
         for mut event in [
-            ExtensionEvent::SessionAbort,
+            ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             ExtensionEvent::SessionShutdown(SessionShutdownEvent {
                 closed: false,
                 reason: SessionReason::Quit,

@@ -69,5 +69,7 @@ mod service_source;
 mod settings;
 #[path = "storage.rs"]
 mod storage;
+#[path = "unresolvable_external_path.rs"]
+mod unresolvable_external_path;
 #[path = "walk_entry_policy.rs"]
 mod walk_entry_policy;

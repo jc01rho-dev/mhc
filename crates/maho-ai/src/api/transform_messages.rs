@@ -509,6 +509,7 @@ mod tests {
             ]),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })
     }
@@ -583,6 +584,7 @@ mod tests {
             ]),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })];
         let transformed = transform_messages(
@@ -632,6 +634,7 @@ mod tests {
             content: UserContent::Blocks(vec![video_block()]),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })];
         let transformed = transform_messages(
@@ -671,6 +674,7 @@ mod tests {
                 content: UserContent::Blocks(content()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::ToolResult(ToolResultMessage {
@@ -739,6 +743,7 @@ mod tests {
             content: UserContent::Blocks(vec![first_class_video_block()]),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })];
         let transformed = transform_messages(
@@ -940,6 +945,7 @@ mod tests {
                 ]),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::ToolResult(ToolResultMessage {

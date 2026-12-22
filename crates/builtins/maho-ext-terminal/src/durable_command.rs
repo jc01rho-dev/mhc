@@ -428,4 +428,33 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5),async {assert!(matches!(events.recv().await,Some(crate::monitor_registry::MonitorEvent::Line {line,..}) if line=="restored"));assert!(matches!(events.recv().await,Some(crate::monitor_registry::MonitorEvent::Summary {..})));}).await.unwrap();
         manager.teardown().unwrap();
     }
+    /// Upstream "suppresses a muted command's first line but still reports its exit": the spawned
+    /// `echo ready` line is dropped while paused, but the watch's exit summary still arrives.
+    #[tokio::test]
+    async fn a_muted_command_drops_its_lines_but_still_reports_its_exit() {
+        let mut saved = monitor();
+        saved.command = Some("echo ready".to_owned());
+        saved.delivery_paused = true;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let mut manager = TerminalManager::default();
+        assert_eq!(
+            restore_command(&saved, &mut manager, |_, runtime, record| registry
+                .register(runtime, record)),
+            RestoreOutcome::Muted
+        );
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("an exit summary within 5s")
+            .expect("event");
+        assert!(
+            matches!(first, crate::monitor_registry::MonitorEvent::Summary { .. }),
+            "the first event must be the exit summary, not a line: {first:?}"
+        );
+        assert!(events.try_recv().is_err());
+        registry.dispose();
+        manager.teardown().unwrap();
+    }
 }

@@ -227,6 +227,7 @@ pub fn native_child_session_manager(
             &child.cwd, None, None,
         ));
     }
+    super::default_extensions::register_history_load_folds();
     maho_core::session_manager::SessionManager::open(
         &child.session_manager.session_file().to_string_lossy(),
         Some(child.session_manager.session_dir()),

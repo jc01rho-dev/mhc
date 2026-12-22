@@ -210,6 +210,7 @@ async fn fixture_with_storage(
                 content: maho_ai::types::UserContent::Text("question".into()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             },
         )),
@@ -1375,6 +1376,7 @@ async fn before_run_injected_messages_are_committed_and_published() {
                             content: maho_ai::types::UserContent::Text("injected".into()),
                             timestamp: 2,
                             client_message_id: None,
+                            client_turn_id: None,
                             details: None,
                         })
                         .into(),

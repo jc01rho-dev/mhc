@@ -108,7 +108,7 @@ async fn a_failing_handler_in_a_print_run_reaches_the_error_writer_without_its_s
     let code = maho_rpc::print_mode::run_print_session(
         &session,
         false,
-        Some(("first".into(), vec![])),
+        Some(("first".into(), vec![], vec![])),
         &[],
         &mut output,
         &mut diagnostics,

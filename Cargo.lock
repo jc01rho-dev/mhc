@@ -4259,9 +4259,11 @@ version = "0.0.0"
 dependencies = [
  "icu_collator",
  "maho-ai",
+ "maho-core",
  "maho-ext-api",
  "maho-ext-host",
  "maho-interactive",
+ "maho-machine-ops",
  "maho-test-support",
  "maho-tools",
  "maho-tui",

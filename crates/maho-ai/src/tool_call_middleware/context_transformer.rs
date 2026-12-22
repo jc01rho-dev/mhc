@@ -262,6 +262,7 @@ fn transform_tool_result_message(
         content: UserContent::Text(formatted_response),
         timestamp: message.timestamp,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }
 }
@@ -422,6 +423,7 @@ mod tests {
             content: UserContent::Text("hi".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         });
         assert_eq!(
@@ -523,6 +525,7 @@ mod tests {
             content: UserContent::Text(content.into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })
     }

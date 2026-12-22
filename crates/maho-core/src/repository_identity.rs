@@ -20,6 +20,25 @@ async fn git(dir: &str, args: &[&str]) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
+/// senpi `latestRecordedIdentity`: the newest valid `repository-identity` custom record of the whole
+/// history; a malformed later record keeps the previous valid one. Seeded at the initial load
+/// (`foldAtLoad`).
+pub static LATEST_RECORDED_IDENTITY: crate::session_history_reduce::HistoryReducer<
+    Option<RepositoryIdentity>,
+> = crate::session_history_reduce::HistoryReducer {
+    initial: || None,
+    add: |recorded, entry| {
+        if entry.get("type").and_then(serde_json::Value::as_str) == Some("custom")
+            && entry.get("customType").and_then(serde_json::Value::as_str)
+                == Some("repository-identity")
+            && let Some(identity) =
+                crate::session_move::bundle::parse_repository_identity(&entry["data"])
+        {
+            *recorded = Some(identity);
+        }
+    },
+};
+
 pub fn normalize_remote_url(url: &str) -> String {
     let mut value = url.trim().to_owned();
     if let Some((_, tail)) = value.split_once("://") {
@@ -126,5 +145,28 @@ mod tests {
             "different"
         );
         assert_eq!(compare_repository_identities(Some(&a), None), "unknown");
+    }
+    #[test]
+    fn the_latest_valid_identity_keeps_itself_when_a_later_record_is_malformed() {
+        use crate::session_manager::SessionManager;
+        let root = "f".repeat(40);
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        assert!(manager.reduce_history(&LATEST_RECORDED_IDENTITY).is_none());
+        manager.append_custom(
+            "repository-identity",
+            Some(serde_json::json!({"rootCommits": [root.clone()]})),
+        );
+        let recorded = manager
+            .reduce_history(&LATEST_RECORDED_IDENTITY)
+            .expect("recorded");
+        assert_eq!(recorded.root_commits, vec![root]);
+        manager.append_custom(
+            "repository-identity",
+            Some(serde_json::json!({"rootCommits": null})),
+        );
+        assert_eq!(
+            manager.reduce_history(&LATEST_RECORDED_IDENTITY),
+            Some(recorded)
+        );
     }
 }

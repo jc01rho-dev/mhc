@@ -3,6 +3,8 @@
 
 #[path = "binding_status.rs"]
 mod binding_status;
+#[path = "components32_assistant_incremental.rs"]
+mod components32_assistant_incremental;
 #[path = "components32_boundary.rs"]
 mod components32_boundary;
 #[path = "components32_callonly.rs"]
@@ -47,6 +49,8 @@ mod foundation;
 mod grok_mermaid_edges;
 #[path = "idle_escape.rs"]
 mod idle_escape;
+#[path = "issue_16798_short_thoughts.rs"]
+mod issue_16798_short_thoughts;
 #[path = "issue_5983_footer_serving_account.rs"]
 mod issue_5983_footer_serving_account;
 #[path = "mermaid_golden.rs"]
