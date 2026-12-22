@@ -1531,7 +1531,7 @@ async fn run_queued_client_input(
             command,
             kind,
             format!(
-                "whenIdle must be "queue" or "start", not {}",
+                "whenIdle must be \"queue\" or \"start\", not {}",
                 when_idle.as_deref().unwrap_or("")
             ),
             crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,

@@ -961,7 +961,7 @@ impl HostCore {
         ) {
             // senpi `parksNotLoaded` + the recheck after it: a handle an open took meanwhile, a listing rebound, or a
             // park a loaded row names gets the normal gates instead.
-            let registry = self.registry.lock().await;
+            let mut registry = self.registry.lock().await;
             let still_listed = self
                 .dormant_handles
                 .lock()

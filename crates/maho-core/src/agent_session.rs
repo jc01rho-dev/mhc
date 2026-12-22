@@ -9908,7 +9908,6 @@ impl AgentSession {
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
                         ahead: options.ahead,
-                        ..Default::default()
                     },
                 )
             })

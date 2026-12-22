@@ -45,9 +45,6 @@ pub struct HostProtocolInfo {
     /// A successor still taking over inherited sessions; absent outside takeover (senpi 45b39cb9e5, ef5aed6b07).
     pub restoring: Option<bool>,
     pub memory_pressure: Option<bool>,
-    /// Takeover progress on the cheap probe: present (and `true`) only while a successor is still restoring
-    /// inherited sessions; absent otherwise (senpi#8653). Never `false` on the wire.
-    pub restoring: Option<bool>,
     /// The agent directory the host reads and writes; absent on older hosts. Only a client of the same dir may
     /// replace it (#3560).
     pub agent_dir: Option<String>,
@@ -163,10 +160,6 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         // Only `restoring: true` is carried: the settled protocol reply never spells out `false` (senpi ef5aed6b07).
         restoring: (object.get("restoring") == Some(&Value::Bool(true))).then_some(true),
         memory_pressure: object.get("memory_pressure").and_then(Value::as_bool),
-        restoring: match object.get("restoring") {
-            Some(Value::Bool(true)) => Some(true),
-            _ => None,
-        },
         agent_dir: object
             .get("agentDir")
             .and_then(Value::as_str)
