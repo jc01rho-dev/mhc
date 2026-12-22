@@ -345,12 +345,16 @@ pub fn omo_components(
     ));
     // The loop's registration-time log has no context; bind the shared runtime logger at
     // construction (same pattern as config-watch below) so the production path logs too.
+    // Upstream registers the separate `evidence-retention` component after `ulw-loop`; the
+    // native session-start evidence sweep rides this component's SessionStart hook (#10799).
+    let loop_env = options.env.clone();
     components.push(OmoSenpiComponent::from_context_register(
         "ulw-loop",
         move |api, runtime| {
             use maho_ext_api::Extension;
             let component = maho_omo_ulw_loop::index::UlwLoopComponent {
                 logger: Some(runtime.logger()),
+                evidence_env: Some(loop_env.clone()),
                 ..Default::default()
             };
             component.register(api);

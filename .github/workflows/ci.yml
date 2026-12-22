@@ -193,7 +193,7 @@ jobs:
     # verify on Linux only; the native matrix runs on demand and every release build (release.yml)
     # still compiles and ships all three platforms.
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: xenobox-macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7

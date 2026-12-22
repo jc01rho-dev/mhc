@@ -58,6 +58,8 @@ pub struct WindowInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     pub placement: Placement,
+    /// Another live session holds a reservation on this window.
+    pub in_use: bool,
     pub minimized: bool,
     pub elevated: bool,
     /// Front-to-back index of the listing order.

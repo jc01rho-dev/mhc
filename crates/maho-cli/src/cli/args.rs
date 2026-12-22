@@ -93,6 +93,18 @@ pub struct ParseArgsOptions<'a> {
     pub grok_neo_enabled: bool,
     pub boolean_extension_flags: Option<&'a std::collections::BTreeSet<String>>,
 }
+/// up:b2d199a: on/off flags of the compiled-in extensions that the `no-`/`-disabled` rule in
+/// `is_known_boolean_extension_flag` does not cover. The first parse runs before any extension
+/// loads, and `has_nonempty_prompt` reads its messages, so without this list `--eni hello` (a
+/// switch, then the prompt) would read like `--pi-rules-mode static` (a flag with a value).
+const BUILTIN_BOOLEAN_FLAGS: &[&str] = &[
+    maho_ext_eni::index::ENI_FLAG,
+    maho_side_panel::FLAG_NAME,
+    maho_side_panel::FLAG_ALIAS,
+    // Registered by maho-omo-task (`registration.rs`), an optional dependency of this crate.
+    "omo-task",
+    "omo-task-usage-hint",
+];
 pub fn normalize_session_name(value: &str) -> Option<&str> {
     let name = value.trim();
     (!name.is_empty()).then_some(name)
@@ -140,11 +152,12 @@ fn positional(result: &mut Args, value: &str) {
     }
 }
 
-/// senpi `isKnownBooleanExtensionFlag` (#3521): `no-` 접두사, `-disabled` 접미사, 또는 등록된
-/// boolean 확장 플래그는 다음 positional을 값으로 삼지 않는다.
+/// senpi `isKnownBooleanExtensionFlag` (#3521): `no-` 접두사, `-disabled` 접미사, 컴파일에 들어간
+/// 확장 스위치(up:b2d199a), 또는 등록된 boolean 확장 플래그는 다음 positional을 값으로 삼지 않는다.
 fn is_known_boolean_extension_flag(name: &str, options: ParseArgsOptions<'_>) -> bool {
     name.starts_with("no-")
         || name.ends_with("-disabled")
+        || BUILTIN_BOOLEAN_FLAGS.contains(&name)
         || options
             .boolean_extension_flags
             .is_some_and(|flags| flags.contains(name))

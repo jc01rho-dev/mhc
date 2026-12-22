@@ -261,7 +261,10 @@ const CATEGORY = /["']?category["']?\s*[=:]\s*["']([A-Za-z0-9_.-]+)["']/g;
 const TASK_CALL_OPEN = /\b(?:task|call_omo_agent|delegate_task)\s*\(/g;
 const SKILL_RELATIVE_PATH = /`(\.{1,2}\/[^`\s]+\.md|(?:references|scripts|assets|templates)\/[^`\s]+)`/g;
 const SKILL_OWNER = /`([a-z0-9][a-z0-9-]*)`(?:'s\b|\s+skill\b)|\bload\s+`([a-z0-9][a-z0-9-]*)`/g;
-const PROJECT_LOCAL_MENTION = /\bproject[- ]local(?:ly)?\b/i;
+// A conditional mention of a skill the user's own project may define ("some repositories define one project-locally") names no shipped target.
+const PROJECT_LOCAL_PREFIX = /\bproject[- ]local\s+$/i;
+const PROJECT_LOCAL_SUFFIX =
+  /^\s*(?:(?:is\s+)?project[- ]local(?:ly)?\b|\((?:[^()`]*\b(?:define[ds]?|provide[ds]?)\s+(?:(?:one|it)\s+)?)?project[- ]local(?:ly)?\s*\))/i;
 const CONDITIONAL_WORD = /\b(?:when|whenever|if|where|unless)\b/i;
 const AVAILABILITY_WORD =
   /\b(?:is available|are available|is listed|are listed|lists|provides|is installed|is (?:driving|active|running|enabled)|if available)\b|\b(?:session|harness|environment|runtime)\b[^.]{0,60}\b(?:has|have|gives|provides|lists)\b/i;
@@ -352,6 +355,25 @@ function isOptionalMention(content, index) {
   return (CONDITIONAL_WORD.test(sentence) && AVAILABILITY_WORD.test(sentence)) || /\bif available\b/i.test(sentence);
 }
 
+function parsedSkillName(reference) {
+  return reference.includes("/") ? reference.split("/")[0] : reference;
+}
+
+function isProjectLocalSkill(sentence, name) {
+  for (const pattern of [BACKTICK_THEN_SKILL, SKILL_THEN_BACKTICK]) {
+    for (const match of sentence.matchAll(pattern)) {
+      if (parsedSkillName(match[1] ?? "") !== name) continue;
+      if (
+        PROJECT_LOCAL_PREFIX.test(sentence.slice(0, match.index)) ||
+        PROJECT_LOCAL_SUFFIX.test(sentence.slice(match.index + match[0].length))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function owningSkill(content, index) {
   const paragraphStart = Math.max(content.lastIndexOf("\n\n", index), index - 600, 0);
   const window = content.slice(paragraphStart, index);
@@ -422,7 +444,7 @@ export function auditFileContent({ filePath, content, skillRoot, repoRoot, catal
       continue;
     }
 
-    const name = raw.reference.includes("/") ? raw.reference.split("/")[0] : raw.reference;
+    const name = parsedSkillName(raw.reference);
     if (PLACEHOLDER_NAMES.has(name) || isTemplated(name) || !SKILL_NAME_SHAPE.test(name)) continue;
 
     if (raw.referenceClass === "agent-name") {
@@ -454,7 +476,7 @@ export function auditFileContent({ filePath, content, skillRoot, repoRoot, catal
       const optional = isOptionalMention(content, raw.index);
       if (
         optional &&
-        (catalog.optionalSkills.has(name) || PROJECT_LOCAL_MENTION.test(sentenceAround(content, raw.index)))
+        (catalog.optionalSkills.has(name) || isProjectLocalSkill(sentenceAround(content, raw.index), name))
       ) {
         continue;
       }
