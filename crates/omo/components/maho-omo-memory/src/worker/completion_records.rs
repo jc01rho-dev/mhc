@@ -87,6 +87,10 @@ pub fn read_completion_record(path: &Path) -> Option<ReflectionCompletionRecord>
         Some("consumed") => DeliveryStatus::Consumed,
         _ => return None,
     };
+    let dropped_count = match value.get("droppedCount") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => Some(usize::try_from(raw.as_u64()?).ok()?),
+    };
     Some(ReflectionCompletionRecord {
         schema_version: 1,
         run_id: string_field(value, "runId")?,
@@ -114,6 +118,8 @@ pub fn read_completion_record(path: &Path) -> Option<ReflectionCompletionRecord>
             .get("filesChanged")
             .and_then(serde_json::Value::as_u64)
             .and_then(|count| usize::try_from(count).ok()),
+        dropped_count,
+        drop_reason: string_field(value, "dropReason"),
         consecutive_failures: value
             .get("consecutiveFailures")
             .and_then(serde_json::Value::as_u64)
@@ -258,6 +264,8 @@ mod tests {
             duration_ms: None,
             merged_commit_sha: None,
             files_changed: None,
+            dropped_count: None,
+            drop_reason: None,
             consecutive_failures: None,
             delivery: CompletionDelivery {
                 status: DeliveryStatus::Pending,

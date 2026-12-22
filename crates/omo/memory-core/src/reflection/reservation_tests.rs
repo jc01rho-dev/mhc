@@ -786,3 +786,109 @@ fn given_a_lone_pending_run_when_a_new_request_is_reserved_then_the_old_pending_
         pending_id
     );
 }
+
+#[test]
+fn given_a_queued_run_judged_stale_when_set_aside_then_pending_json_is_moved_aside_unchanged_and_never_promoted()
+ {
+    let temp = TempDir::new().expect("temp dir");
+    let store = setup_store(&temp);
+    let active = store
+        .try_reserve(make_request(ReflectionTrigger::StepCount, "convo-1"), None)
+        .expect("reserve active");
+    let pending = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-2"), None)
+        .expect("reserve pending");
+    let reflection =
+        build_identity_paths(&temp.path().join("mem-root"), "test-identity").reflection;
+    let bytes = std::fs::read_to_string(reflection.join("pending.json")).expect("pending bytes");
+    let seen = std::cell::Cell::new(None);
+
+    let set_aside = store
+        .set_aside_pending(
+            &|state, written_at| {
+                seen.set(Some((
+                    state.active.as_ref().map(|run| run.run_id.clone()),
+                    written_at.is_some(),
+                )));
+                true
+            },
+            None,
+        )
+        .expect("set aside");
+
+    assert_eq!(set_aside.map(|run| run.run_id), Some(pending.run.run_id));
+    let observed = seen.take().expect("predicate consulted");
+    assert_eq!(observed, (Some(active.run.run_id.clone()), true));
+    assert!(!reflection.join("pending.json").exists());
+    let moved = reflection.join("pending.json.stale-2026-03-30T12-00-00-000Z");
+    assert_eq!(std::fs::read_to_string(moved).expect("moved bytes"), bytes);
+    let state = store.read_state().expect("read state");
+    assert_eq!(state.active.map(|run| run.run_id), Some(active.run.run_id));
+    assert!(state.pending.is_none());
+}
+
+#[test]
+fn given_a_queued_run_judged_fresh_when_set_aside_is_asked_then_it_stays_queued() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = setup_store(&temp);
+    store
+        .try_reserve(make_request(ReflectionTrigger::StepCount, "convo-1"), None)
+        .expect("reserve active");
+    let pending = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-2"), None)
+        .expect("reserve pending");
+
+    let set_aside = store
+        .set_aside_pending(&|_, _| false, None)
+        .expect("set aside");
+
+    assert_eq!(set_aside, None);
+    let state = store.read_state().expect("read state");
+    assert_eq!(
+        state.pending.map(|run| run.run_id),
+        Some(pending.run.run_id)
+    );
+}
+
+// omo 5814c7cbae: `releaseFailedLaunch` releases only the matching failed launch under the
+// scheduler lock. The runner-level cases live in maho-omo-memory `runner_launch_failure_tests.rs`.
+#[test]
+fn a_failed_launch_releases_its_own_reservation_and_leaves_pending_work_and_journals() {
+    let temp = TempDir::new().expect("temp dir");
+    let (store, journal, _) = journal_fixture(&temp, 2);
+    let request = captured(&journal, ReflectionTrigger::StepCount);
+    let active = store.try_reserve(request.clone(), None).expect("active");
+    let pending = store
+        .try_reserve(
+            ReflectionRequest {
+                trigger: ReflectionTrigger::Manual,
+                ..request
+            },
+            None,
+        )
+        .expect("pending");
+    let journal_before = journal.get_state().expect("journal");
+
+    store.release_failed_launch(&active.run).expect("release");
+
+    let state = store.read_state().expect("state");
+    assert!(state.active.is_none());
+    assert_eq!(state.pending.expect("pending").run_id, pending.run.run_id);
+    assert_eq!(journal.get_state().expect("journal"), journal_before);
+}
+
+#[test]
+fn a_failed_launch_of_another_generation_cannot_release_the_active_reservation() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = setup_store(&temp);
+    let active = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-1"), None)
+        .expect("active");
+    let mut earlier = active.run.clone();
+    earlier.reserved_at = Some("2000-01-01T00:00:00.000Z".to_string());
+
+    store.release_failed_launch(&earlier).expect("release");
+
+    let state = store.read_state().expect("state");
+    assert_eq!(state.active, Some(active.run));
+}

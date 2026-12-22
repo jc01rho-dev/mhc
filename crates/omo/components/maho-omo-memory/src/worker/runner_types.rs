@@ -26,11 +26,37 @@ pub trait ReflectionReservationPort {
         let _ = options;
         self.complete(run_id, outcome)
     }
+    /// Completes an active run whose every entry was dropped by completion validation (omo 469fed88d5):
+    /// settles the reservation without clearing prior park state. Ports without a store delegate to `complete`.
+    fn complete_all_dropped(
+        &self,
+        run_id: &str,
+        outcome: memory_core::reflection::ReflectionOutcome,
+    ) -> Result<CompletionResult, String> {
+        self.complete(run_id, outcome)
+    }
     /// Promotes a lone `pending.json` that a CLI release left behind (omo #12517, DESIGN.r2 4.1b)
     /// under this process. Ports without a store have nothing to promote.
     fn promote_pending(&self, wait_timeout_ms: Option<u64>) -> Result<Option<ReservedRun>, String> {
         let _ = wait_timeout_ms;
         Ok(None)
+    }
+    /// Moves a queued run that must never launch late aside (omo #15917); see
+    /// `run_reconciliation_stale_queue::set_aside_stale_queue`. Ports without a store set nothing aside.
+    fn set_aside_pending(
+        &self,
+        is_stale: &super::run_finalization_types::StaleQueuePredicate<'_>,
+        wait_timeout_ms: Option<u64>,
+    ) -> Result<Option<ReservedRun>, memory_core::reflection::ReservationError> {
+        let _ = (is_stale, wait_timeout_ms);
+        Ok(None)
+    }
+    /// Releases the reservation of a launch that failed before any worker took ownership, leaving
+    /// journals and pending work for a healthy launcher (omo #16886). Ports without a store have
+    /// nothing to release.
+    fn release_failed_launch(&self, run: &ReservedRun) -> Result<(), String> {
+        let _ = run;
+        Ok(())
     }
 }
 

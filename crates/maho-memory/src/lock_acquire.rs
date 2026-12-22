@@ -200,12 +200,56 @@ pub fn release(lock_path: &Path, nonce: &str) -> io::Result<bool> {
     }
 }
 
+/// True for a Windows sharing error on an unlink: the holder still has the file open or
+/// delete-pending. Always false off Windows, where an unlink of an open file succeeds.
+#[cfg(windows)]
+pub fn is_unlink_sharing_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+        || error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// True for a Windows sharing error on an unlink: the holder still has the file open or
+/// delete-pending. Always false off Windows, where an unlink of an open file succeeds.
+#[cfg(not(windows))]
+pub fn is_unlink_sharing_error(_error: &io::Error) -> bool {
+    false
+}
+
+type UnlinkFn<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+type SharingErrorFn<'a> = &'a dyn Fn(&io::Error) -> bool;
+
+fn default_unlink(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 pub fn try_acquire(
     lock_path: &Path,
     record: &LockRecord,
     liveness: &dyn Liveness,
     local: &dyn LocalHost,
     now: SystemTime,
+) -> Result<(), AcquireError> {
+    try_acquire_with(
+        lock_path,
+        record,
+        liveness,
+        local,
+        now,
+        &default_unlink,
+        &is_unlink_sharing_error,
+    )
+}
+
+/// [`try_acquire`] with its dead-owner unlink and Windows sharing classification injected, so the
+/// sharing-error race is exercised deterministically on any host.
+fn try_acquire_with(
+    lock_path: &Path,
+    record: &LockRecord,
+    liveness: &dyn Liveness,
+    local: &dyn LocalHost,
+    now: SystemTime,
+    unlink: UnlinkFn<'_>,
+    is_sharing_error: SharingErrorFn<'_>,
 ) -> Result<(), AcquireError> {
     for _ in 0..2 {
         if publish(lock_path, record, &record.nonce)? {
@@ -227,9 +271,20 @@ pub fn try_acquire(
         }
         // The owner is dead, so removing its file cannot steal a live lock. A concurrent reclaimer may
         // have won the race; the loop retries the link once and then reports contention truthfully.
-        match std::fs::remove_file(lock_path) {
+        match unlink(lock_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // A dead record can still be its live owner's to release: a counting lease retained for
+            // a child records the child's pid, so once the child exits its supervisor releases a
+            // record this contender has just proven dead. A Windows sharing error means that
+            // release (or a reader) still holds the file open or delete-pending: the race is lost,
+            // nothing is reclaimed, and a waiting caller polls again (upstream #12089).
+            Err(error) if is_sharing_error(&error) => {
+                return Err(AcquireError::Contention(Box::new(LockContention {
+                    lock_path: lock_path.to_owned(),
+                    owner: owner.flatten(),
+                })));
+            }
             Err(error) => return Err(AcquireError::Io(error)),
         }
     }
@@ -496,6 +551,82 @@ mod tests {
             .expect("present")
             .expect("record");
         assert_eq!(owner.nonce, "mine");
+    }
+
+    #[test]
+    fn a_windows_sharing_error_on_the_dead_owner_unlink_is_a_lost_race_not_an_io_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("memory-write.lock");
+        publish(&path, &record("theirs", 42), "theirs").expect("published");
+        let dead = DeadPids(HashSet::from([42]));
+        let attempts = Mutex::new(0u32);
+        let unlink = |_: &Path| -> std::io::Result<()> {
+            *attempts.lock().expect("lock") += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EPERM: the process cannot access the file because it is being used by another process",
+            ))
+        };
+        // The failing unlink is classified as a Windows sharing error: the owner's own release
+        // still holds the record open, so the race is lost rather than an I/O failure.
+        let sharing = |_: &std::io::Error| true;
+
+        let error = try_acquire_with(
+            &path,
+            &record("mine", 7),
+            &dead,
+            &local(),
+            now(),
+            &unlink,
+            &sharing,
+        )
+        .unwrap_err();
+
+        match error {
+            AcquireError::Contention(contention) => {
+                assert_eq!(contention.owner.expect("owner").pid, 42);
+                assert_eq!(contention.lock_path, path);
+            }
+            AcquireError::Io(error) => panic!("sharing error must not surface as io: {error}"),
+        }
+        assert_eq!(*attempts.lock().expect("lock"), 1);
+        let owner = read_owner(&path)
+            .expect("read")
+            .expect("present")
+            .expect("record");
+        assert_eq!(owner.nonce, "theirs");
+    }
+
+    #[test]
+    fn a_non_sharing_unlink_failure_on_the_dead_owner_still_surfaces_as_io() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("memory-write.lock");
+        publish(&path, &record("theirs", 42), "theirs").expect("published");
+        let dead = DeadPids(HashSet::from([42]));
+        let unlink =
+            |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("write refused")) };
+        let not_sharing = |_: &std::io::Error| false;
+
+        let error = try_acquire_with(
+            &path,
+            &record("mine", 7),
+            &dead,
+            &local(),
+            now(),
+            &unlink,
+            &not_sharing,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, AcquireError::Io(_)));
+        assert!(path.exists());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn off_windows_an_unlink_permission_error_is_not_a_sharing_error() {
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM");
+        assert!(!is_unlink_sharing_error(&error));
     }
 
     #[test]

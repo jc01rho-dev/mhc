@@ -100,7 +100,26 @@ impl ReflectionParkFile {
         failure: Option<&ReflectionFailureSignal>,
         now: &str,
     ) -> io::Result<ReflectionParkTransition> {
+        self.transition_with_drop(active, run_id, outcome, failure, false, now)
+    }
+
+    pub fn transition_with_drop(
+        &self,
+        active: Option<&ReservedRun>,
+        run_id: &str,
+        outcome: ReflectionOutcome,
+        failure: Option<&ReflectionFailureSignal>,
+        all_entries_dropped: bool,
+        now: &str,
+    ) -> io::Result<ReflectionParkTransition> {
         let before = self.read()?;
+        if outcome == ReflectionOutcome::NoChanges && all_entries_dropped {
+            return Ok(ReflectionParkTransition {
+                parked: before.parked_at.is_some(),
+                just_parked: false,
+                state: before,
+            });
+        }
         if matches!(
             outcome,
             ReflectionOutcome::Merged | ReflectionOutcome::NoChanges

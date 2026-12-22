@@ -32,9 +32,10 @@ memory.
 ## Values
 
 A value runs to the next whitespace or one of `"'<>,}])` and backtick. A quoted value (`"…"` or
-`'…'`) and a bracketed value (`[ … ]`) are taken whole, including their closing delimiter, so the
-delimiter itself is masked rather than leaked. Values longer than 256 characters are not treated as
-credentials.
+`'…'`, allowing escaped characters on the same line) and a bracketed value (`[ … ]`) are taken
+whole, including their closing delimiter. A credential key written as a JSON or YAML string
+(`"password": "x"`, `'api_key': 'x'`) accepts a closing quote before the separator. Values longer
+than 256 characters are not treated as credentials.
 
 ## Where it runs
 
@@ -46,6 +47,8 @@ tool, the MCP server, the importer) goes through `remember`, so none of them can
 ## Output
 
 `scan_secret_like_material` returns byte spans, sorted, non-overlapping, each carrying its class.
-`redact_secret_like_material` replaces each span with `***` and leaves every other byte alone, so
-redaction is idempotent: redacting an already-redacted value changes nothing.
+`redact_secret_like_material` replaces each span with `***` (or, for a quoted key followed by a
+quoted value such as `{"apiKey":"v"}`, keeps the key, separator, and quotes and masks only the
+value as `{"apiKey":"***"}`) and leaves every other byte alone, so redaction is idempotent:
+redacting an already-redacted value changes nothing.
 `secret_classes` reports each class once, in first-appearance order.

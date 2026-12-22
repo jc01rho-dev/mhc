@@ -43,27 +43,49 @@ impl MemoryUserActivity {
     /// one. The session is marked reconciled only if this call is still the current task (a `reset`
     /// during the run discards it).
     pub fn reconcile_once(&self, session_id: &str, reconcile: impl FnOnce()) {
-        if !self.has(session_id) || self.has_reconciled(session_id) {
+        if !self.has(session_id) {
             return;
+        }
+        let Some(task) = self.begin_reconcile(session_id) else {
+            return;
+        };
+        if self.is_reconciling(session_id, task) {
+            reconcile();
+        }
+        self.finish_reconcile(session_id, task);
+    }
+
+    /// Claims the session's one reconciliation pass: `None` when it already reconciled or a pass is in
+    /// flight. The returned task is current until [`Self::finish_reconcile`], `abandon_reconcile` or `reset`.
+    pub fn begin_reconcile(&self, session_id: &str) -> Option<u64> {
+        let mut in_flight = lock(&self.in_flight);
+        if self.has_reconciled(session_id) || in_flight.contains_key(session_id) {
+            return None;
         }
         let task = self
             .next_task
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut in_flight = lock(&self.in_flight);
-            if in_flight.contains_key(session_id) {
-                return;
-            }
-            in_flight.insert(session_id.to_string(), task);
-        }
-        let is_current = |activity: &Self| lock(&activity.in_flight).get(session_id) == Some(&task);
-        if is_current(self) {
-            reconcile();
-        }
-        if is_current(self) {
+        in_flight.insert(session_id.to_string(), task);
+        Some(task)
+    }
+
+    /// Whether `task` is still the session's current pass (no reset or abandon since it began).
+    pub fn is_reconciling(&self, session_id: &str, task: u64) -> bool {
+        lock(&self.in_flight).get(session_id) == Some(&task)
+    }
+
+    /// Marks the session reconciled when `task` is still its current pass; a discarded pass marks nothing.
+    pub fn finish_reconcile(&self, session_id: &str, task: u64) {
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.get(session_id) == Some(&task) {
+            in_flight.remove(session_id);
             lock(&self.reconciled).insert(session_id.to_string());
-            lock(&self.in_flight).remove(session_id);
         }
+    }
+
+    /// Discards the session's pass in flight, so its completion marks nothing and a rebind may start another.
+    pub fn abandon_reconcile(&self, session_id: &str) {
+        lock(&self.in_flight).remove(session_id);
     }
 
     /// Records that this session's initial reconciliation completed (`reconcileOnce`'s effect).

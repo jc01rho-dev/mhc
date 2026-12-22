@@ -30,6 +30,7 @@ fn all_paths(paths: &MemoryIdentityPaths) -> Vec<PathBuf> {
         paths.recall.clone(),
         paths.memory_usage.clone(),
         paths.memory_maintenance.clone(),
+        paths.child_work.clone(),
     ]
 }
 
@@ -114,6 +115,7 @@ fn test_build_identity_paths_when_root_and_id_given_then_layout_shape_is_produce
     assert_eq!(paths.recall_pending, runtime.join("recall").join("pending"));
     assert_eq!(paths.memory_usage, runtime.join("memory-usage"));
     assert_eq!(paths.memory_maintenance, runtime.join("memory-maintenance"));
+    assert_eq!(paths.child_work, runtime.join("child-work"));
 }
 
 #[test]

@@ -559,6 +559,8 @@ pub(crate) struct HarnessOptions {
     pub customize: Option<Customize>,
     /// Reuse an existing project (and so its store) instead of a fresh temp dir.
     pub project: Option<Project>,
+    /// omo #16731: the live catalog refresh seam the spawn-plan miss recheck uses.
+    pub model_catalog: Option<crate::manager::types::ModelCatalogResolver>,
 }
 
 pub(crate) fn make_manager(options: HarnessOptions) -> Harness {
@@ -576,6 +578,9 @@ pub(crate) fn make_manager(options: HarnessOptions) -> Harness {
         project.cwd(),
     );
     manager_options.config = options.config.unwrap_or_else(|| config(5, 1));
+    if let Some(model_catalog) = options.model_catalog {
+        manager_options.model_catalog = Some(model_catalog);
+    }
     if let Some(customize) = options.customize {
         customize(&mut manager_options);
     }
