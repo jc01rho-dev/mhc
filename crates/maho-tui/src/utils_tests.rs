@@ -833,6 +833,24 @@ mod grapheme_segments {
     }
 
     #[test]
+    fn every_prefix_cluster_except_the_last_matches_the_whole_tail() {
+        let text = "ab 中文 👨\u{200d}👩\u{200d}👧x e\u{301}\u{323} \u{1100}\u{1161}\u{11a8}\u{ac00}\u{11a8} 🇰🇷🇯 \u{915}\u{94d}\u{937}\u{93f} 👍🏽 1\u{fe0f}\u{20e3} a\r\nb 😀 ok";
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for &start in &boundaries {
+            let whole: Vec<_> = graphemes(&text[start..]).collect();
+            for &end in boundaries.iter().filter(|&&end| end > start) {
+                let mut kept: Vec<_> = graphemes(&text[start..end]).collect();
+                kept.pop();
+                assert_eq!(kept, whole[..kept.len()], "{:?}", &text[start..end]);
+            }
+        }
+    }
+
+    #[test]
     fn grapheme_indices_match_the_clusters_and_cover_the_text() {
         for text in [
             "stream r1 line 7",

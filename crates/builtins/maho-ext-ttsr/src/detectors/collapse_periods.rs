@@ -158,7 +158,7 @@ pub fn update_short_periods(
     None
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::stream_utils::{FixedRing, ScalarEntry, ScalarScanner};
 
@@ -195,7 +195,7 @@ mod tests {
     }
     /// The period loop before the ring kept each scalar's code point beside it: it compares the
     /// two scalars' units through the shift-based ring.
-    fn reference_update_short_periods(
+    pub(crate) fn reference_update_short_periods(
         state: &mut ShortPeriodState,
         entry: &ScalarEntry,
         ring: &FixedRing<ScalarEntry>,
@@ -319,7 +319,7 @@ mod tests {
         }
         vec![vec![input.to_string()], scalars, random]
     }
-    fn random_text(seed: u32, scalars: usize) -> String {
+    pub(crate) fn random_text(seed: u32, scalars: usize) -> String {
         const RANGES: [(u32, u32); 12] = [
             (0x61, 0x7a),
             (0x20, 0x20),
@@ -346,13 +346,13 @@ mod tests {
         text
     }
     /// `period` scalars from `alphabet` repeated past the shortest span that can fire.
-    fn periodic_stream(period: usize, alphabet: &[char], seed: u32) -> String {
+    pub(crate) fn periodic_stream(period: usize, alphabet: &[char], seed: u32) -> String {
         let mut next = lcg(seed);
         let mut unit = String::new();
         for _ in 0..period {
             unit.push(alphabet[((next() >> 16) as usize) % alphabet.len()]);
         }
-        let repeats = (9 * period + 64).div_ceil(period);
+        let repeats = 600.max(9 * period + 64).div_ceil(period);
         let mut text = String::new();
         for _ in 0..repeats {
             text.push_str(&unit);

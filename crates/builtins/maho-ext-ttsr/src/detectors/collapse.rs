@@ -86,6 +86,10 @@ impl StreamDetector<CollapseState> for CollapseDetector {
     }
 }
 #[cfg(test)]
+#[path = "collapse_ring_tests.rs"]
+mod differential_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn context(source: TtsrStreamSource) -> DetectorContext {

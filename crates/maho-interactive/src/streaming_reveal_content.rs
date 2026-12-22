@@ -2,6 +2,36 @@
 use maho_tui::utils::grapheme_indices;
 use serde_json::Value;
 use std::collections::BTreeMap;
+/// Segment only the wanted prefix before the grapheme fast-path scans the entire pending tail.
+/// A cluster ending strictly inside a code-point-aligned window has the same boundary in the tail.
+fn segment_from(text: &str, start: usize, clusters: usize) -> (usize, usize, usize) {
+    let mut window_end = start
+        .saturating_add(clusters.saturating_mul(4))
+        .saturating_add(4);
+    if window_end < text.len() {
+        while !text.is_char_boundary(window_end) {
+            window_end += 1;
+        }
+        let window = segment_clusters(&text[start..window_end], start, clusters);
+        if window.0 == clusters && window.1 < window_end {
+            return window;
+        }
+    }
+    segment_clusters(&text[start..], start, clusters)
+}
+
+fn segment_clusters(source: &str, start: usize, clusters: usize) -> (usize, usize, usize) {
+    let mut count = 0;
+    let mut end = start;
+    let mut last = start;
+    for (index, grapheme) in grapheme_indices(source).take(clusters) {
+        count += 1;
+        last = start + index;
+        end = last + grapheme.len();
+    }
+    (count, end, last)
+}
+
 #[derive(Default)]
 pub struct BlockUnitCounter {
     entries: BTreeMap<usize, (String, usize, usize)>,
@@ -47,14 +77,9 @@ impl BlockUnitCounter {
             // The text only grew and more units are wanted: resume from the last counted
             // grapheme (it may have extended) instead of rescanning from the start.
             if *n > 0 && units >= *n && text.len() >= old.len() && text.starts_with(old.as_str()) {
-                let mut count = *n - 1;
-                let mut new_end = *last;
-                let mut new_last = *last;
-                for (i, g) in grapheme_indices(&text[*last..]).take(units - count) {
-                    count += 1;
-                    new_last = *last + i;
-                    new_end = new_last + g.len();
-                }
+                let previous_count = *n - 1;
+                let (added, new_end, new_last) = segment_from(text, *last, units - previous_count);
+                let count = previous_count + added;
                 old.push_str(&text[old.len()..]);
                 *n = count;
                 *end = new_end;
@@ -62,14 +87,7 @@ impl BlockUnitCounter {
                 return text[..new_end].into();
             }
         }
-        let mut count = 0;
-        let mut end = 0;
-        let mut last = 0;
-        for (i, g) in grapheme_indices(text).take(units) {
-            count += 1;
-            last = i;
-            end = i + g.len();
-        }
+        let (count, end, last) = segment_from(text, 0, units);
         self.slices.insert(index, (text.into(), count, end, last));
         text[..end].into()
     }
@@ -159,4 +177,44 @@ pub fn build_display_message(
         display.insert(name.clone(), Value::Array(shown));
     }
     Value::Object(display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MIXED: &str = "ab 中文 👨\u{200d}👩\u{200d}👧\u{200d}👦x e\u{301}\u{323} \u{1100}\u{1161}\u{11a8}\u{ac00}\u{11a8} 🇰🇷🇯🇵🇺 \u{915}\u{94d}\u{937}\u{93f} 👍🏽👍🏽 1\u{fe0f}\u{20e3} a\r\nb 🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} 😀😀😀 ok";
+
+    fn full_slice(text: &str, units: usize) -> String {
+        grapheme_indices(text).take(units).map(|(_, g)| g).collect()
+    }
+
+    #[test]
+    fn mixed_scripts_append_one_code_point_at_a_time_matches_full_recount() {
+        let mut counter = BlockUnitCounter::default();
+        for (index, ch) in MIXED.char_indices() {
+            let text = &MIXED[..index + ch.len_utf8()];
+            let count = grapheme_indices(text).count();
+            assert_eq!(counter.count(0, text), count);
+            for units in 0..=count + 1 {
+                assert_eq!(counter.slice(0, text, units), full_slice(text, units));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_script_prefixes_slice_from_scratch_and_then_further() {
+        for (index, ch) in MIXED.char_indices() {
+            let text = &MIXED[..index + ch.len_utf8()];
+            for units in 0..=grapheme_indices(text).count() + 1 {
+                for step in [1, 2, 3, 5] {
+                    let mut counter = BlockUnitCounter::default();
+                    assert_eq!(counter.slice(0, text, units), full_slice(text, units));
+                    assert_eq!(
+                        counter.slice(0, text, units + step),
+                        full_slice(text, units + step)
+                    );
+                }
+            }
+        }
+    }
 }
