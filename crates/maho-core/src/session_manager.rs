@@ -3505,8 +3505,8 @@ impl SessionManager {
                 .map(str::to_owned);
             path.push(entry);
         }
-        for entry in path.iter().rev() {
-            visit(*entry);
+        for entry in path.into_iter().rev() {
+            visit(entry);
         }
     }
 
