@@ -607,6 +607,7 @@ async fn a_session_abort_cancels_a_routed_command_and_posts_no_result() {
     let entered = harness.task_entered.notified();
     let cancelled = harness.task_cancelled.notified();
     tokio::pin!(entered);
+    tokio::pin!(cancelled);
 
     // When the command runs and the session is aborted while its task runs
     let running = handler("src/lib.rs", &context);
@@ -624,19 +625,17 @@ async fn a_session_abort_cancels_a_routed_command_and_posts_no_result() {
     // Then the task sees the abort and the command ends without a failure. The command keeps
     // running while the task is cancelled, so it must be polled alongside the wait for the
     // cancellation: a wait that stops polling the command would never let it observe the abort.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::select! {
-            biased;
-            () = cancelled => {}
-            result = &mut running => panic!("the command ended before its task was cancelled: {result:?}"),
-        }
+    // The command owns the task's abort signal: once it finishes, the task must have been
+    // cancelled. Both futures are awaited together so the command keeps polling the task while
+    // the task's cancellation notification is in flight (the notification is not a happens-before
+    // barrier for the command returning).
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(&mut running, cancelled);
+        result
     })
     .await
-    .expect("the task was cancelled");
-    tokio::time::timeout(std::time::Duration::from_secs(10), running)
-        .await
-        .expect("the command ended")
-        .expect("an aborted command is not a failure");
+    .expect("the command ended");
+    result.expect("an aborted command is not a failure");
     assert_eq!(harness.task_runs.load(Ordering::SeqCst), 1);
     assert!(
         harness.ui.notices().is_empty(),
