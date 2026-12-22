@@ -149,7 +149,8 @@ async fn deferred_macrotask_waits_for_callback_and_offloads_sweep() {
         logger: Some(component_logger.clone()),
     }
     .register(&mut api);
-    let deferred: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>> =
+    type DeferredTask = Box<dyn FnOnce() + Send + 'static>;
+    let deferred: Arc<std::sync::Mutex<Vec<DeferredTask>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = Arc::clone(&deferred);
     let mut ctx = support::context();
