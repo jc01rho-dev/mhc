@@ -2092,6 +2092,7 @@ mod tests {
         write_jsonl_messages(&file, "d-retired-inactive", &[("user", "secret")]);
 
         let mut entry = book_entry("d-retired-inactive", None, "Inactive");
+        entry.cwd = ROOT.into();
         entry.status = ThreadStatus::Resumable;
         entry.liveness = ThreadStatus::Resumable;
         entry.session_path = Some(file.to_string_lossy().into_owned());

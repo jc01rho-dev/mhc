@@ -592,7 +592,8 @@ mod tests {
         let _listener = bind_socket(&socket);
         write_secret(&socket, &secret_key());
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        publisher_with(&socket, Some("/sessions/current.jsonl"), &logs).publish();
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        publisher.publish();
         let at = turn_at(&socket);
 
         assert!(read_tui_turn(&socket, at, |_| Some(vec![7u8; 31])).is_none());
@@ -762,7 +763,8 @@ mod tests {
         let _listener = bind_socket(&socket);
         write_secret(&socket, &secret_key());
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        publisher_with(&socket, Some("/sessions/current.jsonl"), &logs).publish();
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        publisher.publish();
         let at = turn_at(&socket);
 
         assert!(
