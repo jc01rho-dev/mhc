@@ -588,7 +588,7 @@ impl TranscriptJournal {
         self.locked(None, || {
             let cache = self.load_transcript_cache_unlocked()?;
             let current_state = self.read_state_unlocked()?;
-            let state = derive_state_with_total(&current_state, cache.completed_steps);
+            let state = derive_state(&current_state, &cache.entries);
             self.write_state_unlocked(
                 &state,
                 cache.completed_steps,

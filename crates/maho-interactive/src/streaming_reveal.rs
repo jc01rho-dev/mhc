@@ -15,6 +15,9 @@ pub struct StreamingRevealController {
     pub timer_fps: Option<f64>,
     pub smooth: bool,
     pub hide_thinking: bool,
+    /// The `hide_thinking` the target was last counted under (senpi `#hideThinkingBlock`), refreshed
+    /// by `begin`, `set_target` and `resync_visibility`: `set_target` counts the previous head under it.
+    target_hide: bool,
     pub fps: f64,
 }
 impl StreamingRevealController {
@@ -30,11 +33,13 @@ impl StreamingRevealController {
     pub fn begin(&mut self, message: Value, now: f64) -> Value {
         self.stop();
         self.target = Some(message);
-        if self.total() > 0 {
+        self.target_hide = self.hide_thinking;
+        let total = self.total();
+        if total > 0 {
             self.first_buffered = Some(now);
             self.last_target = Some(now);
         }
-        self.apply(now)
+        self.apply(total, now)
     }
     fn total(&mut self) -> usize {
         self.target.as_ref().map_or(0, |t| {
@@ -42,9 +47,15 @@ impl StreamingRevealController {
         })
     }
     pub fn set_target(&mut self, message: Value, now: f64) -> Value {
-        let previous = self.total();
+        // The previous head counts under the visibility it was counted with, as senpi counts it before
+        // reading the new one: thinking that a visibility change shows arrives as appended units.
+        let previous = self.target.as_ref().map_or(0, |target| {
+            count_visible_units(target, self.target_hide, &mut self.counter)
+        });
         self.target = Some(message);
-        let appended = self.total().saturating_sub(previous);
+        self.target_hide = self.hide_thinking;
+        let total = self.total();
+        let appended = total.saturating_sub(previous);
         if appended > 0 {
             self.first_buffered.get_or_insert(now);
             if let Some(last) = self.last_target
@@ -55,14 +66,16 @@ impl StreamingRevealController {
             }
             self.last_target = Some(now);
         }
-        self.apply(now)
+        self.apply(total, now)
     }
     pub fn is_pacing_head(&self, message: &Value) -> bool {
         self.target.is_some() && self.smooth && !has_tool(message)
     }
     pub fn resync_visibility(&mut self, now: f64) -> Value {
-        self.revealed = self.revealed.min(self.total());
-        self.apply(now)
+        self.target_hide = self.hide_thinking;
+        let total = self.total();
+        self.revealed = self.revealed.min(total);
+        self.apply(total, now)
     }
     pub fn stop(&mut self) {
         self.target = None;
@@ -75,8 +88,8 @@ impl StreamingRevealController {
         self.arrival_rate = 90.;
         self.carry = 0.;
     }
-    fn apply(&mut self, now: f64) -> Value {
-        let total = self.total();
+    /// `total` is the target's visible units, which every caller has just counted.
+    fn apply(&mut self, total: usize, now: f64) -> Value {
         let immediate = !self.smooth || self.target.as_ref().is_some_and(has_tool);
         if immediate {
             self.revealed = total;

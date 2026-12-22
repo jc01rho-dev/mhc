@@ -2,7 +2,9 @@
 //! via `maho_thread_address_core`, attach to the session, probe state when deciding a lane, send one
 //! engine record with steer-race fallback, and read its terminal state.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use device_service_core::local_api::transport::is_service_not_running;
 use device_service_core::local_api::{
@@ -17,6 +19,8 @@ use super::outcome::{
 use super::{RemoteAddress, RemoteSendOptions, RemoteThreadPort, remote_failure};
 use crate::thread::adapter::BoxFuture;
 use crate::thread::address::device::{AccountDevice, AccountDevices, resolve_account_device};
+use crate::thread::contracts_create_params::{THREAD_MESSAGE_MAX_BYTES, oversized_message_failure};
+use crate::thread::control::operations::error_json;
 use crate::thread::types::GatewayDeliveryMode;
 
 pub struct DeviceServicePort {
@@ -130,14 +134,69 @@ pub fn engine_record(
 
 /// #14358: a command the other device refused `attach_required` ran nothing there: this device's attach is dropped and
 /// made again, and the record is sent once more; a second refusal is the answer.
+///
+type AttachFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Narrow seam over [`LocalApiClient`] for reattaching command dispatch (#14358, #16767).
+trait AttachCommandClient {
+    fn attach<'a>(
+        &'a self,
+        device: &'a str,
+        session: &'a str,
+    ) -> AttachFuture<'a, Result<String, LocalApiError>>;
+    fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>>;
+    fn command<'a>(
+        &'a self,
+        attach: &'a str,
+        rpc: Value,
+        command_id: Option<String>,
+    ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>>;
+}
+
+impl AttachCommandClient for LocalApiClient {
+    fn attach<'a>(
+        &'a self,
+        device: &'a str,
+        session: &'a str,
+    ) -> AttachFuture<'a, Result<String, LocalApiError>> {
+        Box::pin(LocalApiClient::attach(self, device, session))
+    }
+    fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>> {
+        Box::pin(LocalApiClient::detach(self, attach))
+    }
+    fn command<'a>(
+        &'a self,
+        attach: &'a str,
+        rpc: Value,
+        command_id: Option<String>,
+    ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>> {
+        Box::pin(LocalApiClient::command(self, attach, rpc, command_id))
+    }
+}
+
+/// #16767: a host that rehosted the session can answer the old attach with `not_attached` (an `Err`, not a refused
+/// outcome). A read-only record (`read_only`: the `get_state` probe) ran nothing and is resent once on a fresh attach;
+/// a write may already have run, so its error is returned and never replayed.
 async fn command_reattaching(
-    client: &LocalApiClient,
+    client: &impl AttachCommandClient,
     attach: &mut String,
     device: &str,
     session: &str,
     rpc: Value,
+    read_only: bool,
 ) -> Result<CommandOutcome, LocalApiError> {
-    let outcome = client.command(attach.as_str(), rpc.clone(), None).await?;
+    let first = client.command(attach.as_str(), rpc.clone(), None).await;
+    let outcome = match first {
+        Err(error) if read_only && error.is("not_attached") => {
+            // The device no longer counts this attach: drop it and read once more on a fresh one. One retry only; a
+            // second failure (including another `not_attached`) is returned as is.
+            let _ = client.detach(attach.as_str()).await;
+            *attach = client.attach(device, session).await?;
+            return client.command(attach.as_str(), rpc, None).await;
+        }
+        Err(error) => return Err(error),
+        Ok(outcome) => outcome,
+    };
     if command_not_ready(&outcome) != Some("attach_required") {
         return Ok(outcome);
     }
@@ -159,6 +218,9 @@ async fn send(
             "Fix the arguments and call again.",
             None,
         );
+    }
+    if message.len() > THREAD_MESSAGE_MAX_BYTES {
+        return error_json(oversized_message_failure("message", message.len()));
     }
     if options.collapse_key.is_some() {
         return remote_failure(
@@ -238,6 +300,7 @@ async fn send(
                 &device,
                 &address.session,
                 json!({ "type": "get_state" }),
+                true,
             )
             .await;
             match probe {
@@ -285,6 +348,7 @@ async fn send(
             &device,
             &address.session,
             build_record(method, expected_turn),
+            false,
         )
         .await
         {
@@ -306,6 +370,7 @@ async fn send(
                 &device,
                 &address.session,
                 build_record(method, None),
+                false,
             )
             .await
             {
@@ -387,5 +452,180 @@ mod tests {
         );
         let offline = resolve_device(&rows, "attic").unwrap_err();
         assert_eq!(offline["error"]["code"], "device_offline");
+    }
+
+    struct FakeAttachClient {
+        attaches: std::sync::Mutex<std::collections::VecDeque<Result<String, LocalApiError>>>,
+        commands:
+            std::sync::Mutex<std::collections::VecDeque<Result<CommandOutcome, LocalApiError>>>,
+        detached: std::sync::Mutex<Vec<String>>,
+        attached_calls: std::sync::Mutex<Vec<(String, String)>>,
+        command_attaches: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeAttachClient {
+        fn new(
+            attaches: Vec<Result<String, LocalApiError>>,
+            commands: Vec<Result<CommandOutcome, LocalApiError>>,
+        ) -> Self {
+            Self {
+                attaches: std::sync::Mutex::new(attaches.into()),
+                commands: std::sync::Mutex::new(commands.into()),
+                detached: std::sync::Mutex::new(Vec::new()),
+                attached_calls: std::sync::Mutex::new(Vec::new()),
+                command_attaches: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AttachCommandClient for FakeAttachClient {
+        fn attach<'a>(
+            &'a self,
+            device: &'a str,
+            session: &'a str,
+        ) -> AttachFuture<'a, Result<String, LocalApiError>> {
+            self.attached_calls
+                .lock()
+                .expect("attached_calls")
+                .push((device.to_owned(), session.to_owned()));
+            let next = self
+                .attaches
+                .lock()
+                .expect("attaches")
+                .pop_front()
+                .expect("queued attach result");
+            Box::pin(async move { next })
+        }
+        fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>> {
+            self.detached
+                .lock()
+                .expect("detached")
+                .push(attach.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn command<'a>(
+            &'a self,
+            attach: &'a str,
+            _rpc: Value,
+            _command_id: Option<String>,
+        ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>> {
+            self.command_attaches
+                .lock()
+                .expect("command_attaches")
+                .push(attach.to_owned());
+            let next = self
+                .commands
+                .lock()
+                .expect("commands")
+                .pop_front()
+                .expect("queued command result");
+            Box::pin(async move { next })
+        }
+    }
+
+    fn ok_outcome() -> CommandOutcome {
+        CommandOutcome {
+            command_id: "cmd-1".into(),
+            state: "completed".into(),
+            reason: None,
+            retryable: false,
+            receipt: Some(json!({ "ok": true })),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_command_reattaches_once_after_not_attached_and_succeeds() {
+        let client = FakeAttachClient::new(
+            vec![Ok("att-2".into())],
+            vec![
+                Err(LocalApiError::new("not_attached", "rehosted")),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut attach = "att-1".to_owned();
+        let outcome = command_reattaching(
+            &client,
+            &mut attach,
+            "dev-1",
+            "sess-1",
+            json!({ "type": "get_state" }),
+            true,
+        )
+        .await
+        .expect("retry succeeds on fresh attach");
+        assert_eq!(outcome.state, "completed");
+        assert_eq!(attach, "att-2");
+        assert_eq!(*client.detached.lock().expect("detached"), vec!["att-1"]);
+        assert_eq!(
+            *client.attached_calls.lock().expect("attached_calls"),
+            vec![("dev-1".to_owned(), "sess-1".to_owned())]
+        );
+        assert_eq!(
+            *client.command_attaches.lock().expect("command_attaches"),
+            vec!["att-1", "att-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_command_stops_after_second_not_attached_refusal() {
+        let client = FakeAttachClient::new(
+            vec![Ok("att-2".into())],
+            vec![
+                Err(LocalApiError::new("not_attached", "first")),
+                Err(LocalApiError::new("not_attached", "second")),
+            ],
+        );
+        let mut attach = "att-1".to_owned();
+        let err = command_reattaching(
+            &client,
+            &mut attach,
+            "dev-1",
+            "sess-1",
+            json!({ "type": "get_state" }),
+            true,
+        )
+        .await
+        .expect_err("second refusal must be returned without retrying again");
+        assert!(err.is("not_attached"));
+        assert_eq!(err.reason, "second");
+        assert_eq!(attach, "att-2");
+        assert_eq!(*client.detached.lock().expect("detached"), vec!["att-1"]);
+        assert_eq!(
+            *client.command_attaches.lock().expect("command_attaches"),
+            vec!["att-1", "att-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_command_never_replays_on_not_attached() {
+        let client = FakeAttachClient::new(
+            vec![],
+            vec![Err(LocalApiError::new("not_attached", "lost mid-write"))],
+        );
+        let mut attach = "att-1".to_owned();
+        let err = command_reattaching(
+            &client,
+            &mut attach,
+            "dev-1",
+            "sess-1",
+            json!({ "type": "prompt", "message": "hi" }),
+            false,
+        )
+        .await
+        .expect_err("mutation must not be replayed");
+        assert!(err.is("not_attached"));
+        assert_eq!(attach, "att-1");
+        assert!(client.detached.lock().expect("detached").is_empty());
+        assert!(
+            client
+                .attached_calls
+                .lock()
+                .expect("attached_calls")
+                .is_empty()
+        );
+        assert_eq!(
+            *client.command_attaches.lock().expect("command_attaches"),
+            vec!["att-1"]
+        );
     }
 }

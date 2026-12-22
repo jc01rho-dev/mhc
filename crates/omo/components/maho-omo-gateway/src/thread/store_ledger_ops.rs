@@ -5,11 +5,13 @@
 //!
 //! Upstream counterpart: `thread/gateway/store-ledger-ops.ts`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::store_ops::{SqlAccess, StoreContext, StoreError, transaction, v_i64, v_opt_str, v_str};
+use super::store_ops::{
+    SqlAccess, SqlRow, StoreContext, StoreError, transaction, v_i64, v_opt_str, v_str,
+};
 
 use super::constants::THREAD_METADATA_MAX_BYTES;
 
@@ -41,6 +43,9 @@ pub struct HandOverRequest {
     pub from_durable_id: String,
     pub to_durable_id: String,
     pub to_device: Option<String>,
+    /// A device receiving the change may have no creation row yet or have recorded the same transfer already.
+    #[serde(default)]
+    pub replica: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -69,13 +74,12 @@ pub struct ThreadMetadata {
     pub updated_at: i64,
 }
 
+// Both statements pick a thread's opener the same way: the newest created_at, then the highest rowid.
 const OPENER_SQL: &str = "SELECT creator_durable_id, creator_device, created_at FROM thread_creations WHERE created_durable_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1";
+const OPENERS_SQL: &str = "SELECT c.created_durable_id, c.creator_durable_id, c.creator_device, c.created_at FROM json_each(?) AS ids JOIN thread_creations AS c ON c.rowid = (SELECT rowid FROM thread_creations WHERE created_durable_id = ids.value ORDER BY created_at DESC, rowid DESC LIMIT 1)";
 
-fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, StoreError> {
-    let Some(row) = ctx.one(OPENER_SQL, &[v_str(created)])? else {
-        return Ok(None);
-    };
-    Ok(Some(ThreadOpener {
+fn opener_from(row: &SqlRow) -> ThreadOpener {
+    ThreadOpener {
         creator_durable_id: row
             .get("creator_durable_id")
             .and_then(Value::as_str)
@@ -86,7 +90,13 @@ fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, 
             .and_then(Value::as_str)
             .map(str::to_owned),
         created_at: row.get("created_at").and_then(Value::as_i64).unwrap_or(0),
-    }))
+    }
+}
+
+fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, StoreError> {
+    Ok(ctx
+        .one(OPENER_SQL, &[v_str(created)])?
+        .map(|row| opener_from(&row)))
 }
 
 /// Whether `creator` opened `created`: a session op's `caller_created_target` reads it.
@@ -133,14 +143,26 @@ pub fn thread_openers(
     created: &[String],
 ) -> Result<BTreeMap<String, ThreadOpener>, StoreError> {
     let mut found = BTreeMap::new();
-    let mut seen: Vec<&str> = Vec::new();
-    for id in created {
-        if seen.contains(&id.as_str()) {
-            continue;
+    match created {
+        [] => {}
+        [id] => {
+            if let Some(opener) = opener_of(ctx, id)? {
+                found.insert(id.clone(), opener);
+            }
         }
-        seen.push(id.as_str());
-        if let Some(opener) = opener_of(ctx, id)? {
-            found.insert(id.clone(), opener);
+        _ => {
+            // One statement for the whole listing: each id's newest row through the thread_creations_created index.
+            let ids: BTreeSet<&str> = created.iter().map(String::as_str).collect();
+            let json = serde_json::to_string(&ids)
+                .map_err(|error| StoreError::Message(error.to_string()))?;
+            for row in ctx.all(OPENERS_SQL, &[v_str(json)])? {
+                let id = row
+                    .get("created_durable_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                found.insert(id, opener_from(&row));
+            }
         }
     }
     Ok(found)
@@ -178,13 +200,23 @@ pub fn hand_over_thread(
     request: &HandOverRequest,
     now: i64,
 ) -> Result<HandOverResult, StoreError> {
+    let applied = |opener: &Option<ThreadOpener>| {
+        opener
+            .as_ref()
+            .is_some_and(|opener| opener.creator_durable_id == request.to_durable_id)
+    };
+    // A replay can finish in the read snapshot. Recheck after taking the writer lock in case another worker won.
+    if request.replica && applied(&opener_of(ctx, &request.created_durable_id)?) {
+        return Ok(HandOverResult::Ok);
+    }
     transaction(ctx, "hand_over_thread", || {
         let opener = opener_of(ctx, &request.created_durable_id)?;
-        if opener
-            .as_ref()
-            .map(|opener| opener.creator_durable_id.as_str())
-            != Some(request.from_durable_id.as_str())
-        {
+        if request.replica && applied(&opener) {
+            return Ok(HandOverResult::Ok);
+        }
+        if opener.as_ref().map_or(!request.replica, |opener| {
+            opener.creator_durable_id != request.from_durable_id
+        }) {
             return Ok(HandOverResult::Refused {
                 code: "not_creator",
                 message: format!(
@@ -193,17 +225,25 @@ pub fn hand_over_thread(
                 ),
             });
         }
-        let created = ctx.one(
-            "SELECT created_device FROM thread_creations WHERE creator_durable_id = ? AND created_durable_id = ?",
-            &[
-                v_str(&request.from_durable_id),
-                v_str(&request.created_durable_id),
-            ],
-        )?;
-        ctx.run(
-            "DELETE FROM thread_creations WHERE created_durable_id = ?",
-            &[v_str(&request.created_durable_id)],
-        )?;
+        let mut created_device = None;
+        if opener.is_some() {
+            let created = ctx.one(
+                "SELECT created_device FROM thread_creations WHERE creator_durable_id = ? AND created_durable_id = ?",
+                &[
+                    v_str(&request.from_durable_id),
+                    v_str(&request.created_durable_id),
+                ],
+            )?;
+            created_device = created
+                .as_ref()
+                .and_then(|row| row.get("created_device"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            ctx.run(
+                "DELETE FROM thread_creations WHERE created_durable_id = ?",
+                &[v_str(&request.created_durable_id)],
+            )?;
+        }
         ctx.run(
             "INSERT INTO thread_creations (creator_durable_id, created_durable_id, created_at, creator_device, created_device, handed_over_from) VALUES (?, ?, ?, ?, ?, ?)",
             &[
@@ -211,14 +251,8 @@ pub fn hand_over_thread(
                 v_str(&request.created_durable_id),
                 v_i64(now),
                 v_opt_str(request.to_device.clone()),
-                v_opt_str(
-                    created
-                        .as_ref()
-                        .and_then(|row| row.get("created_device"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                ),
-                v_str(&request.from_durable_id),
+                v_opt_str(created_device),
+                v_opt_str(opener.map(|opener| opener.creator_durable_id)),
             ],
         )?;
         Ok(HandOverResult::Ok)
@@ -397,6 +431,7 @@ mod tests {
                     from_durable_id: "lead".to_owned(),
                     to_durable_id: "heir".to_owned(),
                     to_device: None,
+                    replica: false,
                 },
                 2,
             )
@@ -429,6 +464,7 @@ mod tests {
                     from_durable_id: "stranger".to_owned(),
                     to_durable_id: "heir".to_owned(),
                     to_device: None,
+                    replica: false,
                 },
                 2,
             )
@@ -448,6 +484,32 @@ mod tests {
                 .creator_durable_id,
             "lead"
         );
+    }
+
+    #[test]
+    fn given_no_creation_record_when_asked_to_originate_a_hand_over_then_the_store_refuses_it_and_records_no_opener()
+     {
+        let (_dir, store) = store();
+        let refused = store
+            .hand_over_thread(
+                &HandOverRequest {
+                    created_durable_id: "child".to_owned(),
+                    from_durable_id: "lead".to_owned(),
+                    to_durable_id: "heir".to_owned(),
+                    to_device: None,
+                    replica: false,
+                },
+                2,
+            )
+            .expect("hand over");
+        assert!(matches!(
+            refused,
+            HandOverResult::Refused {
+                code: "not_creator",
+                ..
+            }
+        ));
+        assert_eq!(store.thread_opener("child").expect("opener"), None);
     }
 
     #[test]

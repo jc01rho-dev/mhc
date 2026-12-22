@@ -15,8 +15,9 @@ use crate::thread::adapter::BoxFuture;
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadResultSummary;
 use crate::thread::contracts_state::ThreadModel;
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
 use crate::thread::model_match::ModelChoice;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::thread_state::thread_model;
 use crate::thread::worktree::thread_worktree::{ThreadWorktree, WorktreeRequest};
 
@@ -72,14 +73,15 @@ impl ControlError {
 
 pub type ControlResult<T> = Result<T, ControlError>;
 
-/// A typed refusal for the thread a control addressed.
+/// A typed refusal for the thread a control addressed. A control chooses a code a thread operation may emit, never one
+/// only a peer or a stored receipt can carry ([`crate::thread::operation_errors`]).
 pub fn refuse(
     code: &str,
     message: impl Into<String>,
     next_action: impl Into<String>,
     details: Option<Value>,
 ) -> ControlError {
-    ControlError::Refused(Box::new(thread_tool_failure(
+    ControlError::Refused(Box::new(thread_operation_failure(
         code,
         message,
         next_action,
@@ -160,6 +162,14 @@ pub trait SessionControl: Send + Sync {
     /// level the active model cannot run.
     fn set_thinking_level(&self, level: String) -> BoxFuture<ControlResult<()>>;
     fn get_messages(&self) -> BoxFuture<ControlResult<Vec<Value>>>;
+    /// One page of the session's newest entries, sent by its holder (`paged_reader.rs`, #14047).
+    /// `Unsupported`: the holder pages nothing, and the read takes the whole transcript (`get_messages`).
+    fn read_entry_page(
+        &self,
+        _read: crate::thread::paged_reader::EntryRead,
+    ) -> BoxFuture<ControlResult<crate::thread::local_entry_page::LocalEntryPageOutcome>> {
+        Box::pin(async { Ok(crate::thread::local_entry_page::LocalEntryPageOutcome::Unsupported) })
+    }
     /// Whether a turn is in flight: the listing's activity, else the engine's own `get_state`.
     fn running(&self) -> BoxFuture<ControlResult<bool>>;
     /// The work that keeps the thread in use (`in_use.rs`, #15901): the engine's own `get_state`, and the listing's

@@ -334,26 +334,73 @@ impl MemoryGuard {
                 continue;
             }
             // Built-ins open resolved targets; suffix-classified external tools may open raw strings.
+            // On Windows, a drive-relative path (`C:foo`) is always resolved relative to cwd.
             let name = normalized(tool_name);
             let builtin = Some(name.as_str()) == operation || name == "apply_patch";
-            let target = if builtin {
-                resolve_path(&cwd.join(&raw))?
-            } else if Path::new(&raw).is_absolute() {
-                PathBuf::from(&raw)
-            } else {
-                PathBuf::from(format!("{}/{}", cwd.display(), raw))
-            };
+            let target = resolve_guard_target(cwd, &raw, builtin)?;
             if operation == Some("read")
                 && crate::project_memory_grants::is_granted_project_memory_read(context, &target)
             {
                 continue;
             }
             let lexical = resolve_path(&target)?;
-            let mut candidates = vec![lexical];
-            if let Some(canonical) = canonicalize_from_nearest_existing(&target)
-                && !candidates.contains(&canonical)
+            let canonical = if cfg!(windows) {
+                (!is_windows_device_path(&lexical))
+                    .then(|| canonicalize_from_nearest_existing(&lexical))
+                    .flatten()
+            } else {
+                let normalized_raw = crate::raw_path_segments::without_noop_segments(
+                    target.to_string_lossy().as_ref(),
+                );
+                canonicalize_from_nearest_existing(Path::new(&normalized_raw))
+            };
+            // Ordinary Windows openers normalize before lookup. A missing leaf beneath a verified
+            // directory already has a canonical destination; any remaining lookup error is not an allow.
+            if cfg!(windows) && canonical.is_none() {
+                return Ok(MemoryGuardDecision::Block {
+                    reason: format!(
+                        "cross-identity memory access denied: {tool_name} to {raw} belongs to another memory identity"
+                    ),
+                });
+            }
+            let has_parent_dir = raw_has_parent_segment(&raw)
+                || target
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
+            // A path with `..` inside a memory area that cannot be canonicalized is not provably ours.
+            if canonical.is_none()
+                && has_parent_dir
+                && denied_roots.iter().any(|root| within(root, &lexical))
             {
-                candidates.push(canonical);
+                return Ok(MemoryGuardDecision::Block {
+                    reason: format!(
+                        "cross-identity memory access denied: {tool_name} to {raw} belongs to another memory identity"
+                    ),
+                });
+            }
+            let mut candidates = vec![lexical.clone()];
+            if let Some(canonical) = canonical {
+                if !candidates.contains(&canonical) {
+                    candidates.push(canonical);
+                }
+            } else {
+                if let Some(resolved_lexical) = canonicalize_from_nearest_existing(&lexical)
+                    && !candidates.contains(&resolved_lexical)
+                {
+                    candidates.push(resolved_lexical);
+                }
+                if let Some(prefix) = crate::raw_path_segments::deepest_canonical_prefix(
+                    &target,
+                    canonicalize_from_nearest_existing,
+                ) && !own_roots.iter().any(|root| within(root, &prefix))
+                    && denied_roots.iter().any(|root| within(root, &prefix))
+                {
+                    return Ok(MemoryGuardDecision::Block {
+                        reason: format!(
+                            "cross-identity memory access denied: {tool_name} to {raw} belongs to another memory identity"
+                        ),
+                    });
+                }
             }
             let mut walks_from_above = false;
             for candidate in candidates {
@@ -396,6 +443,84 @@ impl MemoryGuard {
         ))
     }
 }
+/// True for a Windows drive-relative path (`C:foo`), which lacks a separator after `:`.
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'/' | b'\\'))
+}
+
+fn is_windows_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    bytes.len() >= 4
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+        && matches!(bytes[2], b'?' | b'.')
+        && matches!(bytes[3], b'/' | b'\\')
+}
+
+fn raw_has_parent_segment(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// Resolves a Windows root-relative path (`\Users\...` or `/Users/...`, neither UNC nor device
+/// path) against `cwd`'s drive letter (e.g. `C:\work` + `\Users\x` -> `C:\Users\x`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_windows_root_relative_text(cwd: &str, raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let single_leading_sep = bytes.first().is_some_and(|b| matches!(b, b'/' | b'\\'))
+        && !bytes.get(1).is_some_and(|b| matches!(b, b'/' | b'\\'));
+    if !single_leading_sep {
+        return None;
+    }
+    let cwd_bytes = cwd.as_bytes();
+    if cwd_bytes.len() < 2 || !cwd_bytes[0].is_ascii_alphabetic() || cwd_bytes[1] != b':' {
+        return None;
+    }
+    Some(format!("{}:{raw}", cwd_bytes[0] as char))
+}
+
+fn resolve_guard_target(cwd: &Path, raw: &str, builtin: bool) -> std::io::Result<PathBuf> {
+    if cfg!(windows) && !is_windows_device_path(Path::new(raw)) {
+        if is_windows_drive_relative(raw) {
+            let cwd_text = cwd.to_string_lossy();
+            let same_drive = cwd_text.as_bytes().get(1) == Some(&b':')
+                && cwd_text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|drive| drive.eq_ignore_ascii_case(&raw.as_bytes()[0]));
+            if same_drive {
+                return resolve_path(&cwd.join(&raw[2..]));
+            }
+            let absolute = std::path::absolute(Path::new(raw))?;
+            return resolve_path(&absolute);
+        }
+        // Windows root-relative paths (`\Users\...`, `/Users/...`) have `has_root() == true` but
+        // `is_absolute() == false`; resolve against `cwd`'s drive root so external tools cannot bypass.
+        if let Some(rooted) = resolve_windows_root_relative_text(&cwd.to_string_lossy(), raw) {
+            return resolve_path(Path::new(&rooted));
+        }
+        if Path::new(raw).has_root() && !Path::new(raw).is_absolute() {
+            return resolve_path(&cwd.join(raw));
+        }
+    }
+    if builtin {
+        resolve_path(&cwd.join(raw))
+    } else if Path::new(raw).is_absolute() {
+        Ok(PathBuf::from(raw))
+    } else {
+        Ok(PathBuf::from(format!(
+            "{}{}{}",
+            cwd.display(),
+            std::path::MAIN_SEPARATOR,
+            raw
+        )))
+    }
+}
+
 /// The verdict must not depend on which path form reached a directory: each physical area is listed
 /// once by its canonical form, against the own roots plus the lexical own root re-rooted under the
 /// canonical area (a case-variant own directory under a symlinked home lists as
@@ -954,5 +1079,187 @@ mod tests {
                 .unwrap(),
             MemoryGuardDecision::Block { .. }
         ));
+    }
+
+    // omo a38ccd62ad: a link out of own memory + unresolvable segment + `..` is denied.
+    #[cfg(unix)]
+    #[test]
+    fn given_a_link_out_of_own_memory_an_unresolvable_segment_and_dot_dot_when_opened_then_denied()
+    {
+        let (dir, context, foreign) = fixture();
+        std::fs::create_dir_all(foreign.join("subdir")).unwrap();
+        std::fs::create_dir_all(&context.identity_paths.repo).unwrap();
+        std::os::unix::fs::symlink(
+            foreign.join("subdir"),
+            context.identity_paths.repo.join("link-to-other"),
+        )
+        .unwrap();
+        let raw = format!(
+            "{}/link-to-other/missing/../system/persona.md",
+            context
+                .identity_paths
+                .repo
+                .strip_prefix(dir.path())
+                .unwrap()
+                .display()
+        );
+        assert!(matches!(
+            MemoryGuard::default()
+                .check(
+                    Some(&context),
+                    dir.path(),
+                    "vendor_read",
+                    &serde_json::json!({ "path": raw }),
+                    None,
+                    &[]
+                )
+                .unwrap(),
+            MemoryGuardDecision::Block { .. }
+        ));
+    }
+
+    // omo fef7391908: an outside link into foreign memory + missing segment + `..` is denied.
+    #[cfg(unix)]
+    #[test]
+    fn given_an_outside_link_into_foreign_memory_a_missing_segment_and_dot_dot_when_opened_then_denied()
+     {
+        let (dir, context, foreign) = fixture();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(foreign.join("system")).unwrap();
+        std::os::unix::fs::symlink(foreign.join("system"), workspace.join("foreign-link")).unwrap();
+        let raw = "foreign-link/missing/../persona.md";
+        for tool in ["vendor_read", "vendor_write"] {
+            assert_eq!(
+                MemoryGuard::default()
+                    .check(
+                        Some(&context),
+                        &workspace,
+                        tool,
+                        &serde_json::json!({ "path": raw }),
+                        None,
+                        &[]
+                    )
+                    .unwrap(),
+                MemoryGuardDecision::Block {
+                    reason: format!(
+                        "cross-identity memory access denied: {tool} to {raw} belongs to another memory identity"
+                    )
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn windows_drive_relative_and_device_path_classifiers_match_contract() {
+        assert!(is_windows_drive_relative("C:notes.md"));
+        assert!(is_windows_drive_relative("d:sub\\file.md"));
+        assert!(!is_windows_drive_relative(r"C:\notes.md"));
+        assert!(!is_windows_drive_relative("C:/notes.md"));
+        assert!(!is_windows_drive_relative("notes.md"));
+        assert!(is_windows_device_path(Path::new(r"\\.\nul")));
+        assert!(is_windows_device_path(Path::new(r"\\?\C:\memory")));
+        assert!(!is_windows_device_path(Path::new(r"\\server\share\file")));
+        assert_eq!(
+            resolve_windows_root_relative_text(
+                r"C:\Users\alice\work",
+                r"\Users\alice\.omo\memory\x"
+            ),
+            Some(r"C:\Users\alice\.omo\memory\x".to_owned())
+        );
+        assert_eq!(
+            resolve_windows_root_relative_text(
+                r"C:\Users\alice\work",
+                "/Users/alice/.omo/memory/x"
+            ),
+            Some("C:/Users/alice/.omo/memory/x".to_owned())
+        );
+        assert_eq!(
+            resolve_windows_root_relative_text(r"C:\Users\alice\work", r"\\server\share\file"),
+            None
+        );
+        assert_eq!(
+            resolve_windows_root_relative_text(r"C:\Users\alice\work", r"\\?\C:\memory"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_a_link_to_memory_root_parent_a_missing_segment_and_dot_dot_when_opened_then_denied() {
+        let (dir, context, foreign) = fixture();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(foreign.join("system")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), workspace.join("home-link")).unwrap();
+        let rel = foreign
+            .strip_prefix(dir.path())
+            .unwrap()
+            .join("system")
+            .join("persona.md");
+        let raw = format!("home-link/missing/../{}", rel.display());
+        for tool in ["vendor_read", "vendor_write"] {
+            assert_eq!(
+                MemoryGuard::default()
+                    .check(
+                        Some(&context),
+                        &workspace,
+                        tool,
+                        &serde_json::json!({ "path": raw }),
+                        None,
+                        &[]
+                    )
+                    .unwrap(),
+                MemoryGuardDecision::Block {
+                    reason: format!(
+                        "cross-identity memory access denied: {tool} to {raw} belongs to another memory identity"
+                    )
+                }
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uncanonicalizable_and_drive_relative_targets_are_denied() {
+        let (dir, context, foreign) = fixture();
+        let mut guard = MemoryGuard::default();
+        assert!(matches!(
+            guard
+                .check(
+                    Some(&context),
+                    dir.path(),
+                    "vendor_read",
+                    &serde_json::json!({ "path": r"\\.\nul" }),
+                    None,
+                    &[]
+                )
+                .unwrap(),
+            MemoryGuardDecision::Block { .. }
+        ));
+        let dir_str = dir.path().to_string_lossy();
+        if dir_str.as_bytes().get(1) == Some(&b':') {
+            let drive = &dir_str[..2];
+            let rel = foreign.strip_prefix(dir.path()).unwrap();
+            let drive_rel = format!("{drive}{}", rel.join("persona.md").display());
+            let foreign_abs = foreign.join("persona.md");
+            let root_rel_back = foreign_abs.to_string_lossy()[2..].to_string();
+            let root_rel_slash = root_rel_back.replace('\\', "/");
+            for candidate in [drive_rel, root_rel_back, root_rel_slash] {
+                assert!(matches!(
+                    guard
+                        .check(
+                            Some(&context),
+                            dir.path(),
+                            "vendor_read",
+                            &serde_json::json!({ "path": candidate }),
+                            None,
+                            &[]
+                        )
+                        .unwrap(),
+                    MemoryGuardDecision::Block { .. }
+                ));
+            }
+        }
     }
 }

@@ -79,6 +79,11 @@ pub struct WatchLink {
     pub delay: WatchDelayFn,
 }
 
+enum PendingEnd {
+    Queued,
+    Backoff,
+}
+
 struct WatchCore {
     key: String,
     attach_epoch: u64,
@@ -91,7 +96,9 @@ struct WatchCore {
     running_turn: Option<String>,
     saw_status_record: bool,
     settled: VecDeque<String>,
+    pending_end: Option<PendingEnd>,
     lost_reported: bool,
+    // A queued end may hand the next read to another attach. Keep the restart pending until a resync succeeds.
     left_reason: Option<String>,
     done: bool,
     end_tx: Option<oneshot::Sender<String>>,
@@ -158,12 +165,11 @@ impl SessionWatch {
     }
 
     fn deliver(&self, call: impl FnOnce() -> Result<(), String>) -> bool {
-        if call().is_err() {
+        let done = self.core().done;
+        if !done && call().is_err() {
             self.finish("listener_failed");
-            false
-        } else {
-            true
         }
+        !self.core().done
     }
 
     fn report_lost(&self, reason: &str) {
@@ -290,6 +296,7 @@ impl SessionWatch {
                 });
             }
             WatchAttachEvent::Ended { reason } => {
+                c.pending_end = Some(PendingEnd::Queued);
                 drop(c);
                 self.enqueue(WatchItem::Ended { reason });
             }
@@ -358,7 +365,10 @@ impl SessionWatch {
             .is_none_or(|h| self.deliver(|| h(&change)))
     }
 
-    async fn resync_once(&self, restarted: bool) -> Result<bool, String> {
+    async fn resync_once(&self) -> Result<bool, String> {
+        if self.core().pending_end.is_some() {
+            return Ok(false);
+        }
         let read = self.read_state().await;
         if self.core().done {
             return Ok(false);
@@ -366,15 +376,15 @@ impl SessionWatch {
         let state = match read {
             Ok(state) => state,
             Err(reason) => {
-                if !SESSION_GONE.contains(&reason.as_str()) {
+                let (pending, left) = {
+                    let c = self.core();
+                    (c.pending_end.is_some(), c.left_reason.clone())
+                };
+                // An end queued during the read owns recovery; a restart pending in `left_reason` stays pending.
+                if pending || !SESSION_GONE.contains(&reason.as_str()) {
                     return Err(reason);
                 }
-                if restarted {
-                    let end = self
-                        .core()
-                        .left_reason
-                        .clone()
-                        .unwrap_or_else(|| "session_closed".to_owned());
+                if let Some(end) = left {
                     self.finish(&end);
                     return Ok(false);
                 }
@@ -383,6 +393,7 @@ impl SessionWatch {
         };
         let resync = {
             let mut c = self.core();
+            let restarted = c.left_reason.take().is_some();
             c.lost_reported = false;
             let from = c.status.clone();
             let settled_turns = match c.running_turn.clone() {
@@ -444,7 +455,20 @@ impl SessionWatch {
         }
     }
 
-    async fn reattach(self: &Arc<Self>, lost: Option<&str>, mut restarted: bool, wait_first: bool) {
+    // An end queued during a read owns recovery. Re-holding here would let that end release the replacement.
+    fn retry_read(&self) -> bool {
+        let mut c = self.core();
+        if c.done {
+            return false;
+        }
+        if c.pending_end.is_none() {
+            return true;
+        }
+        c.pending_end = Some(PendingEnd::Backoff);
+        false
+    }
+
+    async fn reattach(self: &Arc<Self>, lost: Option<&str>, wait_first: bool) {
         self.release();
         if let Some(lost) = lost {
             self.report_lost(lost);
@@ -456,6 +480,9 @@ impl SessionWatch {
         }
         while !self.core().done {
             if let Err(code) = self.attach().await {
+                if self.core().done {
+                    return;
+                }
                 if ACCESS_REFUSED.contains(&code.as_str()) {
                     self.finish(&format!("access:{code}"));
                     return;
@@ -478,16 +505,21 @@ impl SessionWatch {
                 wait = (wait * 2).min(RETRY_MAX_MS);
                 continue;
             }
-            match self.resync_once(restarted).await {
+            if self.core().done {
+                return;
+            }
+            match self.resync_once().await {
                 Ok(false) => return,
                 Ok(true) => {
                     if !self.relocate_key("session_closed").await {
                         return;
                     }
-                    restarted = true;
                     wait = RETRY_FIRST_MS;
                 }
                 Err(reason) => {
+                    if !self.retry_read() {
+                        return;
+                    }
                     self.release();
                     self.report_lost(&reason);
                     (self.link.delay)(wait).await;
@@ -498,15 +530,17 @@ impl SessionWatch {
     }
 
     async fn resync_or_reattach(self: &Arc<Self>) {
-        match self.resync_once(false).await {
+        match self.resync_once().await {
             Ok(false) => {}
             Ok(true) => {
                 if self.relocate_key("session_closed").await {
-                    self.reattach(None, true, false).await;
+                    self.reattach(None, false).await;
                 }
             }
             Err(reason) => {
-                self.reattach(Some(&reason), false, true).await;
+                if self.retry_read() {
+                    self.reattach(Some(&reason), true).await;
+                }
             }
         }
     }
@@ -550,6 +584,12 @@ impl SessionWatch {
                 self.resync_or_reattach().await;
             }
             WatchItem::Ended { reason } => {
+                let wait_first = {
+                    let mut c = self.core();
+                    let wait = matches!(c.pending_end, Some(PendingEnd::Backoff));
+                    c.pending_end = None;
+                    wait
+                };
                 self.release();
                 if ACCESS_ENDED.contains(&reason.as_str()) {
                     self.finish(&format!("access:{reason}"));
@@ -560,10 +600,10 @@ impl SessionWatch {
                         "session_closed"
                     };
                     if self.relocate_key(left).await {
-                        self.reattach(None, true, false).await;
+                        self.reattach(None, false).await;
                     }
                 } else {
-                    self.reattach(Some(&reason), false, false).await;
+                    self.reattach(Some(&reason), wait_first).await;
                 }
             }
         }
@@ -610,6 +650,7 @@ pub async fn open_session_watch(
             running_turn: None,
             saw_status_record: false,
             settled: VecDeque::new(),
+            pending_end: None,
             lost_reported: false,
             left_reason: None,
             done: false,

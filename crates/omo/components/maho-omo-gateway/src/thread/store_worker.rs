@@ -51,6 +51,8 @@ pub enum WorkerRequest {
     List {
         target_durable_id: Option<String>,
         root_id: Option<String>,
+        #[serde(default)]
+        states: Option<Vec<super::types::DeliveryState>>,
     },
     IsReferenced {
         durable_id: String,
@@ -181,7 +183,12 @@ pub fn handle_request(store: &dyn GatewayStoreApi, request: WorkerRequest) -> Wo
         WorkerRequest::List {
             target_durable_id,
             root_id,
-        } => match store.list(target_durable_id.as_deref(), root_id.as_deref()) {
+            states,
+        } => match store.list(
+            target_durable_id.as_deref(),
+            root_id.as_deref(),
+            states.as_deref(),
+        ) {
             Ok(rows) => value(&rows),
             Err(error) => WorkerReply::error(error.message(), error.code()),
         },

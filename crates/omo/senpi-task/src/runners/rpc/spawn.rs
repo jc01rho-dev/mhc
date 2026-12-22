@@ -274,7 +274,7 @@ pub fn resolve_senpi_launch_target(
 
 /// A dag child (state dir `<state>/children/<task_id>` with a `dag` owner record) drops the first
 /// inherited extension. An unreadable record counts as not dag-owned.
-fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
+pub fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
     let state_dir = Path::new(&spec.state_dir);
     let parent = state_dir.parent();
     let is_child_dir = parent
@@ -391,6 +391,34 @@ pub fn build_rpc_spawn_for_engine(
     runtime: &RpcSpawnRuntime,
     running_version: Option<&str>,
 ) -> RpcSpawnDescriptor {
+    build_rpc_spawn_impl(spec, runtime, running_version, false)
+        .expect("non-enforcing rpc spawn build cannot fail")
+}
+
+/// Fallible counterpart of [`build_rpc_spawn`] that refuses to launch when `spec.require_ancestry`
+/// is set and `--spawned-by` cannot be recorded (omo#16403).
+pub fn try_build_rpc_spawn(
+    spec: &RpcRunnerSpec,
+    runtime: &RpcSpawnRuntime,
+) -> Result<RpcSpawnDescriptor, crate::runners::in_process::runner_error::RunnerError> {
+    try_build_rpc_spawn_for_engine(spec, runtime, running_engine_version())
+}
+
+/// [`try_build_rpc_spawn`] with the running engine's version injected.
+pub fn try_build_rpc_spawn_for_engine(
+    spec: &RpcRunnerSpec,
+    runtime: &RpcSpawnRuntime,
+    running_version: Option<&str>,
+) -> Result<RpcSpawnDescriptor, crate::runners::in_process::runner_error::RunnerError> {
+    build_rpc_spawn_impl(spec, runtime, running_version, true)
+}
+
+fn build_rpc_spawn_impl(
+    spec: &RpcRunnerSpec,
+    runtime: &RpcSpawnRuntime,
+    running_version: Option<&str>,
+    enforce_ancestry: bool,
+) -> Result<RpcSpawnDescriptor, crate::runners::in_process::runner_error::RunnerError> {
     let (env, profiled) = build_child_profile(spec, runtime);
     let child_args = build_child_args(&profiled);
     let target = resolve_senpi_launch_target(runtime, running_version);
@@ -399,6 +427,21 @@ pub fn build_rpc_spawn_for_engine(
         target.engine_version.as_deref(),
     );
     let spawned_by = crate::runners::child_ancestry::rpc_child_ancestry(spec);
+    if enforce_ancestry && spec.require_ancestry {
+        if spawned_by.is_none() {
+            return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+                "this launch has no parent or root session ID to record as --spawned-by",
+            ));
+        }
+        if !accepts {
+            return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+                &format!(
+                    "the launched senpi engine ({}) does not accept --spawned-by",
+                    target.engine_version.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+    }
     let ancestry_args = if accepts {
         match &spawned_by {
             Some(spawned_by) => vec![
@@ -442,22 +485,22 @@ pub fn build_rpc_spawn_for_engine(
         args.extend(["--mode".to_string(), "rpc".to_string()]);
         args.extend(child_args);
         args.extend(ancestry_args);
-        return RpcSpawnDescriptor {
+        return Ok(RpcSpawnDescriptor {
             command: launcher.command,
             args,
             cwd: spec.cwd.clone(),
             env,
-        };
+        });
     }
     let mut args = vec![(runtime.resolve_rpc_entry)()];
     args.extend(child_args);
     args.extend(ancestry_args);
-    RpcSpawnDescriptor {
+    Ok(RpcSpawnDescriptor {
         command: runtime.exec_path.clone(),
         args,
         cwd: spec.cwd.clone(),
         env,
-    }
+    })
 }
 
 pub fn build_rpc_model_catalog_spawn(

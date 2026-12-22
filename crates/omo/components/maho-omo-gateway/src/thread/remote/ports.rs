@@ -38,6 +38,8 @@ pub struct RemoteSessionRow {
     pub path: String,
     pub state: String,
     pub updated_ms: i64,
+    /// Creation time the device reported for a parked session (`parked_times`); wins over the UUIDv7 fallback.
+    pub created_ms: Option<i64>,
     /// Absent (an older service, a row built here): treated as `live`.
     pub source: Option<RowSource>,
     /// Session transcript file path reported on close/unload (#14170).
@@ -335,6 +337,12 @@ pub trait RemoteSessionsPort: Send + Sync {
         })
     }
 
+    /// The engine endpoints `device` answers on (upstream `endpointKeys`), each named by the RPC record that
+    /// addresses it. `None` when this port cannot list endpoints: a caller then asks the device nothing.
+    fn endpoint_keys(&self, _device: String) -> BoxFuture<Option<Vec<Value>>> {
+        Box::pin(async { None })
+    }
+
     /// Sends one session-scoped RPC record to `session_id` on `device`.
     fn session_command(
         &self,
@@ -571,15 +579,15 @@ fn uuid_v7_millis(id: &str) -> Option<i64> {
     i64::try_from((high << 16) | low).ok()
 }
 
-/// A listing row's creation time. The row carries none and its `updated_ms` is not one (#14474), so it is the time a
-/// UUIDv7 durable id encodes; a row without such an id keeps `updated_ms`.
+/// A listing row's creation time: the `created_ms` a parked-session lookup filled in, else the time a UUIDv7
+/// durable id encodes; a row without such an id keeps `updated_ms` (#14474, #16767).
 pub fn row_created_at(row: &RemoteSessionRow) -> String {
-    iso_from_ms(
+    iso_from_ms(row.created_ms.unwrap_or_else(|| {
         row.durable_id
             .as_deref()
             .and_then(uuid_v7_millis)
-            .unwrap_or(row.updated_ms),
-    )
+            .unwrap_or(row.updated_ms)
+    }))
 }
 
 /// Another device's row state (upstream `thread/tools/thread-state.ts` `rowState`): an archived row is `archived`,
@@ -792,6 +800,19 @@ mod tests {
             other.updated_ms = 1_700_000_000_000;
             assert_eq!(row_created_at(&other), "2023-11-14T22:13:20.000Z", "{id}");
         }
+    }
+
+    #[test]
+    fn created_ms_wins_over_the_uuid_v7_and_updated_ms_fallbacks() {
+        let mut listed = row("b", "key-v7", "01932bf3-0280-7abc-8def-0123456789ab");
+        listed.updated_ms = 1_700_000_000_000;
+        listed.created_ms = Some(951_782_400_123);
+        assert_eq!(row_created_at(&listed), "2000-02-29T00:00:00.123Z");
+
+        let mut other = row("b", "key", "not-an-id");
+        other.updated_ms = 1_700_000_000_000;
+        other.created_ms = Some(1_000);
+        assert_eq!(row_created_at(&other), "1970-01-01T00:00:01.000Z");
     }
 
     #[test]

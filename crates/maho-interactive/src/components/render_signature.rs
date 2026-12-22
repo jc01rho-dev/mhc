@@ -18,14 +18,8 @@ pub fn create_bounded_render_signature(value: &Value) -> String {
     serialize_bounded_render_summary(&summarize_value(value, 0))
 }
 
-/// The bounded summary of `value` found at nesting `depth`, as `create_bounded_render_signature`
-/// computes it for each nested value.
-pub fn summarize_bounded_render_value(value: &Value, depth: usize) -> Value {
-    summarize_value(value, depth)
-}
-
-/// Serialize a summary produced by [`summarize_bounded_render_value`] into a signature.
-pub fn serialize_bounded_render_summary(summary: &Value) -> String {
+/// Serialize a summary produced by `summarize_value` into a signature.
+fn serialize_bounded_render_summary(summary: &Value) -> String {
     serde_json::to_string(summary).unwrap_or_else(|_| String::from("null"))
 }
 
@@ -148,7 +142,7 @@ fn summarize_value(value: &Value, depth: usize) -> Value {
                 return Value::String(String::from("[object depth-limit]"));
             }
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|entry| entry.0);
+            entries.sort_by(compare_entry_keys);
             let mut summarized = Map::new();
             for (key, item) in entries.iter().take(SIGNATURE_OBJECT_KEY_LIMIT) {
                 summarized.insert((*key).clone(), summarize_value(item, depth + 1));
@@ -167,6 +161,18 @@ fn summarize_value(value: &Value, depth: usize) -> Value {
             Value::Object(summarized)
         }
     }
+}
+
+/// Orders object entries by key the way senpi `compareEntryKeys` does, with JavaScript
+/// `localeCompare` (default ICU collation). Module scope: the collator is built once, not per
+/// summarized object.
+fn compare_entry_keys(left: &(&String, &Value), right: &(&String, &Value)) -> std::cmp::Ordering {
+    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            icu_collator::Collator::try_new(Default::default(), Default::default())
+                .unwrap_or_else(|error| std::panic::panic_any(error))
+        });
+    COLLATOR.compare(left.0, right.0)
 }
 
 #[cfg(test)]
@@ -269,6 +275,34 @@ mod tests {
         assert_ne!(
             create_bounded_render_signature(&object_with("depth-new")),
             create_bounded_render_signature(&object_with("depth-old"))
+        );
+    }
+
+    #[test]
+    fn keys_in_any_insertion_order_sign_in_locale_compare_order() {
+        let keys = ["b", "B", "a", "á", "_x", "Z", "z", "ä"];
+        let value: Map<String, Value> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| ((*key).to_owned(), json!(index)))
+            .collect();
+        let reversed: Map<String, Value> = keys
+            .iter()
+            .rev()
+            .map(|key| ((*key).to_owned(), value[*key].clone()))
+            .collect();
+
+        let signature = create_bounded_render_signature(&Value::Object(value));
+
+        assert_eq!(
+            create_bounded_render_signature(&Value::Object(reversed)),
+            signature
+        );
+        let parsed: Map<String, Value> =
+            serde_json::from_str(&signature).expect("the signature is a JSON object");
+        assert_eq!(
+            parsed.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["_x", "a", "á", "ä", "b", "B", "z", "Z"]
         );
     }
 

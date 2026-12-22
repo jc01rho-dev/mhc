@@ -28,6 +28,7 @@ pub use maho_tools::{
     ls::LsToolInput, read::ReadToolInput, write::WriteToolInput,
 };
 pub use maho_tui::autocomplete::AutocompleteItem;
+pub use maho_tui::program_status::{ProgramStatus, ProgramStatusKind, ProgramStatusState};
 pub use maho_tui::tui::Component;
 use std::{
     collections::BTreeMap,
@@ -1502,6 +1503,10 @@ pub trait ModelRegistry: Send + Sync {
             ))
         })
     }
+    /// omo #16731/#16732: whether this registry implements live model catalog refresh.
+    fn catalog_refresh_supported(&self) -> bool {
+        false
+    }
     /// Pinned `ModelRegistry.refresh` (`core/model-registry.ts`): reload the provider catalog and
     /// refresh the selected providers' models, returning the pinned `ModelsRefreshResult` (aborted
     /// flag plus per-provider errors) rather than rejecting. The llama.cpp `/llama` flow refreshes
@@ -1517,6 +1522,7 @@ pub trait ModelRegistry: Send + Sync {
         })
     }
 }
+pub use maho_ai::models::{ModelsRefreshOptions, ModelsRefreshResult};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEntry {
     pub id: String,
@@ -2895,6 +2901,9 @@ pub trait ExtensionUi: Send + Sync {
     fn set_header(&self, factory: Option<ComponentFactory>);
     fn set_footer(&self, factory: Option<ComponentFactory>);
     fn set_title(&self, title: &str);
+    /// senpi `setProgramStatus`: report the program's state to the terminal (OSC 7501); `None` clears
+    /// it. A host that owns no terminal (RPC, print, headless) reports nothing.
+    fn set_program_status(&self, _status: Option<ProgramStatus>) {}
     fn paste_to_editor(&self, text: &str);
     fn set_editor_text(&self, text: &str);
     fn get_editor_text(&self) -> String;

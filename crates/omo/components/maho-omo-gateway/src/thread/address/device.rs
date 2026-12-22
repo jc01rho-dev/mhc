@@ -8,7 +8,8 @@ use maho_thread_address_core::{
 };
 use serde_json::json;
 
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::remote::ports::{RemoteClient, RemoteThreadSurface};
 
 use super::account::account_devices;
@@ -75,7 +76,7 @@ pub async fn resolve_typed_device(
     let listed = match account_devices(client).await {
         Ok(listed) => listed,
         Err(reason) => {
-            return Err(thread_tool_failure(
+            return Err(thread_operation_failure(
                 "device_unavailable",
                 "This device's device service could not list the account's devices.",
                 "Retry when the device service is reachable.",
@@ -107,7 +108,7 @@ pub async fn target_device(
     let listed = account_devices(remote.client.as_ref())
         .await
         .map_err(|reason| {
-            thread_tool_failure(
+            thread_operation_failure(
                 "device_unavailable",
                 "This device's device service could not list the account's devices.",
                 "Retry when the device service is reachable.",

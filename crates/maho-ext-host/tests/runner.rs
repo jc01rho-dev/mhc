@@ -2255,6 +2255,72 @@ async fn server_search_markers_reach_all_hooks_but_not_the_transport() {
     );
 }
 #[tokio::test]
+async fn before_provider_request_propagates_refusal_classes_and_reports_ordinary_errors() {
+    let second_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_second = second_ran.clone();
+    let refuse: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "provider not allowed",
+                Some("ProviderRequestRefusedError".into()),
+                None,
+            ))
+        })
+    });
+    let after: ExtensionHandler = Arc::new(move |_, _| {
+        let seen_second = seen_second.clone();
+        Box::pin(async move {
+            seen_second.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(EventResult::None)
+        })
+    });
+    let mut refused_runner = runner(vec![
+        extension("gate", EventKind::BeforeProviderRequest, refuse),
+        extension("later", EventKind::BeforeProviderRequest, after),
+    ]);
+    let err = refused_runner
+        .emit_before_provider_request(JsonValue::String("payload".into()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class.as_deref(), Some("ProviderRequestRefusedError"));
+    assert_eq!(err.message, "provider not allowed");
+    assert!(!second_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+    let cannot_enforce: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "engine cannot enforce",
+                Some("DelegationRefusedEngineCannotEnforce".into()),
+                None,
+            ))
+        })
+    });
+    let err = runner(vec![extension(
+        "gate",
+        EventKind::BeforeProviderRequest,
+        cannot_enforce,
+    )])
+    .emit_before_provider_request(JsonValue::String("payload".into()), None)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.class.as_deref(),
+        Some("DelegationRefusedEngineCannotEnforce")
+    );
+
+    let mut ordinary_runner = runner(vec![extension(
+        "ordinary",
+        EventKind::BeforeProviderRequest,
+        failure(),
+    )]);
+    let ok = ordinary_runner
+        .emit_before_provider_request(JsonValue::String("kept".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(ok, JsonValue::String("kept".into()));
+    assert_eq!(ordinary_runner.errors.len(), 1);
+}
+#[tokio::test]
 async fn context_clones_and_isolates_original_messages() {
     let handler: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
@@ -6469,6 +6535,48 @@ async fn cached_context_adapter_does_not_retain_the_runner_through_a_cycle() {
     );
 }
 
+#[tokio::test]
+async fn cached_live_handlers_release_context_on_direct_runtime_invalidation() {
+    let loaded = extension("a", EventKind::Input, none());
+    let mut runner = runner(vec![loaded.clone()]);
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let manager = runner.create_context().unwrap().session_manager;
+    let observed = Arc::downgrade(&manager);
+    let mut late = ExtensionApi::new(
+        loaded,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runner.runtime.clone(),
+    );
+    late.on(
+        EventKind::Input,
+        Arc::new(move |_, _| {
+            let manager = Arc::clone(&manager);
+            Box::pin(async move {
+                drop(manager);
+                Ok(EventResult::None)
+            })
+        }),
+    );
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Continue
+    );
+    drop(late);
+
+    runner.runtime.invalidate("reloaded");
+    drop(runner);
+
+    assert!(observed.upgrade().is_none());
+}
+
 struct CommandActions(Mutex<Vec<String>>);
 impl ExtensionCommandContextActions for CommandActions {
     fn wait_for_idle(&self) -> ExtensionFuture<'_, ()> {
@@ -8107,5 +8215,124 @@ fn context_session_manager_forwards_every_overridable_read() {
             "is_child_session",
             "fork_provenance",
         ]
+    );
+}
+
+#[tokio::test]
+async fn cached_input_handlers_include_late_registrations_once() {
+    let runtime = ExtensionRuntime::default();
+    let loaded = extension("omo", EventKind::Input, transform("A"));
+    let mut runner = ExtensionRunner::new(
+        vec![loaded.clone()],
+        runtime.clone(),
+        EventBus::default(),
+        context(),
+    );
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
+    );
+    let mut late = ExtensionApi::new(
+        loaded,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+
+    late.on(EventKind::Input, transform("B"));
+
+    for _ in 0..2 {
+        assert_eq!(
+            runner.emit_input(input()).await.unwrap(),
+            InputEventResult::Transform {
+                text: "XAB".into(),
+                images: None,
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_input_handlers_detect_replacement_at_the_same_position() {
+    let mut loaded = extension("omo", EventKind::Input, transform("A"));
+    loaded
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .push(transform("B"));
+    let mut runner = runner(vec![loaded]);
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAB".into(),
+            images: None,
+        }
+    );
+
+    Arc::make_mut(&mut runner.extensions)[0]
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")[1] = transform("C");
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAC".into(),
+            images: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn cached_input_handlers_detect_removal() {
+    let mut loaded = extension("omo", EventKind::Input, transform("A"));
+    loaded
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .push(transform("B"));
+    let mut runner = runner(vec![loaded]);
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAB".into(),
+            images: None,
+        }
+    );
+
+    Arc::make_mut(&mut runner.extensions)[0]
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .truncate(1);
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn cached_empty_input_handlers_detect_a_new_extension() {
+    let mut runner = runner(Vec::new());
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Continue
+    );
+
+    Arc::make_mut(&mut runner.extensions).push(extension("omo", EventKind::Input, transform("A")));
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
     );
 }

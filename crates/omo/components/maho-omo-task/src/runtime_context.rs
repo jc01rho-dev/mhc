@@ -1,5 +1,5 @@
 use crate::skill_invocation_tracker::SkillInvocationTracker;
-use maho_ext_api::{ExtensionContext, ExtensionMode, ExtensionUi, ModelRegistry};
+use maho_ext_api::{ExtensionContext, ExtensionMode, ExtensionUi, ModelRegistry, NotificationType};
 use senpi_task::completion::{ParentState, TransitionReason};
 use senpi_task::tools::task::spawn_policy::SpawnPolicyDeps;
 use std::{path::PathBuf, sync::Arc};
@@ -14,10 +14,12 @@ pub struct TaskRuntimeContext {
     idle: bool,
     transition: Option<TransitionReason>,
     ui: Option<Arc<dyn ExtensionUi>>,
+    has_ui: bool,
     session_id: Option<String>,
     session_file: Option<PathBuf>,
     mode: Option<ExtensionMode>,
     tracker: Option<Arc<SkillInvocationTracker>>,
+    live_config: Option<crate::planner::ResolveOmoConfig>,
 }
 impl TaskRuntimeContext {
     pub fn new(cwd: PathBuf) -> Self {
@@ -28,10 +30,12 @@ impl TaskRuntimeContext {
             idle: true,
             transition: None,
             ui: None,
+            has_ui: false,
             session_id: None,
             session_file: None,
             mode: None,
             tracker: None,
+            live_config: None,
         }
     }
     /// Publishes the tracker before any consumer that spawns agents outside the task tool asks
@@ -42,16 +46,24 @@ impl TaskRuntimeContext {
     pub fn tracker(&self) -> Option<Arc<SkillInvocationTracker>> {
         self.tracker.clone()
     }
+    pub fn set_live_config(&mut self, config: crate::planner::ResolveOmoConfig) {
+        self.live_config = Some(config);
+    }
+    pub fn live_config(&self) -> Option<crate::planner::ResolveOmoConfig> {
+        self.live_config.clone()
+    }
     pub fn capture_from(&mut self, ctx: &ExtensionContext) {
         self.hold_context = Some(ctx.clone());
         if !ctx.cwd.as_os_str().is_empty() {
             self.cwd = ctx.cwd.clone();
         }
         self.model_registry = Some(ctx.model_registry.clone());
-        self.ui = Some(ctx.ui.clone());
-        self.mode = Some(ctx.mode);
-        self.session_id = Some(ctx.session_manager.session_id().into());
+        let session_id = ctx.session_manager.session_id();
+        self.session_id = Some(session_id.into());
         self.session_file = ctx.session_manager.session_file().map(ToOwned::to_owned);
+        self.ui = Some(ctx.ui.clone());
+        self.has_ui = ctx.has_ui;
+        self.mode = Some(ctx.mode);
         self.idle = (ctx.is_idle_fn)();
     }
     pub fn get_pause_state(&self) -> Result<serde_json::Value, maho_ext_api::ExtensionFailure> {
@@ -88,6 +100,7 @@ impl TaskRuntimeContext {
     }
     pub fn clear_ui(&mut self) {
         self.ui = None;
+        self.has_ui = false;
     }
     pub fn set_transition(&mut self, transition: Option<TransitionReason>) {
         self.transition = transition;
@@ -110,6 +123,28 @@ impl TaskRuntimeContext {
     pub fn mode(&self) -> Option<ExtensionMode> {
         self.mode
     }
+    /// `notifyResumeFailure`: a Resume warning is only ever shown for the session that owns it,
+    /// while it is not switching or shutting down and has a surface to show it on (omo 225dc01053).
+    pub fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
+        if self.session_id.as_deref() != Some(parent_session_id)
+            || matches!(
+                self.transition,
+                Some(TransitionReason::SessionSwitching | TransitionReason::SessionShutdown)
+            )
+        {
+            return false;
+        }
+        if matches!(self.mode, Some(ExtensionMode::Print | ExtensionMode::Json)) {
+            maho_ext_api::diagnostic(text);
+        } else if self.has_ui
+            && let Some(ui) = &self.ui
+        {
+            ui.notify(text, NotificationType::Warning);
+        } else {
+            return false;
+        }
+        true
+    }
     pub fn parent_state(&self) -> ParentState {
         match self.transition {
             Some(TransitionReason::Compacting) => ParentState::Compacting,
@@ -123,5 +158,23 @@ impl TaskRuntimeContext {
                 }
             }
         }
+    }
+}
+impl crate::engine_run_pause::ResumeFailureNotifier for std::sync::Mutex<TaskRuntimeContext> {
+    fn pause_state(&self) -> Option<crate::engine_hold_reader::EngineHoldState> {
+        let runtime = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime
+            .get_pause_state()
+            .ok()
+            .as_ref()
+            .and_then(crate::engine_hold_reader::native_pause_state)
+    }
+    fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
+        let runtime = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.notify_resume_failure(parent_session_id, text)
     }
 }

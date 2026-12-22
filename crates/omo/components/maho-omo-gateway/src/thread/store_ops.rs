@@ -9,7 +9,7 @@
 //! fully published or fully rolled back.
 
 pub type AfterCommitCallback = Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -37,12 +37,12 @@ use super::schema::{
     gateway_table_rebuild,
 };
 use super::types::{
-    ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, DeliveryTransition, EffectiveLane,
-    EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode, GatewayStoreConfig,
-    GatewayStoreEvent, GatewayStoreStats, IntakeOutcome, IntakeRecord, IntakeRequest,
-    OutcomeRecord, ProcessIdentity, ReceiptOutcome, ReceiptRef, ReceiptRefusalReason,
-    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
-    StoredDeliveryEnvelope,
+    ClaimLostReason, ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, DeliveryTransition,
+    EffectiveLane, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+    GatewayStoreConfig, GatewayStoreEvent, GatewayStoreStats, IntakeOutcome, IntakeRecord,
+    IntakeRequest, OutcomeRecord, ProcessIdentity, ReceiptOutcome, ReceiptRef,
+    ReceiptRefusalReason, ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice,
+    RefusalReason, StoredDeliveryEnvelope,
 };
 use crate::paths::{gateway_database_path, gateway_inbox_directory, gateway_root_directory};
 
@@ -1667,12 +1667,13 @@ pub fn reconcile(
         let emitted: Vec<&String> = request.ledger.emitted.iter().collect();
         let mut transitions = Vec::new();
         let mut dual = Vec::new();
-        for row in select_rows(
+        let open_rows = select_rows(
             ctx,
             &format!("target_durable_id = ? AND state IN {OPEN_STATES}"),
             &[v_str(target)],
             Some("seq"),
-        )? {
+        )?;
+        for row in &open_rows {
             let to;
             if row.state == DeliveryState::Queued {
                 // A row taken in from another device that the session's ledger already wrote under its ledger key
@@ -1682,7 +1683,7 @@ pub fn reconcile(
                     .as_ref()
                     .is_some_and(|ledger_id| emitted.contains(&ledger_id));
                 if written {
-                    transition(ctx, &row, DeliveryState::Applied, request.now, None)?;
+                    transition(ctx, row, DeliveryState::Applied, request.now, None)?;
                     transitions.push(DeliveryTransition {
                         delivery_id: row.delivery_id.clone(),
                         from: row.state,
@@ -1691,7 +1692,7 @@ pub fn reconcile(
                 } else if row.expires_at <= request.now {
                     transition(
                         ctx,
-                        &row,
+                        row,
                         DeliveryState::Refused,
                         request.now,
                         Some(RefusalReason::Expired),
@@ -1706,7 +1707,7 @@ pub fn reconcile(
             }
             match &row.admitted_by {
                 Some(claimant) if same_process(claimant, &request.self_identity) => {
-                    let key = engine_key(&row);
+                    let key = engine_key(row);
                     to = if emitted.iter().any(|id| id.as_str() == key) {
                         DeliveryState::Applied
                     } else if pending.iter().any(|id| id.as_str() == key) {
@@ -1718,7 +1719,7 @@ pub fn reconcile(
                 None => to = DeliveryState::Queued,
                 Some(_) => match verdicts.get(&row.delivery_id) {
                     Some((fingerprint, verdict))
-                        if *fingerprint == claim_fingerprint(&row)
+                        if *fingerprint == claim_fingerprint(row)
                             && *verdict != DeliveryState::Uncertain =>
                     {
                         to = *verdict
@@ -1732,39 +1733,61 @@ pub fn reconcile(
             if to == row.state {
                 continue;
             }
-            transition(ctx, &row, to, request.now, None)?;
+            transition(ctx, row, to, request.now, None)?;
             transitions.push(DeliveryTransition {
                 delivery_id: row.delivery_id.clone(),
                 from: row.state,
                 to,
             });
         }
-        for name in marker_names(ctx, target) {
-            let state = ctx
-                .one(
-                    "SELECT state FROM deliveries WHERE delivery_id = ?",
-                    &[v_str(&name)],
-                )?
-                .map(|row| row_str(&row, "state"));
-            if state.as_deref() != Some("queued") {
-                unlink_marker(ctx, target, &name);
+        // When no row transitioned, the open-state read already holds every queued row in seq order: reuse it
+        // instead of running a second full select plus JSON parse. A transition may have changed states, so only
+        // then read queued rows fresh.
+        let queued: Vec<DeliveryRow> = if transitions.is_empty() {
+            open_rows
+                .iter()
+                .filter(|row| row.state == DeliveryState::Queued)
+                .cloned()
+                .collect()
+        } else {
+            select_rows(
+                ctx,
+                "target_durable_id = ? AND state = 'queued'",
+                &[v_str(target)],
+                Some("seq"),
+            )?
+        };
+        let markers = marker_names(ctx, target);
+        if !markers.is_empty() {
+            // A marker whose delivery is queued is the common case: test against the in-memory id set and only
+            // fall back to a per-marker state query for stale or orphan marker files.
+            let queued_ids: HashSet<&str> =
+                queued.iter().map(|row| row.delivery_id.as_str()).collect();
+            for name in markers {
+                if queued_ids.contains(name.as_str()) {
+                    continue;
+                }
+                let state = ctx
+                    .one(
+                        "SELECT state FROM deliveries WHERE delivery_id = ?",
+                        &[v_str(&name)],
+                    )?
+                    .map(|row| row_str(&row, "state"));
+                if state.as_deref() != Some("queued") {
+                    unlink_marker(ctx, target, &name);
+                }
             }
         }
-        // The session's current turn id is recorded as issued, so no reservation names it (#15871).
-        if let Some(issued) = request.turn_epoch
-            && issued > 0
-        {
+        // The session's current turn id is recorded as issued, so no reservation names it (#15871). The upsert
+        // already no-ops when the id does not rise, but the floor read skips the write entirely on an unchanged
+        // reconcile pass.
+        let issued = request.turn_epoch.unwrap_or(0);
+        if issued > crate::thread::turn_reservation::turn_epoch_issued(ctx, target)? {
             ctx.run(
                 crate::thread::turn_reservation::NOTE_TURN_ISSUED_SQL,
                 &[v_str(target), v_str(target), v_i64(issued)],
             )?;
         }
-        let queued = select_rows(
-            ctx,
-            "target_durable_id = ? AND state = 'queued'",
-            &[v_str(target)],
-            Some("seq"),
-        )?;
         Ok(ReconcileOutcome {
             queued,
             transitions,
@@ -1845,12 +1868,41 @@ pub fn refuse_expired_queued(
 pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome, StoreError> {
     transaction(ctx, "claim", || {
         let Some(row) = select_row(ctx, &request.delivery_id)? else {
-            return Ok(ClaimOutcome::Lost { state: None });
+            return Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            });
         };
         if row.state != DeliveryState::Queued {
             return Ok(ClaimOutcome::Lost {
                 state: Some(row.state),
+                reason: None,
             });
+        }
+        // Registration and opening can both change after the pass's read. Check under the claim's write lock,
+        // leaving the marker and attempt count untouched for the rightful receiver.
+        if let Some(incarnation) = &request.incarnation {
+            let owner = ctx.one(
+                "SELECT incarnation, endpoint_socket FROM session_meta WHERE durable_id = ?",
+                &[v_str(&row.target_durable_id)],
+            )?;
+            // Legacy discovery has no published incarnation. A cleared endpoint retains its incarnation.
+            if let Some(owner) = &owner
+                && let Some(owner_incarnation) = row_opt_str(owner, "incarnation")
+                && (owner_incarnation != *incarnation
+                    || row_opt_str(owner, "endpoint_socket").is_none())
+            {
+                return Ok(ClaimOutcome::Lost {
+                    state: Some(row.state),
+                    reason: None,
+                });
+            }
+            if super::store_woken_ops::is_gated(ctx, &row.target_durable_id, request.now)? {
+                return Ok(ClaimOutcome::Lost {
+                    state: Some(row.state),
+                    reason: Some(ClaimLostReason::Opening),
+                });
+            }
         }
         if row.expires_at <= request.now {
             transition(
@@ -1863,6 +1915,7 @@ pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome,
             unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
             return Ok(ClaimOutcome::Lost {
                 state: Some(DeliveryState::Refused),
+                reason: None,
             });
         }
         let claimed_by = serde_json::to_string(&request.self_identity).unwrap_or_default();
@@ -1873,7 +1926,10 @@ pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome,
         unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
         match select_row(ctx, &request.delivery_id)? {
             Some(row) => Ok(ClaimOutcome::Claimed { row: Box::new(row) }),
-            None => Ok(ClaimOutcome::Lost { state: None }),
+            None => Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            }),
         }
     })
 }
@@ -1884,7 +1940,10 @@ pub fn record_outcome(
 ) -> Result<ClaimOutcome, StoreError> {
     transaction(ctx, "record_outcome", || {
         let Some(row) = select_row(ctx, &request.delivery_id)? else {
-            return Ok(ClaimOutcome::Lost { state: None });
+            return Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            });
         };
         let owned = matches!(
             row.state,
@@ -1896,6 +1955,7 @@ pub fn record_outcome(
         if !owned {
             return Ok(ClaimOutcome::Lost {
                 state: Some(row.state),
+                reason: None,
             });
         }
         match &request.outcome {
@@ -1944,7 +2004,10 @@ pub fn record_outcome(
         }
         match select_row(ctx, &request.delivery_id)? {
             Some(row) => Ok(ClaimOutcome::Claimed { row: Box::new(row) }),
-            None => Ok(ClaimOutcome::Lost { state: None }),
+            None => Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            }),
         }
     })
 }
@@ -2376,9 +2439,9 @@ fn intake_refused(code: &str, message: &str, details: Option<Value>) -> IntakeOu
     }
 }
 
-/// What a retained delivery receipt reports of its row, as application evidence (omo#14623). The caller holds the write
-/// lock: a queued row past its lifetime that no claim ever touched is settled `expired` here, and an unresolved claim
-/// never expires by time alone.
+/// What a retained delivery receipt reports of its row, as application evidence (omo#14623). A queued row needs the
+/// write lock to expire it: one past its lifetime that no claim ever touched is settled `expired` here. An unresolved
+/// claim never expires by time alone.
 fn current_receipt_outcome(
     ctx: &StoreContext,
     row: &DeliveryRow,
@@ -2543,7 +2606,7 @@ pub fn claim_refusal_notice(
     })
 }
 
-/// Query-only. It writes no receipt, admission, marker, or wake, even after retention.
+/// A read can reconcile a pending delivery and refresh an existing session receipt. It never creates a delivery.
 pub fn receipt_outcome(
     ctx: &StoreContext,
     request: &ReceiptOutcomeRequest,
@@ -2581,10 +2644,11 @@ pub fn receipt_outcome(
         }
         return Ok(ReceiptOutcome::OutcomeUnavailable);
     };
+    let session = request.principal.starts_with("session:");
     let remember = |row: &DeliveryRow,
                     outcome: ReceiptOutcome|
      -> Result<ReceiptOutcome, StoreError> {
-        if !request.principal.starts_with("session:") {
+        if !session {
             return Ok(outcome);
         }
         let encoded = serde_json::to_string(&outcome).unwrap_or_default();
@@ -2601,11 +2665,14 @@ pub fn receipt_outcome(
         )?;
         Ok(outcome)
     };
-    // A terminal fact needs no filesystem observation and is immutable.
+    // Terminal facts are immutable. Only a session needs the writer to refresh its saved receipt.
     if matches!(
         before.state,
         DeliveryState::Applied | DeliveryState::Refused
     ) {
+        if !session {
+            return current_receipt_outcome(ctx, &before, request.now);
+        }
         return transaction(ctx, "receipt_outcome", || {
             let Some(row) = find()? else {
                 return Ok(ReceiptOutcome::OutcomeUnavailable);
@@ -2681,12 +2748,63 @@ pub fn list_deliveries(
     ctx: &StoreContext,
     target_durable_id: Option<&str>,
     root_id: Option<&str>,
+    states: Option<&[DeliveryState]>,
 ) -> Result<Vec<DeliveryRow>, StoreError> {
+    // An explicit empty state list matches no row; do not run the query at all.
+    if let Some(states) = states
+        && states.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let state_clause = match states {
+        None => String::new(),
+        Some([_]) => " AND state = ?".to_owned(),
+        Some(many) => {
+            let placeholders = many.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            format!(" AND state IN ({placeholders})")
+        }
+    };
+    let state_params: Vec<SqliteValue> = states
+        .unwrap_or(&[])
+        .iter()
+        .map(|state| v_str(state.as_str()))
+        .collect();
     if let Some(target) = target_durable_id {
-        return select_rows(ctx, "target_durable_id = ?", &[v_str(target)], Some("seq"));
+        let mut params = vec![v_str(target)];
+        params.extend(state_params);
+        // For a multi-state IN filter, `+seq` keeps SQLite off UNIQUE(target_durable_id, seq) (which would only
+        // avoid the tiny sort by scanning many historical rows) and drives the lookup through
+        // deliveries_target_state_seq(target_durable_id, state, seq).
+        let order = if states.is_some_and(|states| states.len() > 1) {
+            "+seq"
+        } else {
+            "seq"
+        };
+        return select_rows(
+            ctx,
+            &format!("target_durable_id = ?{state_clause}"),
+            &params,
+            Some(order),
+        );
     }
     if let Some(root) = root_id {
-        return select_rows(ctx, "root_id = ?", &[v_str(root)], Some("created_at, seq"));
+        let mut params = vec![v_str(root)];
+        params.extend(state_params);
+        return select_rows(
+            ctx,
+            &format!("root_id = ?{state_clause}"),
+            &params,
+            Some("created_at, seq"),
+        );
+    }
+    if let Some(states) = states {
+        let clause = if states.len() == 1 {
+            "state = ?".to_owned()
+        } else {
+            let placeholders = states.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            format!("state IN ({placeholders})")
+        };
+        return select_rows(ctx, &clause, &state_params, Some("created_at, seq"));
     }
     select_rows(ctx, "1 = 1", &[], Some("created_at, seq"))
 }
@@ -2853,6 +2971,74 @@ mod tests {
             ctx.conn.is_autocommit(),
             "a refused op leaves no snapshot open"
         );
+    }
+
+    // Upstream also counts one SELECT for the listing through a Sql subclass hook; this store has no statement hook.
+    #[test]
+    fn given_a_listing_during_a_hand_over_then_one_opener_query_reads_the_newest_creator_in_the_checked_snapshot()
+     {
+        use crate::thread::store_ledger_ops::{ThreadOpener, thread_openers};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = file_context(&dir);
+        let other = other_process(&dir);
+        other
+            .execute_batch(
+                "INSERT INTO thread_creations (creator_durable_id, created_durable_id, created_at, creator_device) VALUES ('first', 'child', 7, 'dev-a'), ('second', 'child', 7, 'dev-b'), ('older', 'child', 3, NULL), ('lead', 'peer', 5, NULL), ('lead', 'outside', 1, NULL)",
+            )
+            .expect("seed openers");
+        let mut ids = vec!["peer".to_owned(), "child".to_owned()];
+        ids.extend((0..1000).map(|index| format!("missing-{index}")));
+        ids.push("child".to_owned());
+        let openers = in_checked_snapshot(&ctx, || {
+            other
+                .execute_batch(
+                    "UPDATE thread_creations SET creator_durable_id = 'successor' WHERE creator_durable_id = 'second'",
+                )
+                .expect("another process hands over");
+            thread_openers(&ctx, &ids)
+        })
+        .expect("openers");
+        assert_eq!(
+            openers,
+            BTreeMap::from([
+                (
+                    "child".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "second".to_owned(),
+                        creator_device: Some("dev-b".to_owned()),
+                        created_at: 7,
+                    }
+                ),
+                (
+                    "peer".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "lead".to_owned(),
+                        creator_device: None,
+                        created_at: 5,
+                    }
+                ),
+            ])
+        );
+        in_checked_snapshot(&ctx, || {
+            assert!(thread_openers(&ctx, &[])?.is_empty());
+            assert!(thread_openers(&ctx, &["outside-list".to_owned()])?.is_empty());
+            assert_eq!(
+                thread_openers(&ctx, &["child".to_owned()])?,
+                BTreeMap::from([(
+                    "child".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "successor".to_owned(),
+                        creator_device: Some("dev-b".to_owned()),
+                        created_at: 7,
+                    }
+                )])
+            );
+            Ok(())
+        })
+        .expect("fresh snapshot");
+        let fresh = in_checked_snapshot(&ctx, || thread_openers(&ctx, &ids)).expect("openers");
+        assert_eq!(fresh["child"].creator_durable_id, "successor");
     }
 
     struct AccountFacts {

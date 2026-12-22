@@ -7,6 +7,7 @@ use super::footer_layout::{
 };
 use crate::theme::theme::{Theme, ThemeColor};
 use maho_tui::utils::{truncate_to_width, visible_width};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 pub fn format_tokens(count: f64) -> String {
     let n = count.round();
@@ -54,7 +55,7 @@ pub fn format_cwd_for_footer(cwd: &str, home: Option<&str>) -> String {
         Err(_) => cwd.into(),
     }
 }
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FooterSnapshot {
     pub cwd: String,
@@ -89,6 +90,46 @@ pub struct FooterComponent {
     pub now_ms: u64,
     pub auto_compact_enabled: bool,
     pub compaction_delegated: bool,
+    main_memo: RefCell<Option<MainLineMemo>>,
+    status_memo: RefCell<Option<StatusLineMemo>>,
+    cwd_memo: RefCell<Option<CwdMemo>>,
+    model_memo: RefCell<Option<ModelMemo>>,
+}
+
+struct MainLineMemo {
+    snapshot: FooterSnapshot,
+    width: usize,
+    theme: Theme,
+    auto_compact: bool,
+    delegated: bool,
+    line: String,
+}
+struct StatusLineMemo {
+    statuses: BTreeMap<String, String>,
+    width: usize,
+    theme: Theme,
+    ticks: (u64, u64),
+    lines: Vec<String>,
+}
+struct CwdMemo {
+    cwd: String,
+    home: Option<String>,
+    label: String,
+}
+#[derive(PartialEq)]
+struct ModelKey {
+    model: Option<String>,
+    provider: Option<String>,
+    reasoning: bool,
+    thinking: Option<String>,
+    fast: bool,
+    providers: usize,
+    account: String,
+    pending: Option<String>,
+}
+struct ModelMemo {
+    key: ModelKey,
+    groups: BTreeMap<(bool, bool, bool), FooterGroup>,
 }
 const HELD_TARGET_FLOOR_COLUMNS: usize = 14;
 const BADGE_STATUS_KEY: &str = "  omo-native";
@@ -342,7 +383,17 @@ impl FooterComponent {
             now_ms: 0,
             auto_compact_enabled: true,
             compaction_delegated: false,
+            main_memo: RefCell::default(),
+            status_memo: RefCell::default(),
+            cwd_memo: RefCell::default(),
+            model_memo: RefCell::default(),
         }
+    }
+    pub fn invalidate(&self) {
+        self.main_memo.replace(None);
+        self.status_memo.replace(None);
+        self.cwd_memo.replace(None);
+        self.model_memo.replace(None);
     }
     pub fn set_auto_compact_enabled(&mut self, enabled: bool) {
         self.auto_compact_enabled = enabled;
@@ -441,6 +492,40 @@ impl FooterComponent {
         elide_held_target: bool,
     ) -> FooterGroup {
         let s = &self.snapshot;
+        let key = ModelKey {
+            model: s.model_id.clone(),
+            provider: s.provider.clone(),
+            reasoning: s.reasoning,
+            thinking: s.thinking_level.clone(),
+            fast: s.fast_mode,
+            providers: s.provider_count,
+            account: s.account_suffix.clone(),
+            pending: s.pending_model_id.clone(),
+        };
+        let mut memo = self.model_memo.borrow_mut();
+        if !memo.as_ref().is_some_and(|cached| cached.key == key) {
+            *memo = Some(ModelMemo {
+                key,
+                groups: BTreeMap::new(),
+            });
+        }
+        let cached = memo.as_mut().expect("model memo initialized");
+        cached
+            .groups
+            .entry((with_provider, strip_vendor, elide_held_target))
+            .or_insert_with(|| {
+                self.render_model_group(with_provider, strip_vendor, elide_held_target)
+            })
+            .clone()
+    }
+
+    fn render_model_group(
+        &self,
+        with_provider: bool,
+        strip_vendor: bool,
+        elide_held_target: bool,
+    ) -> FooterGroup {
+        let s = &self.snapshot;
         let model = s
             .model_id
             .as_deref()
@@ -504,9 +589,28 @@ impl FooterComponent {
         }
         group
     }
+    fn cwd_label(&self) -> String {
+        let s = &self.snapshot;
+        let mut memo = self.cwd_memo.borrow_mut();
+        if let Some(cached) = memo.as_ref()
+            && cached.cwd == s.cwd
+            && cached.home == s.home
+        {
+            return cached.label.clone();
+        }
+        // Unlike path.resolve in upstream, this fork's formatter is lexical even for relative paths.
+        let label = compact_cwd(&format_cwd_for_footer(&s.cwd, s.home.as_deref()));
+        *memo = Some(CwdMemo {
+            cwd: s.cwd.clone(),
+            home: s.home.clone(),
+            label: label.clone(),
+        });
+        label
+    }
+
     fn render_top(&self, width: usize, theme: &Theme) -> String {
         let s = &self.snapshot;
-        let cwd = compact_cwd(&format_cwd_for_footer(&s.cwd, s.home.as_deref()));
+        let cwd = self.cwd_label();
         let branch = s.branch.as_deref().filter(|b| !b.is_empty());
         let session = s
             .session_name
@@ -775,8 +879,58 @@ impl FooterComponent {
         rows
     }
     pub fn render(&self, width: usize, theme: &Theme) -> Result<Vec<String>, std::io::Error> {
-        let mut lines = vec![self.render_top(width, theme)];
-        lines.extend(self.render_status(width, theme));
+        let mut input = self.snapshot.clone();
+        input.extension_statuses.clear();
+        let mut main = self.main_memo.borrow_mut();
+        let same_main = main.as_ref().is_some_and(|cached| {
+            cached.snapshot == input
+                && cached.width == width
+                && cached.theme.identity() == theme.identity()
+                && cached.auto_compact == self.auto_compact_enabled
+                && cached.delegated == self.compaction_delegated
+        });
+        if !same_main {
+            *main = Some(MainLineMemo {
+                snapshot: input,
+                width,
+                theme: theme.clone(),
+                auto_compact: self.auto_compact_enabled,
+                delegated: self.compaction_delegated,
+                line: self.render_top(width, theme),
+            });
+        }
+        let mut lines = vec![main.as_ref().expect("main memo initialized").line.clone()];
+        let statuses = &self.snapshot.extension_statuses;
+        // Fork-specific task/monitor spinners must not freeze behind the upstream status memo.
+        let ticks = if background_status_animating(statuses) {
+            (self.now_ms / 100, self.now_ms / 150)
+        } else {
+            (0, 0)
+        };
+        let mut status = self.status_memo.borrow_mut();
+        let same_status = status.as_ref().is_some_and(|cached| {
+            cached.statuses == *statuses
+                && cached.width == width
+                && cached.ticks == ticks
+                && cached.theme.identity() == theme.identity()
+        });
+        if !same_status {
+            *status = Some(StatusLineMemo {
+                statuses: statuses.clone(),
+                width,
+                theme: theme.clone(),
+                ticks,
+                lines: self.render_status(width, theme),
+            });
+        }
+        lines.extend(
+            status
+                .as_ref()
+                .expect("status memo initialized")
+                .lines
+                .iter()
+                .cloned(),
+        );
         Ok(lines)
     }
 }
@@ -938,6 +1092,10 @@ pub fn account_footer_suffix(
 ) -> String {
     account_footer_suffix_with(credential, session_id, AccountFooterOptions::default())
 }
+
+#[cfg(test)]
+#[path = "footer_memo_tests.rs"]
+mod memo_tests;
 
 #[cfg(test)]
 mod tests {

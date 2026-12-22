@@ -131,6 +131,47 @@ fn manual_failure_and_dirty_parent_leave_prior_park_state_unchanged() {
 }
 
 #[test]
+fn all_entries_dropped_no_changes_leaves_prior_park_state_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let file = ReflectionParkFile::new(root.path());
+    let automatic = run(ReflectionTrigger::StepCount);
+    let before = file
+        .transition(
+            Some(&automatic),
+            "run-1",
+            ReflectionOutcome::Failed,
+            Some(&deterministic_failure()),
+            "2026-09-15T06:00:00.000Z",
+        )
+        .unwrap()
+        .state;
+    let kept = file
+        .transition_with_drop(
+            Some(&automatic),
+            "run-2",
+            ReflectionOutcome::NoChanges,
+            None,
+            true,
+            "2026-09-15T06:01:00.000Z",
+        )
+        .unwrap();
+    assert_eq!(kept.state, before);
+    assert_eq!(file.read().unwrap(), before);
+    let cleared = file
+        .transition_with_drop(
+            Some(&automatic),
+            "run-3",
+            ReflectionOutcome::NoChanges,
+            None,
+            false,
+            "2026-09-15T06:02:00.000Z",
+        )
+        .unwrap();
+    assert_eq!(cleared.state, ReflectionParkState::default());
+    assert!(!root.path().join(PARK_FILENAME).exists());
+}
+
+#[test]
 fn filesystem_errors_are_not_treated_as_corrupt_state() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(PARK_FILENAME)).unwrap();

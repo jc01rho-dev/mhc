@@ -256,6 +256,55 @@ mod wrap_ansi {
         }
     }
 
+    #[test]
+    fn splits_lines_with_the_codes_still_active_before_each_and_each_wraps_on_its_own_as_inside_the_whole_text()
+     {
+        // Markdown keeps the finished wrap of one such line across renders of a growing block.
+        let red = "\x1b[31m";
+        let bold = "\x1b[1m";
+        let underline = "\x1b[4m";
+        let reset = "\x1b[0m";
+        let link = |url: &str| format!("\x1b]8;;{url}\x1b\\");
+        assert_eq!(
+            split_lines_with_ansi(&format!("{red}first\r\nsecond\rthird{reset}\nfourth")),
+            vec![
+                format!("{red}first"),
+                format!("{red}second"),
+                format!("{red}third{reset}"),
+                "fourth".to_string(),
+            ]
+        );
+
+        let texts = [
+            "first\nsecond\r\nthird\rfourth\n\nafter a blank line".to_string(),
+            format!(
+                "{bold}bold across\nlines{reset} then plain\n{red}red {underline}underlined\r\nstill both{reset}\nnone"
+            ),
+            format!(
+                "before {}a link that runs\nover two lines{} after\nplain",
+                link("https://example.com"),
+                link("")
+            ),
+            format!(
+                "漢字かな 👨‍👩‍👧 ＡＢＣ wide\n{} and more\n",
+                "unbroken".repeat(4)
+            ),
+        ];
+        for text in &texts {
+            for width in [1, 6, 12, 80] {
+                let lines: Vec<String> = split_lines_with_ansi(text)
+                    .iter()
+                    .flat_map(|line| wrap_text_with_ansi(line, width))
+                    .collect();
+                assert_eq!(
+                    lines,
+                    wrap_text_with_ansi(text, width),
+                    "{text:?} at width {width}"
+                );
+            }
+        }
+    }
+
     const URL: &str = "https://example.com";
 
     fn osc8_input() -> String {
@@ -540,6 +589,52 @@ mod width_cache {
     }
 
     #[test]
+    fn skips_keys_over_the_utf16_length_limit_without_changing_width() {
+        let long = "😀".repeat(2049);
+        let before = stats();
+        assert_eq!(visible_width(&long), 4098);
+        assert_eq!(visible_width(&long), 4098);
+        assert_eq!(stats(), before);
+    }
+
+    #[test]
+    fn rotates_by_bytes_and_releases_both_generations_on_drop() {
+        let budget = CacheBudget::isolated(
+            "width-test",
+            2 * WIDTH_CACHE_GENERATION_BYTES,
+            2 * WIDTH_CACHE_GENERATION_BYTES,
+        );
+        {
+            let mut cache = WidthCache::new(budget.clone());
+            let suffix = "汉".repeat(4000);
+            for index in 0..300 {
+                cache.set(&format!("{index}-{suffix}"), 8000);
+            }
+            assert_eq!(cache.previous.len(), 129);
+            assert_eq!(cache.current.len(), 41);
+            assert!(!cache.previous.contains_key(&format!("0-{suffix}")));
+            assert!(cache.previous.contains_key(&format!("130-{suffix}")));
+        }
+        assert!(budget.try_charge(2 * WIDTH_CACHE_GENERATION_BYTES, 1));
+        budget.release(2 * WIDTH_CACHE_GENERATION_BYTES, 1);
+    }
+
+    #[test]
+    fn setting_a_current_key_again_charges_its_entry_once() {
+        let budget = CacheBudget::isolated(
+            "width-test",
+            WIDTH_CACHE_GENERATION_BYTES,
+            WIDTH_CACHE_GENERATION_BYTES,
+        );
+        let mut cache = WidthCache::new(budget);
+        cache.set("key", 3);
+        let charged = cache.current_bytes;
+        cache.set("key", 4);
+        assert_eq!(cache.current_bytes, charged);
+        assert_eq!(cache.current.get("key"), Some(&4));
+    }
+
+    #[test]
     fn keeps_rotated_keys_retrievable_from_the_previous_generation() {
         let keys: Vec<String> = (0..2049).map(|i| styled_key("generation", i)).collect();
         for key in &keys {
@@ -710,5 +805,81 @@ mod segmenter_exports {
             .map(|s| (s.segment, s.is_word_like))
             .collect();
         assert_eq!(words, [("hello", true), (" ", false), ("world", true)]);
+    }
+}
+
+mod grapheme_segments {
+    //! Port of senpi packages/tui/test/grapheme-segments.test.ts.
+    use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn segmenter_clusters(text: &str) -> Vec<&str> {
+        text.graphemes(true).collect()
+    }
+
+    #[test]
+    fn yields_the_same_clusters_as_the_segmenter_for_each_joining_class() {
+        let inputs = [
+            "",
+            "plain ascii status line (12s, esc to interrupt)",
+            "tab\tand\u{01}control\u{7f} then LF\n",
+            "한글 漢字 日本語 アカ Ａ，。「」 жλé ©™→⠀─",
+            "\u{1F600}\u{20000}\u{1D49C} \u{1FAC8}",
+            "a\r\nb",
+            "e\u{301} か\u{3099} ｶ\u{3099}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{2764}\u{FE0F} \u{1F44D}\u{1F3FD}",
+            "\u{1F1F0}\u{1F1F7}\u{1F1FA}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}",
+            "\u{1100}\u{1161}\u{11A8} \u{AC00}\u{11A8}",
+            "\u{915}\u{94D}\u{915} \u{915}\u{903}",
+            "\u{E17}\u{E33} \u{EB3}",
+            "\u{600}\u{661} \u{D4E}\u{D15}",
+            "\u{16D63}a",
+            "a\u{AD}b\u{200B}c",
+            "\u{F870}a \u{E000}a",
+            "\u{378}a",
+            "\u{3131}\u{314F} \u{5D0}\u{5D1} \u{628}",
+        ];
+        for text in inputs {
+            let actual: Vec<&str> = graphemes(text).collect();
+            assert_eq!(actual, segmenter_clusters(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_cluster_except_the_last_matches_the_whole_tail() {
+        let text = "ab 中文 👨\u{200d}👩\u{200d}👧x e\u{301}\u{323} \u{1100}\u{1161}\u{11a8}\u{ac00}\u{11a8} 🇰🇷🇯 \u{915}\u{94d}\u{937}\u{93f} 👍🏽 1\u{fe0f}\u{20e3} a\r\nb 😀 ok";
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for &start in &boundaries {
+            let whole: Vec<_> = graphemes(&text[start..]).collect();
+            for &end in boundaries.iter().filter(|&&end| end > start) {
+                let mut kept: Vec<_> = graphemes(&text[start..end]).collect();
+                kept.pop();
+                assert_eq!(kept, whole[..kept.len()], "{:?}", &text[start..end]);
+            }
+        }
+    }
+
+    #[test]
+    fn grapheme_indices_match_the_clusters_and_cover_the_text() {
+        for text in [
+            "stream r1 line 7",
+            "한글 漢字 \u{1F600}\u{20000}",
+            "e\u{301} \u{1F1F0}\u{1F1F7} \u{1100}\u{1161}",
+            "",
+        ] {
+            let mut offset = 0;
+            for (index, segment) in crate::utils::grapheme_indices(text) {
+                assert_eq!(index, offset);
+                assert_eq!(&text[index..index + segment.len()], segment);
+                offset += segment.len();
+            }
+            assert_eq!(offset, text.len());
+        }
     }
 }

@@ -13,8 +13,9 @@ use std::sync::LazyLock;
 use icu_segmenter::options::WordBreakInvariantOptions;
 use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed};
 use regex::Regex;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{Graphemes as UnicodeGraphemes, UnicodeSegmentation};
 
+use crate::bounded_cache::{CACHE_ENTRY_OVERHEAD_BYTES, CacheBudget, utf16_bytes};
 use crate::process_env;
 use crate::unicode_tables::{CC, CF, CJK, CODEPOINT_FLAGS, CS, DI, MARK, MC, RGI_EMOJI, WIDE, WS};
 
@@ -43,8 +44,92 @@ fn east_asian_width(c: char) -> usize {
 }
 
 /// Iterates extended grapheme clusters (senpi's shared `Intl.Segmenter` with grapheme granularity).
-pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
-    text.graphemes(true)
+///
+/// PERF-DIVERGENCE(senpi utils.ts): upstream's `graphemeSegments` skips the ICU segmenter for
+/// printable ASCII and text with no code point that can join a neighbour; this port takes the
+/// same fast path over code points and falls back to `unicode-segmentation` otherwise.
+pub fn graphemes(text: &str) -> Graphemes<'_> {
+    if text.chars().all(is_single_code_point_cluster) {
+        Graphemes(GraphemesInner::CodePoints(text.char_indices(), text))
+    } else {
+        Graphemes(GraphemesInner::Clusters(text.graphemes(true)))
+    }
+}
+
+pub struct Graphemes<'a>(GraphemesInner<'a>);
+
+enum GraphemesInner<'a> {
+    CodePoints(std::str::CharIndices<'a>, &'a str),
+    Clusters(UnicodeGraphemes<'a>),
+}
+
+impl<'a> Iterator for Graphemes<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        match &mut self.0 {
+            GraphemesInner::CodePoints(chars, text) => chars
+                .next()
+                .map(|(index, ch)| &text[index..index + ch.len_utf8()]),
+            GraphemesInner::Clusters(clusters) => clusters.next(),
+        }
+    }
+}
+
+/// Byte offset and text of each extended grapheme cluster, with the same fast path as [`graphemes`].
+pub fn grapheme_indices(text: &str) -> GraphemeIndices<'_> {
+    GraphemeIndices {
+        graphemes: graphemes(text),
+        offset: 0,
+    }
+}
+
+pub struct GraphemeIndices<'a> {
+    graphemes: Graphemes<'a>,
+    offset: usize,
+}
+
+impl<'a> Iterator for GraphemeIndices<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let segment = self.graphemes.next()?;
+        let index = self.offset;
+        self.offset += segment.len();
+        Some((index, segment))
+    }
+}
+
+/// Code points that cannot share a cluster with a neighbour (UAX #29 GB3-GB13), conservatively:
+/// marks, format characters, emoji modifiers, regional indicators, private use and every
+/// non-ASCII code point outside Han/Hiragana/Katakana/Bopomofo/precomposed Hangul fall back to
+/// the segmenter.
+fn is_single_code_point_cluster(c: char) -> bool {
+    let cp = u32::from(c);
+    if c == '\r' || has(c, MARK | MC | CF) {
+        return false;
+    }
+    if c.is_ascii() {
+        return true;
+    }
+    if (0x1f3fb..=0x1f3ff).contains(&cp)
+        || (0x1f1e6..=0x1f1ff).contains(&cp)
+        || (0xe000..=0xf8ff).contains(&cp)
+        || (0xf0000..=0xffffd).contains(&cp)
+        || (0x100000..=0x10fffd).contains(&cp)
+    {
+        return false;
+    }
+    // Hangul jamo join each other (GB6-GB8); only the precomposed syllables U+AC00..U+D7A3
+    // below are single clusters.
+    if (0x1100..=0x11ff).contains(&cp)
+        || (0x3130..=0x318f).contains(&cp)
+        || (0xa960..=0xa97f).contains(&cp)
+        || (0xd7b0..=0xd7ff).contains(&cp)
+    {
+        return false;
+    }
+    has(c, CJK)
 }
 
 /// A word-granularity segment, mirroring `Intl.SegmentData` for word segmentation.
@@ -103,21 +188,83 @@ fn is_terminal_spacing_mark(c: char) -> bool {
 }
 
 const WIDTH_CACHE_GENERATION_SIZE: usize = 2048;
+const WIDTH_CACHE_GENERATION_BYTES: usize = 1024 * 1024;
+const WIDTH_CACHE_MAX_KEY_LENGTH: usize = 4096;
 
-#[derive(Default)]
+static WIDTH_CACHE_BUDGET: LazyLock<CacheBudget> =
+    LazyLock::new(|| CacheBudget::new("utils.visible-width", 2 * WIDTH_CACHE_GENERATION_BYTES));
+
 struct WidthCache {
+    budget: CacheBudget,
     current: HashMap<String, usize>,
     previous: HashMap<String, usize>,
+    current_bytes: usize,
+    previous_bytes: usize,
     hits: usize,
     misses: usize,
 }
 
+impl Default for WidthCache {
+    fn default() -> Self {
+        Self::new(WIDTH_CACHE_BUDGET.clone())
+    }
+}
+
 impl WidthCache {
-    fn set(&mut self, s: &str, width: usize) {
-        self.current.insert(s.to_string(), width);
-        if self.current.len() >= WIDTH_CACHE_GENERATION_SIZE {
-            self.previous = std::mem::take(&mut self.current);
+    fn new(budget: CacheBudget) -> Self {
+        Self {
+            budget,
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            current_bytes: 0,
+            previous_bytes: 0,
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    fn rotate(&mut self) {
+        self.budget
+            .release(self.previous_bytes, self.previous.len());
+        self.previous = std::mem::take(&mut self.current);
+        self.previous_bytes = self.current_bytes;
+        self.current_bytes = 0;
+    }
+
+    fn set(&mut self, s: &str, width: usize) {
+        if let Some(slot) = self.current.get_mut(s) {
+            *slot = width;
+            return;
+        }
+        let bytes = utf16_bytes(s) + CACHE_ENTRY_OVERHEAD_BYTES;
+        if !self
+            .budget
+            .can_fit_after_releasing(bytes, self.current_bytes + self.previous_bytes)
+        {
+            return;
+        }
+        while !self.budget.try_charge(bytes, 1) {
+            if self.previous.is_empty() && self.current.is_empty() {
+                return;
+            }
+            self.rotate();
+        }
+        self.current.insert(s.to_string(), width);
+        self.current_bytes += bytes;
+        if self.current.len() >= WIDTH_CACHE_GENERATION_SIZE
+            || self.current_bytes >= WIDTH_CACHE_GENERATION_BYTES
+        {
+            self.rotate();
+        }
+    }
+}
+
+impl Drop for WidthCache {
+    fn drop(&mut self) {
+        self.budget.release(
+            self.current_bytes + self.previous_bytes,
+            self.current.len() + self.previous.len(),
+        );
     }
 }
 
@@ -246,20 +393,29 @@ pub fn visible_width(s: &str) -> usize {
     if is_printable_ascii(s) {
         return s.len();
     }
-    let cached = WIDTH_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(&w) = c.current.get(s) {
-            c.hits += 1;
-            return Some(w);
-        }
-        if let Some(&w) = c.previous.get(s) {
-            c.hits += 1;
-            c.set(s, w);
-            return Some(w);
-        }
-        c.misses += 1;
+    let cacheable = s
+        .encode_utf16()
+        .take(WIDTH_CACHE_MAX_KEY_LENGTH + 1)
+        .count()
+        <= WIDTH_CACHE_MAX_KEY_LENGTH;
+    let cached = if cacheable {
+        WIDTH_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(&w) = c.current.get(s) {
+                c.hits += 1;
+                return Some(w);
+            }
+            if let Some(&w) = c.previous.get(s) {
+                c.hits += 1;
+                c.set(s, w);
+                return Some(w);
+            }
+            c.misses += 1;
+            None
+        })
+    } else {
         None
-    });
+    };
     if let Some(w) = cached {
         return w;
     }
@@ -273,7 +429,9 @@ pub fn visible_width(s: &str) -> usize {
         clean = strip_terminal_sequences(&clean);
     }
     let width = graphemes(&clean).map(grapheme_width).sum();
-    WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
+    if cacheable {
+        WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
+    }
     width
 }
 
@@ -846,6 +1004,29 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
 
 static LINE_BREAK_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\r\n|\r|\n").expect("valid regex"));
+
+/// The lines of `text` as [`wrap_text_with_ansi`] wraps them, one at a time: each after the first
+/// starts with the ANSI codes still active at the end of the lines before it. `wrap_text_with_ansi`
+/// of each is that line's part of `wrap_text_with_ansi(text, width)`.
+pub(crate) fn split_lines_with_ansi(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = LINE_BREAK_REGEX.split(text).map(str::to_string).collect();
+    if lines.len() == 1 {
+        return lines;
+    }
+    let mut tracker = AnsiCodeTracker::default();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let prefix = if index == 0 {
+            String::new()
+        } else {
+            tracker.get_active_codes()
+        };
+        update_tracker_from_text(line, &mut tracker);
+        if !prefix.is_empty() {
+            line.insert_str(0, &prefix);
+        }
+    }
+    lines
+}
 
 /// Word-wrap text preserving ANSI codes across line breaks. Lines are not padded.
 pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
