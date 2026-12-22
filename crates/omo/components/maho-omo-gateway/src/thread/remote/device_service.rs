@@ -2,7 +2,9 @@
 //! via `maho_thread_address_core`, attach to the session, probe state when deciding a lane, send one
 //! engine record with steer-race fallback, and read its terminal state.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use device_service_core::local_api::transport::is_service_not_running;
 use device_service_core::local_api::{
@@ -133,20 +135,22 @@ pub fn engine_record(
 /// #14358: a command the other device refused `attach_required` ran nothing there: this device's attach is dropped and
 /// made again, and the record is sent once more; a second refusal is the answer.
 ///
+type AttachFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Narrow seam over [`LocalApiClient`] for reattaching command dispatch (#14358, #16767).
 trait AttachCommandClient {
     fn attach<'a>(
         &'a self,
         device: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, Result<String, LocalApiError>>;
-    fn detach<'a>(&'a self, attach: &'a str) -> BoxFuture<'a, Result<(), LocalApiError>>;
+    ) -> AttachFuture<'a, Result<String, LocalApiError>>;
+    fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>>;
     fn command<'a>(
         &'a self,
         attach: &'a str,
         rpc: Value,
         command_id: Option<String>,
-    ) -> BoxFuture<'a, Result<CommandOutcome, LocalApiError>>;
+    ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>>;
 }
 
 impl AttachCommandClient for LocalApiClient {
@@ -154,10 +158,10 @@ impl AttachCommandClient for LocalApiClient {
         &'a self,
         device: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, Result<String, LocalApiError>> {
+    ) -> AttachFuture<'a, Result<String, LocalApiError>> {
         Box::pin(LocalApiClient::attach(self, device, session))
     }
-    fn detach<'a>(&'a self, attach: &'a str) -> BoxFuture<'a, Result<(), LocalApiError>> {
+    fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>> {
         Box::pin(LocalApiClient::detach(self, attach))
     }
     fn command<'a>(
@@ -165,7 +169,7 @@ impl AttachCommandClient for LocalApiClient {
         attach: &'a str,
         rpc: Value,
         command_id: Option<String>,
-    ) -> BoxFuture<'a, Result<CommandOutcome, LocalApiError>> {
+    ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>> {
         Box::pin(LocalApiClient::command(self, attach, rpc, command_id))
     }
 }
@@ -479,7 +483,7 @@ mod tests {
             &'a self,
             device: &'a str,
             session: &'a str,
-        ) -> BoxFuture<'a, Result<String, LocalApiError>> {
+        ) -> AttachFuture<'a, Result<String, LocalApiError>> {
             self.attached_calls
                 .lock()
                 .expect("attached_calls")
@@ -492,7 +496,7 @@ mod tests {
                 .expect("queued attach result");
             Box::pin(async move { next })
         }
-        fn detach<'a>(&'a self, attach: &'a str) -> BoxFuture<'a, Result<(), LocalApiError>> {
+        fn detach<'a>(&'a self, attach: &'a str) -> AttachFuture<'a, Result<(), LocalApiError>> {
             self.detached
                 .lock()
                 .expect("detached")
@@ -504,7 +508,7 @@ mod tests {
             attach: &'a str,
             _rpc: Value,
             _command_id: Option<String>,
-        ) -> BoxFuture<'a, Result<CommandOutcome, LocalApiError>> {
+        ) -> AttachFuture<'a, Result<CommandOutcome, LocalApiError>> {
             self.command_attaches
                 .lock()
                 .expect("command_attaches")
