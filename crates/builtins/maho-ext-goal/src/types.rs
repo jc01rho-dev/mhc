@@ -40,6 +40,14 @@ pub struct GoalStoreRef {
     pub base_dir: std::path::PathBuf,
     pub thread_id: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalContinuationStoppedDetail {
+    pub reason: String,
+    pub consecutive_continuations: u64,
+    pub unattended_continuations: u64,
+    pub no_progress_continuations: u64,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
@@ -61,6 +69,8 @@ pub struct Goal {
     pub last_continuation_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_stopped_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_stopped_detail: Option<GoalContinuationStoppedDetail>,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

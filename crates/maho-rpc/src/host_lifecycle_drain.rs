@@ -1,16 +1,42 @@
-//! HOW a supervisor leaves without ending work (senpi `host-lifecycle-drain.ts`): the handoff drain (SIGUSR1 to its
+//! HOW a supervisor leaves without ending work (senpi `host-lifecycle-drain.ts`): the handoff drain (the relay to its
 //! child, a soft grace that never kills busy sessions), the watch that turns a lost public entry into a drain, and the
 //! win32 identity watchdog that notices a child gone without an exit event. Split out of `host_lifecycle`, which keeps
-//! the supervisor's orchestration. Nothing here sends a terminating signal.
+//! the supervisor's orchestration. Nothing here sends a terminating signal: a drain past its retirement deadline hands
+//! the generation to the supervisor's ordinary shutdown (senpi#8511).
 use crate::host_supervisor_log::supervisor_log;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The child's drain-request relay: the one way to reach a child on every platform (senpi `SupervisorDrain` relay).
+/// How a drain reaches the host child: `file` is its relay in the generation directory, `supervisor_dir` the
+/// supervisor's own private directory, where the relay goes when the generation directory cannot take it.
 #[derive(Debug, Clone)]
 pub struct DrainRelay {
     pub file: std::path::PathBuf,
     pub sender: crate::host_stop_intent::HostStopSender,
+    pub supervisor_dir: Option<std::path::PathBuf>,
+}
+/// Writes the relay where the child reads it. The signal that follows only wakes the child to read a relay, so a
+/// generation directory that cannot take it (removed, read-only, full) must not strand the drain: the same request
+/// then goes into the supervisor's own directory, which the child reads on that wake.
+#[cfg(any(unix, windows))]
+fn relay_drain(relay: &DrainRelay, windows: bool) {
+    if let Err(error) =
+        crate::host_stop_intent::write_drain_request(&relay.file, &relay.sender, "supervisor_drain")
+    {
+        supervisor_log(&format!("could not relay the drain to the host: {error}"));
+        if let Some(dir) = &relay.supervisor_dir
+            && !windows
+            && let Err(error) = crate::host_stop_intent::write_drain_request(
+                &crate::host_stop_intent::supervisor_drain_relay_file(dir),
+                &relay.sender,
+                "supervisor_drain",
+            )
+        {
+            supervisor_log(&format!(
+                "could not relay the drain through the supervisor's own directory either: {error}"
+            ));
+        }
+    }
 }
 /// Asks the child to drain: the relay file everywhere, plus SIGUSR1 as the immediate wake on POSIX (senpi
 /// `requestChildDrain`). A child that already exited is never asked.
@@ -24,14 +50,8 @@ pub fn request_child_drain(
     if !running.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    if let Some(relay) = relay
-        && let Err(error) = crate::host_stop_intent::write_drain_request(
-            &relay.file,
-            &relay.sender,
-            "supervisor_drain",
-        )
-    {
-        supervisor_log(&format!("could not relay the drain to the host: {error}"));
+    if let Some(relay) = relay {
+        relay_drain(relay, windows);
     }
     if windows {
         return;
@@ -85,6 +105,9 @@ pub struct SupervisorDrain {
     grace: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Hears every grace period the child is still draining (senpi#7098).
     overdue: std::sync::Mutex<Option<OverdueCallback>>,
+    retire_timer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Hears the retirement deadline pass while the child still drains, once (senpi#8511).
+    retire: std::sync::Mutex<Option<OverdueCallback>>,
 }
 
 impl SupervisorDrain {
@@ -108,7 +131,18 @@ impl SupervisorDrain {
             windows,
             grace: std::sync::Mutex::new(None),
             overdue: std::sync::Mutex::new(None),
+            retire_timer: std::sync::Mutex::new(None),
+            retire: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Hears the retirement deadline pass while the child still drains (senpi#8511): the supervisor then retires this
+    /// generation through its ordinary shutdown. Without it a drain only ever re-asks.
+    pub fn set_retire(&self, retire: impl Fn(f64) + Send + Sync + 'static) {
+        *self
+            .retire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(retire));
     }
 
     /// Reports every grace period that expired while the child still drains (senpi#7098, senpi#8061): the same
@@ -132,9 +166,49 @@ impl SupervisorDrain {
         }
         (self.begin_stopping)();
         supervisor_log("draining into the next generation");
-        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&std::env::vars().collect());
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&env);
         self.arm_grace(grace_ms, grace_ms);
+        self.arm_retirement(crate::host_lifecycle::resolve_handoff_retire_ms(&env));
         self.request_child_drain();
+    }
+
+    /// An overdue drain is not a resting state: a predecessor whose child cannot settle (stalled, wedged, or never
+    /// told) would otherwise hold every session beside its successor indefinitely (21 h measured, senpi#8511).
+    fn arm_retirement(self: &Arc<Self>, retire_ms: f64) {
+        if self
+            .retire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        *self
+            .retire_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(retire_ms / 1000.)).await;
+            if (this.shutting_down)() || !this.child_running.load(Ordering::SeqCst) {
+                return;
+            }
+            supervisor_log(
+                &serde_json::json!({
+                    "event": "handoff_retire_deadline",
+                    "drainingForMs": retire_ms,
+                })
+                .to_string(),
+            );
+            if let Some(retire) = this
+                .retire
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                retire(retire_ms);
+            }
+        }));
     }
 
     /// Every expiry while the child still runs is reported and re-asks for a drain (senpi#7098). The expiry itself
@@ -171,7 +245,7 @@ impl SupervisorDrain {
         }));
     }
 
-    /// senpi `stop`: cancels the grace.
+    /// senpi `stop`: cancels the grace and the retirement deadline.
     pub fn stop(&self) {
         if let Some(grace) = self
             .grace
@@ -180,6 +254,14 @@ impl SupervisorDrain {
             .take()
         {
             grace.abort();
+        }
+        if let Some(retire) = self
+            .retire_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            retire.abort();
         }
     }
 
@@ -242,31 +324,49 @@ pub fn drain_on_public_socket_loss(
     on_replaced: impl FnOnce() + Send + 'static,
     pointer: Option<crate::host_supersession::SupersessionPointer>,
 ) -> crate::host_supersession::SupersessionWatch {
+    let probe_path = path.clone();
     crate::host_supersession::watch_for_supersession_with_pointer(
         path,
         identity,
         pointer,
         settled,
-        move |loss| on_public_socket_loss(loss, drain, on_replaced),
+        move |loss| on_public_socket_loss(probe_path, loss, drain, on_replaced),
     )
 }
 
 fn on_public_socket_loss(
+    path: String,
     loss: crate::host_supersession::EndpointLoss,
-    drain: impl FnOnce(),
-    on_replaced: impl FnOnce(),
+    drain: impl FnOnce() + Send + 'static,
+    on_replaced: impl FnOnce() + Send + 'static,
 ) {
     use crate::host_supersession::EndpointLoss;
-    if loss == EndpointLoss::Replaced {
-        on_replaced();
+    if loss == EndpointLoss::Absent {
+        supervisor_log(
+            "the public socket entry is gone; nothing can reach this generation; draining",
+        );
+        drain();
+        return;
     }
-    supervisor_log(match loss {
-        EndpointLoss::Absent => {
-            "the public socket entry is gone; nothing can reach this generation; draining"
+    on_replaced();
+    tokio::spawn(async move {
+        match replacer_downgrade(&path).await {
+            Some(detail) => supervisor_log(&format!(
+                "another generation owns the public socket but {detail}; still serving this generation's connections (it drains for an admitted handoff or host stop --drain)"
+            )),
+            None => {
+                supervisor_log("another generation owns the public socket; draining this one");
+                drain();
+            }
         }
-        EndpointLoss::Replaced => "another generation owns the public socket; draining this one",
     });
-    drain();
+}
+
+/// Why this generation must not drain into whoever now answers at `path`, or `None`. A check that fails to run is no
+/// evidence and drains as before.
+async fn replacer_downgrade(path: &str) -> Option<String> {
+    let owner = crate::host_public_owner::read_public_socket_owner(path).await;
+    crate::host_public_owner::replacer_downgrade_detail_for_self(owner.as_ref())
 }
 
 /// The decision core of senpi `watchWin32ChildIdentity`: a child whose identity changes or disappears has exited
@@ -402,6 +502,7 @@ mod tests {
                 kind: "supervisor".into(),
                 generation: None,
             },
+            supervisor_dir: None,
         };
         let gone = std::sync::atomic::AtomicBool::new(false);
         request_child_drain(0, &gone, Some(&relay), true);
@@ -424,6 +525,7 @@ mod tests {
                 kind: "supervisor".into(),
                 generation: None,
             },
+            supervisor_dir: None,
         }
     }
     #[cfg(unix)]
@@ -567,22 +669,144 @@ mod tests {
         assert!(drain.active());
         watch.stop();
     }
-    #[test]
-    fn a_replaced_entry_hands_the_registration_to_the_replacer_before_draining() {
+    #[tokio::test]
+    async fn a_replaced_entry_hands_the_registration_to_the_replacer_before_draining() {
         use crate::host_supersession::EndpointLoss;
-        let order = std::cell::RefCell::new(Vec::new());
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let replaced_order = order.clone();
+        let drain_order = order.clone();
+        let mut drained_tx = Some(drained_tx);
         on_public_socket_loss(
+            String::new(),
             EndpointLoss::Replaced,
-            || order.borrow_mut().push("drain"),
-            || order.borrow_mut().push("replaced"),
+            move || {
+                drain_order.lock().unwrap().push("drain");
+                if let Some(tx) = drained_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            move || {
+                replaced_order.lock().unwrap().push("replaced");
+            },
         );
-        assert_eq!(*order.borrow(), ["replaced", "drain"]);
-        order.borrow_mut().clear();
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained_rx)
+            .await
+            .expect("drain was called")
+            .expect("drain signal");
+        assert_eq!(*order.lock().unwrap(), ["replaced", "drain"]);
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let absent_order = order.clone();
+        let mut drained_tx = Some(drained_tx);
         on_public_socket_loss(
+            String::new(),
             EndpointLoss::Absent,
-            || order.borrow_mut().push("drain"),
-            || order.borrow_mut().push("replaced"),
+            move || {
+                absent_order.lock().unwrap().push("drain");
+                if let Some(tx) = drained_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            || {},
         );
-        assert_eq!(*order.borrow(), ["drain"]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained_rx)
+            .await
+            .expect("drain was called")
+            .expect("drain signal");
+        assert_eq!(*order.lock().unwrap(), ["replaced", "drain", "drain"]);
+    }
+
+    // senpi#8511: the retirement deadline is its own setting, else three of whatever grace period applies.
+    #[test]
+    fn the_retirement_deadline_defaults_to_three_grace_periods() {
+        use crate::host_lifecycle::{
+            DEFAULT_HANDOFF_GRACE_MS, HANDOFF_GRACE_MS_ENV, HANDOFF_RETIRE_MS_ENV,
+            resolve_handoff_retire_ms,
+        };
+        let resolve = |env: &[(&str, &str)]| {
+            resolve_handoff_retire_ms(
+                &env.iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        };
+        assert_eq!(resolve(&[]), 3. * DEFAULT_HANDOFF_GRACE_MS);
+        assert_eq!(resolve(&[(HANDOFF_GRACE_MS_ENV, "100")]), 300.);
+        assert_eq!(
+            resolve(&[(HANDOFF_GRACE_MS_ENV, "100"), (HANDOFF_RETIRE_MS_ENV, "50")]),
+            50.
+        );
+        for unusable in ["0", "-1", "soon", ""] {
+            assert_eq!(
+                resolve(&[
+                    (HANDOFF_GRACE_MS_ENV, "100"),
+                    (HANDOFF_RETIRE_MS_ENV, unusable)
+                ]),
+                300.,
+                "{unusable:?}"
+            );
+        }
+    }
+
+    /// A drain that records each retirement it asks for; its child runs and its supervisor stays up unless told.
+    fn retiring(
+        child_running: bool,
+        shutting_down: bool,
+    ) -> (Arc<SupervisorDrain>, Arc<std::sync::Mutex<Vec<f64>>>) {
+        let drain = SupervisorDrain::new(
+            0,
+            Arc::new(AtomicBool::new(child_running)),
+            move || shutting_down,
+            || {},
+            None,
+            true,
+        );
+        let retired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&retired);
+        drain.set_retire(move |draining_for_ms| seen.lock().unwrap().push(draining_for_ms));
+        (drain, retired)
+    }
+
+    // senpi#8511: a predecessor whose child cannot settle retires once at the deadline; one whose child left, or that
+    // is already shutting down, does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_retirement_deadline_retires_only_a_supervisor_whose_child_still_drains() {
+        for (child_running, shutting_down, expected) in [
+            (true, false, vec![250.]),
+            (false, false, vec![]),
+            (true, true, vec![]),
+        ] {
+            let (drain, retired) = retiring(child_running, shutting_down);
+            drain.arm_retirement(250.);
+            let timer = drain.retire_timer.lock().unwrap().take().unwrap();
+            timer.await.unwrap();
+            assert_eq!(*retired.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_cancels_the_retirement_a_drain_armed() {
+        let (drain, retired) = retiring(true, false);
+        drain.drain();
+        assert!(drain.retire_timer.lock().unwrap().is_some());
+        drain.stop();
+        assert!(drain.retire_timer.lock().unwrap().is_none());
+        // Time is the behavior here: the paused clock runs past the cancelled deadline.
+        tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        assert!(retired.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_drain_nobody_retires_arms_no_deadline() {
+        let drain = SupervisorDrain::new(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            || false,
+            || {},
+            None,
+            true,
+        );
+        drain.arm_retirement(1.);
+        assert!(drain.retire_timer.lock().unwrap().is_none());
     }
 }

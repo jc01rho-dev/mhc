@@ -15,6 +15,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))
 }
@@ -82,6 +83,7 @@ fn media_bytes_sum_image_audio_and_video_payloads() {
         content: UserContent::Blocks(vec![image("abcd")]),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let tool_result = AgentMessage::Llm(Message::ToolResult(
@@ -107,6 +109,7 @@ fn media_bytes_sum_image_audio_and_video_payloads() {
         ]),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     assert_eq!(estimate_messages_media_bytes(&[media]), 9);

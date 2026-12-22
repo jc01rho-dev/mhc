@@ -5,7 +5,7 @@ use maho_core::compaction::{
 };
 use maho_ext_api::{
     ApplyCompactionOptions, ApplyCompactionResult, CompactionReason, CompactionResult,
-    ExtensionContext, ExtensionFailure,
+    ExtensionContext, ExtensionFailure, SessionEntry,
 };
 use serde_json::{Value, json};
 
@@ -45,16 +45,31 @@ pub fn branch_values(context: &ExtensionContext) -> Vec<Value> {
         .session_manager
         .get_branch()
         .into_iter()
-        .map(|entry| {
-            let mut data = entry.data;
-            // PERF-DIVERGENCE(senpi compaction): upstream copies entry fields into the JSON view; we move the owned strings instead of cloning them via json!. Resulting values are identical.
-            data["id"] = Value::String(entry.id);
-            data["parentId"] = entry.parent_id.map_or(Value::Null, Value::String);
-            data["timestamp"] = Value::String(entry.timestamp);
-            data["type"] = Value::String(entry.kind);
-            data
-        })
+        .map(branch_entry_value)
         .collect()
+}
+
+/// The JSON view [`branch_values`] gives one branch entry.
+pub(crate) fn branch_entry_value(entry: SessionEntry) -> Value {
+    let mut data = entry.data;
+    // PERF-DIVERGENCE(senpi compaction): upstream copies entry fields into the JSON view; we move the owned strings instead of cloning them via json!. Resulting values are identical.
+    data["id"] = Value::String(entry.id);
+    data["parentId"] = entry.parent_id.map_or(Value::Null, Value::String);
+    data["timestamp"] = Value::String(entry.timestamp);
+    data["type"] = Value::String(entry.kind);
+    data
+}
+
+/// `has_remote_compaction_checkpoint(&branch_values(context))` from the branch's newest compaction
+/// entry alone, the only entry that check reads.
+// PERF-DIVERGENCE(senpi compaction openai-remote.ts): upstream reads the session branch it already holds; the port copied (and rehydrated) the whole branch on every OpenAI remote request to find its newest compaction, and now asks the host for that one entry.
+pub fn has_remote_compaction_checkpoint_on_branch(context: &ExtensionContext) -> bool {
+    context
+        .session_manager
+        .get_latest_branch_entry_of_kind("compaction")
+        .is_some_and(|entry| {
+            crate::openai_remote::has_remote_compaction_checkpoint(&[branch_entry_value(entry)])
+        })
 }
 
 pub fn create_speculative_compaction_snapshot(
@@ -262,6 +277,7 @@ pub async fn run_extension_compaction(
         headers,
         None,
         None,
+        None,
         signal,
         stream_runner,
         on_progress,
@@ -378,6 +394,8 @@ pub async fn run_extension_compaction_for_context(
         // senpi `SpeculativeCompactionContext.cwd`: the absolute session directory rides every summary
         // request (`{ ...options, cwd: context.cwd }`) for subprocess-backed providers.
         Some(context.cwd.to_string_lossy().into_owned()),
+        // senpi#3406: the session id rides the summary request so OpenCode sends x-opencode-session.
+        Some(session_id.to_owned()).filter(|id| !id.is_empty()),
         signal,
         Some(&runner),
         on_progress,
@@ -401,6 +419,7 @@ async fn run_extension_compaction_with_body(
     headers: Option<maho_ai::types::ProviderHeaders>,
     extra_body: Option<serde_json::Map<String, Value>>,
     cwd: Option<String>,
+    session_id: Option<String>,
     signal: Option<&maho_ai::utils::abort::AbortSignal>,
     stream_runner: Option<&crate::speculative_summary::SummaryStreamRunner>,
     on_progress: &(dyn Fn(&str) + Sync),
@@ -448,7 +467,6 @@ async fn run_extension_compaction_with_body(
         snapshot.preparation.settings.summarization_max_duration_ms,
     );
     let mut overflow_attempts = 0;
-    let mut tool_retry_spent = false;
     let mut reasoning_retry_spent = false;
     loop {
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
@@ -484,9 +502,9 @@ async fn run_extension_compaction_with_body(
                             attempt_ms.min(remaining) / 1000.,
                         ),
                         omit_reasoning_options: reasoning_retry_spent,
-                        forbid_tool_calls: tool_retry_spent,
                         stream_runner,
                         cwd: cwd.clone(),
+                        session_id: session_id.clone(),
                     },
                     on_progress,
                 )
@@ -556,13 +574,6 @@ async fn run_extension_compaction_with_body(
         let serialized = serde_json::to_value(&response).expect("assistant messages serialize");
         let text = summary::get_summary_text(&serialized);
         if text.is_empty() {
-            if response.stop_reason == StopReason::ToolUse
-                && !snapshot.tools.is_empty()
-                && !tool_retry_spent
-            {
-                tool_retry_spent = true;
-                continue;
-            }
             if response.stop_reason == StopReason::Stop
                 && summary::has_summarization_reasoning_override(&snapshot.model)
                 && !reasoning_retry_spent

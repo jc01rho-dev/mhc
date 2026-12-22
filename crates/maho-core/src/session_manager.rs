@@ -3627,6 +3627,67 @@ impl SessionManager {
         found
     }
 
+    /// `pick` of the `data` of the newest `custom` entry of `custom_type` (all branches, append
+    /// order) for which `pick` returns `Some`, as the scan of `entries_of_types(&["custom"])`
+    /// newest-first. An untrimmed mirror is the whole history. A trimmed mirror keeps only the
+    /// newest marker per kind on the leaf path before the window
+    /// (`session_loaded_tail::retained_before_window`), so only its verbatim tail
+    /// (`full_entry_count - verbatim_from_count` entries) is searched; a miss falls back to the
+    /// file scan. Only candidates are materialized.
+    pub fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        let trimmed = self.mirror_trimmed && self.session_file.is_some();
+        let resident = self
+            .file_entries
+            .iter()
+            .rev()
+            .filter(|entry| entry_type(entry) != "session");
+        let searched = if trimmed {
+            self.full_entry_count
+                .saturating_sub(self.verbatim_from_count)
+        } else {
+            usize::MAX
+        };
+        for entry in resident.take(searched) {
+            if entry_type(entry) != "custom" {
+                continue;
+            }
+            let Some(stored) = entry.get("customType") else {
+                continue;
+            };
+            // A spilled type is compared on its materialized text below.
+            if !crate::session_resident_store::contains_resident_token(stored)
+                && stored.as_str() != Some(custom_type)
+            {
+                continue;
+            }
+            let entry = self.materialize_entry(entry);
+            if entry.get("customType").and_then(Value::as_str) != Some(custom_type) {
+                continue;
+            }
+            let Some(data) = entry.get("data") else {
+                continue;
+            };
+            if let Some(found) = pick(data) {
+                return Some(found);
+            }
+        }
+        if !trimmed {
+            return None;
+        }
+        self.entries_of_types(&["custom"])
+            .into_iter()
+            .rev()
+            .filter(|entry| entry.get("customType").and_then(Value::as_str) == Some(custom_type))
+            .find_map(|entry| {
+                let data = entry.get("data")?.clone();
+                pick(&data)
+            })
+    }
+
     /// Index-only presence check: unlike `entry`, it never materializes the stored JSON.
     pub fn contains_entry(&self, id: &str) -> bool {
         self.by_id.contains_key(id)
@@ -3817,6 +3878,23 @@ impl SessionManager {
                 .and_then(|entry| entry["id"].as_str().map(str::to_owned));
         }
         self.latest_branch_entry_id_by_type(kind, role)
+    }
+
+    /// The newest entry of `current_branch()` whose `type` is `kind`, materializing only that
+    /// entry: the walk of `latest_current_branch_entry_id`, with the same fallback to the
+    /// materialized branch when the leaf is not indexed.
+    pub fn latest_current_branch_entry_of_type(&self, kind: &str) -> Option<Value> {
+        let leaf = self.leaf_id.as_deref()?;
+        if self.entry_order(leaf).is_none() {
+            return self
+                .current_branch()
+                .into_iter()
+                .rev()
+                .find(|entry| entry["type"] == kind);
+        }
+        self.resident_ancestors(self.leaf_entry_ref())
+            .find(|entry| entry_type(entry) == kind)
+            .map(|entry| self.materialize_entry(entry))
     }
 
     /// Whether `current_branch()` holds an entry whose `id` (read as a string, `""` when absent)
@@ -5346,6 +5424,60 @@ mod tests {
                 expected(kind, role)
             );
         }
+    }
+
+    #[test]
+    fn latest_current_branch_entry_of_type_matches_the_branch_lookup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let check = |manager: &SessionManager| {
+            for kind in ["compaction", "message", "label"] {
+                let expected = manager
+                    .current_branch()
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["type"] == kind);
+                assert_eq!(
+                    manager.latest_current_branch_entry_of_type(kind),
+                    expected,
+                    "kind {kind}"
+                );
+            }
+        };
+        check(&manager);
+        let user = manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        let user_id = user["id"].as_str().expect("id").to_owned();
+        manager.append_message(json!({ "role": "assistant", "content": [{ "type": "text", "text": "y".repeat(64 * 1024) }], "stopReason": "stop", "timestamp": 2 }));
+        check(&manager);
+        let compaction = manager.append_compaction(
+            &"s".repeat(64 * 1024),
+            &user_id,
+            10,
+            Some(json!({ "files": ["z".repeat(64 * 1024)] })),
+            None,
+            None,
+        );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
+        check(&manager);
+        // The returned entry's spilled strings are read back from their blobs.
+        manager.resident_store.spill_resident();
+        check(&manager);
+        assert_eq!(
+            manager
+                .latest_current_branch_entry_of_type("compaction")
+                .map(|entry| entry["id"].clone()),
+            Some(compaction["id"].clone())
+        );
+        // A leaf moved back before the compaction no longer sees it.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        check(&manager);
+        assert_eq!(
+            manager.latest_current_branch_entry_of_type("compaction"),
+            None
+        );
     }
 
     #[test]
@@ -7767,6 +7899,125 @@ mod tests {
             "turn 1"
         );
         assert!(manager.entry("not-an-entry").is_none());
+    }
+
+    #[test]
+    fn find_latest_custom_data_matches_the_full_history_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let kind = "compaction.agent-checkpoint";
+        // A type long enough to be spilled to a resident token.
+        let long_kind = "t".repeat(64 * 1024);
+        // The reference is the scan of `entries_of_types(&["custom"])`, which re-reads the session
+        // file once the mirror is trimmed; `pick` takes the newest data or the newest `n`.
+        let check = |manager: &SessionManager| {
+            for custom_type in [kind, long_kind.as_str(), "missing"] {
+                for wanted in [None, Some(1), Some(2), Some(4), Some(5), Some(9)] {
+                    let mut pick =
+                        |data: &Value| wanted.is_none_or(|n| data["n"] == n).then(|| data.clone());
+                    let expected = manager
+                        .entries_of_types(&["custom"])
+                        .into_iter()
+                        .rev()
+                        .filter(|entry| entry["customType"] == custom_type)
+                        .find_map(|entry| pick(entry.get("data")?));
+                    assert_eq!(
+                        manager.find_latest_custom_data(custom_type, &mut pick),
+                        expected,
+                        "type {} wanted {wanted:?}",
+                        custom_type.len()
+                    );
+                }
+            }
+        };
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        check(&manager);
+        manager.append_custom(kind, Some(json!({ "n": 1 })));
+        let user =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let user_id = user["id"].as_str().expect("user id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        manager.append_custom(kind, Some(json!({ "n": 2, "big": "x".repeat(64 * 1024) })));
+        manager.append_custom("other", Some(json!({ "n": 4 })));
+        manager.append_custom(&long_kind, Some(json!({ "n": 5 })));
+        manager.append_custom(kind, Some(json!("scalar")));
+        manager.append_custom(kind, None);
+        check(&manager);
+        // A branch off an older entry: the lookup spans the whole history, not the current branch.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        manager.append_custom(kind, Some(json!({ "n": 4 })));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
+        check(&manager);
+        manager.append_custom(kind, Some(json!({ "n": 9 })));
+        check(&manager);
+        // Spilled strings are read back from their blobs.
+        manager.resident_store.spill_resident();
+        check(&manager);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(
+            reopened.mirror_trimmed,
+            "a load trims to the leaf's latest compaction (senpi#7762)"
+        );
+        check(&reopened);
+        let kept =
+            reopened.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        reopened.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        reopened.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            reopened.mirror_trimmed,
+            "compaction trims the reopened mirror"
+        );
+        check(&reopened);
+        reopened.append_custom(kind, Some(json!({ "n": 1 })));
+        check(&reopened);
+    }
+
+    /// The fast path is the mirror's verbatim tail only: an entry the trim dropped from the mirror is
+    /// found by the file fallback, not in `file_entries`.
+    #[test]
+    fn a_trimmed_mirror_drops_an_off_branch_custom_that_the_lookup_still_finds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let kind = "compaction.agent-checkpoint";
+        manager.append_custom(kind, Some(json!({ "n": 2 })));
+        // A branch off the root: the custom above is not on its path.
+        manager.reset_leaf();
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        assert!(
+            manager
+                .file_entries
+                .iter()
+                .all(|entry| entry.get("data") != Some(&json!({ "n": 2 }))),
+            "the trim drops the newest custom of a path the leaf does not take"
+        );
+        assert_eq!(
+            manager.find_latest_custom_data(kind, &mut |data: &Value| {
+                (data["n"] == 2).then(|| data.clone())
+            }),
+            Some(json!({ "n": 2 }))
+        );
     }
 
     #[test]

@@ -255,6 +255,28 @@ where
         Err(HeldRefusal::Held(foreign))
     }
 }
+/// Whether a live standalone process - one that runs the session itself, like a TUI, not a session of another host -
+/// holds it: the holders `check_session_held` refuses an open for, without a host instance (senpi
+/// `heldByStandaloneProcess`). Such a session is that process's, so this host must not record, keep or restore a park
+/// of it, or every later start of this endpoint adopts it again (oh-my-openagent#16533). A session another host holds
+/// is left to the paths that wait for that host. A holder read that fails is an error, never a guess.
+pub async fn held_by_standalone_process<F, Fut>(
+    session_file: &str,
+    session_id: Option<&str>,
+    daemon_pids: F,
+) -> Result<bool, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<u32>>,
+{
+    match check_session_held(Some(session_file), session_id, daemon_pids).await {
+        Ok(()) => Ok(false),
+        Err(HeldRefusal::Held(holders)) => {
+            Ok(holders.iter().any(|holder| holder.host_instance.is_none()))
+        }
+        Err(HeldRefusal::LookupFailed(error)) => Err(error),
+    }
+}
 /// The `session_held` error detail: each holder's pid plus the optional cwd, host socket and host instance.
 pub fn holders_detail(holders: &[SessionHolder]) -> serde_json::Value {
     let holders: Vec<serde_json::Value> = holders

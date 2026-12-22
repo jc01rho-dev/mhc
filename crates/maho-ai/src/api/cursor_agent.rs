@@ -6929,6 +6929,7 @@ mod tests {
                 content: crate::types::UserContent::Text("read the file".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::Assistant(std::sync::Arc::new(AssistantMessage {
@@ -6953,6 +6954,7 @@ mod tests {
                 content: crate::types::UserContent::Text("now summarize".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
         ];
@@ -6991,6 +6993,7 @@ mod tests {
                 content: crate::types::UserContent::Text("hi".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
             Message::ToolResult(tool_result_message(
@@ -7004,6 +7007,7 @@ mod tests {
                 content: crate::types::UserContent::Text("next".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             }),
         ];
@@ -7481,6 +7485,7 @@ mod tests {
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })],
             tools: None,
@@ -7527,6 +7532,7 @@ mod tests {
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })],
             tools: None,

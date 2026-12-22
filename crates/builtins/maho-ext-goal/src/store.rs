@@ -72,6 +72,7 @@ fn fresh_goal(
         no_progress_continuations: Some(0),
         last_continuation_signature: None,
         continuation_stopped_at: None,
+        continuation_stopped_detail: None,
         created_at: now,
         updated_at: now,
         last_started_at: (status == GoalStatus::Active).then_some(now),
@@ -167,6 +168,7 @@ pub async fn update_goal(
                 next.no_progress_continuations = Some(0);
                 next.last_continuation_signature = None;
                 next.continuation_stopped_at = None;
+                next.continuation_stopped_detail = None;
             }
             if source == GoalUpdateSource::User && requested_status == Some(GoalStatus::Active) {
                 next.consecutive_continuations = Some(0);
@@ -174,6 +176,7 @@ pub async fn update_goal(
                 next.no_progress_continuations = Some(0);
                 next.last_continuation_signature = None;
                 next.continuation_stopped_at = None;
+                next.continuation_stopped_detail = None;
                 next.last_started_at.get_or_insert(now);
             }
             next.token_budget = token_budget;
@@ -286,6 +289,11 @@ pub async fn record_continuation_delivered(
         if expected_goal_id.is_some_and(|id| id != goal.id) {
             return Ok(None);
         }
+        // A timer can hold a snapshot from before another caller persisted the stop (#5160).
+        // Only a resume may clear that stop, never delivery of the old wake.
+        if crate::continuation::is_awaiting_input_stop(&goal) {
+            return Ok(None);
+        }
         goal.consecutive_continuations = Some(
             goal.consecutive_continuations
                 .unwrap_or(0)
@@ -303,6 +311,7 @@ pub async fn record_continuation_delivered(
         );
         goal.last_continuation_signature = Some(signature.into());
         goal.continuation_stopped_at = None;
+        goal.continuation_stopped_detail = None;
         held.write(Some(&goal))?;
         Ok(Some(goal))
     })
@@ -334,6 +343,7 @@ pub async fn reset_continuation_streak_with_progress(
         }
         goal.last_continuation_signature = None;
         goal.continuation_stopped_at = None;
+        goal.continuation_stopped_detail = None;
         held.write(Some(&goal))?;
         Ok(Some(goal))
     })
@@ -347,6 +357,16 @@ pub async fn record_goal_continuation_stopped(
     expected: &Goal,
     at: u64,
     blocked_reason: Option<&str>,
+) -> Result<(Option<Goal>, bool), GoalError> {
+    record_goal_continuation_stopped_with_detail(reference, expected, at, blocked_reason, None)
+        .await
+}
+pub async fn record_goal_continuation_stopped_with_detail(
+    reference: &GoalStoreRef,
+    expected: &Goal,
+    at: u64,
+    blocked_reason: Option<&str>,
+    stopped_detail: Option<crate::types::GoalContinuationStoppedDetail>,
 ) -> Result<(Option<Goal>, bool), GoalError> {
     with_goal_file_lock(reference, |held| async move {
         let current = read_goal_file(reference)?;
@@ -386,6 +406,7 @@ pub async fn record_goal_continuation_stopped(
         };
         next.last_started_at = None;
         next.continuation_stopped_at = Some(at);
+        next.continuation_stopped_detail = stopped_detail;
         held.write(Some(&next))?;
         if blocked_reason.is_some() {
             crate::lifecycle_facts::notify_transition(reference, Some(&next));
@@ -793,6 +814,39 @@ mod tests {
         assert_eq!(resumed.continuation_stopped_at, None);
         assert!(resumed.last_started_at.is_some());
         assert_eq!(read_goal(&reference).unwrap(), Some(resumed));
+    }
+    #[tokio::test]
+    async fn awaiting_input_stop_is_not_cleared_by_old_continuation_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = reference(&dir);
+        let goal = create_goal(&reference, "work", None, 1).await.unwrap();
+        let detail = crate::types::GoalContinuationStoppedDetail {
+            reason: "awaiting-input".into(),
+            consecutive_continuations: 2,
+            unattended_continuations: 0,
+            no_progress_continuations: 0,
+        };
+        let (stopped, recorded) = record_goal_continuation_stopped_with_detail(
+            &reference,
+            &goal,
+            5000,
+            None,
+            Some(detail),
+        )
+        .await
+        .unwrap();
+        assert!(recorded);
+        let stopped = stopped.unwrap();
+        let delivered = record_continuation_delivered(
+            &reference,
+            "next",
+            Some(&goal.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
+        assert!(delivered.is_none());
+        assert_eq!(read_goal(&reference).unwrap(), Some(stopped));
     }
     #[tokio::test]
     async fn token_accounting_saturates_at_javascript_safe_integer_boundary() {

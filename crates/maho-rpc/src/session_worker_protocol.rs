@@ -270,7 +270,11 @@ pub enum HostToSessionWorker {
     SubscriptionLimits {
         accounts: Vec<serde_json::Value>,
     },
-    Close,
+    Close {
+        /// Set when host shutdown won the close claim (senpi#6194); absent for an ordinary close.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<maho_ext_api::HostShutdownCause>,
+    },
     /// The host's answer to one blocking worker exchange (native stand-in for senpi's
     /// `SharedArrayBuffer` wait signal: the worker is a process, so the grant crosses the pipe).
     Credit {
@@ -526,6 +530,9 @@ pub fn profile_to_wire(
     if profile.memory_only {
         value["persistence"] = "none".into();
     }
+    if profile.continued {
+        value["continued"] = true.into();
+    }
     if let Some(endpoint) = &profile.holder_endpoint {
         let mut holder = serde_json::Map::new();
         if let Some(instance) = &endpoint.host_instance {
@@ -633,6 +640,10 @@ pub fn profile_from_wire(
         persona: crate::session_persona::parse_session_persona(value.get("persona")),
         memory_only: value.get("persistence").and_then(serde_json::Value::as_str) == Some("none"),
         speculative: false,
+        continued: value
+            .get("continued")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -646,6 +657,28 @@ pub struct WorkerActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // senpi#6194: Close{cause} wire; the SIGTERM + queued-followup e2e (upstream
+    // regressions/issue-6194-host-shutdown.test.ts) has no fork harness: the fork worker host
+    // test drives stdin EOF and asserts session_closed, not an injected file-logging extension.
+    #[test]
+    fn close_frame_carries_the_host_shutdown_cause_and_defaults_to_none() {
+        let old: HostToSessionWorker =
+            serde_json::from_value(serde_json::json!({"type": "close"})).unwrap();
+        assert_eq!(old, HostToSessionWorker::Close { cause: None });
+
+        let message = HostToSessionWorker::Close {
+            cause: Some(maho_ext_api::HostShutdownCause::HostShutdown),
+        };
+        let value = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"type": "close", "cause": {"kind": "host_shutdown"}})
+        );
+        let back: HostToSessionWorker = serde_json::from_value(value).unwrap();
+        assert_eq!(back, message);
+    }
+
     #[test]
     fn subscription_limit_mirror_messages_cross_both_ways() {
         let record = serde_json::json!({"provider":"p","account":"a","windows":[],"reportedAt":"t","revision":1});
@@ -925,6 +958,7 @@ mod tests {
             memory_only: true,
             speculative: false,
             telemetry_consent: None,
+            continued: true,
         };
         assert_eq!(
             profile_from_wire(&profile_to_wire(&profile)).unwrap(),

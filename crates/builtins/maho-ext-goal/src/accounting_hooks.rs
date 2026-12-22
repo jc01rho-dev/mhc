@@ -60,7 +60,9 @@ pub fn register_goal_accounting_hooks(
                                 .await
                                 .map_err(failure)?;
                         }
-                        ExtensionEvent::SessionAbort => {
+                        ExtensionEvent::SessionAbort { abort_source, .. }
+                            if *abort_source != Some(maho_ext_api::AbortSource::System) =>
+                        {
                             let goal = crate::store::read_goal(&reference).map_err(failure)?;
                             if goal.is_some_and(|goal| goal.status == GoalStatus::Active) {
                                 let accounted = accounting

@@ -118,6 +118,7 @@ fn case_context(spec: &Value) -> Context {
                 content: UserContent::Text(content.to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })
         })
@@ -253,6 +254,7 @@ async fn a_529_overloaded_response_is_retried_as_a_transient_http_failure() {
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         tools: None,
@@ -329,6 +331,7 @@ fn first_class_video_reaches_anthropic_user_and_tool_blocks() {
         content: UserContent::Blocks(vec![video.clone()]),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     });
     let user_params = anthropic_messages::to_anthropic_message_params(

@@ -3228,6 +3228,7 @@ mod provider_context_tests {
             content: UserContent::Text("input".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })
         .into();
@@ -3416,6 +3417,7 @@ mod audit_gap_tests {
             content: maho_ai::types::UserContent::Text("input".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })
         .into()

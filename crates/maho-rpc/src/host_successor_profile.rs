@@ -34,6 +34,7 @@ mod tests {
             launch_profile_id: launch_profile_id.into(),
             readiness_ms: 1,
             launch: None,
+            allow_downgrade: false,
         }
     }
 

@@ -404,6 +404,7 @@ pub fn stream_anthropic_subscription(
             };
             let mut query = None;
             let mut selected = None;
+            let mut login_probe: Option<crate::auth_lane::LoginProbe> = None;
             let mut visible = false;
             // senpi `onAttemptStart` (senpi#4152): identity and usage belong to the attempt that produced them.
             mapper.begin_attempt();
@@ -443,6 +444,7 @@ pub fn stream_anthropic_subscription(
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
                     selected = Some(slot.clone());
                     let prepared = crate::auth_lane::prepared_environment(&pool.environment, pool.lane, &slot, &deps.agent_dir, (deps.now)() as u64, &deps.linked_boundary, &crate::auth_lane::LinkedRunInput { executable: Some(deps.executable.clone()), model: Some(model.id.clone()), signal: signal.clone() }).await?;
+                    login_probe = prepared.login_probe;
                     // auth-lane.ts: `pinSource: input.pinnedAccount !== undefined ? "cli" : pool.pinSource`.
                     let attempt = crate::account_context::AttemptAccount { account_name: &slot.name, accounts: &failover.accounts, auth_lane: prepared.lane, pin_source: if cli_pin.is_some() { Some(crate::affinity::PinSource::Cli) } else { pool.pin_source } };
                     attempt_account = Some(crate::account_context::attempt_account_context(&attempt));
@@ -649,6 +651,13 @@ pub fn stream_anthropic_subscription(
                 }
                 break Err(error);
             };
+            if classification.kind == crate::errors::SdkErrorKind::AuthError
+                && let Some(probe) = login_probe.as_ref()
+            {
+                let verdict =
+                    crate::auth_lane::login_after_rejection(probe, &deps.linked_boundary).await;
+                failover.note_login_after_rejection(verdict);
+            }
             let step = match failover
                 .on_failure(
                     &slot,

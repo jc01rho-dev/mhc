@@ -70,6 +70,10 @@ pub fn create_session_waker(options: SessionWakerOptions) -> SessionWaker {
 /// A holder outside the wake's host owns the file; its own drain admits, so the wake steps aside (A3.1.5).
 const HELD_ELSEWHERE: [&str; 2] = ["session_held", "session_path_in_use"];
 const DEFINITIVE: [&str; 2] = ["invalid_path", "unknown_session"];
+/// A host that refuses the open as `host_overloaded` or because its internal hop is busy (`host_busy`, omo
+/// 956dd7cd51) is not a permanent failure: the wake steps aside and keeps the delay the host named in
+/// `errorData.retry_after_ms` (`host-not-ready`).
+const BUSY_HOST: [&str; 2] = ["host_overloaded", "host_busy"];
 
 type FlightAnswer = Result<WakeOutcome, String>;
 
@@ -120,6 +124,16 @@ fn settle_open(
             if DEFINITIVE.contains(&code.as_str()) {
                 return Ok(WakeOutcome::Gone);
             }
+            return Ok(WakeOutcome::Busy {
+                code,
+                retry_after_ms,
+            });
+        }
+        WakeOpenReply::Refused {
+            code,
+            retry_after_ms,
+        } if BUSY_HOST.contains(&code.as_str()) => {
+            let _ = store.woken().end(fence)?;
             return Ok(WakeOutcome::Busy {
                 code,
                 retry_after_ms,

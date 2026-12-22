@@ -7,7 +7,7 @@
 //! Native shape: the restore dispatch runs synchronously under the manager/registry locks, so the
 //! handler arms the record at once (`RpcMonitorSource::arm`) and spawns the endpoint join; the
 //! detached-change lines arrive once that join settles, as upstream's awaited register would.
-use crate::restore::{RestoreOutcome, reapply_persisted_mute};
+use crate::restore::RestoreOutcome;
 use crate::rpc_monitor_source::{RegisterRpcMonitorOptions, RpcCheckpointSink};
 use crate::rpc_monitor_targets::{default_events, parse_rpc_target};
 use crate::terminal_manifest_model::{ManifestMonitor, MonitorRuntimeKind};
@@ -32,8 +32,6 @@ type BindMonitorId<'a> = &'a mut dyn FnMut(&str, &str);
 pub struct CheckpointedRpcRestoreDeps<'a> {
     /// Arms the watch: the registry's rpc source in production; returns the fresh runtime id.
     pub arm: &'a mut dyn FnMut(RegisterRpcMonitorOptions) -> std::io::Result<String>,
-    /// Pauses runtime ids (a persisted mute).
-    pub pause: &'a mut dyn FnMut(&[String]),
     /// The writer's `scheduleRpcCheckpoint`.
     pub writer: Option<RpcCheckpointSink>,
     pub bind_monitor_id: Option<BindMonitorId<'a>>,
@@ -87,6 +85,7 @@ pub fn restore_checkpointed_rpc(
         timeout_ms: remaining_ms.map(|ms| ms.max(1.0) as u64),
         expires_at: monitor.expires_at,
         monitor_id: Some(monitor.monitor_id.clone()),
+        delivery_paused: monitor.delivery_paused,
         agent_dir: deps
             .agent_dir
             .unwrap_or_else(|| maho_core::config::get_agent_dir().into()),
@@ -102,9 +101,13 @@ pub fn restore_checkpointed_rpc(
             if let Some(bind) = deps.bind_monitor_id {
                 bind(&monitor.monitor_id, &id);
             }
-            // A watch muted before the restart stays muted, as a file watch does.
+            // A watch muted before the restart starts muted, so its first line is dropped.
             RpcRestoreResult {
-                outcome: reapply_persisted_mute(monitor, &id, deps.pause),
+                outcome: if monitor.delivery_paused {
+                    RestoreOutcome::Muted
+                } else {
+                    RestoreOutcome::Restored
+                },
                 reason: None,
             }
         }
@@ -181,7 +184,6 @@ mod tests {
             None,
             CheckpointedRpcRestoreDeps {
                 arm: &mut arm,
-                pause: &mut |_| {},
                 writer: None,
                 bind_monitor_id: Some(&mut bind),
                 session_id: Some("parent-durable".into()),
@@ -222,7 +224,6 @@ mod tests {
             None,
             CheckpointedRpcRestoreDeps {
                 arm: &mut arm,
-                pause: &mut |_| {},
                 writer: None,
                 bind_monitor_id: None,
                 session_id: None,
@@ -232,26 +233,47 @@ mod tests {
         assert_eq!(result.outcome, RestoreOutcome::Lost);
     }
 
-    #[test]
-    fn a_watch_muted_before_the_restart_comes_back_muted() {
+    #[tokio::test]
+    async fn mutes_the_first_checkpoint_difference_before_reporting_a_restored_rpc_watch() {
         let mut entry = parsed_entry();
         entry.delivery_paused = true;
-        let mut paused = Vec::new();
-        let mut arm = |_: RegisterRpcMonitorOptions| Ok("rpc_9".to_owned());
-        let mut pause = |ids: &[String]| paused.push(ids.to_vec());
-        let result = restore_checkpointed_rpc(
-            &entry,
-            None,
-            CheckpointedRpcRestoreDeps {
-                arm: &mut arm,
-                pause: &mut pause,
-                writer: None,
-                bind_monitor_id: None,
-                session_id: Some("owner".into()),
-                agent_dir: Some("/tmp/agent".into()),
-            },
-        );
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sink.lock().unwrap().push(event);
+        });
+        let source = registry.rpc_source();
+        let mut start: Option<crate::rpc_monitor_watch::BoxFuture<Vec<String>>> = None;
+        let result = {
+            let mut arm = |mut options: RegisterRpcMonitorOptions| {
+                // No host answers, so the saved session reads as unreachable: exactly one line.
+                options.endpoints = Some(std::sync::Arc::new(
+                    || -> crate::rpc_monitor_watch::BoxFuture<Vec<String>> {
+                        Box::pin(async { vec![] })
+                    },
+                ));
+                let (id, _, joined) = source.arm(options)?;
+                start = Some(Box::pin(joined));
+                Ok(id)
+            };
+            restore_checkpointed_rpc(
+                &entry,
+                None,
+                CheckpointedRpcRestoreDeps {
+                    arm: &mut arm,
+                    writer: None,
+                    bind_monitor_id: None,
+                    session_id: Some("owner".into()),
+                    agent_dir: Some("/tmp/agent".into()),
+                },
+            )
+        };
         assert_eq!(result.outcome, RestoreOutcome::Muted);
-        assert_eq!(paused, vec![vec!["rpc_9".to_owned()]]);
+        start.take().expect("armed join").await;
+        assert!(events.lock().unwrap().is_empty());
+        let snapshot = registry.snapshot();
+        assert!(snapshot[0].paused);
+        assert_eq!(registry.resume(None), vec![(snapshot[0].id.clone(), 1)]);
+        registry.dispose();
     }
 }

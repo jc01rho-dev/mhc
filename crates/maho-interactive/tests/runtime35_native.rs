@@ -6177,7 +6177,7 @@ fn is_terminal_session_event(event: &maho_ext_api::AgentSessionEvent) -> bool {
         event,
         maho_ext_api::AgentSessionEvent::AgentSettled
             | maho_ext_api::AgentSessionEvent::AgentIdle
-            | maho_ext_api::AgentSessionEvent::SessionAbort
+            | maho_ext_api::AgentSessionEvent::SessionAbort { .. }
     ) || matches!(
         event,
         maho_ext_api::AgentSessionEvent::AgentEnd { .. }
@@ -6192,7 +6192,7 @@ fn abort_count(events: &std::sync::Mutex<Vec<maho_ext_api::AgentSessionEvent>>) 
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .filter(|event| matches!(event, maho_ext_api::AgentSessionEvent::SessionAbort))
+        .filter(|event| matches!(event, maho_ext_api::AgentSessionEvent::SessionAbort { .. }))
         .count()
 }
 

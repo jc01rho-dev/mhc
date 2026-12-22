@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Each SQLite busy wait stays short: it blocks the loop, so a same-process holder could never finish.
+/// Per-connection acquisition budget. Each busy retry yields to the event loop.
 const LOCK_BUSY_WAIT_MS: u64 = 100;
 
 /// This OS user's id: the lock directory is one per user. Windows has no uid here and keeps `0`.

@@ -314,6 +314,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
                 content: UserContent::Text("hello".into()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })],
             ..Default::default()
@@ -422,6 +423,7 @@ signal.pause()
             content: UserContent::Text("hello".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         ..Default::default()

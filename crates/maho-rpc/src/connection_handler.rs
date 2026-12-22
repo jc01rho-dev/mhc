@@ -1032,18 +1032,14 @@ async fn dispatch_session_command(
     ui: Option<std::sync::Arc<dyn maho_ext_api::ExtensionUi>>,
     last_abort_source: Option<&LastAbortSource>,
 ) -> Option<RpcResponse> {
-    if matches!(command.body, RpcCommandBody::Prompt { .. }) {
-        return maho_agent::heap_future::heap_future(|| run_prompt_command(session, command, sink))
-            .await;
-    }
     if matches!(
         command.body,
-        RpcCommandBody::Steer { .. } | RpcCommandBody::FollowUp { .. }
+        RpcCommandBody::Prompt { .. }
+            | RpcCommandBody::Steer { .. }
+            | RpcCommandBody::FollowUp { .. }
     ) {
-        return maho_agent::heap_future::heap_future(|| {
-            run_queued_input_command(session, command, sink)
-        })
-        .await;
+        return maho_agent::heap_future::heap_future(|| run_client_input(session, command, sink))
+            .await;
     }
     maho_agent::heap_future::heap_future(|| {
         handle_session_command_with_sink(
@@ -1285,17 +1281,370 @@ fn reload_veto_json(decision: &maho_ext_api::ReloadVetoDecision) -> serde_json::
     }
     value
 }
+fn add_client_identity(data: &mut serde_json::Value, command: &RpcCommand) {
+    if let Some(identity) = serde_json::to_value(command)
+        .ok()
+        .and_then(|value| client_input_identity(&value))
+        && let (Some(data), Some(identity)) = (data.as_object_mut(), identity.as_object())
+    {
+        data.extend(identity.clone());
+    }
+}
+
+fn admission_disposition(
+    disposition: maho_core::agent_session::PromptDisposition,
+) -> crate::client_admission_record::AdmissionDisposition {
+    match disposition {
+        maho_core::agent_session::PromptDisposition::Queued => {
+            crate::client_admission_record::AdmissionDisposition::Queued
+        }
+        maho_core::agent_session::PromptDisposition::Handled => {
+            crate::client_admission_record::AdmissionDisposition::Handled
+        }
+        maho_core::agent_session::PromptDisposition::Started => {
+            crate::client_admission_record::AdmissionDisposition::Started
+        }
+    }
+}
+
+fn prepared_admission(
+    input: maho_core::client_message_identity::PreparedClientInput,
+) -> crate::client_admission_record::PreparedAdmissionInput {
+    crate::client_admission_record::PreparedAdmissionInput {
+        client_message_id: input.identity.client_message_id,
+        client_turn_id: input.identity.client_turn_id,
+        text: input.text,
+        images: input.images.map(|images| {
+            images
+                .into_iter()
+                .map(|image| crate::client_admission_record::PreparedImage {
+                    r#type: "image".into(),
+                    data: image.data,
+                    mime_type: image.mime_type,
+                })
+                .collect()
+        }),
+        mode: match input.mode {
+            maho_core::client_message_identity::QueueMode::Steer => {
+                crate::client_admission_record::PreparedInputMode::Steer
+            }
+            maho_core::client_message_identity::QueueMode::FollowUp => {
+                crate::client_admission_record::PreparedInputMode::FollowUp
+            }
+        },
+        enqueue_order: input.enqueue_order as f64,
+    }
+}
+
 /// The prompt command runs outside `handle_session_command_with_sink`: that function's poll frame is hundreds of KiB
 /// in an unoptimized build, and keeping it on the stack beneath the whole agent run overflows a 2 MiB test thread.
-async fn run_prompt_command(
+async fn run_client_input(
     session: &AgentSession,
     command: &RpcCommand,
     sink: Option<RpcRecordSink>,
 ) -> Option<RpcResponse> {
+    let (kind, starts_turn) = match &command.body {
+        RpcCommandBody::Prompt { .. } => ("prompt", true),
+        RpcCommandBody::Steer { when_idle, .. } => ("steer", when_idle.as_deref() == Some("start")),
+        RpcCommandBody::FollowUp { when_idle, .. } => {
+            ("follow_up", when_idle.as_deref() == Some("start"))
+        }
+        _ => unreachable!(),
+    };
+    // A malformed value is refused before the admission waits for its ledger, so later commands cannot answer first.
+    if let RpcCommandBody::Prompt {
+        session_title_prompt: Some(crate::rpc_types::SessionTitlePrompt::Enabled(true)),
+        ..
+    } = &command.body
+    {
+        return Some(command_response(
+            session,
+            command,
+            kind,
+            Err("sessionTitlePrompt must be a string or false".into()),
+        ));
+    }
+    let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
+    let requester = crate::multi_session_host::CURRENT_CONNECTION
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
+    let ticket = starts_turn
+        .then(crate::prompt_preflights::current_session_preflights)
+        .flatten()
+        .map(|preflights| {
+            let cancellation = cancel.clone();
+            let abandoned_sink = sink.clone();
+            let response = crate::prompt_preflights::preflight_abandoned_input_response(
+                kind,
+                command.id.as_deref(),
+                command.session_id.as_deref(),
+            );
+            std::sync::Arc::new(preflights.track(move || {
+                cancellation.abort();
+                if let Some(sink) = abandoned_sink {
+                    crate::multi_session_host::CURRENT_CONNECTION
+                        .sync_scope(requester, || sink(response));
+                }
+            }))
+        });
+    let signal = cancel.signal();
+    let context = effect_context(session, command.session_id.clone());
+    let admissions = crate::client_admissions::ClientAdmissions::existing_or_new(&context.session);
+    let value = serde_json::to_value(command).expect("RPC command serializes");
+    let owned_session = session.clone();
+    let owned_command = command.clone();
+    let response = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result_slot = response.clone();
+    let has_sink = sink.is_some();
+    let invoke_signal = signal.clone();
+    let invoke_ticket = ticket.clone();
+    let operation = admissions.admit(
+        &value,
+        move |hooks| {
+            Box::pin(async move {
+                let answer = run_client_input_inner(
+                    &owned_session,
+                    &owned_command,
+                    sink,
+                    hooks,
+                    invoke_signal,
+                    invoke_ticket,
+                )
+                .await;
+                let disposition = answer
+                    .as_ref()
+                    .and_then(|answer| match &answer.result {
+                        RpcResponseResult::Success { data } => {
+                            data.as_ref().and_then(|data| data["disposition"].as_str())
+                        }
+                        _ => None,
+                    })
+                    .map(|name| match name {
+                        "queued" => crate::client_admission_record::AdmissionDisposition::Queued,
+                        "handled" => crate::client_admission_record::AdmissionDisposition::Handled,
+                        _ => crate::client_admission_record::AdmissionDisposition::Started,
+                    })
+                    .unwrap_or(crate::client_admission_record::AdmissionDisposition::Started);
+                let error = answer.as_ref().and_then(|answer| match &answer.result {
+                    RpcResponseResult::Error { error, .. } => Some(error.clone()),
+                    _ => None,
+                });
+                *result_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(disposition),
+                }
+            })
+        },
+        Some(signal.clone()),
+    );
+    let result = tokio::select! {
+        result = operation => result,
+        _ = signal.cancelled() => {
+            return if has_sink { None } else { Some(coded_error(command, kind, crate::prompt_preflights::PREFLIGHT_ABANDONED_MESSAGE.into(), crate::rpc_types::RPC_ERROR_HANDOFF_PREFLIGHT_EXPIRED)) };
+        }
+    };
+    if let Some(ticket) = &ticket {
+        ticket.settle();
+    }
+    if signal.aborted() {
+        return if ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) && !has_sink {
+            Some(coded_error(
+                command,
+                kind,
+                crate::prompt_preflights::PREFLIGHT_ABANDONED_MESSAGE.into(),
+                crate::rpc_types::RPC_ERROR_HANDOFF_PREFLIGHT_EXPIRED,
+            ))
+        } else {
+            None
+        };
+    }
+    if let Some(answer) = response
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return answer;
+    }
+    match result {
+        Ok(admission) => Some(command_response(session, command, kind, Ok(admission.map(|admission| { let mut data = serde_json::json!({"disposition":admission["disposition"],"admission":admission}); add_client_identity(&mut data, command); data })))),
+        Err(crate::client_admissions::AdmitError::Conflict(error)) => Some(coded_error(command, kind, error.to_string(), crate::client_admission_record::ClientMessageIdConflict::CODE)),
+        Err(error) => Some(command_response(session, command, kind, Err(error.to_string()))),
+    }
+}
+
+async fn run_queued_client_input(
+    session: &AgentSession,
+    command: &RpcCommand,
+    sink: Option<RpcRecordSink>,
+    hooks: crate::client_admissions::AdmissionHooks,
+    signal: maho_ai::utils::abort::AbortSignal,
+    ticket: Option<std::sync::Arc<crate::prompt_preflights::PreflightTicket>>,
+) -> Option<RpcResponse> {
+    let (kind, message, images, order, when_idle, mode) = match &command.body {
+        RpcCommandBody::Steer {
+            message,
+            images,
+            enqueue_order,
+            when_idle,
+            ..
+        } => (
+            "steer",
+            message,
+            images,
+            enqueue_order,
+            when_idle,
+            maho_ext_api::StreamingBehavior::Steer,
+        ),
+        RpcCommandBody::FollowUp {
+            message,
+            images,
+            enqueue_order,
+            when_idle,
+            ..
+        } => (
+            "follow_up",
+            message,
+            images,
+            enqueue_order,
+            when_idle,
+            maho_ext_api::StreamingBehavior::FollowUp,
+        ),
+        _ => unreachable!(),
+    };
+    let images = match images
+        .as_ref()
+        .map(|images| {
+            images
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<Vec<maho_ai::types::ImageContent>, _>>()
+        })
+        .transpose()
+    {
+        Ok(images) => images,
+        Err(error) => {
+            return Some(command_response(
+                session,
+                command,
+                kind,
+                Err(error.to_string()),
+            ));
+        }
+    };
+    if when_idle
+        .as_deref()
+        .is_some_and(|value| value != "queue" && value != "start")
+    {
+        return Some(coded_error(
+            command,
+            kind,
+            format!(
+                "whenIdle must be \"queue\" or \"start\", not {}",
+                when_idle.as_deref().unwrap_or("")
+            ),
+            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
+        ));
+    }
+    let person_started = crate::multi_session_host::CURRENT_PERSON_INPUT
+        .try_with(|person| *person)
+        .unwrap_or(false);
+    let queued_hooks = hooks.clone();
+    let callback =
+        std::sync::Arc::new(move |prepared| queued_hooks.queued(prepared_admission(prepared)));
+    let result = if when_idle.as_deref() == Some("start") {
+        let accepted = hooks.clone();
+        let responded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let responded_callback = responded.clone();
+        let callback_signal = signal.clone();
+        let callback_ticket = ticket.clone();
+        let id = command.id.clone();
+        let session_id = command.session_id.clone();
+        let identity_command = command.clone();
+        let sink_callback = sink.clone();
+        let claim = ticket.clone().map(|ticket| {
+            std::sync::Arc::new(move || ticket.try_settle())
+                as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+        });
+        let result = maho_agent::heap_future::heap_future(|| session.prompt(message, maho_core::agent_session::PromptOptions {
+            images, streaming_behavior: Some(mode), enqueue_order: order.map(|order| order as u64), source: Some(maho_ext_api::InputSource::Rpc), person_started,
+            client_message_id: hooks.client_message_id.clone(), client_turn_id: hooks.client_turn_id.clone(),
+            on_queued_input: Some(callback), signal: Some(signal.clone()), preflight_abort: Some(signal.clone()), preflight_claim: claim,
+            prompt_admitted: Some(std::sync::Arc::new(move |disposition| {
+                if callback_signal.aborted() { return; }
+                if disposition == maho_core::agent_session::PromptDisposition::Handled && let Some(ticket) = &callback_ticket && !ticket.try_settle() { return; }
+                let disposition = admission_disposition(disposition);
+                let admission = accepted.accepted(disposition);
+                if let Some(sink) = &sink_callback {
+                    if responded_callback.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+                    if let Some(ticket) = &callback_ticket { ticket.settle(); }
+                    let mut record = serde_json::json!({"type":"response","command":kind,"success":true,"data":{"disposition":disposition}});
+                    add_client_identity(&mut record["data"], &identity_command);
+                    if let Some(admission) = admission { record["data"]["admission"] = admission; }
+                    if let Some(id) = &id { record["id"] = id.clone().into(); }
+                    if let Some(session_id) = &session_id { record["sessionId"] = session_id.clone().into(); }
+                    sink(record);
+                }
+            })), ..Default::default()
+        })).await;
+        if responded.load(std::sync::atomic::Ordering::SeqCst) || signal.aborted() {
+            return None;
+        }
+        result
+    } else {
+        session
+            .queue_rpc_input(
+                message,
+                images,
+                mode,
+                QueuedInputOptions {
+                    enqueue_order: order.map(|order| order as u64),
+                    source: Some(maho_ext_api::InputSource::Rpc),
+                    client_message_id: hooks.client_message_id.clone(),
+                    client_turn_id: hooks.client_turn_id.clone(),
+                    on_queued_input: Some(callback),
+                    person_started,
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    let answer = result.map(|disposition| {
+        let disposition = admission_disposition(disposition);
+        let admission = hooks.accepted(disposition);
+        let mut data = serde_json::json!({"disposition":disposition});
+        add_client_identity(&mut data, command);
+        if let Some(admission) = admission {
+            data["admission"] = admission;
+        }
+        Some(data)
+    });
+    Some(command_response(session, command, kind, answer))
+}
+
+async fn run_client_input_inner(
+    session: &AgentSession,
+    command: &RpcCommand,
+    sink: Option<RpcRecordSink>,
+    hooks: crate::client_admissions::AdmissionHooks,
+    signal: maho_ai::utils::abort::AbortSignal,
+    ticket: Option<std::sync::Arc<crate::prompt_preflights::PreflightTicket>>,
+) -> Option<RpcResponse> {
+    if !matches!(command.body, RpcCommandBody::Prompt { .. }) {
+        return maho_agent::heap_future::heap_future(|| {
+            run_queued_client_input(session, command, sink, hooks, signal, ticket)
+        })
+        .await;
+    }
     let RpcCommandBody::Prompt {
         message,
         images,
         client_message_id,
+        client_turn_id,
         streaming_behavior,
         thinking_level,
         session_title_prompt,
@@ -1343,6 +1692,7 @@ async fn run_prompt_command(
                 thinking_level,
                 session_title_prompt,
                 client_message_id: client_message_id.clone(),
+                client_turn_id: client_turn_id.clone(),
                 expand_prompt_templates: *expand_prompt_templates,
                 unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
                 streaming_behavior: streaming_behavior.map(|behavior| match behavior {
@@ -1370,40 +1720,11 @@ async fn run_prompt_command(
             unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
             ..Default::default()
         };
-        // senpi#8057/#8061: a `prompt` answers `queued` before its preflight runs the turn, so the request settles
-        // while the preparation continues. A draining host keeps such a session and, once the handoff grace passed,
-        // abandons the preparation: it is cancelled before the turn can start, nothing of it is recorded, and the
-        // client is answered `handoff_preflight_expired` instead of losing it.
-        let preflights = crate::prompt_preflights::current_session_preflights();
-        let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
-        // The failure answers its requester only (a `response` record is delivered to the connection in scope), and the
-        // drain that abandons the preflight runs outside that scope, so the requester is captured here.
-        let requester = crate::multi_session_host::CURRENT_CONNECTION
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let ticket = preflights.as_ref().map(|preflights| {
-            let cancellation = std::sync::Arc::clone(&cancel);
-            let abandoned_sink = sink.clone();
-            let response = crate::prompt_preflights::preflight_abandoned_response(
-                command.id.as_deref(),
-                command.session_id.as_deref(),
-            );
-            std::sync::Arc::new(preflights.track(move || {
-                cancellation.abort();
-                // The abandoned prompt never answers for itself: its failure is on the wire now.
-                if let Some(sink) = abandoned_sink {
-                    crate::multi_session_host::CURRENT_CONNECTION
-                        .sync_scope(requester, || sink(response));
-                }
-            }))
-        });
         let result = match options {
             Err(error) => Err(error),
             Ok(mut options) => {
-                if preflights.is_some() {
-                    options.preflight_abort = Some(cancel.signal());
-                }
+                options.preflight_abort = Some(signal.clone());
+                options.signal = Some(signal.clone());
                 // The turn start claims the ticket atomically: a drain that abandoned first wins (the prompt then fails
                 // as abandoned), otherwise the abandonment finds the ticket settled and cuts nothing short.
                 if let Some(ticket) = &ticket {
@@ -1411,12 +1732,30 @@ async fn run_prompt_command(
                     options.preflight_claim =
                         Some(std::sync::Arc::new(move || claiming.try_settle()));
                 }
+                options.client_message_id = hooks.client_message_id.clone();
+                options.client_turn_id = hooks.client_turn_id.clone();
+                let queued_hooks = hooks.clone();
+                options.on_queued_input = Some(std::sync::Arc::new(move |prepared| {
+                    queued_hooks.queued(prepared_admission(prepared));
+                }));
                 if let Some(sink) = sink {
+                    let accepted_hooks = hooks.clone();
                     let admitted = admitted.clone();
                     let id = command.id.clone();
                     let session_id = command.session_id.clone();
+                    let identity_command = command.clone();
                     let settle = ticket.clone();
+                    let callback_signal = signal.clone();
                     options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
+                        if callback_signal.aborted() {
+                            return;
+                        }
+                        if disposition == maho_core::agent_session::PromptDisposition::Handled
+                            && let Some(ticket) = &settle
+                            && !ticket.try_settle()
+                        {
+                            return;
+                        }
                         if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             return;
                         }
@@ -1428,7 +1767,12 @@ async fn run_prompt_command(
                                 }
                                 "started"
                             }
-                            maho_core::agent_session::PromptDisposition::Queued => "queued",
+                            maho_core::agent_session::PromptDisposition::Queued => {
+                                if let Some(ticket) = &settle {
+                                    ticket.settle();
+                                }
+                                "queued"
+                            }
                             maho_core::agent_session::PromptDisposition::Handled => {
                                 if let Some(ticket) = &settle {
                                     ticket.settle();
@@ -1436,7 +1780,21 @@ async fn run_prompt_command(
                                 "handled"
                             }
                         };
+                        let admission_disposition = match disposition {
+                            "queued" => {
+                                crate::client_admission_record::AdmissionDisposition::Queued
+                            }
+                            "handled" => {
+                                crate::client_admission_record::AdmissionDisposition::Handled
+                            }
+                            _ => crate::client_admission_record::AdmissionDisposition::Started,
+                        };
+                        let admission = accepted_hooks.accepted(admission_disposition);
                         let mut record = serde_json::json!({"type":"response","command":"prompt","success":true,"data":{"disposition":disposition}});
+                        add_client_identity(&mut record["data"], &identity_command);
+                        if let Some(admission) = admission {
+                            record["data"]["admission"] = admission;
+                        }
                         if let Some(id) = &id {
                             record["id"] = id.clone().into();
                         }
@@ -1444,6 +1802,33 @@ async fn run_prompt_command(
                             record["sessionId"] = session_id.clone().into();
                         }
                         sink(record);
+                    }));
+                }
+                if options.prompt_admitted.is_none() {
+                    let accepted_hooks = hooks.clone();
+                    let accepted_signal = signal.clone();
+                    let accepted_ticket = ticket.clone();
+                    options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
+                        if accepted_signal.aborted() {
+                            return;
+                        }
+                        if disposition == maho_core::agent_session::PromptDisposition::Handled
+                            && let Some(ticket) = &accepted_ticket
+                            && !ticket.try_settle()
+                        {
+                            return;
+                        }
+                        accepted_hooks.accepted(match disposition {
+                            maho_core::agent_session::PromptDisposition::Queued => {
+                                crate::client_admission_record::AdmissionDisposition::Queued
+                            }
+                            maho_core::agent_session::PromptDisposition::Handled => {
+                                crate::client_admission_record::AdmissionDisposition::Handled
+                            }
+                            maho_core::agent_session::PromptDisposition::Started => {
+                                crate::client_admission_record::AdmissionDisposition::Started
+                            }
+                        });
                     }));
                 }
                 // Boxed: the prompt future is large and would otherwise be inlined into this command future's stack frame.
@@ -1455,7 +1840,7 @@ async fn run_prompt_command(
         }
         // senpi client-input-handler.ts: an abandoned preflight was already answered with its failure; the prompt's
         // own future unwinds without a second answer (senpi `if (cancel.signal.aborted) return`).
-        if cancel.signal().aborted() || ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) {
+        if signal.aborted() || ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) {
             return None;
         }
         // senpi client-input-handler: a refusal carries its own error code and data so a client can
@@ -1505,164 +1890,23 @@ async fn run_prompt_command(
         {
             return Some(response);
         }
+        let result = result.map(|data| {
+            data.map(|mut data| {
+                add_client_identity(&mut data, command);
+                if let Some(admission) = hooks.accepted(match data["disposition"].as_str() {
+                    Some("queued") => crate::client_admission_record::AdmissionDisposition::Queued,
+                    Some("handled") => {
+                        crate::client_admission_record::AdmissionDisposition::Handled
+                    }
+                    _ => crate::client_admission_record::AdmissionDisposition::Started,
+                }) {
+                    data["admission"] = admission;
+                }
+                data
+            })
+        });
         Some(command_response(session, command, "prompt", result))
     }
-}
-/// `steer`/`follow_up` with `whenIdle: "start"` can run a full agent turn through `session.prompt`,
-/// so it runs outside `handle_session_command_with_sink` in its own heap-allocated future
-/// (mirroring `run_prompt_command`).
-async fn run_queued_input_command(
-    session: &AgentSession,
-    command: &RpcCommand,
-    sink: Option<RpcRecordSink>,
-) -> Option<RpcResponse> {
-    let (kind, message, images, enqueue_order, client_message_id, when_idle) = match &command.body {
-        RpcCommandBody::Steer {
-            message,
-            images,
-            enqueue_order,
-            client_message_id,
-            when_idle,
-        } => (
-            "steer",
-            message,
-            images,
-            *enqueue_order,
-            client_message_id,
-            when_idle,
-        ),
-        RpcCommandBody::FollowUp {
-            message,
-            images,
-            enqueue_order,
-            client_message_id,
-            when_idle,
-        } => (
-            "follow_up",
-            message,
-            images,
-            *enqueue_order,
-            client_message_id,
-            when_idle,
-        ),
-        _ => unreachable!("only steer and follow_up commands are routed here"),
-    };
-    let start_turn = when_idle.as_deref() == Some("start");
-    let images = images
-        .as_ref()
-        .map(|images| {
-            images
-                .iter()
-                .cloned()
-                .map(serde_json::from_value)
-                .collect::<Result<Vec<maho_ai::types::ImageContent>, _>>()
-        })
-        .transpose();
-    let result = match images {
-        Err(error) => Err(error.to_string()),
-        Ok(images) => {
-            if when_idle
-                .as_deref()
-                .is_some_and(|value| value != "queue" && value != "start")
-            {
-                return Some(coded_error(
-                    command,
-                    kind,
-                    format!(
-                        "whenIdle must be \"queue\" or \"start\", not {}",
-                        when_idle.as_deref().unwrap_or("")
-                    ),
-                    crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
-                ));
-            }
-            // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
-            // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
-            let person_started = crate::multi_session_host::CURRENT_PERSON_INPUT
-                .try_with(|person| *person)
-                .unwrap_or(false);
-            if start_turn {
-                // `PromptOptions` starts a turn directly or falls back to `streaming_behavior` without an explicit
-                // `enqueue_order` field; ordering is only honored on the pure queue (`whenIdle: "queue"`) path.
-                let streaming_behavior = if kind == "steer" {
-                    maho_ext_api::StreamingBehavior::Steer
-                } else {
-                    maho_ext_api::StreamingBehavior::FollowUp
-                };
-                let mut options = maho_core::agent_session::PromptOptions {
-                    images,
-                    streaming_behavior: Some(streaming_behavior),
-                    source: Some(maho_ext_api::InputSource::Rpc),
-                    client_message_id: client_message_id.clone(),
-                    person_started,
-                    ..Default::default()
-                };
-                // A live connection's sink answers as soon as the session admits the input, like
-                // run_prompt_command, instead of holding the reply until the whole turn finishes.
-                let admitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                if let Some(sink) = sink {
-                    let admitted = admitted.clone();
-                    let id = command.id.clone();
-                    let session_id = command.session_id.clone();
-                    let kind_owned = kind.to_owned();
-                    options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
-                        if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            return;
-                        }
-                        let disposition = match disposition {
-                            maho_core::agent_session::PromptDisposition::Started => "started",
-                            maho_core::agent_session::PromptDisposition::Queued => "queued",
-                            maho_core::agent_session::PromptDisposition::Handled => "handled",
-                        };
-                        let mut record = serde_json::json!({"type":"response","command":kind_owned,"success":true,"data":{"disposition":disposition}});
-                        if let Some(id) = &id {
-                            record["id"] = id.clone().into();
-                        }
-                        if let Some(session_id) = &session_id {
-                            record["sessionId"] = session_id.clone().into();
-                        }
-                        sink(record);
-                    }));
-                }
-                // Heap-allocated: the prompt future is large and would otherwise be materialized in this frame.
-                let prompt = maho_agent::heap_future::heap_future(|| {
-                    session.prompt(message, options)
-                })
-                .await
-                .map(|disposition| {
-                    Some(serde_json::json!({
-                        "disposition": match disposition {
-                            maho_core::agent_session::PromptDisposition::Started => "started",
-                            maho_core::agent_session::PromptDisposition::Queued => "queued",
-                            maho_core::agent_session::PromptDisposition::Handled => "handled",
-                        }
-                    }))
-                });
-                // The admitted callback already answered this command; its own result is not a second reply.
-                if admitted.load(std::sync::atomic::Ordering::SeqCst) {
-                    return None;
-                }
-                prompt
-            } else {
-                let options = QueuedInputOptions {
-                    enqueue_order: enqueue_order.map(|order| order as u64),
-                    source: Some(maho_ext_api::InputSource::Rpc),
-                    from_prompt: false,
-                    client_message_id: client_message_id.clone(),
-                    person_started,
-                    ..Default::default()
-                };
-                if kind == "steer" {
-                    session.steer(message, images, options).await.map(|()| None)
-                } else {
-                    session
-                        .follow_up(message, images, options)
-                        .await
-                        .map(|()| None)
-                }
-            }
-        }
-    };
-    Some(command_response(session, command, kind, result))
 }
 /// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
 /// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
@@ -1819,6 +2063,7 @@ async fn handle_session_command_with_sink(
             // senpi#7985: `keepQueued` cannot be combined with `clearQueue`; with `intent: "stop"` the person's
             // queued input runs next and the answer names it.
             if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"abort".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),error_code:Some("keep_queued_conflict".into()),error_data:Some(serde_json::json!({"reason":"clear_queue"}))}});}
+            if *clear_queue==Some(true) { let ctx=effect_context(session,command.session_id.clone()); crate::client_admissions::ClientAdmissions::for_session(&ctx.session).await.clear_queued(); session.clear_queue(true); }
             let is_stop=intent.as_deref()==Some("stop")&&*keep_queued==Some(true);
             let mut kept_ids:Vec<String>=Vec::new();
             let kept=if is_stop{
@@ -1886,10 +2131,10 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ExportHtml{output_path,theme_name}=> {
             ("export_html", session.export_to_html(output_path.as_deref(), theme_name.as_deref()).map(|path|Some(serde_json::json!({"path":path}))))
         },
-        RpcCommandBody::Steer{..}|RpcCommandBody::FollowUp{..}=>unreachable!("steer and follow_up commands are routed to run_queued_input_command"),
+        RpcCommandBody::Steer{..}|RpcCommandBody::FollowUp{..}=>unreachable!("client input is routed separately"),
         RpcCommandBody::GetSteeringMessages=>("get_steering_messages",Ok(Some(serde_json::json!({"messages":session.get_steering_messages()})))),
         RpcCommandBody::GetFollowUpMessages=>("get_follow_up_messages",Ok(Some(serde_json::json!({"messages":session.get_follow_up_messages()})))),
-        RpcCommandBody::ClearQueue{abort_will_follow}=>{let cleared=session.clear_queue(abort_will_follow.unwrap_or(false));let ordered=cleared.ordered.iter().map(rpc_queued_input).collect::<Vec<_>>();("clear_queue",Ok(Some(serde_json::json!({"steering":cleared.steering,"followUp":cleared.follow_up,"ordered":ordered}))))},
+        RpcCommandBody::ClearQueue{abort_will_follow}=>{let ctx=effect_context(session,command.session_id.clone()); crate::client_admissions::ClientAdmissions::for_session(&ctx.session).await.clear_queued(); let cleared=session.clear_queue(abort_will_follow.unwrap_or(false));let ordered=cleared.ordered.iter().map(rpc_queued_input).collect::<Vec<_>>();("clear_queue",Ok(Some(serde_json::json!({"steering":cleared.steering,"followUp":cleared.follow_up,"ordered":ordered}))))},
         RpcCommandBody::SetSessionName{name}=>{let name=name.trim();let result=if name.is_empty(){Err("Session name cannot be empty".into())}else{session.set_session_name(name);Ok(None)};("set_session_name",result)},
         RpcCommandBody::GetLastAssistantText=>("get_last_assistant_text",Ok(Some(session.get_last_assistant_text().map_or_else(||serde_json::json!({}),|text|serde_json::json!({"text":text}))))),
         RpcCommandBody::GetMessages=>{let messages=session.messages().into_iter().map(|message|match message{maho_agent::types::AgentMessage::Llm(message)=>serde_json::to_value(message),maho_agent::types::AgentMessage::Custom(message)=>match message{maho_agent::types::CustomAgentMessage::BashExecution(message)=>serde_json::to_value(message),maho_agent::types::CustomAgentMessage::Custom(message)=>serde_json::to_value(message),maho_agent::types::CustomAgentMessage::BranchSummary(message)=>serde_json::to_value(message),maho_agent::types::CustomAgentMessage::CompactionSummary(message)=>serde_json::to_value(message)}}).collect::<Result<Vec<_>,_>>();("get_messages",messages.map(|messages|Some(serde_json::json!({"messages":messages}))).map_err(|error|error.to_string()))},
@@ -2057,8 +2302,14 @@ async fn handle_session_command_with_sink(
             // id reaches this handler as the command's `sessionId`.
             let routed=sink.as_ref().filter(|_|command.session_id.is_some());
             if let Some(sink)=routed{sink(serde_json::json!({"type":"bash_start"}));}
-            let result=session.execute_user_bash(bash_command,None,exclude_from_context.unwrap_or(false),execution_id.clone()).await;
+            // senpi#8554: a retained session can outlive its worktree; its cwd is refused typed before the command runs.
+            let result=session.execute_user_bash_in_session_cwd(bash_command,None,exclude_from_context.unwrap_or(false),execution_id.clone()).await;
             if let Some(sink)=routed{sink(serde_json::json!({"type":"bash_end"}));}
+            let result=match result{
+                Err(mut failure) if failure.not_directory.is_some()=>{failure.message=crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY.to_owned();return Some(session_switch_failure(command,"bash",failure));}
+                Err(failure) if failure.missing_cwd.is_some()=>return Some(session_switch_failure(command,"bash",failure)),
+                result=>result.map_err(|failure|failure.message),
+            };
             ("bash",result.map(|result|Some(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))))
         },
         RpcCommandBody::RecordBashResult{command,result,exclude_from_context}=>{
@@ -4210,6 +4461,39 @@ mod new_session_tests {
             .unwrap_or_default()
     }
 
+    #[tokio::test]
+    async fn rpc_queued_admissions_replay_conflict_edit_and_clear() {
+        let session = session();
+        let first = send(&session, serde_json::json!({"type":"follow_up","message":"draft","clientMessageId":"admission-1","clientTurnId":"turn-1"})).await;
+        assert_eq!(first["data"]["admission"]["state"], "queued");
+        assert_eq!(first["data"]["admission"]["clientTurnId"], "turn-1");
+        let replay = send(&session, serde_json::json!({"type":"follow_up","message":"draft","clientMessageId":"admission-1","clientTurnId":"turn-1"})).await;
+        assert_eq!(replay["data"]["admission"], first["data"]["admission"]);
+        assert_eq!(queued(&session).await.len(), 1);
+        let conflict = send(&session, serde_json::json!({"type":"follow_up","message":"different","clientMessageId":"admission-1","clientTurnId":"turn-1"})).await;
+        assert_eq!(conflict["errorCode"], "client_message_id_conflict");
+        let queued_id = queued(&session).await[0]["queuedId"].clone();
+        send(
+            &session,
+            serde_json::json!({"type":"edit_queued_message","queuedId":queued_id,"text":"edited"}),
+        )
+        .await;
+        let context = effect_context(&session, None);
+        let ledger =
+            crate::client_admissions::ClientAdmissions::existing(&context.session.effect_route())
+                .unwrap();
+        let record = ledger.record("admission-1").unwrap();
+        assert!(
+            matches!(record.state, crate::client_admission_record::AdmissionState::Queued { prepared } if prepared.text == "edited")
+        );
+        send(&session, serde_json::json!({"type":"clear_queue"})).await;
+        let record = ledger.record("admission-1").unwrap();
+        assert!(matches!(
+            record.state,
+            crate::client_admission_record::AdmissionState::Completed { .. }
+        ));
+    }
+
     /// senpi test/suite/rpc-queued-input-edit.test.ts: dequeue_message / edit_queued_message remove and edit by
     /// queuedId with receipts, refuse unknown ids with an action, refuse an empty id, and replay a same-id retry.
     #[tokio::test]
@@ -5208,7 +5492,10 @@ mod new_session_tests {
         );
         let abort = rpc_session_event_record_routed(
             &session,
-            &maho_ext_api::AgentSessionEvent::SessionAbort,
+            &maho_ext_api::AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             &last,
             Some(route),
         )
