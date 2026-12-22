@@ -728,8 +728,9 @@ async fn a_refused_second_queued_commit_still_delivers_the_input_committed_befor
     agent.prompt(AgentPromptInput::text("prompt")).await;
 
     // Every drain is claimed before the first commit, so the refused second commit (the
-    // follow-up's) finds the steering already committed: it still reaches the model ahead of the
-    // prompt, and the follow-up given back is delivered by the run's own follow-up poll.
+    // follow-up's) finds the steering already committed: it reaches the model first, the prompt
+    // queues behind the follow-up given back, and the run's own follow-up polls deliver both in
+    // submit order (senpi#6308).
     assert_eq!(
         *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
         vec![
@@ -739,10 +740,13 @@ async fn a_refused_second_queued_commit_still_delivers_the_input_committed_befor
             "commit:steering:2",
             "commit:followUp:1",
             "release:followUp:1",
-            "request:steer one|steer two|prompt",
+            "request:steer one|steer two",
             "claim:followUp:1",
             "commit:followUp:1",
-            "request:steer one|steer two|prompt|follow one",
+            "request:steer one|steer two|follow one",
+            "claim:followUp:1",
+            "commit:followUp:1",
+            "request:steer one|steer two|follow one|prompt",
         ]
     );
     assert!(!agent.has_queued_messages());

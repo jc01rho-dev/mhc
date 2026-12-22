@@ -344,6 +344,13 @@ struct ClaimedBatch {
     generation: u64,
 }
 
+/// The input a commit of claimed batches took, and whether a refused commit gave the rest back to
+/// its queue.
+struct CommittedInput {
+    messages: Vec<AgentMessage>,
+    gave_back: bool,
+}
+
 fn is_background_notice(message: &AgentMessage) -> bool {
     !matches!(
         message.role(),
@@ -1250,10 +1257,21 @@ impl Agent {
                         return;
                     }
                 };
+                // A refused commit gave input submitted before this prompt back to the follow-up
+                // queue: the prompt queues behind it, so the run's own follow-up polls deliver both
+                // in submit order, and a second refusal leaves the prompt queued rather than lost.
+                let prompts = if queued.gave_back {
+                    for message in messages {
+                        self.follow_up(message);
+                    }
+                    queued.messages
+                } else {
+                    let mut prompts = queued.messages;
+                    prompts.extend(messages);
+                    prompts
+                };
                 let context = self.create_context_snapshot();
                 let config = self.create_loop_config(options);
-                let mut prompts = queued;
-                prompts.extend(messages);
                 crate::heap_future::heap_future(|| {
                     run_agent_loop(
                         prompts,
@@ -1653,12 +1671,15 @@ impl Agent {
         &self,
         port: Option<&crate::local_failure::LocalFailurePort>,
         batches: Vec<ClaimedBatch>,
-    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+    ) -> Result<CommittedInput, crate::local_failure::LocalFailure> {
         let Some(port) = port else {
-            return Ok(batches
-                .into_iter()
-                .flat_map(|batch| batch.messages)
-                .collect());
+            return Ok(CommittedInput {
+                messages: batches
+                    .into_iter()
+                    .flat_map(|batch| batch.messages)
+                    .collect(),
+                gave_back: false,
+            });
         };
         let mut taken = Vec::new();
         let mut committed = Vec::new();
@@ -1683,13 +1704,19 @@ impl Agent {
                 return if committed.is_empty() {
                     Err(error)
                 } else {
-                    Ok(taken)
+                    Ok(CommittedInput {
+                        messages: taken,
+                        gave_back: true,
+                    })
                 };
             }
             committed.push(queue);
             taken.extend(messages);
         }
-        Ok(taken)
+        Ok(CommittedInput {
+            messages: taken,
+            gave_back: false,
+        })
     }
 
     async fn take_queued_messages(
@@ -1700,6 +1727,7 @@ impl Agent {
         let batch = self.claim_queued_batch(port.as_deref(), queue).await;
         self.commit_claimed_batches(port.as_deref(), vec![batch])
             .await
+            .map(|committed| committed.messages)
     }
 
     /// Every message still queued when new input starts a run, steering first: it was submitted
@@ -1708,7 +1736,7 @@ impl Agent {
     /// commit, so a refused commit never strands input an earlier commit already consumed.
     async fn take_every_queued_message(
         &self,
-    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+    ) -> Result<CommittedInput, crate::local_failure::LocalFailure> {
         let port = self.local_queued_input_port();
         let mut batches = Vec::new();
         for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
