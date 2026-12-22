@@ -1201,6 +1201,16 @@ mod tests {
             )
             .await;
         assert!(matches!(with_image, Err(AdmitError::Conflict(_))));
+        let with_audio = ledger
+            .admit(
+                &json!({
+                    "type":"prompt","message":"in flight","clientMessageId":"N1",
+                    "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+                }),
+                never_delivers,
+            )
+            .await;
+        assert!(matches!(with_audio, Err(AdmitError::Conflict(_))));
         ClientAdmissions::forget("ca-book-noted");
     }
 
@@ -1354,7 +1364,10 @@ mod tests {
         for data in [
             json!({"clientMessageId":"r","durableSessionId":durable,"fingerprint":"f","disposition":"started","state":"running"}),
             json!({"clientMessageId":"q2","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":prepared("second",2.0)}),
-            json!({"clientMessageId":"q1","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":prepared("first",1.0)}),
+            json!({"clientMessageId":"q1","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":{
+                "text":"first","mode":"followUp","enqueueOrder":1.0,
+                "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+            }}),
             json!({"note":"not an admission"}),
         ] {
             session.append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
@@ -1374,6 +1387,15 @@ mod tests {
             .map(|prepared| prepared.text.clone())
             .collect();
         assert_eq!(restored, ["first", "second"]);
+        assert_eq!(
+            fake.restored.lock().unwrap()[0].content,
+            Some(vec![crate::client_admission_record::PreparedMedia {
+                r#type: "audio".into(),
+                data: "AQID".into(),
+                mime_type: "audio/wav".into(),
+            }]),
+            "the media reopens with its input"
+        );
         assert!(ledger.has_identities());
         ClientAdmissions::forget("ca-reopen");
     }

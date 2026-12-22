@@ -27,18 +27,22 @@ pub async fn process_file_arguments(
         let mime = crate::utils::mime::detect_supported_image_mime_type_from_file(&path)
             .await
             .map_err(|error| error.to_string())?;
+        let media_type = if mime.is_none() {
+            maho_tools::media_file::media_mime_type(&path.to_string_lossy())
+        } else {
+            None
+        };
+        // Checked before the read, so an oversized file is refused without loading it.
+        if media_type.is_some()
+            && (!metadata.is_file()
+                || metadata.len() > maho_tools::media_file::MAX_MEDIA_BYTES as u64)
+        {
+            return Err("Expected a media file up to 100 MiB.".into());
+        }
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|error| format!("Error: Could not read file {}: {error}", path.display()))?;
-        let media_type = maho_tools::media_file::media_mime_type(&path.to_string_lossy());
-        if mime.is_none()
-            && let Some(media_type) = media_type
-        {
-            if !metadata.is_file()
-                || metadata.len() > maho_tools::media_file::MAX_MEDIA_BYTES as u64
-            {
-                return Err("Expected a media file up to 100 MiB.".into());
-            }
+        if let Some(media_type) = media_type {
             content
                 .push(maho_tools::media_file::media_part(media_type, &bytes)?.into_content_block());
             text.push_str(&format!("<file name=\"{}\"></file>\n", path.display()));

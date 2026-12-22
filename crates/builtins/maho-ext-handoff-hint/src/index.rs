@@ -139,10 +139,10 @@ pub fn hint_history_apply(state: &mut Value, fact: Value) {
         target.insert("dismissed".into(), Value::Bool(true));
         return;
     }
-    target.insert(
-        "lastReplyAtMs".into(),
-        fact.get("timestamp").cloned().unwrap_or(Value::Null),
-    );
+    // A reply without a timestamp keeps the last known one, so a resumed session still arms its hint.
+    if let Some(timestamp) = fact.get("timestamp").cloned() {
+        target.insert("lastReplyAtMs".into(), timestamp);
+    }
     let first = target
         .get("firstPromptTokens")
         .filter(|value| !value.is_null());
@@ -705,6 +705,14 @@ mod tests {
             hint_history_add(&mut state, &entry.data);
         }
         assert_eq!(state["lastReplyAtMs"], 7);
+        hint_history_add(
+            &mut state,
+            &json!({"type": "message", "message": {"role": "assistant", "content": []}}),
+        );
+        assert_eq!(
+            state["lastReplyAtMs"], 7,
+            "a reply without a timestamp is skipped"
+        );
     }
 
     #[test]

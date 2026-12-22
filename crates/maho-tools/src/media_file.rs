@@ -142,13 +142,18 @@ pub fn is_valid_media_part(part: &Value) -> bool {
 /// submissions can attach workspace files, never RPC or replayed text; a mention that names a
 /// media file must stay inside `cwd` and hold at most 100 MiB.
 pub fn mentioned_media(text: &str, cwd: &Path) -> Result<Vec<ContentBlock>, String> {
+    let mentions: Vec<(String, &'static str)> = media_mentions(text)
+        .into_iter()
+        .filter_map(|name| media_mime_type(&name).map(|mime_type| (name, mime_type)))
+        .collect();
+    // Text that names no media never touches `cwd`, which may not exist here (a session on another machine).
+    if mentions.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut parts = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     let workspace = std::fs::canonicalize(cwd).map_err(|error| error.to_string())?;
-    for name in media_mentions(text) {
-        let Some(mime_type) = media_mime_type(&name) else {
-            continue;
-        };
+    for (name, mime_type) in mentions {
         let path = std::fs::canonicalize(workspace.join(&name))
             .map_err(|error| format!("{name}: {error}"))?;
         if path.strip_prefix(&workspace).is_err() {
@@ -169,6 +174,9 @@ pub fn mentioned_media(text: &str, cwd: &Path) -> Result<Vec<ContentBlock>, Stri
 }
 
 fn media_mentions(text: &str) -> Vec<String> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut names = Vec::new();
     let mut index = 0usize;
@@ -262,6 +270,15 @@ mod tests {
                 mime_type: "video/mp4".into(),
             }
         );
+    }
+
+    #[test]
+    fn text_without_a_media_mention_needs_no_working_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let gone = directory.path().join("gone");
+        assert_eq!(mentioned_media("hello", &gone), Ok(Vec::new()));
+        assert_eq!(mentioned_media("read @notes.txt", &gone), Ok(Vec::new()));
+        assert!(mentioned_media("play @tone.wav", &gone).is_err());
     }
 
     #[test]

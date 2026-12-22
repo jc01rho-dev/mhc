@@ -705,6 +705,12 @@ mod tests {
             None
         );
         assert_eq!(check(json!({"type":"prompt","message":"inspect"})), None);
+        let many = |count: usize| {
+            let part = json!({"type":"audio","mimeType":"audio/wav","data":"AQID"});
+            check(json!({"type":"prompt","message":"inspect","content":vec![part; count]}))
+        };
+        assert_eq!(many(MAX_PROMPT_MEDIA_PARTS), None);
+        assert!(many(MAX_PROMPT_MEDIA_PARTS + 1).is_some());
         assert!(
             check(json!({"type":"prompt","message":"inspect","content":[
                 {"type":"audio","mimeType":"video/mp4","data":"AQID"}

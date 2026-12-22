@@ -77,6 +77,20 @@ async fn preserves_audio_and_video_bytes_through_read_and_at_file() {
     }
 }
 #[tokio::test]
+async fn an_oversized_media_file_argument_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    // A sparse file: the size is what counts, no bytes are written.
+    std::fs::File::create(directory.path().join("clip.mp4"))
+        .unwrap()
+        .set_len(maho_tools::media_file::MAX_MEDIA_BYTES as u64 + 1)
+        .unwrap();
+    let refused = process_file_arguments(&["clip.mp4".to_owned()], directory.path(), None).await;
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("Expected a media file up to 100 MiB.")
+    );
+}
+#[tokio::test]
 async fn media_mentions_ignore_other_files_and_refuse_paths_outside_the_workspace() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("notes.txt"), "hello").unwrap();

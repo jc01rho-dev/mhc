@@ -86,7 +86,16 @@ async fn print_runner_drives_real_session_and_drains_native_json_events() {
     let code = maho_rpc::print_mode::run_print_session(
         &session,
         false,
-        Some(("first".into(), vec![], vec![])),
+        Some((
+            "first".into(),
+            vec![],
+            vec![maho_ai::types::ContentBlock::Audio(
+                maho_ai::types::AudioContent {
+                    data: "AQID".into(),
+                    mime_type: "audio/wav".into(),
+                },
+            )],
+        )),
         &[],
         &mut output,
         &mut errors,
@@ -95,6 +104,15 @@ async fn print_runner_drives_real_session_and_drains_native_json_events() {
     .unwrap();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&errors));
     assert_eq!(output, b"native print\n");
+    let user = session
+        .messages()
+        .into_iter()
+        .find(|message| message.role() == "user")
+        .expect("the initial message");
+    assert_eq!(
+        serde_json::to_value(&user).unwrap()["content"][1],
+        serde_json::json!({"type": "audio", "data": "AQID", "mimeType": "audio/wav"})
+    );
     assert!(errors.is_empty());
     output.clear();
     let code = maho_rpc::print_mode::run_print_session(

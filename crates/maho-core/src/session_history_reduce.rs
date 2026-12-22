@@ -207,7 +207,9 @@ fn branch_id_path(entries: &[Value], leaf_id: Option<&str>) -> Vec<String> {
     };
     let mut by_id: HashMap<&str, &Value> = HashMap::new();
     for entry in entries {
-        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+        if entry.get("type").and_then(Value::as_str) != Some("session")
+            && let Some(id) = entry.get("id").and_then(Value::as_str)
+        {
             by_id.insert(id, entry);
         }
     }
@@ -407,7 +409,8 @@ impl HistoryReductions {
     }
 
     /// senpi `reduceBranch`: the branch state a load folded for `tip`, extended by a verbatim chain
-    /// of entries appended since; any other tip folds its path from `visit_branch`.
+    /// of entries appended since; any other tip folds its path from `visit_branch`, and that state is kept, so
+    /// a session no load seeded walks its branch once.
     #[allow(clippy::too_many_arguments)]
     pub fn reduce_branch_keyed<S: Clone + Send + 'static>(
         &self,
@@ -459,7 +462,7 @@ impl HistoryReductions {
                     } else {
                         tail[index - 1].get("id").and_then(Value::as_str)
                     };
-                    entry.get("parentId").and_then(Value::as_str) == expected
+                    expected.is_some() && entry.get("parentId").and_then(Value::as_str) == expected
                 })
             {
                 for entry in &tail {
@@ -479,6 +482,15 @@ impl HistoryReductions {
         }
         let mut state = initial();
         visit_branch(tip, &mut |entry| add(&mut state, entry));
+        self.store_branch(
+            key,
+            generation,
+            count,
+            tip.to_owned(),
+            initial_fn,
+            add_fn,
+            &state,
+        );
         state
     }
 
@@ -706,6 +718,28 @@ mod tests {
             |_, visit| visit(&json!({"n": 1})),
         );
         assert_eq!(state, 1, "a sibling tip folds its own path");
+        let state = reductions.reduce_branch_keyed(
+            key,
+            SUM.initial,
+            SUM.add,
+            "sib",
+            0,
+            3,
+            |_| panic!("no append read when the branch did not move"),
+            |_, _| panic!("a walked branch is kept"),
+        );
+        assert_eq!(state, 1);
+        let state = reductions.reduce_branch_keyed(
+            key,
+            SUM.initial,
+            SUM.add,
+            "d",
+            0,
+            4,
+            |_| Some(vec![json!({"id":"d","parentId":"sib","n":2})]),
+            |_, _| panic!("a walked branch extends along its tail"),
+        );
+        assert_eq!(state, 3);
     }
 
     fn load_fold_initial() -> i64 {

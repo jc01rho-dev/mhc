@@ -403,6 +403,21 @@ mod tests {
     }
 
     #[test]
+    fn a_media_part_shows_its_own_type() {
+        let mut renderer = renderer();
+        renderer.prepend(&[json!({
+            "type": "message", "id": "media", "parentId": null, "timestamp": "2026-01-01",
+            "message": {"role": "user", "timestamp": 1, "content": [
+                {"type": "audio", "data": "AQID", "mimeType": "audio/wav"},
+                {"type": "video", "data": "BAUG", "mimeType": "video/mp4"},
+            ]},
+        })]);
+        let text = rendered(&mut renderer);
+        assert!(text.contains("[audio]"), "{text}");
+        assert!(text.contains("[video]"), "{text}");
+    }
+
+    #[test]
     fn streaming_deltas_build_one_assistant_row_until_the_message_ends() {
         let mut renderer = renderer();
         renderer.accept(&json!({"type": "message_start", "message": {"role": "assistant", "timestamp": 2, "content": []}}));

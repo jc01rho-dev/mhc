@@ -678,6 +678,28 @@ impl Extension for TtsrExtension {
 mod tests {
     use super::*;
     #[test]
+    fn the_history_fold_collects_the_rules_of_valid_records_in_order() {
+        let custom = |kind: &str, data: serde_json::Value| serde_json::json!({"type":"custom","customType":kind,"data":data});
+        let mut state = injected_ttsr_rules_initial();
+        for entry in [
+            custom(
+                TTSR_INJECTION_CUSTOM_TYPE,
+                serde_json::json!({"rules":["legacy"]}),
+            ),
+            custom(
+                "rule-activation",
+                serde_json::json!({"kind":"ttsr","owner":"o","remediation":"nudge","rules":["active"]}),
+            ),
+            custom(
+                "rule-activation",
+                serde_json::json!({"kind":"ttsr","owner":"","remediation":"nudge","rules":["ownerless"]}),
+            ),
+        ] {
+            injected_ttsr_rules_add(&mut state, &entry);
+        }
+        assert_eq!(state, serde_json::json!(["legacy", "active"]));
+    }
+    #[test]
     fn activation_failure_appends_remediation_error_and_preserves_failure_message() {
         use maho_ext_api::*;
         struct Capture(Mutex<Vec<JsonValue>>);

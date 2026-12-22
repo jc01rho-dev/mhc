@@ -86,7 +86,10 @@ mod tests {
                 AttachPrompt {
                     text: "second line".into(),
                     images: Vec::new(),
-                    media: Vec::new(),
+                    media: vec![ContentBlock::Audio(maho_ai::types::AudioContent {
+                        data: "AQID".into(),
+                        mime_type: "audio/wav".into(),
+                    })],
                 },
             ],
         };
@@ -122,7 +125,12 @@ mod tests {
         assert_eq!(seen[2]["message"], "first line");
         assert_eq!(seen[2]["streamingBehavior"], "followUp");
         assert!(seen[2]["clientMessageId"].is_string());
+        assert!(seen[2].get("content").is_none());
         assert_eq!(seen[3]["message"], "second line");
+        assert_eq!(
+            seen[3]["content"],
+            json!([{"type": "audio", "data": "AQID", "mimeType": "audio/wav"}])
+        );
 
         let mut refused_calls = 0usize;
         let err = apply_attach_startup(
