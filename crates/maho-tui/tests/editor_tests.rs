@@ -1007,6 +1007,39 @@ fn restores_the_owners_attachment_payloads_when_undoing_a_marker_delete() {
 }
 
 #[test]
+fn undo_restores_attachment_payload_before_owner_mutation() {
+    use maho_tui::components::editor::AttachmentState;
+    use std::collections::BTreeMap;
+    let (mut editor, _host) = create_editor(30);
+    let payloads = Rc::new(RefCell::new(Rc::new(BTreeMap::<u64, String>::new())));
+    let restored = Rc::new(RefCell::new(None));
+    let source = payloads.clone();
+    editor.snapshot_attachment_state = Some(Box::new(move || {
+        let snapshot: AttachmentState = source.borrow().clone();
+        Some(snapshot)
+    }));
+    let sink = restored.clone();
+    editor.restore_attachment_state = Some(Box::new(move |state: &AttachmentState| {
+        *sink.borrow_mut() = Some(
+            state
+                .downcast_ref::<BTreeMap<u64, String>>()
+                .expect("payload map")
+                .clone(),
+        );
+    }));
+    editor.insert_image_marker();
+    Rc::make_mut(&mut *payloads.borrow_mut()).insert(1, "A".into());
+    type_text(&mut editor, " ");
+    // The real owner uses Rc::make_mut too: snapshots share immutable payload maps.
+    *Rc::make_mut(&mut *payloads.borrow_mut())
+        .get_mut(&1)
+        .expect("image") = "mutated".into();
+    editor.handle_editor_input(UNDO);
+    assert_eq!(editor.get_text(), "[Image #1]");
+    assert_eq!(*restored.borrow(), Some(BTreeMap::from([(1, "A".into())])));
+}
+
+#[test]
 fn renumbers_the_survivor_when_a_later_marker_is_backspaced() {
     let (mut editor, _host) = create_editor(30);
     editor.insert_image_marker();

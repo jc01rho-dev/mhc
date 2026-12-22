@@ -59,6 +59,66 @@ fn hstack(children: Vec<StackChild>, options: StackOptions) -> Rc<RefCell<dyn Co
 }
 
 #[test]
+fn reuses_frame_child_renders_when_a_stack_renders_as_scroll_content() {
+    struct Counted {
+        label: Rc<RefCell<String>>,
+        count: Rc<RefCell<usize>>,
+    }
+    impl Component for Counted {
+        fn render(&mut self, _: usize) -> Vec<String> {
+            *self.count.borrow_mut() += 1;
+            vec![self.label.borrow().clone()]
+        }
+        fn invalidate(&mut self) {}
+    }
+    let label = Rc::new(RefCell::new("first".into()));
+    let count = Rc::new(RefCell::new(0));
+    let counted: Rc<RefCell<dyn Component>> = Rc::new(RefCell::new(Counted {
+        label: label.clone(),
+        count: count.clone(),
+    }));
+    let dock = vstack(
+        vec![
+            entry(counted, StackEntryOptions::default()),
+            entry(text("tail"), StackEntryOptions::default()),
+        ],
+        StackOptions::default(),
+    );
+    let root = vstack(
+        vec![
+            entry(
+                text("body"),
+                StackEntryOptions {
+                    basis: Some(StackBasis::Fixed(0)),
+                    grow: Some(1),
+                    ..Default::default()
+                },
+            ),
+            entry(
+                ScrollView::new(dock.clone(), ScrollViewOptions::default()),
+                StackEntryOptions {
+                    basis: Some(StackBasis::Auto),
+                    ..Default::default()
+                },
+            ),
+        ],
+        StackOptions::default(),
+    );
+    let first = render_layout_frame(&root, 10, 4);
+    assert_eq!(visible_lines(&first.lines), ["body", "", "first", "tail"]);
+    assert_eq!(*count.borrow(), 2);
+    *label.borrow_mut() = "second".into();
+    let second = render_layout_frame(&root, 10, 4);
+    assert_eq!(visible_lines(&second.lines), ["body", "", "second", "tail"]);
+    *label.borrow_mut() = "third".into();
+    assert_eq!(
+        visible_lines(&dock.borrow_mut().render(10)),
+        ["third", "tail"]
+    );
+    assert!(maho_tui::layout::layout_frame_lines(&dock, 10).is_none());
+}
+
+#[test]
 fn allocates_vertical_grow_space_deterministically() {
     let frame = render_layout_frame(
         &vstack(

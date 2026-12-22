@@ -1108,6 +1108,8 @@ pub struct InteractiveMode {
     /// senpi's chrome-owned footer, built once from `chrome.createFooter`.
     chrome_footer: Option<Box<dyn crate::grok::chrome::InteractiveFooter>>,
     footer: Option<Box<dyn Component>>,
+    built_in_footer: Option<crate::components::footer::FooterComponent>,
+    working_shimmer: RefCell<crate::working_status::WorkingStatusShimmer>,
     footer_data: Arc<maho_core::footer_data_provider::FooterDataProvider>,
     /// When `tick` last polled the footer's git branch and provider count.
     footer_poll_ms: Option<f64>,
@@ -3401,6 +3403,8 @@ impl InteractiveMode {
             chrome: options.chrome,
             chrome_footer: None,
             footer: None,
+            built_in_footer: None,
+            working_shimmer: RefCell::default(),
             widgets: Vec::new(),
             terminal_title: None,
             pending_bell: false,
@@ -15963,41 +15967,7 @@ impl InteractiveMode {
     /// senpi `formatWorkingStatusShimmerText`: in truecolor the working text blends the theme's dim
     /// and text colors per character; a 256-color terminal keeps the stepped dim/text/bold ramp.
     fn working_status_shimmer(&self) -> Option<Box<crate::working_status::ShimmerStyle>> {
-        if self.theme.get_color_mode() != crate::theme::ColorMode::Truecolor {
-            return None;
-        }
-        let light_theme = self.theme.name.to_lowercase().contains("light");
-        let (default_base, default_text) = if light_theme {
-            ([118., 118., 118.], [17., 17., 17.])
-        } else {
-            ([102., 102., 102.], [229., 229., 231.])
-        };
-        let parse = |ansi: String| crate::working_status::parse_ansi_rgb_foreground(&ansi);
-        let highlight =
-            parse(self.theme.get_fg_ansi(crate::theme::ThemeColor::Dim)).unwrap_or(default_base);
-        let base =
-            parse(self.theme.get_fg_ansi(crate::theme::ThemeColor::Text)).unwrap_or(default_text);
-        Some(Box::new(move |text: &str, intensity: f64| {
-            let color = crate::working_status::blend_working_status_shimmer_rgb_color(
-                crate::working_status::WorkingStatusRgbColor {
-                    r: highlight[0],
-                    g: highlight[1],
-                    b: highlight[2],
-                },
-                crate::working_status::WorkingStatusRgbColor {
-                    r: base[0],
-                    g: base[1],
-                    b: base[2],
-                },
-                intensity * 0.9,
-            );
-            format!(
-                "\x1b[1m\x1b[38;2;{};{};{}m{text}\x1b[39m\x1b[22m",
-                color.r.round() as u8,
-                color.g.round() as u8,
-                color.b.round() as u8
-            )
-        }))
+        self.working_shimmer.borrow_mut().frame_shimmer(&self.theme)
     }
 
     fn tool_component(
@@ -16858,7 +16828,12 @@ impl InteractiveMode {
                 lines.extend(widget.render(width));
             }
         }
-        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
+        let snapshot = self.footer_snapshot();
+        let mut footer = self
+            .built_in_footer
+            .take()
+            .unwrap_or_else(|| crate::components::footer::FooterComponent::new(Default::default()));
+        footer.snapshot = snapshot;
         footer.now_ms = self.clock_ms();
         footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
         footer.set_compaction_delegated(self.compaction_delegated);
@@ -16893,6 +16868,7 @@ impl InteractiveMode {
         } else {
             footer.render(width, &self.theme).expect("footer layout")
         });
+        self.built_in_footer = Some(footer);
         lines
     }
 

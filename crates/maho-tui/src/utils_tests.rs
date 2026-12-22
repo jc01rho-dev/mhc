@@ -256,6 +256,55 @@ mod wrap_ansi {
         }
     }
 
+    #[test]
+    fn splits_lines_with_the_codes_still_active_before_each_and_each_wraps_on_its_own_as_inside_the_whole_text()
+     {
+        // Markdown keeps the finished wrap of one such line across renders of a growing block.
+        let red = "\x1b[31m";
+        let bold = "\x1b[1m";
+        let underline = "\x1b[4m";
+        let reset = "\x1b[0m";
+        let link = |url: &str| format!("\x1b]8;;{url}\x1b\\");
+        assert_eq!(
+            split_lines_with_ansi(&format!("{red}first\r\nsecond\rthird{reset}\nfourth")),
+            vec![
+                format!("{red}first"),
+                format!("{red}second"),
+                format!("{red}third{reset}"),
+                "fourth".to_string(),
+            ]
+        );
+
+        let texts = [
+            "first\nsecond\r\nthird\rfourth\n\nafter a blank line".to_string(),
+            format!(
+                "{bold}bold across\nlines{reset} then plain\n{red}red {underline}underlined\r\nstill both{reset}\nnone"
+            ),
+            format!(
+                "before {}a link that runs\nover two lines{} after\nplain",
+                link("https://example.com"),
+                link("")
+            ),
+            format!(
+                "漢字かな 👨‍👩‍👧 ＡＢＣ wide\n{} and more\n",
+                "unbroken".repeat(4)
+            ),
+        ];
+        for text in &texts {
+            for width in [1, 6, 12, 80] {
+                let lines: Vec<String> = split_lines_with_ansi(text)
+                    .iter()
+                    .flat_map(|line| wrap_text_with_ansi(line, width))
+                    .collect();
+                assert_eq!(
+                    lines,
+                    wrap_text_with_ansi(text, width),
+                    "{text:?} at width {width}"
+                );
+            }
+        }
+    }
+
     const URL: &str = "https://example.com";
 
     fn osc8_input() -> String {
@@ -780,6 +829,24 @@ mod grapheme_segments {
         for text in inputs {
             let actual: Vec<&str> = graphemes(text).collect();
             assert_eq!(actual, segmenter_clusters(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_cluster_except_the_last_matches_the_whole_tail() {
+        let text = "ab 中文 👨\u{200d}👩\u{200d}👧x e\u{301}\u{323} \u{1100}\u{1161}\u{11a8}\u{ac00}\u{11a8} 🇰🇷🇯 \u{915}\u{94d}\u{937}\u{93f} 👍🏽 1\u{fe0f}\u{20e3} a\r\nb 😀 ok";
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for &start in &boundaries {
+            let whole: Vec<_> = graphemes(&text[start..]).collect();
+            for &end in boundaries.iter().filter(|&&end| end > start) {
+                let mut kept: Vec<_> = graphemes(&text[start..end]).collect();
+                kept.pop();
+                assert_eq!(kept, whole[..kept.len()], "{:?}", &text[start..end]);
+            }
         }
     }
 

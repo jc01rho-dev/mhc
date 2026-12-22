@@ -60,7 +60,14 @@ impl Component for VStack {
         let entries = visible_stack_entries(&self.stack.entries, viewport);
         let rendered: Vec<RenderedFrame> = entries
             .iter()
-            .map(|entry| entry.component.borrow_mut().render_frame(viewport.width))
+            .map(|entry| {
+                // Lines the active layout pass already rendered; that screen has no scrollback, so
+                // their settled-row metadata is not needed.
+                crate::layout::layout_frame_lines(&entry.component, viewport.width).map_or_else(
+                    || entry.component.borrow_mut().render_frame(viewport.width),
+                    |lines| RenderedFrame::new(lines.as_ref().clone()),
+                )
+            })
             .collect();
         let intrinsic_sizes: Vec<usize> = rendered.iter().map(RenderedFrame::line_count).collect();
         let sizes = allocate_stack_sizes(&entries, &intrinsic_sizes, None, self.stack.gap);

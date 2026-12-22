@@ -1001,6 +1001,29 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
 static LINE_BREAK_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\r\n|\r|\n").expect("valid regex"));
 
+/// The lines of `text` as [`wrap_text_with_ansi`] wraps them, one at a time: each after the first
+/// starts with the ANSI codes still active at the end of the lines before it. `wrap_text_with_ansi`
+/// of each is that line's part of `wrap_text_with_ansi(text, width)`.
+pub(crate) fn split_lines_with_ansi(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = LINE_BREAK_REGEX.split(text).map(str::to_string).collect();
+    if lines.len() == 1 {
+        return lines;
+    }
+    let mut tracker = AnsiCodeTracker::default();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let prefix = if index == 0 {
+            String::new()
+        } else {
+            tracker.get_active_codes()
+        };
+        update_tracker_from_text(line, &mut tracker);
+        if !prefix.is_empty() {
+            line.insert_str(0, &prefix);
+        }
+    }
+    lines
+}
+
 /// Word-wrap text preserving ANSI codes across line breaks. Lines are not padded.
 pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
