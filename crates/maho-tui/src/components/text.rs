@@ -46,7 +46,11 @@ impl Text {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
+        let text = text.into();
+        if text == self.text {
+            return;
+        }
+        self.text = text;
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
@@ -82,10 +86,10 @@ impl Component for Text {
             self.cached_text = Some(self.text.clone());
             self.cached_width = Some(width);
             self.cached_lines = Some(Vec::new());
+            self.wrap_state = None;
             return Vec::new();
         }
 
-        let normalized_text = self.text.replace('\t', "   ");
         let padding_x = self.padding_x.min(width.saturating_sub(1) / 2);
         let content_width = (width.saturating_sub(padding_x * 2)).max(1);
 
@@ -115,7 +119,7 @@ impl Component for Text {
                 (prefix, padded)
             }
             None => (
-                wrap_text_with_ansi(&normalized_text, content_width),
+                wrap_text_with_ansi(&self.text.replace('\t', "   "), content_width),
                 Vec::new(),
             ),
         };
