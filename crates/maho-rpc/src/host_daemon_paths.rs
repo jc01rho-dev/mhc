@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const HOST_DAEMON_LAYOUT: u32 = 2;
-pub const HOST_DAEMON_DIR_ENV: &str = "SENPI_RPC_HOST_DAEMON_DIR";
+/// Re-exported from `protocol_identity` so the import-time bootstrap can read it without the daemon-path graph (senpi#8515).
+pub use crate::protocol_identity::HOST_DAEMON_DIR_ENV;
 pub const HOST_STATE_FILE_MODE: u32 = 0o600;
 /// Version of the `endpoint.json` registry record.
 pub const ENDPOINT_REGISTRY_VERSION: u32 = 1;
@@ -92,6 +93,35 @@ pub fn host_daemon_directory_paths(dir: &Path) -> HostDaemonPaths {
         tui_session_file: dir.join("tui-session.json"),
     }
 }
+
+/// senpi#8515: the flags every generation uses to open the shared `stderr.log`. A fresh generation 0 truncates
+/// the log it starts over, but the handle is always append-only: without `O_APPEND`, a long-lived first writer's
+/// offset-based writes would overwrite lines a successor appended to the same inherited descriptor. The log is
+/// owner-only (0600). Later generations (`fresh == false`) only append and never truncate.
+///
+/// `std::fs::OpenOptions` refuses `truncate(true)` together with `append(true)`, so a fresh generation truncates
+/// the old file once and then opens the append-only handle every write goes through: later writes still land at
+/// the end (senpi `host-ensure-start.ts` `startHost`, senpi#8515).
+pub fn open_generation_stderr_log(path: &Path, fresh: bool) -> io::Result<fs::File> {
+    let open = |write: bool, append: bool| {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(write).append(append);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(HOST_STATE_FILE_MODE);
+        }
+        options.open(path)
+    };
+    if fresh {
+        open(true, false).and_then(|file| {
+            file.set_len(0)?;
+            Ok(file)
+        })?;
+    }
+    open(true, true)
+}
+
 pub fn generation_paths(paths: &HostDaemonPaths, instance_id: &str) -> HostGenerationPaths {
     let dir = paths.generations_dir.join(instance_id);
     HostGenerationPaths {
@@ -457,6 +487,46 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    /// senpi#8515 (upstream 27f35bb51f): every generation opens the shared `stderr.log` append-only, so a
+    /// predecessor that keeps writing through its inherited descriptor never overwrites lines a successor
+    /// appended. The fresh generation-0 open may truncate the old file once, but it still carries `O_APPEND`;
+    /// the successor only appends. Unix-only: the offset-overwrite bug is POSIX fd semantics, matching the
+    /// upstream regression's win32 skip.
+    #[cfg(unix)]
+    #[test]
+    fn a_successor_appended_lines_are_not_overwritten_by_the_first_writer() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log = temp.path().join("stderr.log");
+
+        // Generation 0 starts fresh: truncates any kept log but opens append-only.
+        let mut first = open_generation_stderr_log(&log, true).expect("fresh generation open");
+        writeln!(first, "gen0 first line").unwrap();
+
+        // The successor generation opens the same log append-only without truncating.
+        let mut successor =
+            open_generation_stderr_log(&log, false).expect("successor generation open");
+        writeln!(successor, "gen1 successor line").unwrap();
+
+        // The predecessor's long-lived descriptor writes again at its old offset; O_APPEND moves it to the end.
+        writeln!(first, "gen0 later line").unwrap();
+        writeln!(successor, "gen1 later line").unwrap();
+
+        drop(first);
+        drop(successor);
+
+        let text = fs::read_to_string(&log).expect("read shared log");
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            vec![
+                "gen0 first line",
+                "gen1 successor line",
+                "gen0 later line",
+                "gen1 later line",
+            ]
         );
     }
 }

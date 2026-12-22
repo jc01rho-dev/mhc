@@ -55,6 +55,7 @@ tempfile.workspace = true
 maho-ext-host = { path = "../maho-ext-host" }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": mcp_presenter_bootstrap.rs adopts the inherited fd 4
 # (`OwnedFd::from_raw_fd`) under a scoped allow.

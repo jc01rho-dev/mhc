@@ -110,8 +110,8 @@ fn inputs_and_events_keep_the_typescript_wire_shape() {
 }
 
 // senpi#8834: a successful HTTP upgrade can still be followed by invalid_model.
-#[tokio::test]
 #[allow(clippy::result_large_err)]
+#[tokio::test]
 async fn rejects_a_provider_refusal_before_readiness_without_changing_the_model() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
@@ -281,5 +281,109 @@ async fn streams_pcm_both_transcript_directions_and_handoffs_until_abort() {
             },
             RealtimeEvent::Closed { code: 1000 },
         ]
+    );
+}
+
+#[tokio::test]
+async fn updated_is_delivered_before_open_resolves_so_immediate_close_orders_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket");
+        let _ = next_json(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({ "type": "session.updated", "session": { "id": "rt-order" } }),
+        )
+        .await;
+        expect_close(&mut socket).await;
+    });
+    let events = Arc::new(Mutex::new(Vec::<RealtimeEvent>::new()));
+    let sink = Arc::clone(&events);
+    let session = tokio::time::timeout(
+        BOUND,
+        open_realtime_session(options(
+            address,
+            None,
+            Arc::new(move |event| sink.lock().expect("events").push(event)),
+        )),
+    )
+    .await
+    .expect("open within bound")
+    .expect("session opens");
+    // Closing immediately after open resolves must never overtake the `Updated` event.
+    session.close();
+    tokio::time::timeout(BOUND, server)
+        .await
+        .expect("server within bound")
+        .expect("server ok");
+    let recorded = events.lock().expect("events").clone();
+    assert!(
+        matches!(recorded.first(), Some(RealtimeEvent::Updated { .. })),
+        "{recorded:?}"
+    );
+    assert!(
+        matches!(recorded.last(), Some(RealtimeEvent::Closed { code: 1000 })),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn abort_during_updated_orders_events_and_rejects_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket");
+        let _ = next_json(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({ "type": "session.updated", "session": { "id": "rt-abort-race" } }),
+        )
+        .await;
+        expect_close(&mut socket).await;
+    });
+    let controller = AbortController::new();
+    let abort_on_update = controller.clone();
+    let events = Arc::new(Mutex::new(Vec::<RealtimeEvent>::new()));
+    let sink = Arc::clone(&events);
+    let result = tokio::time::timeout(
+        BOUND,
+        open_realtime_session(options(
+            address,
+            Some(controller.signal()),
+            Arc::new(move |event| {
+                let is_updated = matches!(event, RealtimeEvent::Updated { .. });
+                sink.lock().expect("events").push(event);
+                if is_updated {
+                    abort_on_update.abort(None);
+                }
+            }),
+        )),
+    )
+    .await
+    .expect("open settles within bound");
+    assert!(
+        result.is_err(),
+        "session aborted during Updated must not resolve Ok"
+    );
+    tokio::time::timeout(BOUND, server)
+        .await
+        .expect("server within bound")
+        .expect("server ok");
+    let recorded = events.lock().expect("events").clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert!(
+        matches!(recorded[0], RealtimeEvent::Updated { .. }),
+        "{recorded:?}"
+    );
+    assert!(
+        matches!(recorded[1], RealtimeEvent::Closed { code: 1000 }),
+        "{recorded:?}"
     );
 }

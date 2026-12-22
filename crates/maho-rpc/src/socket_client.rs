@@ -148,13 +148,13 @@ pub struct RpcSocketRuntime {
 }
 
 impl RpcSocketRuntime {
-    /// The process's monotonic clock, tokio timers, a probe task on the current runtime and
+    /// The process's monotonic clock, tokio timers, the stall probe every call started on this thread shares and
     /// `OMO_THREAD_READ_TRACE` from the environment; a traced failure goes to stderr.
     pub fn system() -> Self {
         Self {
             clock: Arc::new(SystemClock(std::time::Instant::now())),
             timers: Arc::new(TokioTimers),
-            probe: Arc::new(TokioStallProbe),
+            probe: SYSTEM_STALL_PROBE.with(Arc::clone),
             read_trace: std::env::var(READ_TRACE_ENV).ok(),
             log: Arc::new(|line: &str| eprintln!("{line}")),
         }
@@ -196,6 +196,13 @@ impl StallProbe for TokioStallProbe {
         });
         ProbeGuard::new(move || task.abort())
     }
+}
+
+thread_local! {
+    /// The stall probe every call started on this thread shares, so concurrent conversations run one periodic look
+    /// instead of one task each (omo 1404995f93). One per thread rather than per process: the look has to run on the
+    /// runtime that drives the caller to see that runtime stall, and a process can run several runtimes.
+    static SYSTEM_STALL_PROBE: Arc<dyn StallProbe> = Arc::new(TokioStallProbe);
 }
 
 /// Why a conversation failed. Every variant but [`RpcSocketError::Operation`] is a transport failure the socket saw.
@@ -290,6 +297,106 @@ pub struct RpcSocketOptions {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One stall probe's single periodic look and the meters attached to it (omo 1404995f93 `attachStallProbe`).
+struct SharedProbe {
+    id: u64,
+    scheduler: Arc<dyn StallProbe>,
+    ticks: Vec<(u64, ProbeTick)>,
+    running: Option<ProbeGuard>,
+}
+
+struct SharedProbes {
+    next_id: u64,
+    probes: Vec<SharedProbe>,
+}
+
+/// Every stall probe some meter is attached to right now; a probe leaves once its last meter detaches.
+static SHARED_PROBES: Mutex<SharedProbes> = Mutex::new(SharedProbes {
+    next_id: 0,
+    probes: Vec::new(),
+});
+
+/// Attaches `tick` to the one periodic look every meter on `scheduler` shares: the first meter starts the scheduler's
+/// probe, and dropping the returned guard detaches `tick` and stops the probe once no meter is attached any more.
+/// A probe's `start` never runs its tick before returning, so starting it under the registry lock is safe.
+fn attach_stall_probe(scheduler: &Arc<dyn StallProbe>, tick: ProbeTick) -> ProbeGuard {
+    let mut shared = lock(&SHARED_PROBES);
+    let tick_id = shared.next_id;
+    shared.next_id += 1;
+    let index = match shared
+        .probes
+        .iter()
+        .position(|probe| Arc::ptr_eq(&probe.scheduler, scheduler))
+    {
+        Some(index) => index,
+        None => {
+            let id = shared.next_id;
+            shared.next_id += 1;
+            shared.probes.push(SharedProbe {
+                id,
+                scheduler: Arc::clone(scheduler),
+                ticks: Vec::new(),
+                running: None,
+            });
+            shared.probes.len() - 1
+        }
+    };
+    let probe_id = shared.probes[index].id;
+    if shared.probes[index].running.is_none() {
+        let look: ProbeTick = Arc::new(move || run_shared_probe(probe_id));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scheduler.start(STALL_PROBE_MS, look)
+        })) {
+            Ok(guard) => shared.probes[index].running = Some(guard),
+            Err(payload) => {
+                if shared.probes[index].ticks.is_empty() {
+                    shared.probes.remove(index);
+                }
+                drop(shared);
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+    shared.probes[index].ticks.push((tick_id, tick));
+    ProbeGuard::new(move || detach_stall_probe(probe_id, tick_id))
+}
+
+/// One look of a shared probe: every attached meter looks, outside the registry lock.
+fn run_shared_probe(probe_id: u64) {
+    let ticks: Vec<ProbeTick> = lock(&SHARED_PROBES)
+        .probes
+        .iter()
+        .find(|probe| probe.id == probe_id)
+        .map(|probe| {
+            probe
+                .ticks
+                .iter()
+                .map(|(_, tick)| Arc::clone(tick))
+                .collect()
+        })
+        .unwrap_or_default();
+    for tick in ticks {
+        tick();
+    }
+}
+
+fn detach_stall_probe(probe_id: u64, tick_id: u64) {
+    let stopped = {
+        let mut shared = lock(&SHARED_PROBES);
+        let Some(index) = shared.probes.iter().position(|probe| probe.id == probe_id) else {
+            return;
+        };
+        let probe = &mut shared.probes[index];
+        probe.ticks.retain(|(id, _)| *id != tick_id);
+        if !probe.ticks.is_empty() {
+            return;
+        }
+        shared.probes.swap_remove(index)
+    };
+    // The last meter left: the scheduler's probe stops, outside the registry lock.
+    drop(stopped);
 }
 
 struct MeterState {
@@ -404,7 +511,7 @@ impl CallerStallMeter {
                 state.look(now, true);
             }
         });
-        state.probe = Some(self.scheduler.start(STALL_PROBE_MS, tick));
+        state.probe = Some(attach_stall_probe(&self.scheduler, tick));
     }
 }
 
@@ -614,11 +721,16 @@ async fn pump_frames(
                 conversation.state().answered = true;
                 conversation.at(ReadRpcPhase::ResponseBytes);
                 buffer.extend_from_slice(&chunk[..size]);
-                while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                // One cursor over the burst and one shift of the unterminated tail, instead of shifting the
+                // buffer once per line (omo 1404995f93).
+                let mut start = 0;
+                while let Some(offset) = buffer[start..].iter().position(|byte| *byte == b'\n') {
                     conversation.at(ReadRpcPhase::ResponseFrame);
-                    let line: Vec<u8> = buffer.drain(..=newline).collect();
-                    conversation.dispatch(&line[..newline]);
+                    let newline = start + offset;
+                    conversation.dispatch(&buffer[start..newline]);
+                    start = newline + 1;
                 }
+                buffer.drain(..start);
             }
             Err(error) => {
                 conversation.fail(RpcSocketError::from(&error), is_host_drop(error.kind()));
