@@ -246,8 +246,8 @@ mod tests {
     /// Runs `test` alone in a child process that is told, like a supervised host, its daemon directory and generation.
     /// The channels read that environment, and the signal a test sends itself reaches no other test.
     async fn run_supervised(test: &str) {
-        let daemon = tempfile::tempdir().unwrap();
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let child = tokio::process::Command::new(std::env::current_exe().expect("current exe"))
             .args([
                 "--exact",
                 &format!("host_drain_channels::tests::{test}"),
@@ -261,7 +261,7 @@ mod tests {
         let output = tokio::time::timeout(Duration::from_secs(60), child)
             .await
             .expect("the supervised run ends")
-            .unwrap();
+            .expect("child output");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
@@ -273,7 +273,7 @@ mod tests {
         let paths =
             crate::host_daemon_paths::host_daemon_directory_paths(std::path::Path::new(&daemon));
         let generation = crate::host_daemon_paths::generation_paths(&paths, "g1");
-        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        crate::host_daemon_paths::create_generation_directory(&generation).expect("generation dir");
         Some((paths, generation))
     }
 
