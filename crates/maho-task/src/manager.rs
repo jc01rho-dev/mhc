@@ -3,17 +3,23 @@
 //! its own session. Design ported from the oh-my-pi task model (executor + async job delivery +
 //! `parallel.ts` semaphore + `restore.ts` follow-up turns), adapted to process children.
 use crate::agents::AgentDefinition;
-use crate::credentials::{CredentialFailure, annotate, classify, split_model};
+use crate::child_model_scope::{ChildModelScopeUnknownError, child_model_scope};
+use crate::credentials::{
+    CredentialFailure, annotate, classify, describe_exhausted_chain, refusal_detail, refusal_of,
+    split_model, tail_chars,
+};
 use crate::ids::{IdAllocator, name_from_task};
 use crate::isolation::{TaskObserver, WorkspaceIsolation};
-use crate::models::{FallbackPlan, ModelChoice, resolve_without};
+use crate::models::{FallbackPlan, ModelChoice, resolve_without_allowed};
 use crate::record::{
-    PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
+    MODEL_CHAIN_EXHAUSTED, ModelRefusal, PendingMessage, RefusalReason, StateDir, TaskRecord,
+    TaskStatus, is_task_child, now_ms, reconcile,
 };
-use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
+use crate::runner::{CancelToken, ChildPermissions, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
 use crate::steering::{ACT_ON_RECEIVED, Admission, Transcript, read_transcript};
 use crate::summary::format_result;
+use maho_config::allowed_providers::{allowed_providers_refusal, is_provider_allowed};
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,6 +39,17 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// Like [`SettledCallback`], but hands back the [`SettledAck`] the settle waits for before waking
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
+
+/// Reads a session's current permission mode and tool exclusions for the children it starts.
+pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
+
+/// Reads the `task.allowedProviders` a session holds its launches to (`None` = every provider).
+pub type AllowedProvidersSource = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
+
+/// Reads the `provider/id` models with usable credentials of a session that starts tasks. Under a
+/// `task.allowedProviders` list it is read at each launch, resume and run, so it must report the
+/// credentials as they are then (a login made since the session started included).
+pub type AvailableModelsSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -105,6 +122,15 @@ pub struct TaskManager {
     /// Tool calls waiting to return a task's result themselves (`task_output` with `wait`), by the
     /// launch generation they wait on: a resumed run of the same id gets its own slot.
     readers: Mutex<HashMap<u64, ReaderSlot>>,
+    /// The permission mode of each session that starts tasks here, by session id; a run takes
+    /// its owner's mode when it starts.
+    permissions: Mutex<HashMap<String, PermissionSource>>,
+    /// The `task.allowedProviders` each session that starts tasks here reads now, by session id; a
+    /// launch, resume and run are held to what its owner reads then.
+    allowed_providers: Mutex<HashMap<String, AllowedProvidersSource>>,
+    /// Where each session that starts tasks here reads its available models, by session id; a
+    /// child under `task.allowedProviders` is scoped to the listed ones (omo #16712).
+    available_models: Mutex<HashMap<String, AvailableModelsSource>>,
 }
 
 /// Waiting `task_output` calls of one task, and the settled background result handed to them
@@ -294,7 +320,107 @@ impl TaskManager {
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
             readers: Mutex::default(),
+            permissions: Mutex::default(),
+            allowed_providers: Mutex::default(),
+            available_models: Mutex::default(),
         })
+    }
+
+    /// Sets where `session`'s permission mode is read for the tasks it owns.
+    pub fn set_permission_source(&self, session: &str, source: PermissionSource) {
+        lock(&self.permissions).insert(session.to_owned(), source);
+    }
+
+    /// The permission mode a run of a task owned by `owner` inherits.
+    fn child_permissions(&self, owner: Option<&str>) -> ChildPermissions {
+        let source = owner.and_then(|owner| lock(&self.permissions).get(owner).cloned());
+        source.map(|read| read()).unwrap_or_default()
+    }
+
+    /// Sets where `session` reads the `task.allowedProviders` its launches are held to.
+    pub fn set_allowed_providers_source(&self, session: &str, source: AllowedProvidersSource) {
+        lock(&self.allowed_providers).insert(session.to_owned(), source);
+    }
+
+    /// Sets where `session`'s available models are read when a task it owns is launched, resumed
+    /// or run, to scope the child under `task.allowedProviders` (omo #16712).
+    pub fn set_available_models_source(&self, session: &str, source: AvailableModelsSource) {
+        lock(&self.available_models).insert(session.to_owned(), source);
+    }
+
+    /// `task.allowedProviders` at launch (omo #16403): a child whose `model` is unlisted, names no
+    /// provider or is unset cannot be proven to stay on the list, so it is refused. The list is the
+    /// one the `owner` session reads now, else the one this manager started with. A list that
+    /// matches none of the owner's available models is refused too (omo #16712): the child's scope
+    /// would be empty, which means every model. So is an owner that has no source of available
+    /// models, which is no fault of the list.
+    fn refuse_unlisted_model(
+        &self,
+        owner: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(allowed) = self.allowed_providers_for(owner) else {
+            return Ok(());
+        };
+        let model = model.unwrap_or_default();
+        if !is_provider_allowed(model, Some(allowed.as_slice())) {
+            return Err(allowed_providers_refusal(model, &allowed));
+        }
+        self.scope_under(owner, &allowed).map(|_| ())
+    }
+
+    /// Computes the child's model scope and re-checks `model` under the same live
+    /// `task.allowedProviders` snapshot when a queued or resumed run starts (omo #16403, #16712).
+    /// Checks the scope first so a reload that leaves no available models under the list reports
+    /// `ChildModelScopeEmptyError` / `ChildModelScopeUnknownError`, then refuses a model that the
+    /// narrowed list no longer permits. Without a list the child keeps its own scope.
+    fn child_scope_for_run(
+        &self,
+        owner: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some(allowed) = self.allowed_providers_for(owner) else {
+            return Ok(None);
+        };
+        let scoped = self.scope_under(owner, &allowed)?;
+        let model = model.unwrap_or_default();
+        if !is_provider_allowed(model, Some(allowed.as_slice())) {
+            return Err(allowed_providers_refusal(model, &allowed));
+        }
+        Ok(scoped)
+    }
+
+    /// The `task.allowedProviders` the `owner` session reads now, else the one this manager started
+    /// with (`None` = every provider).
+    fn allowed_providers_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
+        let source = owner.and_then(|owner| lock(&self.allowed_providers).get(owner).cloned());
+        match source {
+            Some(read) => read(),
+            None => self.options.settings.allowed_providers.clone(),
+        }
+    }
+
+    /// The `owner` session's available models, read now; `None` when no source reports them for it.
+    fn available_models_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
+        let source = owner.and_then(|owner| lock(&self.available_models).get(owner).cloned())?;
+        Some(source())
+    }
+
+    /// The scope of a child of `owner` under the list `allowed`: the listed models among those
+    /// `owner` can use now. Refused when the list matches none, and when `owner` has no source of
+    /// available models (no scope can be computed, which is not the list's doing).
+    fn scope_under(
+        &self,
+        owner: Option<&str>,
+        allowed: &[String],
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some(available) = self.available_models_for(owner) else {
+            return Err(ChildModelScopeUnknownError {
+                allowed_providers: allowed.to_vec(),
+            }
+            .to_string());
+        };
+        child_model_scope(&available, Some(allowed)).map_err(|error| error.to_string())
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -435,6 +561,10 @@ impl TaskManager {
     /// # Errors
     /// Isolation requested without a backend, or the state directory cannot be written.
     pub fn start(self: &Arc<Self>, request: SpawnRequest) -> Result<TaskRecord, String> {
+        self.refuse_unlisted_model(
+            request.owner_session.as_deref(),
+            request.choice.model.as_deref(),
+        )?;
         if request.isolated && self.options.isolation.is_none() {
             return Err(
                 "isolated tasks need a workspace isolation backend, which this build does not provide"
@@ -517,6 +647,9 @@ impl TaskManager {
             root_session: request.root_session.clone(),
             pending_messages: Vec::new(),
             dropped_providers: Vec::new(),
+            dropped_models: Vec::new(),
+            model_refusals: Vec::new(),
+            failure_kind: None,
             pid_started_at_ms: None,
         };
         state.save(&record).map_err(|error| {
@@ -554,6 +687,8 @@ impl TaskManager {
                 "Task \"{id}\" ran isolated and cannot be resumed here"
             ));
         }
+        // A record kept from before the allowlist narrowed is held to it like a new task.
+        self.refuse_unlisted_model(record.owner_session.as_deref(), record.model.as_deref())?;
         let prompt = prompt
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -582,12 +717,17 @@ impl TaskManager {
         read_transcript(&self.options.state.sessions_dir(), &record.session_id)
     }
 
-    /// task.md Delta D4: after a failed **first** run whose text says the provider cannot
-    /// authenticate, moves the task to a model of another provider (fresh session, same first
-    /// prompt). Returns the re-queued record and the note to keep about the failed attempt.
+    /// task.md Delta D4 and omo #11355, #10832, #11343, #12182: after a failed **first** run whose
+    /// text says its model was refused, moves the task to the next designated model (fresh
+    /// session, same first prompt) at that model's own reasoning. A credential failure or an
+    /// account-wide usage limit drops the whole provider (the parent session's model stays the last
+    /// candidate of a credential failure); a model the route does not serve, a context window below
+    /// the start minimum or a limit scoped to the model drops that model only and walks the
+    /// designated chain alone. Returns the re-queued record and the note to keep about the failed
+    /// attempt; when no designated model is left, `settled` fails as `model_chain_exhausted`.
     fn reroute(
         &self,
-        settled: &TaskRecord,
+        settled: &mut TaskRecord,
         plan: Option<&FallbackPlan>,
     ) -> Option<(TaskRecord, String)> {
         let plan = plan?;
@@ -604,51 +744,88 @@ impl TaskManager {
         {
             return None;
         }
-        let (provider, id) = split_model(settled.model.as_deref()?)?;
-        let text = format!(
-            "{}\n{}",
-            settled.error.as_deref().unwrap_or_default(),
-            self.options.state.read_log_tail(&settled.id, 4_000)
-        );
-        let class = classify(&text, Some(id));
-        if !class.is_credential() {
-            return None;
-        }
+        let failed = settled.model.clone()?;
+        let (provider, id) = split_model(&failed)?;
+        let log_tail = self.options.state.read_log_tail(&settled.id, 4_000);
+        let error = settled.error.as_deref().unwrap_or_default();
+        let text = format!("{error}\n{log_tail}");
+        let refusal = refusal_of(&text, Some(id))?;
+        let entry = ModelRefusal {
+            model: failed.clone(),
+            reason: refusal.reason,
+            detail: refusal_detail(error).or_else(|| {
+                log_tail
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .and_then(refusal_detail)
+            }),
+        };
         let mut dropped = settled.dropped_providers.clone();
-        if !dropped.iter().any(|p| p == provider) {
-            dropped.push(provider.to_owned());
+        let mut dropped_models = settled.dropped_models.clone();
+        let provider_wide = refusal.drops_provider(provider, &settled.model_refusals);
+        if provider_wide {
+            if !dropped.iter().any(|p| p == provider) {
+                dropped.push(provider.to_owned());
+            }
+        } else if !dropped_models.contains(&failed) {
+            dropped_models.push(failed.clone());
         }
-        let (model, thinking) = resolve_without(plan, &dropped)?;
+        let allowed = self.allowed_providers_for(settled.owner_session.as_deref());
+        let with_parent = refusal.reason == RefusalReason::NotSignedIn;
+        let Some((model, thinking)) = resolve_without_allowed(
+            plan,
+            &dropped,
+            &dropped_models,
+            with_parent,
+            allowed.as_deref(),
+        ) else {
+            let parent_for_exhaust = plan.parent_model.as_deref().filter(|parent| {
+                allowed
+                    .as_deref()
+                    .is_none_or(|list| is_provider_allowed(parent, Some(list)))
+            });
+            self.exhaust(settled, entry, &log_tail, parent_for_exhaust);
+            return None;
+        };
         // Steers written to the refused attempt were never acted on; their pending entries ride
         // the retry's prompt, so the inbox files go and they are not reclaimed again later.
         for steer in lock(&self.steers).remove(&settled.id).unwrap_or_default() {
             let _ = std::fs::remove_file(&steer.path);
         }
-        let reason = match class {
-            CredentialFailure::Missing => "signed out",
-            _ => "credentials rejected",
+        let reason = match (refusal.reason, classify(&text, Some(id))) {
+            (RefusalReason::NotSignedIn, CredentialFailure::Missing) => "signed out",
+            (RefusalReason::NotSignedIn, _) => "credentials rejected",
+            (other, _) => other.label(),
         };
-        let note = format!(
-            "First attempt on {} failed ({reason}); retried on {model}: {}",
-            settled.model.as_deref().unwrap_or_default(),
-            settled
-                .error
-                .as_deref()
-                .unwrap_or("credential failure")
-                .trim()
-        );
+        let failure = settled
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+            .or(entry.detail.as_deref())
+            .unwrap_or(reason);
+        let note = format!("Attempt on {failed} failed ({reason}); retried on {model}: {failure}");
         let base = settled
             .model_source
             .split(" (fallback")
             .next()
             .unwrap_or_default()
             .to_owned();
+        let dropped_what = if provider_wide {
+            provider
+        } else {
+            failed.as_str()
+        };
+        let source = format!("{base} (fallback: {dropped_what} {reason})");
         let (record, ()) = self
             .update(&settled.id, |record| {
                 record.model = Some(model.clone());
                 record.thinking.clone_from(&thinking);
-                record.model_source = format!("{base} (fallback: {provider} {reason})");
+                record.model_source = source;
                 record.dropped_providers.clone_from(&dropped);
+                record.dropped_models.clone_from(&dropped_models);
+                record.model_refusals.push(entry);
                 // The failed session holds the refused turn: the retry starts a fresh one.
                 record.session_id = uuid::Uuid::new_v4().to_string();
                 record.status = TaskStatus::Queued;
@@ -662,6 +839,39 @@ impl TaskManager {
             })
             .ok()?;
         Some((record, note))
+    }
+
+    /// Fails `settled` as [`MODEL_CHAIN_EXHAUSTED`]: its error, which the parent reads in the
+    /// task result, lists every designated model that refused it and why (omo model-refusals.ts
+    /// `terminalFailureFields`).
+    fn exhaust(
+        &self,
+        settled: &mut TaskRecord,
+        last: ModelRefusal,
+        log_tail: &str,
+        parent_model: Option<&str>,
+    ) {
+        let mut refusals = settled.model_refusals.clone();
+        refusals.push(last);
+        let description = describe_exhausted_chain(settled, &refusals, parent_model);
+        let updated = self.update(&settled.id, |record| {
+            let original = record
+                .error
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|error| !error.is_empty())
+                .map_or_else(|| tail_chars(log_tail.trim(), 1_000), str::to_owned);
+            record.error = Some(if original.is_empty() {
+                description
+            } else {
+                format!("{original}\n{description}")
+            });
+            record.failure_kind = Some(MODEL_CHAIN_EXHAUSTED.to_owned());
+            record.model_refusals = refusals;
+        });
+        if let Ok((record, ())) = updated {
+            *settled = record;
+        }
     }
 
     fn launch(self: &Arc<Self>, record: TaskRecord, prompt: String, plan: Option<FallbackPlan>) {
@@ -685,7 +895,7 @@ impl TaskManager {
                 let (mut settled, ran) = manager
                     .execute(next.0, next.1, cancel.clone(), std::mem::take(&mut notes))
                     .await;
-                if let Some((record, note)) = manager.reroute(&settled, plan.as_ref()) {
+                if let Some((record, note)) = manager.reroute(&mut settled, plan.as_ref()) {
                     // Not a new task and not a new delivery: the same first prompt again,
                     // including the messages queued before the first run.
                     notes.push(note);
@@ -818,6 +1028,21 @@ impl TaskManager {
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
+        // Read at every run, so a list a reload narrowed refuses an unlisted queued/resumed model
+        // and scopes the child under the same live list.
+        let scoped_models = match self
+            .child_scope_for_run(record.owner_session.as_deref(), record.model.as_deref())
+        {
+            Ok(scope) => scope,
+            Err(error) => {
+                let outcome = RunOutcome {
+                    error: Some(error),
+                    ..RunOutcome::default()
+                };
+                drop(permit);
+                return (self.finish(record, &outcome, notes), prompt);
+            }
+        };
         let mut cwd = record.cwd.clone();
         let mut workspace = None;
         if record.isolated
@@ -853,6 +1078,7 @@ impl TaskManager {
             system_prompt_file: prompt_file.is_file().then_some(prompt_file),
             model: record.model.clone(),
             thinking: record.thinking.clone(),
+            scoped_models,
             tools: record.tools.clone(),
             exclude_tools: record.exclude_tools.clone(),
             depth: self.options.depth + 1,
@@ -861,6 +1087,7 @@ impl TaskManager {
             sessions_dir: state.sessions_dir(),
             root_session: record.root_session.clone(),
             parent_session: record.owner_session.clone(),
+            permissions: self.child_permissions(record.owner_session.as_deref()),
         };
         let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
         let pid_writer = Arc::clone(&pid_slot);
@@ -1156,6 +1383,7 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
     record.pid_started_at_ms = None;
     record.exit_code = None;
     record.error = None;
+    record.failure_kind = None;
     record.started_at_ms = now_ms();
     record.finished_at_ms = None;
     record.changed_files.clear();

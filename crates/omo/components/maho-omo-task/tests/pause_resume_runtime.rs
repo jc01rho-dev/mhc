@@ -114,3 +114,105 @@ fn held_wakes_resume_does_not_starve_the_current_thread_host_runtime() {
         senpi_task::pause::admission_barrier::AdmissionState::Open
     );
 }
+
+#[test]
+fn notify_resume_failure_respects_owner_transition_mode_and_ui_presence() {
+    use maho_ext_api::ExtensionMode;
+    use maho_omo_task::runtime_context::TaskRuntimeContext;
+    use senpi_task::completion::TransitionReason;
+
+    let ui = Arc::new(crate::support::Ui::default());
+    let mut ctx = crate::support::context();
+    ctx.ui = ui.clone();
+    ctx.mode = ExtensionMode::Tui;
+    ctx.has_ui = true;
+
+    let mut runtime = TaskRuntimeContext::new("/tmp".into());
+    runtime.capture_from(&ctx);
+
+    // Wrong owning session -> never delivered.
+    assert!(!runtime.notify_resume_failure("other-session", "warning"));
+    assert!(ui.notifications.lock().expect("notifications").is_empty());
+
+    // Transitioning out -> deferred.
+    runtime.set_transition(Some(TransitionReason::SessionSwitching));
+    assert!(!runtime.notify_resume_failure("session", "warning"));
+    runtime.set_transition(Some(TransitionReason::SessionShutdown));
+    assert!(!runtime.notify_resume_failure("session", "warning"));
+    runtime.set_transition(None);
+
+    // TUI without a bound UI -> deferred.
+    runtime.clear_ui();
+    assert!(!runtime.notify_resume_failure("session", "warning"));
+    assert!(ui.notifications.lock().expect("notifications").is_empty());
+
+    // Non-print/json modes with `has_ui == false` (e.g. RPC or detached TUI) -> deferred.
+    for mode in [ExtensionMode::Rpc, ExtensionMode::Tui] {
+        let mut headless = crate::support::context();
+        headless.ui = ui.clone();
+        headless.mode = mode;
+        headless.has_ui = false;
+        runtime.capture_from(&headless);
+        assert!(!runtime.notify_resume_failure("session", "warning"));
+    }
+    assert!(ui.notifications.lock().expect("notifications").is_empty());
+
+    // TUI with bound UI -> delivered once as a warning notification.
+    runtime.capture_from(&ctx);
+    assert!(runtime.notify_resume_failure("session", "Resume warning"));
+    assert_eq!(
+        *ui.notifications.lock().expect("notifications"),
+        vec!["Resume warning".to_string()]
+    );
+
+    // Print and Json modes emit diagnostics even when no TUI surface is attached.
+    for mode in [ExtensionMode::Print, ExtensionMode::Json] {
+        let mut headless = crate::support::context();
+        headless.mode = mode;
+        runtime.capture_from(&headless);
+        runtime.clear_ui();
+        assert!(runtime.notify_resume_failure("session", "headless warning"));
+    }
+}
+
+#[test]
+fn pause_registry_loads_legacy_singleton_pending_resume_failure_notice() {
+    use senpi_task::pause::admission_barrier::AdmissionBarrier;
+    use senpi_task::pause::registry::PauseRegistry;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pause_dir = dir.path().join("pause");
+    std::fs::create_dir_all(&pause_dir).expect("pause dir");
+    std::fs::write(
+        pause_dir.join("parent.json"),
+        serde_json::json!({
+            "parentSessionId": "parent",
+            "pauseSeq": 7,
+            "phase": "resumed",
+            "barrier": { "kind": "open" },
+            "participants": {},
+            "pendingResumeFailureNotice": {
+                "pauseSeq": 7,
+                "resumeId": "parent-resume:7",
+                "text": "Resume could not restore 1 participant (respawn_failed). Check /tasks for their status."
+            },
+            "resume": {
+                "resumeId": "parent-resume:7",
+                "childSeqCutoffs": {},
+                "installed": true,
+                "failureNoticed": false
+            }
+        })
+        .to_string(),
+    )
+    .expect("write legacy record");
+
+    let registry = PauseRegistry::new(dir.path(), AdmissionBarrier::default());
+    let loaded = registry.load("parent").expect("load").expect("record");
+    assert_eq!(loaded.pending_resume_failure_notices.len(), 1);
+    assert_eq!(loaded.pending_resume_failure_notices[0].pause_seq, 7);
+    assert_eq!(
+        loaded.pending_resume_failure_notices[0].resume_id,
+        "parent-resume:7"
+    );
+}

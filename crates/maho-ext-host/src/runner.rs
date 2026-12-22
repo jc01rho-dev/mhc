@@ -3508,7 +3508,13 @@ impl ExtensionRunner {
                 Ok(_) => {}
                 // senpi#8465: a handler that refuses the request stops it; any other failure is reported and the
                 // request goes out as if the handler had returned nothing.
-                Err(error) if is_provider_request_refusal(&error) => return Err(error),
+                Err(error)
+                    if is_provider_request_refusal(&error)
+                        || error.class.as_deref()
+                            == Some("DelegationRefusedEngineCannotEnforce") =>
+                {
+                    return Err(error);
+                }
                 Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
             }
             self.runtime.assert_active()?;

@@ -484,3 +484,248 @@ fn running_and_paused_and_suspended_tasks_have_distinct_semantics() {
         })
     );
 }
+
+#[test]
+fn child_activity_coalesces_record_scans_before_the_next_paint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting {
+        records: Mutex<Vec<TaskRecord>>,
+        listeners: Arc<Mutex<BTreeMap<String, ManagedChildListener>>>,
+        lists: AtomicUsize,
+    }
+    impl StatusUiManager for Counting {
+        fn list(&self, _: &str) -> Vec<TaskRecord> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.records.lock().expect("records").clone()
+        }
+        fn has_background_surface(&self) -> bool {
+            true
+        }
+        fn was_background(&self, _: &str) -> bool {
+            true
+        }
+        fn subscribe_child(&self, id: &str, listener: ManagedChildListener) -> Option<Unsubscribe> {
+            self.listeners
+                .lock()
+                .expect("listeners")
+                .insert(id.into(), listener);
+            let listeners = self.listeners.clone();
+            let id = id.to_owned();
+            Some(Box::new(move || {
+                listeners.lock().expect("listeners").remove(&id);
+            }))
+        }
+    }
+    let mut first = create_task_record(
+        TaskRecordInput {
+            parent_session_id: "session".into(),
+            ..Default::default()
+        },
+        Some(1),
+    )
+    .expect("record");
+    first.task_id = "st_background".into();
+    first.status = TaskStatus::Running;
+    first.notify_on_terminal = true;
+    let manager = Arc::new(Counting {
+        records: Mutex::new(vec![first]),
+        listeners: Arc::new(Mutex::new(BTreeMap::new())),
+        lists: AtomicUsize::new(0),
+    });
+    let ui = Arc::new(support::Ui::default());
+    let mut context = support::context();
+    context.ui = ui.clone();
+    context.mode = ExtensionMode::Tui;
+    let mut runtime = TaskRuntimeContext::new("/tmp".into());
+    runtime.capture_from(&context);
+    let timers = Arc::new(Timers::default());
+    let status = TaskStatusUi::new(
+        manager.clone(),
+        Arc::new(Mutex::new(runtime)),
+        timers.clone(),
+        Arc::new(|| 1000),
+        Arc::new(|| Some(80)),
+    );
+
+    status.schedule_sync();
+    assert!(
+        manager
+            .listeners
+            .lock()
+            .expect("listeners")
+            .contains_key("st_background")
+    );
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(timers.count(), 1);
+
+    let listener = manager.listeners.lock().expect("listeners")["st_background"].clone();
+    for _ in 0..32 {
+        listener(&senpi_task::shared::ManagedChildEvent {
+            event_type: "tool_execution_end".into(),
+            ..Default::default()
+        });
+    }
+    // A burst of child activity coalesces into the pending paint: no store scan, one timer.
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(timers.count(), 1);
+
+    timers.fire();
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 2);
+    assert_eq!(footer_status(&ui).map(|status| status.running), Some(1));
+
+    // Activity during the live repaint's frame adds no store scan either.
+    for _ in 0..32 {
+        listener(&senpi_task::shared::ManagedChildEvent {
+            event_type: "tool_execution_end".into(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 2);
+    assert_eq!(timers.count(), 1);
+    status.dispose();
+}
+
+#[test]
+fn subscription_does_not_reenter_when_a_child_replays_activity_synchronously() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Replaying {
+        record: TaskRecord,
+        subscriptions: AtomicUsize,
+        lists: AtomicUsize,
+    }
+    impl StatusUiManager for Replaying {
+        fn list(&self, _: &str) -> Vec<TaskRecord> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            vec![self.record.clone()]
+        }
+        fn has_background_surface(&self) -> bool {
+            true
+        }
+        fn was_background(&self, _: &str) -> bool {
+            true
+        }
+        fn subscribe_child(&self, _: &str, listener: ManagedChildListener) -> Option<Unsubscribe> {
+            if self.subscriptions.fetch_add(1, Ordering::SeqCst) == 0 {
+                listener(&senpi_task::shared::ManagedChildEvent {
+                    event_type: "tool_execution_end".into(),
+                    ..Default::default()
+                });
+            }
+            Some(Box::new(|| {}))
+        }
+    }
+    let mut record = create_task_record(
+        TaskRecordInput {
+            parent_session_id: "session".into(),
+            ..Default::default()
+        },
+        Some(1),
+    )
+    .expect("record");
+    record.task_id = "st_replay".into();
+    record.status = TaskStatus::Running;
+    record.notify_on_terminal = true;
+    let manager = Arc::new(Replaying {
+        record,
+        subscriptions: AtomicUsize::new(0),
+        lists: AtomicUsize::new(0),
+    });
+    let mut context = support::context();
+    context.ui = Arc::new(support::Ui::default());
+    context.mode = ExtensionMode::Tui;
+    let mut runtime = TaskRuntimeContext::new("/tmp".into());
+    runtime.capture_from(&context);
+    let timers = Arc::new(Timers::default());
+    let status = TaskStatusUi::new(
+        manager.clone(),
+        Arc::new(Mutex::new(runtime)),
+        timers.clone(),
+        Arc::new(|| 1000),
+        Arc::new(|| Some(80)),
+    );
+
+    status.sync_now();
+    assert_eq!(manager.subscriptions.load(Ordering::SeqCst), 1);
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 1);
+    // Only the live repaint timer remains: it superseded the paint the replayed activity queued.
+    assert_eq!(timers.count(), 1);
+    status.dispose();
+    assert_eq!(timers.count(), 0);
+}
+
+#[test]
+fn subscription_sync_reuses_a_notify_on_terminal_record_without_was_background() {
+    struct Probing {
+        records: Vec<TaskRecord>,
+        queries: Mutex<Vec<String>>,
+        subscribed: Mutex<Vec<String>>,
+    }
+    impl StatusUiManager for Probing {
+        fn list(&self, _: &str) -> Vec<TaskRecord> {
+            self.records.clone()
+        }
+        fn has_background_surface(&self) -> bool {
+            true
+        }
+        fn was_background(&self, task: &str) -> bool {
+            self.queries.lock().expect("queries").push(task.to_owned());
+            task == "st_promoted"
+        }
+        fn subscribe_child(&self, id: &str, _: ManagedChildListener) -> Option<Unsubscribe> {
+            self.subscribed
+                .lock()
+                .expect("subscribed")
+                .push(id.to_owned());
+            Some(Box::new(|| {}))
+        }
+    }
+    let mk = |id: &str, notify: bool| {
+        let mut record = create_task_record(
+            TaskRecordInput {
+                parent_session_id: "session".into(),
+                ..Default::default()
+            },
+            Some(1),
+        )
+        .expect("record");
+        record.task_id = id.into();
+        record.status = TaskStatus::Running;
+        record.notify_on_terminal = notify;
+        record
+    };
+    let manager = Arc::new(Probing {
+        records: vec![
+            mk("st_persisted", true),
+            mk("st_foreground", false),
+            mk("st_promoted", false),
+        ],
+        queries: Mutex::new(Vec::new()),
+        subscribed: Mutex::new(Vec::new()),
+    });
+    let mut context = support::context();
+    context.ui = Arc::new(support::Ui::default());
+    context.mode = ExtensionMode::Tui;
+    let mut runtime = TaskRuntimeContext::new("/tmp".into());
+    runtime.capture_from(&context);
+    let timers = Arc::new(Timers::default());
+    let status = TaskStatusUi::new(
+        manager.clone(),
+        Arc::new(Mutex::new(runtime)),
+        timers,
+        Arc::new(|| 1000),
+        Arc::new(|| Some(80)),
+    );
+
+    // schedule_sync refreshes and syncs subscriptions synchronously; the paint timer never fires
+    // here, so every was_background call counted belongs to subscription sync.
+    status.schedule_sync();
+    assert_eq!(
+        *manager.queries.lock().expect("queries"),
+        ["st_foreground", "st_promoted"]
+    );
+    assert_eq!(
+        *manager.subscribed.lock().expect("subscribed"),
+        ["st_persisted", "st_promoted"]
+    );
+    status.dispose();
+}

@@ -193,6 +193,18 @@ fn compose_task_engine_parts(
         &deps.cwd,
         &claude_dir,
     );
+    let route_registry = deps.resolve_registry.clone();
+    let live_config_for_gate: crate::planner::ResolveOmoConfig = match &resolve_config {
+        Some(resolve_config) => resolve_config.clone(),
+        None => {
+            let snapshot = deps.config.clone();
+            Arc::new(move || snapshot.clone())
+        }
+    };
+    runtime
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_live_config(live_config_for_gate);
     let planner = match resolve_config {
         Some(resolve_config) => crate::planner::create_task_child_planner_live(
             resolve_config,
@@ -250,6 +262,11 @@ fn compose_task_engine_parts(
         senpi_task::pause::native_child_pause::NativeChildPausePort,
     ));
     options.traceparent_for = Some(Arc::new(telemetry_core::read_turn_traceparent));
+    options.resolve_route_gateway = Some(Arc::new(move |provider, model_id| {
+        let registry = route_registry()?;
+        let model = registry.find(provider, model_id)?;
+        senpi_task::endpoint_host(&model)
+    }));
     options.isolation = Some(isolation_runtime);
     options.isolation_settings = isolation_settings;
     // Fork policy gate for omo #12010/#12761: absent or `true` keeps the parent-model rung.

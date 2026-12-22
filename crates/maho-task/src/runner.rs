@@ -3,13 +3,24 @@
 //! of the same task resumes it), its final answer on stdout redirected to the task's output file
 //! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
-use std::ffi::OsString;
+use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The longest command line one launch may have, not counting the terminating NUL that both
+/// limits include. Windows takes 32,767 UTF-16 units for the whole line (`CreateProcessW`); Linux
+/// takes 128 KiB for any one argument (`MAX_ARG_STRLEN`) and far more for all of them. The other
+/// systems are held to the Linux bound.
+const MAX_COMMAND_LINE: usize = if cfg!(windows) {
+    32_767 - 1
+} else {
+    128 * 1024 - 1
+};
 
 /// Cancellation shared between a run and whoever may stop it.
 #[derive(Clone, Debug)]
@@ -35,6 +46,17 @@ impl CancelToken {
     }
 }
 
+/// The permission mode a child inherits from the session that started it: that session's
+/// `--permission-preset` and `--permission` values (`None` = not set there) and its
+/// `--exclude-tools` entries, added to the child's own exclusions. A child never runs with less
+/// restriction than its parent; with no UI to ask, the child's "ask" answers are denials.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildPermissions {
+    pub preset: Option<String>,
+    pub rules: Option<String>,
+    pub exclude_tools: Vec<String>,
+}
+
 /// Everything one run needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSpec {
@@ -47,6 +69,10 @@ pub struct RunSpec {
     pub system_prompt_file: Option<PathBuf>,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// The `provider/id` models the child is scoped to under `task.allowedProviders` (never
+    /// empty; see [`crate::child_model_scope::child_model_scope`]), passed as `--models`. A
+    /// command line too long for the system, which the scope is part of, refuses the run.
+    pub scoped_models: Option<Vec<String>>,
     /// Tool allowlist (`None` = the child's defaults).
     pub tools: Option<Vec<String>>,
     pub exclude_tools: Vec<String>,
@@ -60,6 +86,8 @@ pub struct RunSpec {
     pub root_session: Option<String>,
     /// Session that spawned the task (passed to the child as `MAHO_TASK_PARENT_SESSION`).
     pub parent_session: Option<String>,
+    /// The spawning session's permission mode, read when the run starts.
+    pub permissions: ChildPermissions,
 }
 
 impl RunSpec {
@@ -130,6 +158,36 @@ impl ProcessRunner {
         std::env::current_exe().map(Self::new)
     }
 
+    /// Refuses a run of a scoped child whose command line is longer than this system takes. The
+    /// scope is part of the line and an unscoped child would use every model, so nothing is cut or
+    /// dropped to make it fit.
+    fn check_command_line(&self, spec: &RunSpec, args: &[OsString]) -> Result<(), String> {
+        let Some(scope) = &spec.scoped_models else {
+            return Ok(());
+        };
+        let line = self.leading_args.iter().chain(args);
+        let (what, used, unit) = if cfg!(windows) {
+            (
+                "command line",
+                windows_command_line_units(&self.exe, line),
+                "UTF-16 units",
+            )
+        } else {
+            (
+                "longest command-line argument",
+                line.map(|arg| arg.len()).max().unwrap_or_default(),
+                "bytes",
+            )
+        };
+        if used <= MAX_COMMAND_LINE {
+            return Ok(());
+        }
+        Err(format!(
+            "The {what} of this child is {used} {unit}, over the {MAX_COMMAND_LINE} this system allows, so the child was not started. Its model scope ({} models under {ALLOWED_PROVIDERS_SETTING}) is part of the command line and is neither cut nor dropped, because an unscoped child would use every model.",
+            scope.len()
+        ))
+    }
+
     /// The child's command-line arguments (after `leading_args`).
     pub fn args(spec: &RunSpec) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
@@ -151,6 +209,10 @@ impl ProcessRunner {
             args.push("--thinking".into());
             args.push(thinking.into());
         }
+        if let Some(scope) = &spec.scoped_models {
+            args.push("--models".into());
+            args.push(scope.join(",").into());
+        }
         if let Some(file) = &spec.system_prompt_file {
             args.push("--append-system-prompt".into());
             args.push(file.clone().into_os_string());
@@ -159,14 +221,65 @@ impl ProcessRunner {
             args.push("--tools".into());
             args.push(tools.join(",").into());
         }
-        if !spec.exclude_tools.is_empty() {
+        let mut exclude = spec.exclude_tools.clone();
+        for tool in &spec.permissions.exclude_tools {
+            if !exclude.contains(tool) {
+                exclude.push(tool.clone());
+            }
+        }
+        if !exclude.is_empty() {
             args.push("--exclude-tools".into());
-            args.push(spec.exclude_tools.join(",").into());
+            args.push(exclude.join(",").into());
+        }
+        if let Some(preset) = &spec.permissions.preset {
+            args.push("--permission-preset".into());
+            args.push(preset.into());
+        }
+        if let Some(rules) = &spec.permissions.rules {
+            args.push("--permission".into());
+            args.push(rules.into());
         }
         args.push("--".into());
         args.push(spec.prompt.clone().into());
         args
     }
+}
+
+/// UTF-16 units of the command line Windows gets for `program` and `args`, counted as
+/// `std::process::Command` builds it: the program always quoted, each argument after a space.
+fn windows_command_line_units(
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> usize {
+    let program = program.to_string_lossy().encode_utf16().count() + 2;
+    args.into_iter().fold(program, |units, arg| {
+        units + 1 + windows_argument_units(&arg.as_ref().to_string_lossy())
+    })
+}
+
+/// UTF-16 units one argument takes on that command line: quoted when empty or holding a space or
+/// tab, with a quote escaped and the backslashes before it doubled.
+fn windows_argument_units(arg: &str) -> usize {
+    let quoted = arg.is_empty() || arg.contains([' ', '\t']);
+    let mut units = if quoted { 2 } else { 0 };
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            if c == '"' {
+                // The quote gets a backslash of its own, and the ones before it are doubled.
+                units += backslashes + 1;
+            }
+            backslashes = 0;
+        }
+        units += c.len_utf16();
+    }
+    if quoted {
+        // Those before the closing quote are doubled too.
+        units += backslashes;
+    }
+    units
 }
 
 fn open(path: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -188,6 +301,10 @@ impl TaskRunner for ProcessRunner {
                 error: Some(error),
                 ..RunOutcome::default()
             };
+            let args = Self::args(spec);
+            if let Err(error) = self.check_command_line(spec, &args) {
+                return failed(error);
+            }
             let (stdout, stderr) = match (open(&spec.output_path), open(&spec.log_path)) {
                 (Ok(out), Ok(err)) => (out, err),
                 (Err(error), _) | (_, Err(error)) => {
@@ -200,7 +317,7 @@ impl TaskRunner for ProcessRunner {
             let mut command = tokio::process::Command::new(&self.exe);
             command
                 .args(&self.leading_args)
-                .args(Self::args(spec))
+                .args(&args)
                 .current_dir(&spec.cwd)
                 .envs(spec.child_env())
                 .stdin(Stdio::null())
@@ -247,6 +364,7 @@ mod tests {
             system_prompt_file: Some(dir.join("p.md")),
             model: Some("a/b".into()),
             thinking: Some("low".into()),
+            scoped_models: None,
             tools: Some(vec!["read".into(), "grep".into()]),
             exclude_tools: vec!["bash".into()],
             depth: 1,
@@ -255,7 +373,81 @@ mod tests {
             sessions_dir: dir.join("sessions"),
             root_session: None,
             parent_session: None,
+            permissions: ChildPermissions::default(),
         }
+    }
+
+    /// omo #16712: a child under `task.allowedProviders` starts scoped to the listed models.
+    #[test]
+    fn passes_the_child_model_scope_as_models() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        let args = |run: &RunSpec| -> Vec<String> {
+            ProcessRunner::args(run)
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!args(&run).contains(&"--models".to_owned()), "unscoped");
+        run.scoped_models = Some(vec!["a/b".into(), "a/c".into()]);
+        let args = args(&run);
+        let at = args.iter().position(|a| a == "--models").expect("--models");
+        assert_eq!(args[at + 1], "a/b,a/c");
+        assert!(at < args.iter().position(|a| a == "--").expect("--"));
+    }
+
+    /// The scope is part of the command line, which an operating system caps (the whole line on
+    /// Windows, each argument elsewhere): a line past the cap refuses the run before anything is
+    /// created or spawned instead of starting the child unscoped, and a scope that takes much of
+    /// the cap still goes on while the line fits.
+    #[tokio::test]
+    async fn refuses_a_command_line_too_long_for_the_system() {
+        let dir = tempfile::tempdir().expect("tmp");
+        // The executable is missing, so only a refusal made before the spawn can name the scope.
+        let runner = ProcessRunner::new(dir.path().join("missing"));
+        let mut run = spec(dir.path());
+        run.scoped_models = Some(vec!["m".repeat(MAX_COMMAND_LINE + 1)]);
+        let outcome = runner
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        let error = outcome.error.expect("refused");
+        assert!(error.contains(ALLOWED_PROVIDERS_SETTING), "{error}");
+        assert!(!error.contains("cannot start"), "{error}");
+        assert!(
+            !run.output_path.exists(),
+            "no output file for a refused run"
+        );
+        run.scoped_models = Some(vec!["m".repeat(MAX_COMMAND_LINE / 2 + 1_000)]);
+        let outcome = runner
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        assert!(
+            outcome
+                .error
+                .is_some_and(|error| error.contains("cannot start")),
+            "a scope past half the cap goes on to the spawn"
+        );
+    }
+
+    /// The Windows line is counted as `std::process::Command` builds it, so a launch is refused
+    /// only when the system would refuse it.
+    #[test]
+    fn counts_the_windows_command_line_as_std_builds_it() {
+        let units = |args: &[&str]| windows_command_line_units(Path::new("mhc"), args);
+        // The program is always quoted and each argument follows a space.
+        assert_eq!(units(&[]), 5); // "mhc"
+        assert_eq!(units(&["-p", "x"]), 10); // "mhc" -p x
+        // Empty arguments and ones with a space are quoted.
+        assert_eq!(units(&[""]), 8); // "mhc" ""
+        assert_eq!(units(&["a b"]), 11); // "mhc" "a b"
+        // A quote is escaped, and the backslashes before it are doubled.
+        assert_eq!(units(&[r#"a"b"#]), 10); // "mhc" a\"b
+        assert_eq!(units(&[r#"a\"b"#]), 12); // "mhc" a\\\"b
+        // So are those before the closing quote; elsewhere they stay as they are.
+        assert_eq!(units(&[r"a b\"]), 13); // "mhc" "a b\\"
+        assert_eq!(units(&[r"a\b"]), 9); // "mhc" a\b
+        // A character outside the BMP takes two units.
+        assert_eq!(units(&["\u{1F600}"]), 8);
     }
 
     /// task.md Delta D1 test 5: the child's environment carries the owner session.
@@ -316,6 +508,53 @@ mod tests {
                 "-starts with a dash"
             ]
         );
+    }
+
+    /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
+    /// the session that started it.
+    #[test]
+    fn carries_the_parent_permission_mode() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions = ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("bash=deny,edit:src/*=ask".into()),
+            ..ChildPermissions::default()
+        };
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let end = args.iter().position(|a| a == "--").expect("--");
+        assert_eq!(
+            &args[end - 4..],
+            [
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny,edit:src/*=ask",
+                "--",
+                "-starts with a dash"
+            ]
+        );
+    }
+
+    /// The parent's `--exclude-tools` entries reach the child, added once to its own exclusions.
+    #[test]
+    fn adds_the_parent_exclusions_to_the_child_exclusions() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions.exclude_tools = vec!["computer".into(), "bash".into(), "computer_*".into()];
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "--exclude-tools")
+            .expect("--exclude-tools");
+        assert_eq!(args[at + 1], "bash,computer,computer_*");
+        assert_eq!(args.iter().filter(|a| *a == "--exclude-tools").count(), 1);
     }
 
     #[cfg(unix)]

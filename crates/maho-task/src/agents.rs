@@ -53,6 +53,10 @@ pub const DEFAULT_AGENT: &str = "task";
 const BUNDLED: &[(&str, &str)] = &[
     ("embedded:task.md", include_str!("agents/task.md")),
     ("embedded:scout.md", include_str!("agents/scout.md")),
+    (
+        "embedded:gate-reviewer.md",
+        include_str!("agents/gate-reviewer.md"),
+    ),
 ];
 
 /// Names a definition may not use: they are reserved for the main session and anonymous children.
@@ -184,7 +188,7 @@ pub fn parse_agent(
     agent_from_fields(&fields, body, source, file_path)
 }
 
-/// The bundled agents (`task`, `scout`).
+/// The bundled agents (`task`, `scout`, `gate-reviewer`).
 pub fn bundled_agents() -> Vec<AgentDefinition> {
     BUNDLED
         .iter()
@@ -368,7 +372,7 @@ mod tests {
     fn bundled_agents_parse() {
         let agents = bundled_agents();
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["task", "scout"]);
+        assert_eq!(names, ["task", "scout", "gate-reviewer"]);
         let scout = &agents[1];
         assert!(scout.read_only);
         assert_eq!(
@@ -473,7 +477,7 @@ mod tests {
             "only-model": {"model": "x/y"}
         });
         let found = discover(&nested, Some(&agent_dir), Some(&config), true);
-        assert_eq!(found.names(), ["task", "writer"]);
+        assert_eq!(found.names(), ["task", "gate-reviewer", "writer"]);
         let task = found.get("task").expect("task");
         assert_eq!(task.description, "project task");
         assert_eq!(task.source, AgentSource::Project);

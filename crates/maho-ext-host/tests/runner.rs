@@ -2255,6 +2255,72 @@ async fn server_search_markers_reach_all_hooks_but_not_the_transport() {
     );
 }
 #[tokio::test]
+async fn before_provider_request_propagates_refusal_classes_and_reports_ordinary_errors() {
+    let second_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_second = second_ran.clone();
+    let refuse: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "provider not allowed",
+                Some("ProviderRequestRefusedError".into()),
+                None,
+            ))
+        })
+    });
+    let after: ExtensionHandler = Arc::new(move |_, _| {
+        let seen_second = seen_second.clone();
+        Box::pin(async move {
+            seen_second.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(EventResult::None)
+        })
+    });
+    let mut refused_runner = runner(vec![
+        extension("gate", EventKind::BeforeProviderRequest, refuse),
+        extension("later", EventKind::BeforeProviderRequest, after),
+    ]);
+    let err = refused_runner
+        .emit_before_provider_request(JsonValue::String("payload".into()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class.as_deref(), Some("ProviderRequestRefusedError"));
+    assert_eq!(err.message, "provider not allowed");
+    assert!(!second_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+    let cannot_enforce: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "engine cannot enforce",
+                Some("DelegationRefusedEngineCannotEnforce".into()),
+                None,
+            ))
+        })
+    });
+    let err = runner(vec![extension(
+        "gate",
+        EventKind::BeforeProviderRequest,
+        cannot_enforce,
+    )])
+    .emit_before_provider_request(JsonValue::String("payload".into()), None)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.class.as_deref(),
+        Some("DelegationRefusedEngineCannotEnforce")
+    );
+
+    let mut ordinary_runner = runner(vec![extension(
+        "ordinary",
+        EventKind::BeforeProviderRequest,
+        failure(),
+    )]);
+    let ok = ordinary_runner
+        .emit_before_provider_request(JsonValue::String("kept".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(ok, JsonValue::String("kept".into()));
+    assert_eq!(ordinary_runner.errors.len(), 1);
+}
+#[tokio::test]
 async fn context_clones_and_isolates_original_messages() {
     let handler: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
