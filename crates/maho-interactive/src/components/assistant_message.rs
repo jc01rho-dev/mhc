@@ -9,7 +9,7 @@ use maho_tui::components::text::Text;
 use maho_tui::tui::{
     Component, Container, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::assistant_render_descriptors::{
     AssistantRenderDescriptor, AssistantRenderDescriptorOptions, DescriptorKind,
@@ -18,7 +18,6 @@ use super::assistant_render_descriptors::{
 use super::markdown_transform::{
     MessageType, TransformedMarkdown, create_markdown_transform, shared_markdown_theme,
 };
-use super::render_signature::{serialize_bounded_render_summary, summarize_bounded_render_value};
 use crate::theme::{Theme, ThemeColor};
 
 const OSC133_ZONE_START: &str = "\x1b]133;A\x07";
@@ -27,15 +26,6 @@ const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 
 pub type ThinkingVisibilityOverrides = Vec<(usize, bool)>;
 pub type HandoffOpenOverrides = Vec<(usize, bool)>;
-
-fn overrides_to_value(overrides: &ThinkingVisibilityOverrides) -> Value {
-    Value::Array(
-        overrides
-            .iter()
-            .map(|(run, hidden)| Value::Array(vec![json!(run), json!(hidden)]))
-            .collect(),
-    )
-}
 
 struct ThinkingToggle {
     inner: Rc<RefCell<dyn Component>>,
@@ -110,9 +100,9 @@ impl Component for HandoffToggle {
     }
 }
 
+/// Dropped by every rebuild and invalidation, so it holds the lines of the current state at `width`.
 struct RenderCache {
     lines: Vec<String>,
-    signature: String,
     width: usize,
 }
 
@@ -166,8 +156,8 @@ pub struct AssistantMessageComponent {
     hidden_thinking_label: String,
     output_pad: usize,
     markdown_transformers: Vec<super::markdown_transform::MarkdownTransformer>,
+    /// The message the last update drew; `refresh_content` takes it so the next update rebuilds.
     last_message: Option<Value>,
-    last_message_signature: Option<String>,
     render_descriptors: Vec<AssistantRenderDescriptor>,
     markdown_slots: Vec<Option<Rc<RefCell<TransformedMarkdown>>>>,
     has_tool_calls: bool,
@@ -201,7 +191,6 @@ impl AssistantMessageComponent {
             output_pad,
             markdown_transformers,
             last_message: None,
-            last_message_signature: None,
             render_descriptors: Vec::new(),
             markdown_slots: Vec::new(),
             has_tool_calls: false,
@@ -285,8 +274,11 @@ impl AssistantMessageComponent {
         let is_streaming = is_streaming.unwrap_or(self.is_streaming);
         let streaming_changed = self.is_streaming != is_streaming;
         self.is_streaming = is_streaming;
+        // PERF-DIVERGENCE(senpi assistant-message.ts): senpi signs a message only for an update
+        // that passes the same object again, which a cloned `Value` never is: every update here is
+        // a new message, matched by its render inputs or by equality, so no update reads a
+        // signature and none is computed. Output is identical.
         let unchanged = !streaming_changed
-            && self.last_message_signature.is_some()
             && self.last_message.as_ref().is_some_and(|previous| {
                 render_inputs_match(previous, message) || previous == message
             });
@@ -294,7 +286,6 @@ impl AssistantMessageComponent {
         if unchanged {
             return;
         }
-        self.last_message_signature = Some(self.create_message_signature(message));
         self.render_cache = None;
         if streaming_changed {
             self.render_descriptors.clear();
@@ -544,36 +535,10 @@ impl AssistantMessageComponent {
         }
     }
 
-    fn create_message_signature(&self, message: &Value) -> String {
-        // Summarize the content in place and splice it into the summarized object; this equals the
-        // bounded signature of the object holding a copy of the content, without the copy.
-        let mut signature = summarize_bounded_render_value(
-            &json!({
-                "content": Value::Null,
-                "hiddenThinkingLabel": self.hidden_thinking_label,
-                "hideThinkingBlock": self.hide_thinking_block,
-                "thinkingVisibilityOverrides": overrides_to_value(&self.thinking_visibility_overrides),
-                "handoffOpenOverrides": overrides_to_value(&self.handoff_open_overrides),
-                "expanded": self.expanded,
-                "errorState": [message["diagnostics"].clone(), message["errorMessage"].clone()],
-                "stopReason": message["stopReason"].clone(),
-            }),
-            0,
-        );
-        if let Some(object) = signature.as_object_mut() {
-            object.insert(
-                String::from("content"),
-                summarize_bounded_render_value(&message["content"], 1),
-            );
-        }
-        serialize_bounded_render_summary(&signature)
-    }
-
     fn refresh_content(&mut self) {
-        let Some(message) = self.last_message.clone() else {
+        let Some(message) = self.last_message.take() else {
             return;
         };
-        self.last_message_signature = None;
         self.update_content(&message, None);
     }
 }
@@ -581,17 +546,11 @@ impl AssistantMessageComponent {
 impl Component for AssistantMessageComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.apply_pending_toggle();
-        // PERF-DIVERGENCE(senpi assistant-message.ts): upstream compares signature strings by reference; this port compares by borrow on a cache hit instead of cloning the signature String every frame. Output is identical.
-        let signature_matches = |cache: &RenderCache| {
-            cache.width == width
-                && cache.signature == self.last_message_signature.as_deref().unwrap_or_default()
-        };
         if let Some(cache) = &self.render_cache
-            && signature_matches(cache)
+            && cache.width == width
         {
             return cache.lines.clone();
         }
-        let signature = self.last_message_signature.clone().unwrap_or_default();
         let mut lines = self.content.render(width);
         if !self.has_tool_calls && !lines.is_empty() {
             if let Some(first) = lines.first_mut() {
@@ -603,7 +562,6 @@ impl Component for AssistantMessageComponent {
         }
         self.render_cache = Some(RenderCache {
             lines: lines.clone(),
-            signature,
             width,
         });
         lines
