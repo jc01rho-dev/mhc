@@ -56,7 +56,11 @@ impl Component for VStack {
         let entries = visible_stack_entries(&self.stack.entries, viewport);
         let rendered: Vec<Vec<String>> = entries
             .iter()
-            .map(|entry| entry.component.borrow_mut().render(viewport.width))
+            .map(|entry| {
+                crate::layout::layout_frame_lines(&entry.component, viewport.width)
+                    .map(|lines| lines.as_ref().clone())
+                    .unwrap_or_else(|| entry.component.borrow_mut().render(viewport.width))
+            })
             .collect();
         let intrinsic_sizes: Vec<usize> = rendered.iter().map(Vec::len).collect();
         let sizes = allocate_stack_sizes(&entries, &intrinsic_sizes, None, self.stack.gap);
