@@ -6148,7 +6148,7 @@ impl InteractiveMode {
                 .unwrap_or_default()
         };
         let is_initial = self.initial_submission.as_deref() == Some(text.as_str());
-        if !internal && !is_initial {
+        if !internal && !is_initial && self.attaches_mentioned_media(&text) {
             let cwd = self.session.cwd();
             media.extend(maho_tools::media_file::mentioned_media(
                 &text,
@@ -6176,6 +6176,17 @@ impl InteractiveMode {
             });
         }
         Ok(Some((text, options)))
+    }
+
+    /// senpi reads `@file` media only for the input its main loop starts a turn with: commands, shell input
+    /// and text queued behind a running turn or a compaction return from `onSubmit` before that.
+    fn attaches_mentioned_media(&self, text: &str) -> bool {
+        self.pending_turn.is_none()
+            && !self.host_is_streaming()
+            && !self.host_is_compacting()
+            && !text.starts_with('!')
+            && !is_builtin_command_submission(text)
+            && !self.is_extension_command(text)
     }
 
     /// senpi's `onSubmit` for direct callers: initiate the next queued submission and await the turn
@@ -6667,12 +6678,8 @@ impl InteractiveMode {
             let options = if self.is_extension_command(&text) {
                 PromptOptions::default()
             } else {
-                let cwd = self.session.cwd();
-                let media =
-                    maho_tools::media_file::mentioned_media(&text, std::path::Path::new(&cwd))?;
                 PromptOptions {
                     images: (!images.is_empty()).then_some(images),
-                    media,
                     streaming_behavior: Some(maho_ext_api::StreamingBehavior::FollowUp),
                     unknown_command_as_text: self.confirms_refused_unknown_command(&text),
                     ..Default::default()

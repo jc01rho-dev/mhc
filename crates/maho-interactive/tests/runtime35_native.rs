@@ -382,6 +382,49 @@ async fn an_initial_message_with_a_trailing_newline_keeps_its_media() {
     );
 }
 
+#[tokio::test]
+async fn a_media_mention_that_starts_a_turn_attaches_the_file() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    std::fs::write(
+        std::path::Path::new(&session.cwd()).join("clip.wav"),
+        [1u8, 2, 3],
+    )
+    .expect("clip");
+    mode.enqueue_submission("listen to @clip.wav", None);
+    mode.submit_editor().await.expect("submit");
+    let entries = session.with_session_manager(|manager| manager.entries());
+    let user = entries
+        .iter()
+        .find(|entry| entry["message"]["role"] == "user")
+        .expect("user message");
+    let audio = serde_json::json!({"type": "audio", "data": "AQID", "mimeType": "audio/wav"});
+    assert!(
+        user["message"]["content"]
+            .as_array()
+            .is_some_and(|content| content.contains(&audio)),
+        "the mentioned file is attached: {user}"
+    );
+}
+
+/// Text queued behind a running turn is sent as typed: a mention of a file that is not there does not drop it.
+#[tokio::test]
+async fn a_media_mention_behind_a_running_turn_is_sent_as_text() {
+    let (mut mode, _entered, _polls, _directory) = never_ready_mode();
+    mode.enqueue_submission("first", None);
+    mode.dispatch_submission().await.expect("first turn");
+    mode.enqueue_submission("compare with @missing.wav", None);
+    assert_eq!(
+        mode.dispatch_submission().await.expect("steered text"),
+        Some(maho_core::agent_session::PromptDisposition::Started)
+    );
+}
+
 async fn next_auth_lifecycle_event(
     mode: &mut maho_interactive::interactive_mode::InteractiveMode,
     events: &mut tokio::sync::broadcast::Receiver<
