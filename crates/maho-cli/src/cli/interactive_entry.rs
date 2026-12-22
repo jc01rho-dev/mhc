@@ -539,7 +539,7 @@ pub async fn run(
         let progress_active = &mut progress_active;
         // The first code block would otherwise load the syntax grammars on the render thread.
         maho_interactive::theme::highlight::warm_syntax_set();
-        if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
+        if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images, initial.initial_content); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).

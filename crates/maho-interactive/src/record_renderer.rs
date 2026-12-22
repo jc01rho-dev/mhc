@@ -80,7 +80,7 @@ fn message_text(content: &Value) -> String {
                 if part["type"] == "text" {
                     part["text"].as_str().unwrap_or_default().to_owned()
                 } else {
-                    "[image]".to_owned()
+                    format!("[{}]", part["type"].as_str().unwrap_or_default())
                 }
             })
             .collect::<Vec<_>>()

@@ -1285,9 +1285,13 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent
                 // events) as JSON lines, fallback diagnostics and the text result all come from the
                 // shared native print runner.
-                let initial = initial
-                    .initial_message
-                    .map(|text| (text, initial.initial_images.unwrap_or_default()));
+                let initial = initial.initial_message.map(|text| {
+                    (
+                        text,
+                        initial.initial_images.unwrap_or_default(),
+                        initial.initial_content.unwrap_or_default(),
+                    )
+                });
                 maho_rpc::print_mode::run_print_session(
                     &session,
                     mode == AppMode::Json,

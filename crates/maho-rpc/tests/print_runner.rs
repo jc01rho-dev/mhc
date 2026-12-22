@@ -86,7 +86,7 @@ async fn print_runner_drives_real_session_and_drains_native_json_events() {
     let code = maho_rpc::print_mode::run_print_session(
         &session,
         false,
-        Some(("first".into(), vec![])),
+        Some(("first".into(), vec![], vec![])),
         &[],
         &mut output,
         &mut errors,

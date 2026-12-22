@@ -1,3 +1,4 @@
+use maho_ai::types::ContentBlock;
 use maho_cli::cli::file_processor::*;
 #[tokio::test]
 async fn reads_text_strips_bom_and_skips_empty_files() {
@@ -35,6 +36,64 @@ async fn processes_real_image_as_attachment() {
         .unwrap();
     assert_eq!(result.images.len(), 1);
     assert_eq!(result.images[0].mime_type, "image/png");
+}
+// senpi block-images.test.ts `#8834`: binary media must not go through UTF-8 decoding or image resizing.
+#[tokio::test]
+async fn preserves_audio_and_video_bytes_through_read_and_at_file() {
+    use base64::Engine;
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = vec![0u8, 255, 128, 1];
+    for (kind, name, mime_type) in [
+        ("audio", "tone.WAV", "audio/wav"),
+        ("video", "clip.mp4", "video/mp4"),
+    ] {
+        let path = directory.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let expected = if kind == "audio" {
+            ContentBlock::Audio(maho_ai::types::AudioContent {
+                data,
+                mime_type: mime_type.into(),
+            })
+        } else {
+            ContentBlock::Video(maho_ai::types::VideoContent {
+                data,
+                mime_type: mime_type.into(),
+            })
+        };
+        let files = process_file_arguments(&[name.to_owned()], directory.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(files.content, vec![expected.clone()]);
+        assert!(files.images.is_empty());
+        assert_eq!(
+            files.text,
+            format!("<file name=\"{}\"></file>\n", path.display())
+        );
+        assert!(!files.text.contains('\u{FFFD}'));
+        let mentioned =
+            mentioned_media(&format!("inspect @{name} @\"{name}\""), directory.path()).unwrap();
+        assert_eq!(mentioned, vec![expected]);
+    }
+}
+#[tokio::test]
+async fn media_mentions_ignore_other_files_and_refuse_paths_outside_the_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("notes.txt"), "hello").unwrap();
+    assert!(
+        mentioned_media("read @notes.txt", directory.path())
+            .unwrap()
+            .is_empty()
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("tone.wav");
+    std::fs::write(&target, [0u8, 1]).unwrap();
+    let absolute = format!("inspect @{}", target.display());
+    assert_eq!(
+        mentioned_media(&absolute, directory.path()).unwrap_err(),
+        "Media mention outside the workspace"
+    );
+    assert!(mentioned_media("inspect @missing.wav", directory.path()).is_err());
 }
 // senpi block-images.test.ts `processFileArguments` and image-resize-callers.test.ts deferral case.
 const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";

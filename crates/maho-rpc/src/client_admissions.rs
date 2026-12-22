@@ -640,10 +640,20 @@ impl ClientAdmissions {
             if let Some(delivery) =
                 delivery_under(self.session.as_ref(), &client_message_id, &written)
             {
-                // Compare by message digest: the delivery's text (and images) against this command's.
+                // Compare by message digest: the delivery's text (and attachments) against this command's.
                 let message = command["message"].as_str().unwrap_or_default();
-                let images = command["images"].as_array().map(Vec::as_slice);
-                if delivery.digest != message_digest(message, images) {
+                let combined: Vec<Value> = match (
+                    command["type"].as_str(),
+                    command.get("content").and_then(Value::as_array),
+                ) {
+                    (Some("prompt"), Some(content)) => content
+                        .iter()
+                        .cloned()
+                        .chain(command["images"].as_array().into_iter().flatten().cloned())
+                        .collect(),
+                    _ => command["images"].as_array().cloned().unwrap_or_default(),
+                };
+                if delivery.digest != message_digest(message, Some(combined.as_slice())) {
                     return Err(AdmitError::Conflict(ClientMessageIdConflict {
                         client_message_id: client_message_id.clone(),
                     }));
@@ -663,6 +673,7 @@ impl ClientAdmissions {
                             client_message_id: Some(client_message_id.clone()),
                             client_turn_id: client_turn_id.clone(),
                             text: message.to_owned(),
+                            content: None,
                             images: None,
                             mode: crate::client_admission_record::PreparedInputMode::FollowUp,
                             enqueue_order: 0.0,
@@ -1380,6 +1391,7 @@ mod tests {
                             client_message_id: hooks.client_message_id.clone(),
                             client_turn_id: None,
                             text: "t".into(),
+                            content: None,
                             images: None,
                             mode: crate::client_admission_record::PreparedInputMode::Steer,
                             enqueue_order: 1.0,

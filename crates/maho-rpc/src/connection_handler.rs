@@ -1294,6 +1294,7 @@ async fn run_prompt_command(
 ) -> Option<RpcResponse> {
     let RpcCommandBody::Prompt {
         message,
+        content,
         images,
         client_message_id,
         streaming_behavior,
@@ -1310,6 +1311,33 @@ async fn run_prompt_command(
             if thinking_level.is_some() && session.is_streaming() && streaming_behavior.is_some() {
                 return Err("Cannot set thinkingLevel on a queued prompt; set it after the current turn completes.".to_owned());
             }
+            let media = content
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|part| {
+                            if !maho_tools::media_file::is_valid_media_part(part) {
+                                return Err("prompt content must be audio or video parts with a matching mimeType".to_owned());
+                            }
+                            let mime_type = part["mimeType"].as_str().unwrap_or_default().to_owned();
+                            let data = part["data"].as_str().unwrap_or_default().to_owned();
+                            Ok(if part["type"] == "audio" {
+                                maho_ai::types::ContentBlock::Audio(maho_ai::types::AudioContent {
+                                    data,
+                                    mime_type,
+                                })
+                            } else {
+                                maho_ai::types::ContentBlock::Video(maho_ai::types::VideoContent {
+                                    data,
+                                    mime_type,
+                                })
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
             let images = images
                 .as_ref()
                 .map(|images| {
@@ -1340,6 +1368,7 @@ async fn run_prompt_command(
             };
             Ok(maho_core::agent_session::PromptOptions {
                 images,
+                media,
                 thinking_level,
                 session_title_prompt,
                 client_message_id: client_message_id.clone(),

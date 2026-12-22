@@ -24,6 +24,34 @@ use maho_tui::tui::{Component, Container};
 use std::{cell::RefCell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
 type ImageSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ImageContent>)>;
+type MediaSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ContentBlock>)>;
+fn user_message_text_from_value(value: &serde_json::Value) -> String {
+    value["content"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            value["content"]
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| match part["type"].as_str() {
+                            Some("text") => {
+                                Some(part["text"].as_str().unwrap_or_default().to_owned())
+                            }
+                            Some("image") => None,
+                            Some(kind) => Some(format!(
+                                "[{kind}: {}]",
+                                part["mimeType"].as_str().unwrap_or_default()
+                            )),
+                            None => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        })
+}
 type CustomUiBuild = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<Box<dyn Component>, maho_ext_api::ExtensionFailure>>,
@@ -1196,6 +1224,7 @@ pub struct InteractiveMode {
     /// Copy-on-write: undo snapshots share the map by refcount; writers go through `Rc::make_mut`.
     pending_images: Rc<RefCell<Rc<BTreeMap<u64, maho_ai::types::ImageContent>>>>,
     submission_images: Rc<RefCell<ImageSubmissions>>,
+    submission_media: Rc<RefCell<MediaSubmissions>>,
     working_indicator: Option<maho_ext_api::WorkingIndicatorOptions>,
     custom_editor: Option<Box<dyn maho_tui::editor_component::EditorComponent>>,
     /// senpi `fdPath`: the managed `fd` binary for the `@` file search.
@@ -3019,6 +3048,7 @@ impl InteractiveMode {
             maho_ai::types::ImageContent,
         >::new())));
         let submission_images = Rc::new(RefCell::new(std::collections::VecDeque::new()));
+        let submission_media = Rc::new(RefCell::new(std::collections::VecDeque::new()));
         let images = pending_images.clone();
         editor.editor.on_image_markers_changed = Some(Box::new(move |order| {
             let previous = std::mem::take(&mut *images.borrow_mut());
@@ -3306,6 +3336,7 @@ impl InteractiveMode {
             managed_tool_status_started: false,
             pending_images,
             submission_images,
+            submission_media,
             session,
             events,
             _subscription: subscription,
@@ -5302,21 +5333,7 @@ impl InteractiveMode {
                     streaming: None,
                 });
                 let value = serde_json::to_value(message).expect("user message");
-                let text = value["content"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        value["content"]
-                            .as_array()
-                            .map(|parts| {
-                                parts
-                                    .iter()
-                                    .filter_map(|part| part["text"].as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default()
-                    });
+                let text = user_message_text_from_value(&value);
                 self.editor.editor.add_to_history(&text);
             }
             AgentMessage::Custom(CustomAgentMessage::Custom(message)) if message.display => {
@@ -6094,12 +6111,13 @@ impl InteractiveMode {
 
     /// Pop the next queued editor submission (draining any pending tree copies first), paired with
     /// the pinned steer options. `None` when nothing is queued.
-    async fn next_submission(&mut self) -> Option<(String, PromptOptions)> {
+    async fn next_submission(&mut self) -> Result<Option<(String, PromptOptions)>, String> {
         if self.clipboard_blocks_submission || self.park_tree_copies() {
-            return None;
+            return Ok(None);
         }
-        let text = self.submissions.borrow_mut().pop_front();
-        let text = text?;
+        let Some(text) = self.submissions.borrow_mut().pop_front() else {
+            return Ok(None);
+        };
         // senpi releases a claimed ticket once the runtime took the input: the main loop takes it here.
         if !split_internal_command(&text).1
             && let Some(ticket) = self.submission_tickets.borrow_mut().pop_front()
@@ -6120,8 +6138,26 @@ impl InteractiveMode {
                 .and_then(|index| queued.remove(index))
                 .map(|(_, images)| images)
         };
+        let mut media = {
+            let mut queued = self.submission_media.borrow_mut();
+            queued
+                .iter()
+                .position(|(submitted, _)| submitted == &text)
+                .and_then(|index| queued.remove(index))
+                .map(|(_, media)| media)
+                .unwrap_or_default()
+        };
+        let is_initial = self.initial_submission.as_deref() == Some(text.as_str());
+        if !internal && !is_initial {
+            let cwd = self.session.cwd();
+            media.extend(maho_tools::media_file::mentioned_media(
+                &text,
+                std::path::Path::new(&cwd),
+            )?);
+        }
         let mut options = PromptOptions {
             images,
+            media,
             streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
             // senpi `confirmsRefusedUnknownCommand`: the second submit of a refused text sends it
             // as a message instead of being refused again.
@@ -6139,13 +6175,13 @@ impl InteractiveMode {
                 None => maho_core::agent_session::SessionTitlePrompt::Disabled,
             });
         }
-        Some((text, options))
+        Ok(Some((text, options)))
     }
 
     /// senpi's `onSubmit` for direct callers: initiate the next queued submission and await the turn
     /// to completion. The production loop uses `dispatch_submission` instead.
     pub async fn submit_editor(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit(&text, options).await.map(Some)
@@ -6155,7 +6191,7 @@ impl InteractiveMode {
     /// without awaiting the turn. `poll_turn` advances the turn on later frames so rendering, input
     /// pumping and session-event consumption keep running while the turn is in flight.
     pub async fn dispatch_submission(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit_start(&text, options).await.map(Some)
@@ -6188,12 +6224,18 @@ impl InteractiveMode {
         &mut self,
         text: &str,
         images: Option<Vec<maho_ai::types::ImageContent>>,
+        media: Option<Vec<maho_ai::types::ContentBlock>>,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
         self.initial_submission = Some(trimmed.to_owned());
+        if let Some(media) = media.filter(|media| !media.is_empty()) {
+            self.submission_media
+                .borrow_mut()
+                .push_back((text.to_owned(), media));
+        }
         self.enqueue_submission(text, images);
     }
 
@@ -6625,8 +6667,12 @@ impl InteractiveMode {
             let options = if self.is_extension_command(&text) {
                 PromptOptions::default()
             } else {
+                let cwd = self.session.cwd();
+                let media =
+                    maho_tools::media_file::mentioned_media(&text, std::path::Path::new(&cwd))?;
                 PromptOptions {
                     images: (!images.is_empty()).then_some(images),
+                    media,
                     streaming_behavior: Some(maho_ext_api::StreamingBehavior::FollowUp),
                     unknown_command_as_text: self.confirms_refused_unknown_command(&text),
                     ..Default::default()
@@ -15161,21 +15207,7 @@ impl InteractiveMode {
                 if message.role() == "user" {
                     self.take_provisional_user_echo();
                     let value = serde_json::to_value(message).expect("serializable agent message");
-                    let text = value["content"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            value["content"]
-                                .as_array()
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter_map(|part| part["text"].as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default()
-                        });
+                    let text = user_message_text_from_value(&value);
                     // senpi `addMessageToChat` user case: a non-empty transcript gets one blank row first.
                     if !text.is_empty() && !self.chat.children().is_empty() {
                         self.chat.add_child(crate::components::exploration_transcript_container::TranscriptChild::Other(Rc::new(RefCell::new(maho_tui::components::spacer::Spacer::new(1)))));

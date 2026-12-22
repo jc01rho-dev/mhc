@@ -211,8 +211,30 @@ impl EffectSession for AgentEffectSession {
                     })
                     .collect()
             });
+            let media = prepared
+                .content
+                .map(|parts| {
+                    parts
+                        .into_iter()
+                        .map(|part| {
+                            if part.r#type == "audio" {
+                                maho_ai::types::ContentBlock::Audio(maho_ai::types::AudioContent {
+                                    data: part.data,
+                                    mime_type: part.mime_type,
+                                })
+                            } else {
+                                maho_ai::types::ContentBlock::Video(maho_ai::types::VideoContent {
+                                    data: part.data,
+                                    mime_type: part.mime_type,
+                                })
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let options = QueuedInputOptions {
                 source: Some(InputSource::Rpc),
+                media,
                 ..Default::default()
             };
             match prepared.mode {

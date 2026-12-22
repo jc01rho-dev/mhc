@@ -1,4 +1,4 @@
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -12,6 +12,7 @@ pub struct AttachStartupModel {
 pub struct AttachPrompt {
     pub text: String,
     pub images: Vec<ImageContent>,
+    pub media: Vec<ContentBlock>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,6 +51,10 @@ pub fn apply_attach_startup(
             "streamingBehavior": "followUp",
             "clientMessageId": Uuid::new_v4().to_string(),
         });
+        if !prompt.media.is_empty() {
+            command["content"] =
+                serde_json::to_value(&prompt.media).map_err(|error| error.to_string())?;
+        }
         if !prompt.images.is_empty() {
             command["images"] =
                 serde_json::to_value(&prompt.images).map_err(|error| error.to_string())?;
@@ -76,10 +81,12 @@ mod tests {
                 AttachPrompt {
                     text: "first line".into(),
                     images: Vec::new(),
+                    media: Vec::new(),
                 },
                 AttachPrompt {
                     text: "second line".into(),
                     images: Vec::new(),
+                    media: Vec::new(),
                 },
             ],
         };
