@@ -169,6 +169,9 @@ struct SessionState {
     closed: bool,
     ready: bool,
     ready_tx: Option<oneshot::Sender<Result<(), String>>>,
+    close_reason: Option<String>,
+    pending_events: std::collections::VecDeque<RealtimeEvent>,
+    delivering: bool,
 }
 
 struct Shared {
@@ -183,14 +186,47 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn drain_events(&self) {
+        loop {
+            let next = {
+                let mut state = self.state();
+                match state.pending_events.pop_front() {
+                    Some(event) => event,
+                    None => {
+                        state.delivering = false;
+                        return;
+                    }
+                }
+            };
+            (self.on_event)(next);
+        }
+    }
+
     fn finish(&self, code: u16, reason: Option<String>) {
-        let (ready, ready_tx) = {
+        let close_reason =
+            reason.unwrap_or_else(|| format!("Realtime closed during setup ({code})"));
+        let (should_drain, ready_tx) = {
             let mut state = self.state();
             if state.closed {
                 return;
             }
             state.closed = true;
-            (state.ready, state.ready_tx.take())
+            state.close_reason = Some(close_reason.clone());
+            let ready_tx = state.ready_tx.take();
+            let should_drain = if state.ready {
+                state
+                    .pending_events
+                    .push_back(RealtimeEvent::Closed { code });
+                if state.delivering {
+                    false
+                } else {
+                    state.delivering = true;
+                    true
+                }
+            } else {
+                false
+            };
+            (should_drain, ready_tx)
         };
         let listener = self
             .abort_listener
@@ -201,12 +237,38 @@ impl Shared {
             signal.remove_abort_listener(listener);
         }
         self.shutdown.cancel();
-        if ready {
-            (self.on_event)(RealtimeEvent::Closed { code });
-        } else if let Some(ready_tx) = ready_tx {
-            let reason = reason.unwrap_or_else(|| format!("Realtime closed during setup ({code})"));
-            let _ = ready_tx.send(Err(reason));
+        if should_drain {
+            self.drain_events();
         }
+        if let Some(ready_tx) = ready_tx {
+            let _ = ready_tx.send(Err(close_reason));
+        }
+    }
+
+    /// Ends setup on timeout only when `receive` has not already transitioned to `ready`.
+    /// Returns `true` when setup timed out before becoming ready (never emitting `Closed`),
+    /// or `false` when `ready` was already set so the caller can await `ready_rx`.
+    fn try_timeout(&self) -> bool {
+        let mut state = self.state();
+        if state.ready {
+            return false;
+        }
+        if !state.closed {
+            state.closed = true;
+            state.close_reason = Some(SETUP_TIMEOUT_MESSAGE.into());
+            let _ = state.ready_tx.take();
+        }
+        drop(state);
+        let listener = self
+            .abort_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((signal, listener)) = listener {
+            signal.remove_abort_listener(listener);
+        }
+        self.shutdown.cancel();
+        true
     }
 
     fn receive(&self, parsed: serde_json::Result<Value>) {
@@ -220,29 +282,58 @@ impl Shared {
         let Some(event) = decode(&value) else {
             return;
         };
-        let ready_tx = {
+        let (should_drain, ready_tx) = {
             let mut state = self.state();
             if state.closed {
                 return;
             }
-            if state.ready {
-                None
-            } else if let RealtimeEvent::Error { message, code } = &event {
+            if !state.ready
+                && let RealtimeEvent::Error { message, code } = &event
+            {
                 let reason = format!("{}: {message}", code.as_deref().unwrap_or("error"));
                 drop(state);
                 self.finish(1006, Some(reason));
                 return;
-            } else if matches!(event, RealtimeEvent::Updated { .. }) {
+            }
+            let ready_tx = if !state.ready && matches!(event, RealtimeEvent::Updated { .. }) {
                 state.ready = true;
                 state.ready_tx.take()
             } else {
                 None
-            }
+            };
+            state.pending_events.push_back(event);
+            let should_drain = if state.delivering {
+                false
+            } else {
+                state.delivering = true;
+                true
+            };
+            (should_drain, ready_tx)
         };
-        if let Some(ready_tx) = ready_tx {
-            let _ = ready_tx.send(Ok(()));
+        // Deliver `Updated` before resolving `open_realtime_session`, so an immediate `session.close()`
+        // or concurrent abort always observes `Updated` before `Closed`.
+        if should_drain {
+            self.drain_events();
         }
-        (self.on_event)(event);
+        if let Some(ready_tx) = ready_tx {
+            let closed_reason = {
+                let state = self.state();
+                state.closed.then(|| {
+                    state
+                        .close_reason
+                        .clone()
+                        .unwrap_or_else(|| ABORTED_MESSAGE.into())
+                })
+            };
+            match closed_reason {
+                Some(reason) => {
+                    let _ = ready_tx.send(Err(reason));
+                }
+                None => {
+                    let _ = ready_tx.send(Ok(()));
+                }
+            }
+        }
     }
 }
 
@@ -284,6 +375,9 @@ pub async fn open_realtime_session(options: RealtimeOptions) -> Result<RealtimeS
             closed: false,
             ready: false,
             ready_tx: Some(ready_tx),
+            close_reason: None,
+            pending_events: std::collections::VecDeque::new(),
+            delivering: false,
         }),
         on_event,
         shutdown: CancellationToken::new(),
@@ -317,13 +411,21 @@ pub async fn open_realtime_session(options: RealtimeOptions) -> Result<RealtimeS
         Ok(Ok(Ok(()))) => Ok(session),
         Ok(Ok(Err(reason))) => Err(reason),
         Ok(Err(_)) => Err(String::from("Realtime closed during setup")),
-        Err(_) => {
-            if let Ok(Ok(())) = ready_rx.try_recv() {
-                return Ok(session);
+        Err(_) => match ready_rx.try_recv() {
+            Ok(Ok(())) => Ok(session),
+            Ok(Err(reason)) => Err(reason),
+            Err(_) => {
+                if shared.try_timeout() {
+                    Err(SETUP_TIMEOUT_MESSAGE.into())
+                } else {
+                    match ready_rx.await {
+                        Ok(Ok(())) => Ok(session),
+                        Ok(Err(reason)) => Err(reason),
+                        Err(_) => Err(String::from("Realtime closed during setup")),
+                    }
+                }
             }
-            shared.finish(1006, Some(SETUP_TIMEOUT_MESSAGE.into()));
-            Err(SETUP_TIMEOUT_MESSAGE.into())
-        }
+        },
     }
 }
 

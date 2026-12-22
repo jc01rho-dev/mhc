@@ -3,12 +3,25 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::OnceLock};
 pub const HOST_GENERATION_ENV: &str = "SENPI_RPC_HOST_GENERATION";
 pub const HOST_INSTANCE_ID_ENV: &str = "SENPI_RPC_HOST_INSTANCE_ID";
+
+/// Absolute daemon directory handed to a spawned host (senpi `HOST_DAEMON_DIR_ENV`). Owned here so the import-time
+/// bootstrap can tell a supervised host child without loading the daemon-path graph (senpi#8515).
+pub const HOST_DAEMON_DIR_ENV: &str = "SENPI_RPC_HOST_DAEMON_DIR";
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 pub fn resolve_instance_id(value: Option<&str>) -> String {
     value
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+/// senpi `presentInstanceId`: an instance id counts only when it is non-blank; the trimmed spelling is returned.
+pub fn present_instance_id(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
 }
 pub fn host_instance_id() -> &'static str {
     INSTANCE_ID
@@ -327,5 +340,14 @@ mod tests {
             )
             .expect("same")
         );
+    }
+    #[test]
+    fn no_extensions_flag_is_parsed_and_changes_profile_id() {
+        let discovering = socket_host_launch_profile(&[], "/root").expect("discovering");
+        let isolated =
+            socket_host_launch_profile(&["--no-extensions".to_owned()], "/root").expect("isolated");
+        assert!(!discovering.core.no_extensions);
+        assert!(isolated.core.no_extensions);
+        assert_ne!(discovering.profile_id, isolated.profile_id);
     }
 }

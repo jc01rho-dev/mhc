@@ -23,6 +23,10 @@ pub struct SessionEffectStatusRecord {
     pub kind: EffectKind,
     pub state: EffectState,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_request: Option<crate::effect_record::ModelRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durable_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<EffectOutcome>,
@@ -46,6 +50,8 @@ pub fn effect_status_record(
         effect_id: status.effect_id.clone(),
         kind: status.kind,
         state: status.state,
+        model_request: status.model_request.clone(),
+        durable_session_id: Some(status.durable_session_id.clone()),
         disposition: status.disposition.clone(),
         outcome: status.outcome.clone(),
         by: status.by.clone(),
@@ -175,6 +181,7 @@ mod tests {
             accepted_at: None,
             updated_at: None,
             session_id: None,
+            model_request: None,
             durable_session_id: "d".into(),
         }
     }
@@ -208,7 +215,7 @@ mod tests {
         let record = effect_status_record("sub", 3, "s", &status("e"), "t");
         assert_eq!(
             serde_json::to_value(record).expect("wire"),
-            serde_json::json!({"type":"effect_status","subscriptionId":"sub","seq":3,"sessionId":"s","effectId":"e","kind":"abort","state":"done","at":"t"})
+            serde_json::json!({"type":"effect_status","subscriptionId":"sub","seq":3,"sessionId":"s","effectId":"e","kind":"abort","state":"done","durableSessionId":"d","at":"t"})
         );
     }
 

@@ -789,11 +789,65 @@ pub fn build_rpc_session_state_with_dialogs(
             state["entries"] = serde_json::Value::Array(entries);
         }
     }
+
+    // senpi#8849: report session quiescence with each state snapshot.
+    let lifecycle_value = state
+        .get("lifecycle")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(quiescence) =
+        session_quiescence_value(session, &lifecycle_value, 0, pending_dialogs.len())
+    {
+        state["quiescence"] = quiescence;
+    }
     state
+}
+/// senpi `sessionQuiescence(state, live)` over the live session: the snapshot's quiescence facts with the
+/// question and dialog counts the state carries (senpi#8849, 3124d9ba5c).
+pub(crate) fn session_quiescence_value(
+    session: &AgentSession,
+    lifecycle_value: &serde_json::Value,
+    pending_questions: usize,
+    pending_dialogs: usize,
+) -> Option<serde_json::Value> {
+    let lifecycle = serde_json::from_value::<maho_core::session_lifecycle_types::SessionLifecycle>(
+        lifecycle_value.clone(),
+    )
+    .ok()?;
+    let holds: Vec<String> = session
+        .holds()
+        .iter()
+        .map(|hold| hold.kind.as_str().to_owned())
+        .collect();
+    let (activity_busy, _) = session.owned_activity();
+    let facts = maho_core::session_quiescence::SessionQuiescenceFacts {
+        lifecycle,
+        holds,
+        activity_busy,
+        is_streaming: session.is_streaming(),
+        is_compacting: session.is_compacting(),
+        is_bash_running: session.is_bash_running(),
+        run_paused: session.run_paused(),
+        pending_message_count: session.pending_message_count(),
+        paused_held_input_count: session.paused_held_input_count(),
+        pending_questions,
+        pending_dialogs,
+        retry_wait_until: session.retry_wait().map(|wait| wait.until.clone()),
+        engine_turn_cap: session.engine_turn_cap().is_some(),
+        blocked_by_history: session.blocked_by_history().is_some(),
+    };
+    let live = maho_core::session_quiescence::SessionQuiescenceLive {
+        input_admission_pending: session.external_admission().has_input_work(),
+        pending_delivery: session.external_admission().has_pending_deliveries()
+            || session.has_pending_bash_messages(),
+        retrying: session.is_retrying(),
+    };
+    let quiescence = maho_core::session_quiescence::session_quiescence(&facts, &live);
+    serde_json::to_value(quiescence).ok()
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 24] = [
+const CLASSIC_CAPABILITIES: [&str; 25] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -812,6 +866,7 @@ const CLASSIC_CAPABILITIES: [&str; 24] = [
     "tool_barrier",
     crate::rpc_types::USER_ACTIVITY_CAPABILITY,
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
+    crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
     crate::custom_capability::PERSON_INPUTS_CAPABILITY,
     crate::custom_capability::STOP_KEEP_PERSON_QUEUED_CAPABILITY,
@@ -846,13 +901,21 @@ fn effect_context(
             session.session_id()
         )
     });
+    let effects: std::sync::Arc<dyn crate::effect_session::EffectSession> = std::sync::Arc::new(
+        crate::agent_effect_session::AgentEffectSession::new(session.clone(), route.clone()),
+    );
     if EFFECT_ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(route.clone())
     {
+        let subscription = crate::agent_effect_session::AgentEffectSession::observe(
+            session,
+            std::sync::Arc::clone(&effects),
+        );
         let released = route.clone();
         session.add_tool_context_disposer(move || {
+            drop(subscription);
             crate::client_admissions::ClientAdmissions::forget(&released);
             crate::effect_ledger::EffectLedger::forget(&released);
             EFFECT_ROUTES
@@ -862,10 +925,7 @@ fn effect_context(
         });
     }
     crate::effect_commands::EffectCommandContext {
-        session: std::sync::Arc::new(crate::agent_effect_session::AgentEffectSession::new(
-            session.clone(),
-            route,
-        )),
+        session: effects,
         // senpi `options.clientInfo?.connectionId() ?? "local"`: this handler serves one local connection.
         by: crate::effect_record::EffectActor {
             connection_id: "local".into(),
@@ -962,7 +1022,8 @@ pub async fn handle_session_command(
     }
     dispatch_session_command(session, command, None, None, None, None).await
 }
-/// Prompts run in their own boxed future so the large generic command future is not polled beneath the agent run.
+/// Prompts and steer/follow_up commands run in their own heap-allocated futures so the large
+/// generic command future is not materialized or polled beneath an agent run.
 async fn dispatch_session_command(
     session: &AgentSession,
     command: &RpcCommand,
@@ -972,16 +1033,28 @@ async fn dispatch_session_command(
     last_abort_source: Option<&LastAbortSource>,
 ) -> Option<RpcResponse> {
     if matches!(command.body, RpcCommandBody::Prompt { .. }) {
-        return Box::pin(run_prompt_command(session, command, sink)).await;
+        return maho_agent::heap_future::heap_future(|| run_prompt_command(session, command, sink))
+            .await;
     }
-    Box::pin(handle_session_command_with_sink(
-        session,
-        command,
-        sink,
-        active_logins,
-        ui,
-        last_abort_source,
-    ))
+    if matches!(
+        command.body,
+        RpcCommandBody::Steer { .. } | RpcCommandBody::FollowUp { .. }
+    ) {
+        return maho_agent::heap_future::heap_future(|| {
+            run_queued_input_command(session, command, sink)
+        })
+        .await;
+    }
+    maho_agent::heap_future::heap_future(|| {
+        handle_session_command_with_sink(
+            session,
+            command,
+            sink,
+            active_logins,
+            ui,
+            last_abort_source,
+        )
+    })
     .await
 }
 /// senpi connection-handler.ts: a `MissingSessionCwdError` is answered with
@@ -1435,6 +1508,162 @@ async fn run_prompt_command(
         Some(command_response(session, command, "prompt", result))
     }
 }
+/// `steer`/`follow_up` with `whenIdle: "start"` can run a full agent turn through `session.prompt`,
+/// so it runs outside `handle_session_command_with_sink` in its own heap-allocated future
+/// (mirroring `run_prompt_command`).
+async fn run_queued_input_command(
+    session: &AgentSession,
+    command: &RpcCommand,
+    sink: Option<RpcRecordSink>,
+) -> Option<RpcResponse> {
+    let (kind, message, images, enqueue_order, client_message_id, when_idle) = match &command.body {
+        RpcCommandBody::Steer {
+            message,
+            images,
+            enqueue_order,
+            client_message_id,
+            when_idle,
+        } => (
+            "steer",
+            message,
+            images,
+            *enqueue_order,
+            client_message_id,
+            when_idle,
+        ),
+        RpcCommandBody::FollowUp {
+            message,
+            images,
+            enqueue_order,
+            client_message_id,
+            when_idle,
+        } => (
+            "follow_up",
+            message,
+            images,
+            *enqueue_order,
+            client_message_id,
+            when_idle,
+        ),
+        _ => unreachable!("only steer and follow_up commands are routed here"),
+    };
+    let start_turn = when_idle.as_deref() == Some("start");
+    let images = images
+        .as_ref()
+        .map(|images| {
+            images
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<Vec<maho_ai::types::ImageContent>, _>>()
+        })
+        .transpose();
+    let result = match images {
+        Err(error) => Err(error.to_string()),
+        Ok(images) => {
+            if when_idle
+                .as_deref()
+                .is_some_and(|value| value != "queue" && value != "start")
+            {
+                return Some(coded_error(
+                    command,
+                    kind,
+                    format!(
+                        "whenIdle must be \"queue\" or \"start\", not {}",
+                        when_idle.as_deref().unwrap_or("")
+                    ),
+                    crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
+                ));
+            }
+            // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
+            // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
+            let person_started = crate::multi_session_host::CURRENT_PERSON_INPUT
+                .try_with(|person| *person)
+                .unwrap_or(false);
+            if start_turn {
+                // `PromptOptions` starts a turn directly or falls back to `streaming_behavior` without an explicit
+                // `enqueue_order` field; ordering is only honored on the pure queue (`whenIdle: "queue"`) path.
+                let streaming_behavior = if kind == "steer" {
+                    maho_ext_api::StreamingBehavior::Steer
+                } else {
+                    maho_ext_api::StreamingBehavior::FollowUp
+                };
+                let mut options = maho_core::agent_session::PromptOptions {
+                    images,
+                    streaming_behavior: Some(streaming_behavior),
+                    source: Some(maho_ext_api::InputSource::Rpc),
+                    client_message_id: client_message_id.clone(),
+                    person_started,
+                    ..Default::default()
+                };
+                // A live connection's sink answers as soon as the session admits the input, like
+                // run_prompt_command, instead of holding the reply until the whole turn finishes.
+                let admitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                if let Some(sink) = sink {
+                    let admitted = admitted.clone();
+                    let id = command.id.clone();
+                    let session_id = command.session_id.clone();
+                    let kind_owned = kind.to_owned();
+                    options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
+                        if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        let disposition = match disposition {
+                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Queued => "queued",
+                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                        };
+                        let mut record = serde_json::json!({"type":"response","command":kind_owned,"success":true,"data":{"disposition":disposition}});
+                        if let Some(id) = &id {
+                            record["id"] = id.clone().into();
+                        }
+                        if let Some(session_id) = &session_id {
+                            record["sessionId"] = session_id.clone().into();
+                        }
+                        sink(record);
+                    }));
+                }
+                // Heap-allocated: the prompt future is large and would otherwise be materialized in this frame.
+                let prompt = maho_agent::heap_future::heap_future(|| {
+                    session.prompt(message, options)
+                })
+                .await
+                .map(|disposition| {
+                    Some(serde_json::json!({
+                        "disposition": match disposition {
+                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Queued => "queued",
+                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                        }
+                    }))
+                });
+                // The admitted callback already answered this command; its own result is not a second reply.
+                if admitted.load(std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                prompt
+            } else {
+                let options = QueuedInputOptions {
+                    enqueue_order: enqueue_order.map(|order| order as u64),
+                    source: Some(maho_ext_api::InputSource::Rpc),
+                    from_prompt: false,
+                    client_message_id: client_message_id.clone(),
+                    person_started,
+                    ..Default::default()
+                };
+                if kind == "steer" {
+                    session.steer(message, images, options).await.map(|()| None)
+                } else {
+                    session
+                        .follow_up(message, images, options)
+                        .await
+                        .map(|()| None)
+                }
+            }
+        }
+    };
+    Some(command_response(session, command, kind, result))
+}
 /// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
 /// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
 /// when the limit lifts.
@@ -1657,18 +1886,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ExportHtml{output_path,theme_name}=> {
             ("export_html", session.export_to_html(output_path.as_deref(), theme_name.as_deref()).map(|path|Some(serde_json::json!({"path":path}))))
         },
-        RpcCommandBody::Steer{message,images,enqueue_order,client_message_id}|RpcCommandBody::FollowUp{message,images,enqueue_order,client_message_id}=>{
-            let kind=if matches!(&command.body,RpcCommandBody::Steer{..}){"steer"}else{"follow_up"};
-            let images=images.as_ref().map(|images|images.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<maho_ai::types::ImageContent>,_>>()).transpose();
-            let result=match images{Err(error)=>Err(error.to_string()),Ok(images)=>{
-                // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
-                // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
-                let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
-                let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),person_started,..Default::default()};
-                if kind=="steer"{session.steer(message,images,options).await}else{session.follow_up(message,images,options).await}
-            }};
-            (kind,result.map(|()|None))
-        },
+        RpcCommandBody::Steer{..}|RpcCommandBody::FollowUp{..}=>unreachable!("steer and follow_up commands are routed to run_queued_input_command"),
         RpcCommandBody::GetSteeringMessages=>("get_steering_messages",Ok(Some(serde_json::json!({"messages":session.get_steering_messages()})))),
         RpcCommandBody::GetFollowUpMessages=>("get_follow_up_messages",Ok(Some(serde_json::json!({"messages":session.get_follow_up_messages()})))),
         RpcCommandBody::ClearQueue{abort_will_follow}=>{let cleared=session.clear_queue(abort_will_follow.unwrap_or(false));let ordered=cleared.ordered.iter().map(rpc_queued_input).collect::<Vec<_>>();("clear_queue",Ok(Some(serde_json::json!({"steering":cleared.steering,"followUp":cleared.follow_up,"ordered":ordered}))))},
@@ -1708,7 +1926,13 @@ async fn handle_session_command_with_sink(
             })
         }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
-        RpcCommandBody::SetModel{provider,model_id}=>{
+        RpcCommandBody::SetModel{provider,model_id,scope,effect_id,settings_revision,expected_durable_session_id}=>{
+            if effect_id.is_some()||settings_revision.is_some()||expected_durable_session_id.is_some()||scope.as_ref().is_some_and(|value|!value.is_string()){
+                let value=serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
+                let ctx=effect_context(session,command.session_id.clone());
+                let answer=crate::effect_commands::run_set_model(&ctx,&value).await;
+                return Some(effect_response(command,answer));
+            }
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
             let result=if let Some(model)=model{session.set_session_model(model.clone()).await.map(|change|{let mut value=serde_json::json!(model);if let Some(name)=change.and_then(|change|change.system_prompt_name){value["systemPromptName"]=name.into();}Some(value)})}else{Err(format!("Model not found: {provider}/{model_id}"))};("set_model",result)
         },
@@ -2785,6 +3009,8 @@ pub struct RpcConnectionHandler {
     /// senpi `options.toolRuntime`: a single-session `--mode rpc` process advertises its `--tool-runtime` as
     /// `tool_runtime:<value>`.
     tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
+    /// senpi `options.realtimeAudio`: only the dedicated stdio rpc process hands `realtime` a private stream.
+    realtime: Option<std::sync::Arc<crate::realtime::RpcRealtime>>,
     /// senpi `sessionControl`: the session's `registerControlEndpoint` host and the `wake` command's target.
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
     /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
@@ -3095,6 +3321,7 @@ impl RpcConnectionHandler {
             relocation: Default::default(),
             connection_roles: Default::default(),
             tool_runtime: None,
+            realtime: None,
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
             dialog_binding,
@@ -3106,6 +3333,14 @@ impl RpcConnectionHandler {
         tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
     ) -> Self {
         self.tool_runtime = tool_runtime;
+        self
+    }
+    /// senpi `options.realtimeAudio`: the single-session stdio process advertises `realtime_audio` and serves
+    /// `realtime` (senpi 1e72dc85b0).
+    pub fn with_realtime_audio(mut self, realtime_audio: bool) -> Self {
+        if realtime_audio {
+            self.realtime = Some(std::sync::Arc::new(crate::realtime::RpcRealtime::default()));
+        }
         self
     }
     pub fn with_connection_roles(
@@ -3351,6 +3586,29 @@ impl RpcConnectionHandler {
             return Ok(None);
         }
         let kind = parsed.as_ref().and_then(|value| value["type"].as_str());
+        if kind == Some("realtime")
+            && let Some(command) = &parsed
+        {
+            let result = match self.answer_realtime(command).await {
+                Ok(()) => crate::rpc_types::RpcResponseResult::Success { data: None },
+                Err(error) => crate::rpc_types::RpcResponseResult::Error {
+                    error,
+                    error_code: None,
+                    error_data: None,
+                },
+            };
+            return crate::jsonl::serialize_json_line(&crate::rpc_types::RpcResponse {
+                id: command
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: "realtime".into(),
+                session_id: None,
+                result,
+            })
+            .map(Some);
+        }
         if kind == Some("host_response")
             && let Some(frame) = &parsed
         {
@@ -3594,20 +3852,30 @@ impl RpcConnectionHandler {
         let result = crate::multi_session_host::CURRENT_PERSON_INPUT
             .scope(
                 person_input,
-                handle_input_line_with_login_state(
-                    &self.session,
-                    line,
-                    Some(self.ui.out.clone()),
-                    Some(self.active_logins.clone()),
-                    Some(self.ui.clone()),
-                    Some(&self.last_abort_source),
-                    true,
-                ),
+                maho_agent::heap_future::heap_future(|| {
+                    handle_input_line_with_login_state(
+                        &self.session,
+                        line,
+                        Some(self.ui.out.clone()),
+                        Some(self.active_logins.clone()),
+                        Some(self.ui.clone()),
+                        Some(&self.last_abort_source),
+                        true,
+                    )
+                }),
             )
             .await;
         if replaces {
             self.local_replacements
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if replaces
+            && let Some(realtime) = &self.realtime
+            && let Ok(Some(line)) = &result
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|record| record["success"] == true)
+        {
+            realtime.close();
         }
         if kind == Some("get_state")
             && let Ok(Some(line)) = &result
@@ -3617,17 +3885,29 @@ impl RpcConnectionHandler {
         {
             // senpi `pendingDialogs`: every binding of this session still holds its dialogs open here, so a
             // dialog raised before this connection attached (senpi#6535) is listed too.
-            record["data"]["pendingDialogs"] =
-                crate::session_extension_ui_requests::session_pending_dialogs(
-                    &self.session.session_id(),
-                )
-                .into();
-            record["data"]["pendingQuestions"] = self
+            let pending_dialogs = crate::session_extension_ui_requests::session_pending_dialogs(
+                &self.session.session_id(),
+            );
+            let pending_questions = self
                 .questions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_questions(now_ms() as u64)
-                .into();
+                .pending_questions(now_ms() as u64);
+            // senpi 3124d9ba5c builds quiescence from a state that already carries these live counts.
+            let lifecycle_value = record["data"]
+                .get("lifecycle")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(quiescence) = session_quiescence_value(
+                &self.session,
+                &lifecycle_value,
+                pending_questions.len(),
+                pending_dialogs.len(),
+            ) {
+                record["data"]["quiescence"] = quiescence;
+            }
+            record["data"]["pendingDialogs"] = pending_dialogs.into();
+            record["data"]["pendingQuestions"] = pending_questions.into();
             return crate::jsonl::serialize_json_line(&record).map(Some);
         }
         if kind == Some("get_protocol_info")
@@ -3640,14 +3920,40 @@ impl RpcConnectionHandler {
                 .iter()
                 .filter_map(|capability| capability.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
-            record["data"]["capabilities"] = serde_json::json!(classic_protocol_capabilities(
+            let mut capabilities = classic_protocol_capabilities(
                 &capabilities,
                 self.tool_runtime,
                 CLASSIC_BASE_CAPABILITIES,
-            ));
+            );
+            if self.realtime.is_some()
+                && !capabilities
+                    .iter()
+                    .any(|capability| capability == "realtime_audio")
+            {
+                capabilities.push("realtime_audio".into());
+            }
+            record["data"]["capabilities"] = serde_json::json!(capabilities);
             return crate::jsonl::serialize_json_line(&record).map(Some);
         }
         result
+    }
+    /// senpi `case "realtime"`: the stdio process owns one private stream per connection; audio never reaches
+    /// the session history or the host fanout.
+    async fn answer_realtime(&self, command: &serde_json::Value) -> Result<(), String> {
+        let Some(realtime) = &self.realtime else {
+            return Err("Realtime audio requires single-session stdio RPC.".into());
+        };
+        let input = command
+            .get("input")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let out = self.ui.out.clone();
+        let emit: maho_ai::api::openai_realtime::RealtimeEventHandler =
+            std::sync::Arc::new(move |event| {
+                let event = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
+                (out)(serde_json::json!({"type": "realtime_event", "event": event}));
+            });
+        realtime.handle(&self.session, &input, emit).await
     }
     fn out_record(&self, record: serde_json::Value) {
         (self.ui.out)(record);
@@ -3757,6 +4063,9 @@ impl RpcConnectionHandler {
         }
     }
     pub async fn release(&self) {
+        if let Some(realtime) = &self.realtime {
+            realtime.close();
+        }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
         self.grant_presentation
@@ -4600,6 +4909,7 @@ mod new_session_tests {
                 "tool_barrier",
                 "user_activity",
                 "session_model_scope",
+                "session_model_apply_v1",
                 "resume_session",
                 "person_inputs",
                 "stop_keep_person_queued",
@@ -6728,6 +7038,661 @@ mod connection_events_tests {
         assert_eq!(resolved[0]["outcome"], "timed_out");
         assert_eq!(resolved[0]["requestId"], "req_timeout");
         capable.release().await;
+    }
+    /// senpi 1e72dc85b0: `realtime` is served only by the dedicated stdio rpc handler, which advertises
+    /// `realtime_audio`; a host binding refuses it and never lists the capability.
+    #[tokio::test]
+    async fn realtime_audio_is_only_served_and_advertised_by_the_stdio_handler() {
+        let session = session();
+        let (host, _) = handler(&session, &[]).await;
+        let refused = answer(
+            &host,
+            serde_json::json!({"id":"rt","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(refused["success"], false);
+        assert_eq!(
+            refused["error"],
+            "Realtime audio requires single-session stdio RPC."
+        );
+        let info = answer(
+            &host,
+            serde_json::json!({"id":"p","type":"get_protocol_info"}),
+        )
+        .await;
+        assert!(
+            !info["data"]["capabilities"]
+                .as_array()
+                .expect("capabilities")
+                .iter()
+                .any(|capability| capability == "realtime_audio")
+        );
+        host.release().await;
+        let (stdio, _) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let info = answer(
+            &stdio,
+            serde_json::json!({"id":"p","type":"get_protocol_info"}),
+        )
+        .await;
+        assert!(
+            info["data"]["capabilities"]
+                .as_array()
+                .expect("capabilities")
+                .iter()
+                .any(|capability| capability == "realtime_audio")
+        );
+        let not_ready = answer(
+            &stdio,
+            serde_json::json!({"id":"a","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(not_ready["success"], false);
+        assert_eq!(not_ready["error"], "Realtime session is not ready.");
+        let invalid = answer(
+            &stdio,
+            serde_json::json!({"id":"i","type":"realtime","input":{"type":"audio"}}),
+        )
+        .await;
+        assert_eq!(invalid["success"], false);
+        let refused_model = answer(
+            &stdio,
+            serde_json::json!({"id":"s","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(refused_model["success"], false);
+        assert!(
+            refused_model["error"]
+                .as_str()
+                .expect("error text")
+                .contains("OpenAI"),
+            "{refused_model}"
+        );
+        let closed = answer(
+            &stdio,
+            serde_json::json!({"id":"c","type":"realtime","input":{"type":"close"}}),
+        )
+        .await;
+        assert_eq!(closed["success"], true);
+        stdio.release().await;
+    }
+    /// senpi#8771 (`17a976c645`): `steer`/`follow_up` validates `whenIdle`, queues when "queue" and
+    /// routes to `session.prompt` when "start".
+    // Drives full native turns through `RpcConnectionHandler::handle_input_line`; in unoptimized
+    // debug builds that can exceed the default 2 MiB test thread stack (shipped binary uses 16 MiB).
+    #[test]
+    fn steer_and_follow_up_validate_when_idle_and_route_start_to_prompt() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+                        let native = maho_test_support::faux_session::FauxSession::new(
+                            maho_test_support::faux::FauxScript {
+                                name: "steer-when-idle".into(),
+                                prompt: String::new(),
+                                responses: vec![
+                                    maho_test_support::faux::FauxResponse {
+                                        content: "ok".into(),
+                                        stop_reason: "stop".into(),
+                                    },
+                                    maho_test_support::faux::FauxResponse {
+                                        content: "follow-up ok".into(),
+                                        stop_reason: "stop".into(),
+                                    },
+                                ],
+                            },
+                        )
+                        .run_native_handle()
+                        .await
+                        .expect("native session");
+                        let session = native.agent_session();
+                        let (rpc, records) = handler(session, &[]).await;
+                        let invalid = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w1","type":"steer","message":"hi","whenIdle":"bogus"}),
+                        )
+                        .await;
+                        assert_eq!(invalid["success"], false);
+                        assert_eq!(
+                            invalid["errorCode"],
+                            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
+                        );
+
+                        let queued = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2","type":"follow_up","message":"later","whenIdle":"queue"}),
+                        )
+                        .await;
+                        assert_eq!(queued["success"], true);
+                        assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
+
+                        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing); the
+                        // connection's sink answers with the disposition as soon as the session admits the
+                        // input, so the dispatch itself carries no second response.
+                        let started_dispatch = rpc
+                            .handle_input_line(
+                                &serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"})
+                                    .to_string(),
+                            )
+                            .await
+                            .expect("dispatch");
+                        assert!(
+                            started_dispatch.is_none(),
+                            "the admitted callback already answered: {started_dispatch:?}"
+                        );
+                        let started = of_type(&records, "response")
+                            .into_iter()
+                            .find(|record| record["id"] == "w3")
+                            .expect("response record for w3");
+                        assert_eq!(started["success"], true, "{started}");
+                        assert_eq!(started["command"], "steer", "{started}");
+                        assert_eq!(started["data"]["disposition"], "started");
+                        rpc.release().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+    /// senpi#8714/#8718: tracked `set_model` routes through `effect_commands::run_set_model`, refuses
+    /// malformed non-string `settingsRevision` with `invalid_argument`, and settles a valid switch.
+    #[tokio::test]
+    async fn tracked_set_model_routes_through_effect_commands() {
+        let native = maho_test_support::faux_session::FauxSession::new(
+            maho_test_support::faux::FauxScript {
+                name: "tracked-set-model".into(),
+                prompt: String::new(),
+                responses: Vec::new(),
+            },
+        )
+        .with_faux_models(vec![
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "faux-1".into(),
+                name: Some("Faux 1".into()),
+                ..Default::default()
+            },
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "faux-2".into(),
+                name: Some("Faux 2".into()),
+                ..Default::default()
+            },
+        ])
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (rpc, _) = handler(session, &[]).await;
+        let durable = session.session_id();
+        let bad = answer(
+            &rpc,
+            serde_json::json!({
+                "id":"m1",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-1",
+                "settingsRevision":123,
+                "expectedDurableSessionId":durable,
+            }),
+        )
+        .await;
+        assert_eq!(bad["success"], false);
+        assert_eq!(
+            bad["errorCode"],
+            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
+        );
+        for bad_cmd in [
+            serde_json::json!({
+                "id":"m1b",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":123,
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+            serde_json::json!({
+                "id":"m1c",
+                "type":"set_model",
+                "scope":123,
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-1c",
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+        ] {
+            let refused = answer(&rpc, bad_cmd).await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(
+                refused["errorCode"],
+                crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
+                "{refused}"
+            );
+        }
+
+        let ok = answer(
+            &rpc,
+            serde_json::json!({
+                "id":"m2",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-2",
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+        )
+        .await;
+        assert_eq!(ok["success"], true, "{ok}");
+        assert_eq!(ok["data"]["state"], "done");
+        assert_eq!(
+            ok["data"]["effect"]["modelRequest"]["settingsRevision"],
+            "rev-1"
+        );
+        assert_eq!(session.model().id, "faux-2");
+        rpc.release().await;
+    }
+
+    const REALTIME_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A session whose only model is an OpenAI Responses model pointed at a local fixture server, with a
+    /// runtime API key, so `realtime` opens a live WebSocket to it.
+    fn openai_realtime_session(base_url: String) -> AgentSession {
+        let model: maho_ai::types::Model = serde_json::from_value(serde_json::json!({
+            "id": "gpt-realtime-fixture",
+            "name": "Realtime Fixture",
+            "api": "openai-responses",
+            "provider": "openai",
+            "baseUrl": base_url,
+            "reasoning": false,
+            "input": [],
+            "contextWindow": 128000,
+            "maxTokens": 4096,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }))
+        .expect("realtime model");
+        let credentials = Arc::new(maho_core::auth_storage::AuthStorage::in_memory(
+            Default::default(),
+        ));
+        credentials.set_runtime_api_key("openai", "fixture");
+        let openai = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "openai")
+            .expect("openai provider");
+        let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                credentials: Some(credentials),
+                providers: Some(vec![openai]),
+                allow_model_network: Some(false),
+                refresh_on_create: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        AgentSession::new(maho_core::agent_session::AgentSessionConfig {
+            agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+                initial_state: Some(maho_agent::PartialAgentState {
+                    model: Some(model),
+                    ..Default::default()
+                }),
+                stream_fn: Some(Arc::new(|_, _, _| {
+                    maho_ai::types::AssistantMessageEventStream::assistant()
+                })),
+                ..Default::default()
+            }),
+            session_manager: maho_core::session_manager::SessionManager::in_memory(
+                "/tmp", None, None,
+            ),
+            settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+                Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".into(),
+            agent_dir: Some("/tmp/maho-agent".into()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: vec![],
+            favorite_models: vec![],
+            flag_values: Default::default(),
+            custom_tools: vec![],
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: Some(false),
+        })
+        .expect("session")
+    }
+
+    async fn next_ws_json(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> serde_json::Value {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match socket
+                .next()
+                .await
+                .expect("client frame")
+                .expect("valid client frame")
+            {
+                Message::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("client JSON");
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected client frame {other:?}"),
+            }
+        }
+    }
+
+    async fn send_ws_json(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        value: serde_json::Value,
+    ) {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        socket
+            .send(Message::Text(value.to_string().into()))
+            .await
+            .expect("server frame");
+    }
+
+    async fn expect_ws_close(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(_))) => return,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("expected the client to close the socket, got {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_realtime_event(
+        records: &Arc<Mutex<Vec<serde_json::Value>>>,
+        kind: &str,
+    ) -> serde_json::Value {
+        let records = Arc::clone(records);
+        let kind = kind.to_owned();
+        tokio::time::timeout(REALTIME_BOUND, async move {
+            loop {
+                let found = records
+                    .lock()
+                    .expect("records")
+                    .iter()
+                    .find(|record| {
+                        record["type"] == "realtime_event"
+                            && record["event"]["type"] == kind.as_str()
+                    })
+                    .cloned();
+                if let Some(event) = found {
+                    return event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("realtime event within bound")
+    }
+
+    /// senpi 1e72dc85b0: a live `realtime` start opens the private OpenAI Realtime stream, forwards its
+    /// events as `realtime_event` records, refuses a second start, and `close` ends the stream.
+    #[tokio::test]
+    async fn live_realtime_start_forwards_events_refuses_duplicate_start_and_close_ends_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let update = next_ws_json(&mut socket).await;
+            send_ws_json(&mut socket, serde_json::json!({"type":"session.created"})).await;
+            send_ws_json(
+                &mut socket,
+                serde_json::json!({"type":"session.updated","session":{"id":"rt-live"}}),
+            )
+            .await;
+            let audio = next_ws_json(&mut socket).await;
+            send_ws_json(
+                &mut socket,
+                serde_json::json!({"type":"response.output_audio.delta","delta":"AQI=","item_id":"i"}),
+            )
+            .await;
+            expect_ws_close(&mut socket).await;
+            (update, audio)
+        });
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt1","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        let updated = wait_realtime_event(&records, "updated").await;
+        assert_eq!(updated["event"]["sessionId"], "rt-live");
+
+        let duplicate = answer(
+            &stdio,
+            serde_json::json!({"id":"rt2","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(duplicate["success"], false);
+        assert_eq!(duplicate["error"], "Realtime session already active.");
+
+        let forwarded = answer(
+            &stdio,
+            serde_json::json!({"id":"a1","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(forwarded["success"], true, "{forwarded}");
+        let audio_event = wait_realtime_event(&records, "audio").await;
+        assert_eq!(audio_event["event"]["data"], "AQI=");
+        assert_eq!(audio_event["event"]["sampleRate"], 24000);
+
+        let closed = answer(
+            &stdio,
+            serde_json::json!({"id":"c1","type":"realtime","input":{"type":"close"}}),
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        let (update, audio_frame) = tokio::time::timeout(REALTIME_BOUND, server)
+            .await
+            .expect("server within bound")
+            .expect("server task");
+        assert_eq!(update["type"], "session.update");
+        assert_eq!(
+            audio_frame,
+            serde_json::json!({"type":"input_audio_buffer.append","audio":"AAA="})
+        );
+        stdio.release().await;
+    }
+
+    /// senpi 1e72dc85b0: replacing the session (`new_session`) or releasing the handler closes the private
+    /// Realtime stream that belonged to the old one.
+    #[tokio::test]
+    async fn realtime_stream_closes_on_session_replace_and_handler_release() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let mut streams = 0;
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut socket = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("handshake");
+                let _update = next_ws_json(&mut socket).await;
+                send_ws_json(
+                    &mut socket,
+                    serde_json::json!({"type":"session.updated","session":{"id":"rt-replace"}}),
+                )
+                .await;
+                expect_ws_close(&mut socket).await;
+                streams += 1;
+            }
+            streams
+        });
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, _records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt1","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        let replaced = answer(&stdio, serde_json::json!({"id":"n","type":"new_session"})).await;
+        assert_eq!(replaced["success"], true, "{replaced}");
+        let not_ready = answer(
+            &stdio,
+            serde_json::json!({"id":"a1","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(not_ready["success"], false);
+        assert_eq!(not_ready["error"], "Realtime session is not ready.");
+        stdio.release().await;
+
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, _records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt2","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        stdio.release().await;
+        let streams = tokio::time::timeout(REALTIME_BOUND, server)
+            .await
+            .expect("server within bound")
+            .expect("server task");
+        assert_eq!(streams, 2);
+    }
+    /// `steer`/`follow_up` with `whenIdle: "start"` on a live connection answers as soon as the session
+    /// admits the input: the response arrives while the admitted turn is still at the provider, not when
+    /// the turn ends.
+    // Drives full native turns through RpcConnectionHandler::handle_input_line; in unoptimized
+    // debug builds that can exceed the default 2 MiB test thread stack (shipped binary uses 16 MiB).
+    #[test]
+    fn when_idle_start_answers_before_the_admitted_turn_ends() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+        let native = maho_test_support::faux_session::FauxSession::new(
+            maho_test_support::faux::FauxScript {
+                name: "when-idle-start-answers-early".into(),
+                prompt: String::new(),
+                responses: vec![
+                    maho_test_support::faux::FauxResponse {
+                        content: "steered ok".into(),
+                        stop_reason: "stop".into(),
+                    },
+                    maho_test_support::faux::FauxResponse {
+                        content: "followed up ok".into(),
+                        stop_reason: "stop".into(),
+                    },
+                ],
+            },
+        )
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (records_tx, mut records_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = RpcConnectionHandler::create(
+            session.clone(),
+            Arc::new(move |record| {
+                let _ = records_tx.send(record);
+            }),
+            Vec::new(),
+        )
+        .await;
+        for (id, kind, message) in [("s1", "steer", "go"), ("f1", "follow_up", "next")] {
+            let gate = native.hold_next_response();
+            let line =
+                serde_json::json!({"id":id,"type":kind,"message":message,"whenIdle":"start"})
+                    .to_string();
+            let dispatch = rpc.handle_input_line(&line);
+            tokio::pin!(dispatch);
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        record = records_rx.recv() => {
+                            let record = record.expect("record channel stays open");
+                            if record["type"] == "response" && record["id"] == id {
+                                break record;
+                            }
+                        }
+                        outcome = &mut dispatch => panic!(
+                            "{kind} dispatch ended ({outcome:?}) before its response record arrived"
+                        ),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{kind} answered within the bound"));
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["command"], kind, "{response}");
+            assert_eq!(response["data"]["disposition"], "started", "{response}");
+            // Keep driving `dispatch` while awaiting `gate.entered()`: the response arrived before
+            // the provider turn settled, and the turn must reach the held gate without finishing.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    () = gate.entered() => {}
+                    outcome = &mut dispatch => panic!(
+                        "{kind} dispatch ended ({outcome:?}) before reaching the held provider response"
+                    ),
+                }
+            })
+            .await
+            .expect("provider entered the held response");
+            assert!(
+                session.is_streaming(),
+                "{kind} answered after the turn ended"
+            );
+            gate.release();
+            assert_eq!(
+                dispatch.await.expect("dispatch"),
+                None,
+                "the admitted callback already answered {kind}"
+            );
+        }
+        rpc.release().await;
+        native.close().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 }
 #[cfg(test)]
