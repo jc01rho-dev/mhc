@@ -551,7 +551,8 @@ async fn steering_and_follow_ups_queued_before_a_prompt_reach_the_prompt_in_subm
 /// A queued-input port that writes what it claims, commits and releases to one log.
 struct LoggingPort {
     log: Arc<std::sync::Mutex<Vec<String>>>,
-    reject_commits: bool,
+    /// Whether to refuse the commit with this 1-based number, counted in call order.
+    rejects_commit: fn(usize) -> bool,
 }
 
 fn port_log() -> Arc<std::sync::Mutex<Vec<String>>> {
@@ -593,11 +594,17 @@ impl QueuedInputPort for LoggingPort {
         queue: PendingQueue,
         messages: Vec<AgentMessage>,
     ) -> BoxFuture<'static, Result<(), String>> {
-        self.log
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(format!("commit:{}:{}", queue_name(queue), messages.len()));
-        let rejected = self.reject_commits;
+        let commit = {
+            let mut log = self
+                .log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            log.push(format!("commit:{}:{}", queue_name(queue), messages.len()));
+            log.iter()
+                .filter(|entry| entry.starts_with("commit:"))
+                .count()
+        };
+        let rejected = (self.rejects_commit)(commit);
         Box::pin(async move {
             if rejected {
                 Err("not durable".to_owned())
@@ -630,7 +637,7 @@ async fn a_prompt_takes_queued_input_through_the_port_ahead_of_itself() {
         stream_fn: Some(stream_fn),
         queued_input_port: Some(Arc::new(LoggingPort {
             log: Arc::clone(&log),
-            reject_commits: false,
+            rejects_commit: |_| false,
         })),
         ..AgentOptions::default()
     });
@@ -665,7 +672,7 @@ async fn a_prompt_whose_claimed_queued_input_is_rejected_keeps_it_queued_and_out
         stream_fn: Some(stream_fn),
         queued_input_port: Some(Arc::new(LoggingPort {
             log: Arc::clone(&log),
-            reject_commits: true,
+            rejects_commit: |_| true,
         })),
         ..AgentOptions::default()
     });
@@ -692,6 +699,101 @@ async fn a_prompt_whose_claimed_queued_input_is_rejected_keeps_it_queued_and_out
     assert_eq!(
         agent.queued_messages(PendingQueue::FollowUp),
         vec![user_message("later")]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_second_queued_commit_still_delivers_the_input_committed_before_it() {
+    let log = port_log();
+    let recorded = Arc::clone(&log);
+    let stream_fn: StreamFn = Arc::new(move |_model, context, _options| {
+        recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("request:{}", user_texts(context).join("|")));
+        message_stream(assistant(vec![text_block("ok")], StopReason::Stop))
+    });
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        queued_input_port: Some(Arc::new(LoggingPort {
+            log: Arc::clone(&log),
+            rejects_commit: |commit| commit == 2,
+        })),
+        ..AgentOptions::default()
+    });
+    agent.steer(user_message("steer one"));
+    agent.steer(user_message("steer two"));
+    agent.follow_up(user_message("follow one"));
+
+    agent.prompt(AgentPromptInput::text("prompt")).await;
+
+    // Every drain is claimed before the first commit, so the refused second commit (the
+    // follow-up's) finds the steering already committed: it still reaches the model ahead of the
+    // prompt, and the follow-up given back is delivered by the run's own follow-up poll.
+    assert_eq!(
+        *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![
+            "claim:steering:1",
+            "claim:steering:1",
+            "claim:followUp:1",
+            "commit:steering:2",
+            "commit:followUp:1",
+            "release:followUp:1",
+            "request:steer one|steer two|prompt",
+            "claim:followUp:1",
+            "commit:followUp:1",
+            "request:steer one|steer two|prompt|follow one",
+        ]
+    );
+    assert!(!agent.has_queued_messages());
+}
+
+#[tokio::test]
+async fn a_refused_first_queued_commit_gives_every_claimed_batch_back_in_submit_order() {
+    let log = port_log();
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(unused_stream_fn()),
+        queued_input_port: Some(Arc::new(LoggingPort {
+            log: Arc::clone(&log),
+            rejects_commit: |_| true,
+        })),
+        ..AgentOptions::default()
+    });
+    agent.steer(user_message("steer one"));
+    agent.steer(user_message("steer two"));
+    agent.follow_up(user_message("follow one"));
+
+    agent.prompt(AgentPromptInput::text("prompt")).await;
+
+    // Nothing was committed, so every claimed batch goes back, newest first, and both queues keep
+    // their submit order.
+    assert_eq!(
+        *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![
+            "claim:steering:1",
+            "claim:steering:1",
+            "claim:followUp:1",
+            "commit:steering:2",
+            "release:followUp:1",
+            "release:steering:1",
+            "release:steering:1",
+        ]
+    );
+    assert_eq!(
+        agent.queued_messages(PendingQueue::Steering),
+        vec![user_message("steer one"), user_message("steer two")]
+    );
+    assert_eq!(
+        agent.queued_messages(PendingQueue::FollowUp),
+        vec![user_message("follow one")]
+    );
+    assert!(
+        !agent
+            .state()
+            .messages()
+            .iter()
+            .any(|message| message.role() == "user"),
+        "the prompt never reached the model"
     );
 }
 

@@ -9,6 +9,7 @@
 //! waiting for bytes. Every case talks to a real loopback HTTP/SSE server;
 //! nothing is stubbed below `stream`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ use crate::google_fixtures::model_with;
 
 const BOUND: Duration = Duration::from_secs(10);
 const AUTH_HEADER: &str = "Bearer test-access-token";
+const MODEL_AUTH_HEADER: &str = "Bearer model-access-token";
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(BOUND, future)
@@ -238,6 +240,16 @@ fn model(base_url: &str) -> Model {
         "gemini-3-pro",
     );
     model.base_url = base_url.to_owned();
+    model
+}
+
+/// A model whose own `headers` carry the credential, as a models.json entry can.
+fn model_with_authorization(base_url: &str) -> Model {
+    let mut model = model(base_url);
+    model.headers = Some(BTreeMap::from([(
+        "Authorization".to_owned(),
+        MODEL_AUTH_HEADER.to_owned(),
+    )]));
     model
 }
 
@@ -515,6 +527,51 @@ async fn thinking_level_is_sent_and_missing_credentials_never_reach_the_server()
         server.requests().is_empty(),
         "a request without credentials must not reach the server"
     );
+    server.stop();
+}
+
+/// The credential check reads the headers the request is sent with: an Authorization that only
+/// the model's own `headers` carry is accepted and reaches the server.
+#[tokio::test]
+async fn a_model_header_authorization_reaches_the_server() {
+    let server = Server::start(Reply::Sse(vec![json!({
+        "event_type": "interaction.completed",
+        "interaction": { "id": "i-1", "status": "completed" },
+    })]))
+    .await;
+    let message = result(stream(
+        &model_with_authorization(&server.base_url()),
+        &context(),
+        Some(options(None)),
+    ))
+    .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("authorization"), Some(MODEL_AUTH_HEADER));
+    server.stop();
+}
+
+/// A request header set to `None` deletes the model's Authorization in the merge, and an empty
+/// Authorization carries no credential: neither request reaches the server.
+#[tokio::test]
+async fn a_deleted_or_empty_authorization_never_reaches_the_server() {
+    let server = Server::start(Reply::Sse(Vec::new())).await;
+    let deleted = ProviderHeaders::from([("Authorization".to_owned(), None)]);
+    for (target, request_headers) in [
+        (model_with_authorization(&server.base_url()), deleted),
+        (model(&server.base_url()), headers(Some(""))),
+    ] {
+        let mut request = options(None);
+        request.request.headers = Some(request_headers.clone());
+        let message = result(stream(&target, &context(), Some(request))).await;
+        assert_eq!(
+            message.stop_reason,
+            StopReason::Error,
+            "{request_headers:?}"
+        );
+        assert!(server.requests().is_empty(), "{request_headers:?}");
+    }
     server.stop();
 }
 
@@ -801,6 +858,8 @@ async fn aborting_a_body_waiting_for_bytes_ends_the_stream_as_aborted() {
 
 /// The terminal event of an aborted stream is `Error { reason: Aborted, .. }`
 /// and the emitted error message is the abort, not a stream-truncation error.
+/// The abort races the response head to the client, so a `Start` may or may not
+/// come first: the test reads up to the terminal event instead of assuming it.
 #[tokio::test]
 async fn abort_event_carries_the_aborted_reason() {
     let controller = AbortController::new();
@@ -821,9 +880,26 @@ async fn abort_event_carries_the_aborted_reason() {
         head_rx.await.expect("server head written");
         controller.abort(Some(AbortReason::new("AbortError", "body-cancel")));
     });
-    let event = bounded(stream.next()).await.expect("event").expect("event");
+    let event = bounded(async {
+        loop {
+            let event = stream
+                .next()
+                .await
+                .expect("event")
+                .expect("the stream ends with a terminal event");
+            if matches!(
+                event,
+                AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+            ) {
+                break event;
+            }
+        }
+    })
+    .await;
     bounded(abort).await.expect("abort task");
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("the held body is still waiting for its release");
     match event {
         AssistantMessageEvent::Error { reason, error } => {
             assert_eq!(reason, ErrorReason::Aborted);

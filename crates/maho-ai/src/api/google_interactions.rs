@@ -21,9 +21,7 @@ use crate::utils::error_body::{
     SdkErrorShape, ThrownProviderError, format_provider_error, normalize_provider_error,
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::headers::{
-    headers_to_record, merge_provider_headers_to_record, provider_headers_to_record,
-};
+use crate::utils::headers::{headers_to_record, merge_provider_headers_to_record};
 use crate::utils::json_parse::parse_streaming_json;
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::provider_retry::{
@@ -244,17 +242,6 @@ async fn drive(
     output: &mut AssistantMessage,
     sink: &AssistantMessageEventStream,
 ) -> Result<(), InteractionError> {
-    let headers = provider_headers_to_record(options.request.headers.as_ref());
-    if !headers.as_ref().is_some_and(|headers| {
-        headers
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case("authorization"))
-    }) {
-        return Err(InteractionError::Message(format!(
-            "No credentials for provider: {}",
-            model.provider
-        )));
-    }
     let defaults = [
         ("User-Agent".to_owned(), Some(get_pi_user_agent())),
         ("accept".to_owned(), Some("text/event-stream".to_owned())),
@@ -277,6 +264,17 @@ async fn drive(
         options.request.headers.as_ref(),
     ])
     .unwrap_or_default();
+    // The credential is the Authorization the request is sent with: model headers count, and a
+    // request header set to `None` deletes theirs.
+    if !headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("authorization") && !value.is_empty())
+    {
+        return Err(InteractionError::Message(format!(
+            "No credentials for provider: {}",
+            model.provider
+        )));
+    }
     let context = collapse_system_messages(&crate::types::transcript::normalize_context(context));
     let mut payload = build_request(model, &context, options)?;
     if let Some(next) = options

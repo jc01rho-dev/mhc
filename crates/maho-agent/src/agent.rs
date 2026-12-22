@@ -336,6 +336,14 @@ impl PendingMessageQueue {
     }
 }
 
+/// One claim's drain from `queue`, with the clear generation that drain observed, so the batch can
+/// still be given back while its consumption is not committed.
+struct ClaimedBatch {
+    queue: PendingQueue,
+    messages: Vec<AgentMessage>,
+    generation: u64,
+}
+
 fn is_background_notice(message: &AgentMessage) -> bool {
     !matches!(
         message.role(),
@@ -1590,16 +1598,27 @@ impl Agent {
         }
     }
 
-    async fn take_queued_messages(
-        &self,
-        queue: PendingQueue,
-    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
-        let port = lock(&self.inner.settings)
+    /// The owner's queued-input port, with every error it reports tagged local.
+    fn local_queued_input_port(&self) -> Option<Arc<crate::local_failure::LocalFailurePort>> {
+        lock(&self.inner.settings)
             .queued_input_port
             .clone()
-            .map(crate::local_failure::local_failure_port);
+            .map(crate::local_failure::local_failure_port)
+    }
+
+    /// One drain of `queue`, claimed through the owner's port when there is one.
+    async fn claim_queued_batch(
+        &self,
+        port: Option<&crate::local_failure::LocalFailurePort>,
+        queue: PendingQueue,
+    ) -> ClaimedBatch {
         let Some(port) = port else {
-            return Ok(lock(self.pending_queue(queue)).drain());
+            let mut pending = lock(self.pending_queue(queue));
+            return ClaimedBatch {
+                queue,
+                messages: pending.drain(),
+                generation: pending.clear_generation(),
+            };
         };
         let generation = Arc::new(Mutex::new(
             lock(self.pending_queue(queue)).clear_generation(),
@@ -1616,38 +1635,92 @@ impl Agent {
                 }),
             )
             .await;
-        if !messages.is_empty()
-            && let Err(error) = port.commit_local(queue, messages.clone()).await
-        {
-            let claimed_generation = *lock(&generation);
-            port.release(
-                queue,
-                messages.clone(),
-                self.give_back(queue, messages, claimed_generation),
-            )
-            .await;
-            return Err(error);
+        let generation = *lock(&generation);
+        ClaimedBatch {
+            queue,
+            messages,
+            generation,
         }
-        Ok(messages)
+    }
+
+    /// Commits claimed batches as one consumption per queue, steering first. The owner records
+    /// committed input as consumed and never hands it out again, so a refused commit gives back
+    /// only the batches not yet committed, newest first so each prepend keeps submit order. With
+    /// nothing committed the refusal fails the take; once a queue is committed its input is taken,
+    /// and the refused rest waits in its queue for the run's own polls, which commit it again and
+    /// fail the run if the owner still refuses.
+    async fn commit_claimed_batches(
+        &self,
+        port: Option<&crate::local_failure::LocalFailurePort>,
+        batches: Vec<ClaimedBatch>,
+    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+        let Some(port) = port else {
+            return Ok(batches
+                .into_iter()
+                .flat_map(|batch| batch.messages)
+                .collect());
+        };
+        let mut taken = Vec::new();
+        let mut committed = Vec::new();
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            let messages: Vec<AgentMessage> = batches
+                .iter()
+                .filter(|batch| batch.queue == queue)
+                .flat_map(|batch| batch.messages.iter().cloned())
+                .collect();
+            if messages.is_empty() {
+                continue;
+            }
+            if let Err(error) = port.commit_local(queue, messages.clone()).await {
+                let uncommitted = batches
+                    .into_iter()
+                    .filter(|batch| !committed.contains(&batch.queue));
+                for batch in uncommitted.rev() {
+                    let give_back =
+                        self.give_back(batch.queue, batch.messages.clone(), batch.generation);
+                    port.release(batch.queue, batch.messages, give_back).await;
+                }
+                return if committed.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(taken)
+                };
+            }
+            committed.push(queue);
+            taken.extend(messages);
+        }
+        Ok(taken)
+    }
+
+    async fn take_queued_messages(
+        &self,
+        queue: PendingQueue,
+    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+        let port = self.local_queued_input_port();
+        let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+        self.commit_claimed_batches(port.as_deref(), vec![batch])
+            .await
     }
 
     /// Every message still queued when new input starts a run, steering first: it was submitted
     /// before that input, so the model reads it first (senpi#6308). Each queue drains whole,
-    /// whatever its mode, so none of it lands behind the prompt.
+    /// whatever its mode, so none of it lands behind the prompt. Every drain is claimed before any
+    /// commit, so a refused commit never strands input an earlier commit already consumed.
     async fn take_every_queued_message(
         &self,
     ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
-        let mut taken = Vec::new();
+        let port = self.local_queued_input_port();
+        let mut batches = Vec::new();
         for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
             while lock(self.pending_queue(queue)).has_items() {
-                let messages = self.take_queued_messages(queue).await?;
-                if messages.is_empty() {
+                let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+                if batch.messages.is_empty() {
                     break;
                 }
-                taken.extend(messages);
+                batches.push(batch);
             }
         }
-        Ok(taken)
+        self.commit_claimed_batches(port.as_deref(), batches).await
     }
 
     pub fn set_finish_turn(&self, callback: Option<crate::types::FinishTurn>) {
