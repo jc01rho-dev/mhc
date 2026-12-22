@@ -363,6 +363,23 @@ pub fn handoff_unsupported_answer(record: &Map<String, Value>) -> Value {
     )
 }
 
+fn same_engine(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
+    a.text == b.text && a.ordinal == b.ordinal
+}
+
+fn answer(record: &Map<String, Value>, data: Value) -> Value {
+    let mut response = json!({
+        "type": "response",
+        "command": record.get("type").cloned().unwrap_or(Value::Null),
+        "success": true,
+        "data": data,
+    });
+    if let Some(id) = record.get("id").filter(|id| id.is_string()) {
+        response["id"] = id.clone();
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,21 +451,4 @@ mod tests {
             .unwrap();
         assert!(first.admitted.is_some());
     }
-}
-
-fn same_engine(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
-    a.text == b.text && a.ordinal == b.ordinal
-}
-
-fn answer(record: &Map<String, Value>, data: Value) -> Value {
-    let mut response = json!({
-        "type": "response",
-        "command": record.get("type").cloned().unwrap_or(Value::Null),
-        "success": true,
-        "data": data,
-    });
-    if let Some(id) = record.get("id").filter(|id| id.is_string()) {
-        response["id"] = id.clone();
-    }
-    response
 }

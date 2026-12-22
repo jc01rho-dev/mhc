@@ -90,6 +90,31 @@ pub fn take_downgrade_consent(
     used
 }
 
+fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(at?.as_str()?).ok()?;
+    Some(now_ms - at.timestamp_millis())
+}
+
+/// A regular file of this user that only this user can read or write; off POSIX, any regular file.
+fn own_record(file: &Path) -> bool {
+    let Ok(stats) = std::fs::symlink_metadata(file) else {
+        return false;
+    };
+    if !stats.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = rustix::process::getuid().as_raw();
+        stats.uid() == uid && (stats.mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,30 +144,5 @@ mod tests {
             Some(&nonce),
             timestamp
         ));
-    }
-}
-
-fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at?.as_str()?).ok()?;
-    Some(now_ms - at.timestamp_millis())
-}
-
-/// A regular file of this user that only this user can read or write; off POSIX, any regular file.
-fn own_record(file: &Path) -> bool {
-    let Ok(stats) = std::fs::symlink_metadata(file) else {
-        return false;
-    };
-    if !stats.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let uid = rustix::process::getuid().as_raw();
-        stats.uid() == uid && (stats.mode() & 0o077) == 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }

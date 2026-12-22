@@ -58,47 +58,6 @@ pub fn all_generations_occupancy(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(current: bool, sessions: usize) -> crate::host_generations::HostGenerationRow {
-        crate::host_generations::HostGenerationRow {
-            instance_id: "g".into(),
-            generation: 0.0,
-            pid: 1,
-            engine_version: None,
-            rss_mb: None,
-            host_rss_mb: None,
-            sessions,
-            current,
-            alive: true,
-            host: None,
-        }
-    }
-
-    #[test]
-    fn unforced_stop_all_refuses_unprovable_or_occupied_generations() {
-        assert_eq!(all_generations_occupancy(&[], true, Some(0)), None);
-        assert_eq!(
-            all_generations_occupancy(&[row(true, 1)], true, Some(1)),
-            Some("sessions_live")
-        );
-        assert_eq!(
-            all_generations_occupancy(&[row(true, 0)], true, Some(0)),
-            None
-        );
-        assert_eq!(
-            all_generations_occupancy(&[row(true, 0), row(false, 0)], true, Some(0)),
-            Some("sessions_unknown")
-        );
-        assert_eq!(
-            all_generations_occupancy(&[row(true, 0)], false, None),
-            Some("sessions_unknown")
-        );
-    }
-}
-
 /// Signals every proven live generation of this endpoint. The caller holds the ensure lock and has already refused an
 /// occupied endpoint (every generation, not only the current one) unless forced. `signal` sends SIGTERM to one pid
 /// and answers `false` when that process was already gone.
@@ -153,4 +112,45 @@ pub fn stop_all_generations(
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(current: bool, sessions: usize) -> crate::host_generations::HostGenerationRow {
+        crate::host_generations::HostGenerationRow {
+            instance_id: "g".into(),
+            generation: 0.0,
+            pid: 1,
+            engine_version: None,
+            rss_mb: None,
+            host_rss_mb: None,
+            sessions,
+            current,
+            alive: true,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn unforced_stop_all_refuses_unprovable_or_occupied_generations() {
+        assert_eq!(all_generations_occupancy(&[], true, Some(0)), None);
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 1)], true, Some(1)),
+            Some("sessions_live")
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0)], true, Some(0)),
+            None
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0), row(false, 0)], true, Some(0)),
+            Some("sessions_unknown")
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0)], false, None),
+            Some("sessions_unknown")
+        );
+    }
 }
