@@ -621,10 +621,17 @@ async fn a_session_abort_cancels_a_routed_command_and_posts_no_result() {
     .expect("the task started");
     signal.abort();
 
-    // Then the task sees the abort and the command ends without a failure
-    tokio::time::timeout(std::time::Duration::from_secs(10), cancelled)
-        .await
-        .expect("the task was cancelled");
+    // Then the task sees the abort and the command ends without a failure. The command keeps
+    // running while the task is cancelled, so it must be polled alongside the wait for the
+    // cancellation: a wait that stops polling the command would never let it observe the abort.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = cancelled => {}
+            result = &mut running => panic!("the command ended before its task was cancelled: {result:?}"),
+        }
+    })
+    .await
+    .expect("the task was cancelled");
     tokio::time::timeout(std::time::Duration::from_secs(10), running)
         .await
         .expect("the command ended")
