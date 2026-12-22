@@ -1703,3 +1703,66 @@ fn load_native_cached_reloads_for_another_environment() {
     assert_fresh(&base, &cwd, &env);
     assert_fresh(&profiled, &cwd, &work);
 }
+
+#[test]
+fn evidence_retention_days_accepts_zero_and_rejects_negative() {
+    let t = Tree::new();
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": 7}}"#,
+    );
+    let loaded = t.load("home/p");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.view["evidence"]["retention_days"], json!(7));
+
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": 0}}"#,
+    );
+    let zero = t.load("home/p");
+    assert!(zero.diagnostics.is_empty(), "{:?}", zero.diagnostics);
+    assert_eq!(zero.view["evidence"]["retention_days"], json!(0));
+
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": -1}}"#,
+    );
+    let invalid = t.load("home/p");
+    assert!(!invalid.diagnostics.is_empty());
+}
+
+#[test]
+fn explicit_env_omo_home_controls_user_load_and_write_consistently() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let home_file = t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["from-home"]}"#,
+    );
+    let env_file = t.write(
+        "custom-omo/omo.jsonc",
+        r#"{"disabled_skills": ["from-env"]}"#,
+    );
+    let custom_omo = t.root.join("custom-omo");
+    let mut env = t.env();
+    env.insert("OMO_HOME".into(), custom_omo.to_string_lossy().into_owned());
+
+    let paths = resolve_paths(&cwd, &env, &RealFs, None);
+    assert_eq!(paths[0].scope, Scope::User);
+    assert_eq!(paths[0].path, env_file);
+
+    let loaded = t.load_at(&cwd, env.clone());
+    assert_eq!(loaded.view["disabled_skills"], json!(["from-env"]));
+
+    let outcome = update_config(
+        &[Edit::set(&["disabled_skills"], json!(["updated-via-env"]))],
+        &WriteOptions::new(WriteTarget::User, env.clone()),
+    )
+    .expect("write user config");
+    assert_eq!(outcome.path, env_file);
+
+    let reloaded = t.load_at(&cwd, env);
+    assert_eq!(reloaded.view["disabled_skills"], json!(["updated-via-env"]));
+    let untouched_home = std::fs::read_to_string(&home_file).expect("read home");
+    assert!(untouched_home.contains("from-home"), "{untouched_home}");
+}

@@ -45,9 +45,18 @@ fn normalize_thinking(value: Option<&str>) -> Option<String> {
         "none" => "off",
         other => other,
     };
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-        .contains(&value)
-        .then(|| value.into())
+    [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+    ]
+    .contains(&value)
+    .then(|| value.into())
 }
 
 /// A memory child has nobody to answer a refused model, so the builtin chain's connected rungs stay
@@ -463,7 +472,16 @@ mod tests {
     }
     #[test]
     fn thinking_values_are_normalized() {
-        for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        for level in [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "persistent",
+        ] {
             assert_eq!(normalize_thinking(Some(level)).as_deref(), Some(level));
         }
         assert_eq!(normalize_thinking(Some("none")).as_deref(), Some("off"));

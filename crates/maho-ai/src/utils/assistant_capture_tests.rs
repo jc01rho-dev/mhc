@@ -349,7 +349,8 @@ async fn redacts_streamed_provider_errors_before_capture_freezes_their_persisted
         assert_eq!(
             captured.error_cause,
             Some(crate::types::AssistantErrorCause::ModelConfig {
-                model: "faux/faux-1".into()
+                model: "faux/faux-1".into(),
+                pool_empty: Some(true)
             })
         );
     }

@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use crate::internal::jsonc::parse_jsonc_safe;
 use crate::internal::plain_object::is_plain_object;
 use crate::internal::posix_path::{posix_join, to_posix_path};
-use crate::loader::paths::resolve_home_dir;
+use crate::loader::paths::resolve_omo_home_dir;
 pub use crate::migration::types::MigrationBackupMove;
 use crate::migration::types::{
     MigrationClock, MigrationEnvironment, MigrationError, MigrationFileSystem,
@@ -31,8 +31,7 @@ pub struct MigrationJournal {
 
 pub fn migration_journal_path(env: &MigrationEnvironment) -> String {
     to_posix_path(&posix_join(&[
-        &resolve_home_dir(env),
-        ".omo",
+        &resolve_omo_home_dir(env),
         ".migration-journal.json",
     ]))
 }

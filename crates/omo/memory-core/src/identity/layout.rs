@@ -59,20 +59,48 @@ pub struct MemoryIdentityPaths {
     pub child_work: PathBuf,
 }
 
-/// `~/.omo/memory` (Windows: `%USERPROFILE%\.omo\memory`).
+/// `<OMO_HOME>/memory` when `OMO_HOME` is set, else `~/.omo/memory` (Windows: `%USERPROFILE%\.omo\memory`).
 pub fn default_memory_root() -> PathBuf {
-    home_directory().join(".omo").join("memory")
+    omo_home_from_env(&home_directory(), std::env::var("OMO_HOME").ok().as_deref()).join("memory")
 }
 
-/// `OMO_MEMORY_HOME` when set and non-blank, resolved against `cwd`; otherwise
-/// the default root.
+/// `OMO_MEMORY_HOME` when set and non-blank (resolved against `cwd`), else `<OMO_HOME>/memory`
+/// when `OMO_HOME` is set in `env`, else the default root.
 pub fn resolve_memory_root(env: &BTreeMap<String, String>, cwd: &Path) -> PathBuf {
-    match env.get(MEMORY_ROOT_ENV_VAR) {
-        Some(override_path) if !override_path.trim().is_empty() => {
-            resolve_from(cwd, Path::new(override_path.trim()))
-        }
-        _ => default_memory_root(),
+    if let Some(override_path) = env
+        .get(MEMORY_ROOT_ENV_VAR)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_from(cwd, Path::new(override_path));
     }
+    if let Some(omo_home) = env
+        .get("OMO_HOME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_from(cwd, Path::new(omo_home)).join("memory");
+    }
+    default_memory_root()
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 pub fn build_identity_paths(memory_root: &Path, id: &str) -> MemoryIdentityPaths {

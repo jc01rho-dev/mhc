@@ -93,7 +93,14 @@ pub fn without_excluded_selectors(selectors: &[String], patterns: &[String]) -> 
                 .filter(|(_, suffix)| {
                     matches!(
                         *suffix,
-                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                        "off"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "high"
+                            | "xhigh"
+                            | "max"
+                            | "persistent"
                     )
                 })
                 .map_or(s.as_str(), |(base, _)| base);

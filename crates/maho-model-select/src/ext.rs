@@ -56,6 +56,7 @@ pub fn thinking_level_for(reasoning: Option<&str>) -> Option<ModelThinkingLevel>
         "high" => ModelThinkingLevel::High,
         "xhigh" => ModelThinkingLevel::Xhigh,
         "max" => ModelThinkingLevel::Max,
+        "persistent" => ModelThinkingLevel::Persistent,
         _ => return None,
     })
 }

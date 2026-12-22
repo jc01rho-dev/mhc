@@ -69,7 +69,9 @@ pub(super) fn to_agent_result(result: &ToolResult) -> AgentToolResult {
                     .iter()
                     .filter_map(|content| match content {
                         ToolContent::Text { text, .. } => Some(text.clone()),
-                        ToolContent::Image { .. } => None,
+                        ToolContent::Image { .. }
+                        | ToolContent::Audio { .. }
+                        | ToolContent::Video { .. } => None,
                     })
                     .collect::<Vec<_>>()
                     .join(""),

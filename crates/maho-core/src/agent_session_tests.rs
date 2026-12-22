@@ -2461,6 +2461,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
             client_message_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
+            details: None,
         },
     )));
     assert_eq!(
@@ -3575,6 +3576,31 @@ async fn held_input_is_prepared_but_not_consumed_before_settlement() {
 }
 
 #[tokio::test]
+async fn held_input_restores_audio_and_video_blocks() {
+    let session = test_session();
+    let media = json!([
+        {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+        {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+    ]);
+    session
+        .hold_input(json!({"inputId":"held-media","revision":0,"text":"inspect","media":media}))
+        .expect("hold");
+    let (messages, ids) = session.take_held_input_messages().await.expect("prepare");
+    assert_eq!(ids, ["held-media"]);
+    assert_eq!(messages.len(), 1);
+    let message = session_message_to_value(&messages[0]).expect("message");
+    assert_eq!(message["content"][0]["text"], "inspect");
+    assert_eq!(
+        message["content"][1],
+        json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        message["content"][2],
+        json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
+}
+
+#[tokio::test]
 async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     let session = test_session();
     let custom = |custom_type: &str| {
@@ -3590,7 +3616,7 @@ async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     // Layout built by `prompt`: held inputs, then the prompt, then consumed next-turn messages.
     let mut messages = vec![
         custom("held"),
-        make_user_message("prompt", None, None),
+        make_user_message("prompt", None, None, None),
         custom("consumed"),
     ];
     session
@@ -4327,6 +4353,24 @@ async fn plain_bash_exclusion_keeps_user_bash() {
     session.dispose().await;
 }
 
+/// Extensions read the session's `--exclude-tools` entries through the bound runtime (delegated
+/// children inherit them), past the host's gated actions wrapper.
+#[tokio::test]
+async fn extensions_read_the_session_tool_exclusions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let session = bash_excluded_session(&temp);
+    let runner = maho_ext_host::ExtensionRunner::new(
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    let runtime = runner.runtime.clone();
+    session.set_extension_runner(runner).await;
+    assert_eq!(runtime.excluded_tool_names(), Ok(vec!["bash".to_owned()]));
+    session.dispose().await;
+}
+
 #[test]
 fn idle_release_tokenizes_spilled_runtime_strings_and_the_next_read_rehydrates_them() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -4335,7 +4379,7 @@ fn idle_release_tokenizes_spilled_runtime_strings_and_the_next_read_rehydrates_t
     let large = "x".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
     store.spill_resident();
@@ -4370,7 +4414,7 @@ fn idle_release_keeps_runtime_strings_when_nothing_was_spilled() {
     let large = "y".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     session.release_idle_runtime_messages();
     assert_eq!(raw_first_user_text(&session), large);
 }
@@ -4380,7 +4424,7 @@ fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
     session.agent.set_model(test_model());
     session
         .agent
-        .set_messages(vec![make_user_message(large, None, None)]);
+        .set_messages(vec![make_user_message(large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(large);
     store.spill_resident();
@@ -4493,9 +4537,12 @@ fn a_downswitch_subtracts_the_prompt_and_tools_prefix_of_the_cloned_state() {
     session
         .agent
         .set_tools(vec![test_tool("read"), test_tool("write")]);
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"d".repeat(40 * 1024), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"d".repeat(40 * 1024),
+        None,
+        None,
+        None,
+    )]);
     let mut target = test_model();
     target.id = "half".to_owned();
     target.context_window = 64_000;
@@ -4646,7 +4693,7 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
     }))
     .expect("image user");
     vec![
-        make_user_message("start", None, None),
+        make_user_message("start", None, None, None),
         excluded_bash(1),
         usage_assistant("toolUse", 900, Some("kept")),
         tool_result("kept", "kept output"),
@@ -4656,11 +4703,11 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
         usage_assistant("stop", 0, None),
         usage_assistant("aborted", 7_000, Some("kept")),
         tool_result("kept", "second kept output"),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
         usage_assistant("stop", 1_200, None),
         tool_result("orphan", "no call declared this"),
         excluded_bash(4),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
     ]
 }
 
@@ -4707,6 +4754,238 @@ fn the_in_place_context_estimate_hydrates_a_tokenized_transcript_like_the_full_o
     assert_eq!(session.estimate_runtime_context_tokens(), untokenized);
 }
 
+/// A custom message with text and an image, as an extension's prompt aside carries.
+fn image_custom_message(data: &str) -> AgentMessage {
+    session_message_from_value(json!({
+        "role": "custom",
+        "customType": "admission-aside",
+        "content": [
+            { "type": "text", "text": "aside ".repeat(50) },
+            { "type": "image", "data": data, "mimeType": "image/png" }
+        ],
+        "display": true,
+        "timestamp": 4
+    }))
+    .expect("custom message")
+}
+
+#[test]
+fn the_in_place_final_admission_measure_matches_the_full_measure() {
+    let session = test_session();
+    let mut messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    messages.push(image_custom_message(&"aGVsbG8=".repeat(250)));
+    let extra = vec![
+        image_custom_message(&"aGVsbG8=".repeat(300)),
+        make_user_message("queued steering", None, None, None),
+    ];
+    let none: &[AgentMessage] = &[];
+    // Every prefix: no usage yet, usage last, failed turns before and after the newest usage.
+    for length in 0..=messages.len() {
+        session.agent.set_messages(messages[..length].to_vec());
+        for extra in [&extra[..], &extra[..1], none] {
+            assert_eq!(
+                session
+                    .final_admission_measure_in_place(extra, false)
+                    .expect("in-place measure"),
+                Some(
+                    session
+                        .final_admission_estimate(extra, false)
+                        .expect("full measure")
+                ),
+                "prefix of {length} messages with {} additions",
+                extra.len()
+            );
+        }
+    }
+    // A compacted branch sums every message, and an appended assistant or tool result can move
+    // the counted mask or the usage: those take the full measure.
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&extra, true)
+            .expect("compacted"),
+        None
+    );
+    let assistant = [usage_assistant("stop", 10, None)];
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&assistant, false)
+            .expect("assistant addition"),
+        None
+    );
+    let result = [tool_result("failed", "late output")];
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&result, false)
+            .expect("tool result addition"),
+        None
+    );
+}
+
+#[test]
+fn the_in_place_final_admission_measure_hydrates_a_tokenized_transcript_like_the_full_one() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let large = "z".repeat(40 * 1024);
+    let mut messages = context_estimate_transcript(&large);
+    // An image before the newest usage is measured but not estimated.
+    messages.push(image_custom_message(&"aGVsbG8=".repeat(5 * 1024)));
+    messages.push(usage_assistant("stop", 2_000, None));
+    messages.push(make_user_message(&large, None, None, None));
+    session.agent.set_messages(messages);
+    let extra = vec![
+        image_custom_message(&"aGVsbG8=".repeat(300)),
+        make_user_message("queued", None, None, None),
+    ];
+    let untokenized = session
+        .final_admission_estimate(&extra, false)
+        .expect("untokenized measure");
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(
+        session.agent.with_messages(|messages| {
+            messages.iter().any(|message| {
+                agent_message_content_blocks(message).iter().any(|block| {
+                    matches!(block, maho_ai::types::ContentBlock::Image(image)
+                        if image.data.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX))
+                })
+            })
+        }),
+        "an image payload must be tokenized for this test to exercise its hydration"
+    );
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&extra, false)
+            .expect("in-place measure"),
+        Some(untokenized)
+    );
+    assert_eq!(
+        session
+            .final_admission_estimate(&extra, false)
+            .expect("full measure"),
+        untokenized
+    );
+}
+
+/// The continuation admission estimate as it was: built from the whole materialized context.
+fn full_context_estimate(session: &AgentSession) -> crate::compaction::ContextUsageEstimate {
+    let messages = session.with_session_manager(|manager| manager.current_context().messages);
+    crate::compaction::estimate_context_tokens(&crate::messages::filter_context_excluded_messages(
+        messages,
+    ))
+}
+
+/// The stale-usage check as it was: on the whole materialized branch.
+fn full_stale_usage(session: &AgentSession) -> bool {
+    session.with_session_manager(|manager| {
+        let branch = manager.current_branch();
+        let Some(boundary) = branch
+            .iter()
+            .rposition(|entry| entry["type"] == "compaction")
+        else {
+            return false;
+        };
+        crate::compaction::get_last_assistant_usage(&branch[boundary + 1..]).is_none()
+    })
+}
+
+fn assert_continuation_estimate_matches(session: &AgentSession, step: &str) {
+    assert_eq!(
+        session.current_context_estimate(),
+        full_context_estimate(session),
+        "{step}"
+    );
+    assert_eq!(
+        session.no_assistant_usage_after_latest_compaction(),
+        full_stale_usage(session),
+        "{step}"
+    );
+}
+
+#[test]
+fn continuation_admission_estimate_matches_the_full_context_estimate() {
+    for compacted in [false, true] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+        let session =
+            test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+        let large = "k".repeat(40 * 1024);
+        assert_continuation_estimate_matches(&session, "empty");
+        let transcript = context_estimate_transcript(&large);
+        let (before, after) = transcript.split_at(6);
+        let mut ids = Vec::new();
+        for (index, message) in before.iter().enumerate() {
+            let value = session_message_to_value(message).expect("message value");
+            let entry = session.with_session_manager_mut(|manager| manager.append_message(value));
+            ids.push(entry["id"].as_str().expect("entry id").to_owned());
+            assert_continuation_estimate_matches(
+                &session,
+                &format!("compacted={compacted}, before compaction, message {index}"),
+            );
+        }
+        session.with_session_manager_mut(|manager| {
+            manager.append_custom_message(
+                "admission-aside",
+                json!([
+                    { "type": "text", "text": "aside" },
+                    { "type": "image", "data": "aGVsbG8=".repeat(5 * 1024), "mimeType": "image/png" }
+                ]),
+                true,
+                None,
+            )
+        });
+        assert_continuation_estimate_matches(
+            &session,
+            &format!("compacted={compacted}, custom message"),
+        );
+        if compacted {
+            session.with_session_manager_mut(|manager| {
+                manager.append_compaction("digest", &ids[2], 1000, None, None, None)
+            });
+            assert_continuation_estimate_matches(&session, "compaction");
+        }
+        for (index, message) in after.iter().enumerate() {
+            let value = session_message_to_value(message).expect("message value");
+            session.with_session_manager_mut(|manager| manager.append_message(value));
+            assert_continuation_estimate_matches(
+                &session,
+                &format!("compacted={compacted}, after compaction, message {index}"),
+            );
+        }
+
+        // Spilled strings hydrate from the blob files exactly as the full build reads them.
+        session.with_session_manager(|manager| manager.resident_store().spill_resident());
+        assert_continuation_estimate_matches(&session, &format!("compacted={compacted}, spilled"));
+        let (unmaterialized, store) = session.with_session_manager(|manager| {
+            (
+                manager.current_context_messages_unmaterialized(),
+                manager.resident_store().clone(),
+            )
+        });
+        let unmaterialized = unmaterialized.expect("no retained-message checkpoint");
+        assert!(
+            unmaterialized
+                .iter()
+                .any(crate::session_resident_store::contains_resident_token),
+            "the context must hold resident tokens for this test to exercise hydration"
+        );
+        assert!(
+            estimate_context_tokens_hydrating(unmaterialized, &store).is_some(),
+            "the hydrating estimate must answer while the store has every string"
+        );
+
+        // With the blobs gone the hydrating estimate declines, and the full build answers.
+        let blobs = store.resolved_blobs_dir().expect("blobs dir");
+        std::fs::remove_dir_all(&blobs).expect("remove blobs");
+        assert_continuation_estimate_matches(
+            &session,
+            &format!("compacted={compacted}, blobs removed"),
+        );
+    }
+}
+
 /// Print mode's exit reads `last_runtime_assistant` instead of scanning `messages()`: both pick
 /// the same message, aborted and errored ones included, after an idle spill and in a parked child.
 #[test]
@@ -4748,16 +5027,16 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
     session
         .agent
-        .set_messages(vec![make_user_message("only", None, None)]);
+        .set_messages(vec![make_user_message("only", None, None, None)]);
     assert_eq!(session.last_runtime_assistant(), None);
     assert_eq!(scan(&session), None);
 
     for stop_reason in ["stop", "aborted", "error"] {
         session.agent.set_messages(vec![
-            make_user_message("q", None, None),
+            make_user_message("q", None, None, None),
             assistant("first", "stop", 1),
             assistant("last", stop_reason, 2),
-            make_user_message("tail", None, None),
+            make_user_message("tail", None, None, None),
         ]);
         let latest = session.last_runtime_assistant().expect("an assistant");
         assert_eq!(Some(&latest), scan(&session).as_ref(), "{stop_reason}");
@@ -4767,9 +5046,9 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let large = "r".repeat(40 * 1024);
     let spilled = assistant(&large, "error", 3);
     session.agent.set_messages(vec![
-        make_user_message("q", None, None),
+        make_user_message("q", None, None, None),
         spilled.clone(),
-        make_user_message("tail", None, None),
+        make_user_message("tail", None, None, None),
     ]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
@@ -4831,6 +5110,56 @@ fn idle_release_keeps_the_cached_context_usage_instead_of_rehydrating_the_transc
     );
 }
 
+#[test]
+fn runtime_emptiness_matches_messages_without_hydrating_an_idle_transcript() {
+    let empty = test_session();
+    assert!(empty.runtime_messages_are_empty());
+    assert!(empty.messages().is_empty());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "m".repeat(40 * 1024);
+    let spilled = session_with_a_spilled_transcript(&dir, &large);
+    spilled.release_idle_runtime_messages();
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.runtime_messages_are_empty());
+    assert!(
+        raw_first_user_text(&spilled)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the emptiness test must not hydrate the transcript"
+    );
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.messages().is_empty());
+
+    // A parked child's agent transcript is empty, but `messages()` rebuilds it from the context.
+    let child_temp = tempfile::tempdir().expect("tempdir");
+    let child_dir = child_temp.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&child_dir), None);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "n".repeat(48 * 1024) }],
+        "timestamp": 1
+    }));
+    // The session file is written once an assistant reply exists, and only a written one parks.
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "done" }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let child = test_session_with_manager(manager);
+    child.rebuild_session_context().expect("rebuild context");
+    child.park_idle_child_memory();
+    assert!(child.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(child.message_count(), 0);
+    assert!(!child.runtime_messages_are_empty());
+    assert!(!child.messages().is_empty());
+}
+
 #[tokio::test]
 async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -4879,7 +5208,7 @@ async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanw
         *slot.borrow_mut() = Some(Box::new(move || {
             writer
                 .agent
-                .set_messages(vec![make_user_message("moved on", None, None)]);
+                .set_messages(vec![make_user_message("moved on", None, None, None)]);
         }));
     });
 
@@ -4955,8 +5284,8 @@ fn idle_release_installs_nothing_once_a_run_started_or_a_park_moved_the_generati
         let session = session_with_a_spilled_transcript(&dir, &large);
         // A string only the tokenized copy carries into the store.
         session.agent.set_messages(vec![
-            make_user_message(&large, None, None),
-            make_user_message(&"j".repeat(40 * 1024), None, None),
+            make_user_message(&large, None, None, None),
+            make_user_message(&"j".repeat(40 * 1024), None, None, None),
         ]);
         let store = session.with_session_manager(|manager| manager.resident_store().clone());
         let at_install = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -5195,6 +5524,124 @@ fn idle_release_never_restores_messages_into_a_child_parked_mid_release() {
     let rehydrated = session.messages();
     assert_eq!(rehydrated.len(), 2);
     assert_eq!(user_message_text(&rehydrated[0]), large_user);
+}
+
+/// The token the idle release gives `text`: a content hash, the same in every store.
+fn resident_token(text: &str) -> String {
+    crate::session_resident_store::ResidentStringStore::default().externalize_string(text)
+}
+
+fn raw_user_texts(session: &AgentSession) -> Vec<String> {
+    session
+        .agent
+        .with_messages(|messages| messages.iter().map(user_message_text).collect())
+}
+
+/// Runs `action` with `hook` called before every blob file a spill on this thread writes.
+fn with_spill_write_hook(hook: impl FnMut(&str) + 'static, action: impl FnOnce()) {
+    crate::session_resident_store::BEFORE_SPILL_WRITE
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    action();
+    crate::session_resident_store::BEFORE_SPILL_WRITE.with(|slot| slot.borrow_mut().take());
+}
+
+#[test]
+fn idle_release_writes_blobs_outside_the_session_manager_lock() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "l".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    // Written by the release's first spill (already resident) and by its second (the transcript).
+    let resident = "w".repeat(40 * 1024);
+    store.externalize_string(&resident);
+    let fresh = "v".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None, None, None),
+        make_user_message(&fresh, None, None, None),
+    ]);
+    let expected = [
+        (resident_token(&resident), resident.clone()),
+        (resident_token(&fresh), fresh.clone()),
+    ];
+    let probe = session.clone();
+    let reader = store.clone();
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&writes);
+    with_spill_write_hook(
+        move |id| {
+            assert!(
+                probe.session_manager.try_lock().is_ok(),
+                "a blob write must not hold the session manager lock"
+            );
+            let (token, text) = expected
+                .iter()
+                .find(|(token, _)| token.ends_with(id))
+                .expect("only the two unspilled strings are written");
+            assert_eq!(
+                &reader.materialize_string(token, None),
+                text,
+                "a string stays readable until its blob is written"
+            );
+            seen.set(seen.get() + 1);
+        },
+        || session.release_idle_runtime_messages(),
+    );
+
+    assert_eq!(writes.get(), 2);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(store.stats().blob_count, 0);
+    let texts: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(texts, vec![large, fresh]);
+}
+
+#[test]
+fn a_second_idle_release_writes_no_blob_and_hydrates_the_same_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "s".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let fresh = "e".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None, None, None),
+        make_user_message(&fresh, None, None, None),
+    ]);
+    let original = raw_user_texts(&session);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    let count_writes = |release: &dyn Fn()| {
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&writes);
+        with_spill_write_hook(move |_| seen.set(seen.get() + 1), release);
+        writes.get()
+    };
+
+    assert_eq!(
+        count_writes(&|| session.release_idle_runtime_messages()),
+        1,
+        "only the string not yet on disk is written"
+    );
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
+    session.agent_run_active.store(false, Ordering::SeqCst);
+
+    // The next settle finds every string on disk: nothing is written or kept resident, and each
+    // absorbed string counts as evicted once, as the spill that rewrote it in place counted it.
+    let before = store.stats();
+    assert_eq!(count_writes(&|| session.release_idle_runtime_messages()), 0);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let after = store.stats();
+    assert_eq!(after.blob_count, 0);
+    assert_eq!(after.evicted_count, before.evicted_count + 2);
+    assert_eq!(
+        after.evicted_bytes,
+        before.evicted_bytes + large.len() + fresh.len()
+    );
+    let read: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(read, original);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
 }
 
 #[test]
@@ -6462,6 +6909,97 @@ async fn extension_user_message_text_blocks_are_separated_by_newlines() {
     assert_eq!(text, "first\nsecond");
 }
 
+#[tokio::test]
+async fn extension_user_message_details_are_delivered_on_the_user_message() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+            && let Some(maho_ai::types::Message::User(user)) = message.try_as_llm()
+        {
+            let _ = sender.send(user.details.clone());
+        }
+    }));
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "req-1"});
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Text("engine answer".into()),
+            maho_ext_api::SendUserMessageOptions {
+                deliver_as: Some(maho_ext_api::StreamingBehavior::FollowUp),
+                details: Some(details.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("bounded delivery")
+        .expect("delivered message");
+    assert_eq!(delivered, Some(details));
+}
+
+#[tokio::test]
+async fn extension_user_message_delivers_audio_and_video() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+        {
+            let _ = sender.send(serde_json::to_value(message).expect("user message"));
+        }
+    }));
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Blocks(vec![
+                maho_ext_api::ToolContent::text("inspect"),
+                maho_ext_api::ToolContent::Audio {
+                    data: "AQID".into(),
+                    mime_type: "audio/wav".into(),
+                },
+                maho_ext_api::ToolContent::Video {
+                    data: "BAUG".into(),
+                    mime_type: "video/mp4".into(),
+                },
+            ]),
+            Default::default(),
+        )
+        .unwrap();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("user message arrives")
+        .expect("event channel");
+    assert_eq!(
+        message["content"],
+        serde_json::json!([
+            {"type":"text","text":"inspect"},
+            {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+            {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+        ])
+    );
+}
+
 #[test]
 fn extension_append_entry_publishes_saved_entry_without_changing_messages() {
     use maho_ext_api::ExtensionActions;
@@ -6597,8 +7135,8 @@ async fn compaction_preparation_details_are_scoped_to_the_hook() {
             first_kept_entry_id: "kept".into(),
             previous_summary: None,
         },
-        source_messages: Some(vec![make_user_message("prefix", None, None)]),
-        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None)]),
+        source_messages: Some(vec![make_user_message("prefix", None, None, None)]),
+        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None, None)]),
         is_split_turn: true,
         file_ops: maho_ext_api::CompactionFileOperations {
             read: vec!["file".into()],
@@ -7823,7 +8361,7 @@ async fn queued_user_start_updates_queue_before_message_event() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::MessageStart {
-                message: make_user_message("queued", None, None),
+                message: make_user_message("queued", None, None, None),
                 streaming: None,
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -8833,6 +9371,7 @@ fn message_fingerprint_formats_correctly() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
+        details: None,
     }));
     assert_eq!(
         message_fingerprint(Some(&msg)),
@@ -9171,6 +9710,7 @@ async fn next_turn_asides_stay_out_of_history_until_admitted() {
         session
             .enforce_final_provider_admission(&[make_user_message(
                 &"x".repeat(600_000),
+                None,
                 None,
                 None
             )])
@@ -9869,7 +10409,216 @@ async fn esc_releases_a_held_turn_start_handler_after_the_abort_grace() {
     session.dispose().await;
 }
 
-// senpi#4054 (ce3cc093a4, issue-4054-settlement "settles via escape"): an Esc that joins the open agent_end
+// senpi#4054: the agent's listener budget does not bound the session's own subscriber. senpi's
+// session listener only queues its processing, so an extension handler slower than
+// listenerTimeoutMs never fails the run.
+#[tokio::test(start_paused = true)]
+async fn an_extension_handler_slower_than_the_agent_listener_budget_does_not_fail_the_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let errors = collect_extension_errors(&session);
+    let slow = std::time::Duration::from_millis(session.agent.listener_timeout_ms() * 3 / 2);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::TurnStart,
+        vec![Arc::new(move |_, _| {
+            Box::pin(async move {
+                tokio::time::sleep(slow).await;
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    let started = tokio::time::Instant::now();
+    session
+        .prompt("start", Default::default())
+        .await
+        .expect("prompt admitted");
+
+    assert!(started.elapsed() >= slow);
+    assert!(!session.is_streaming());
+    let last = session
+        .agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("the run ended with an assistant message");
+    assert_eq!(
+        last.stop_reason,
+        maho_ai::types::StopReason::Stop,
+        "{:?}",
+        last.error_message
+    );
+    assert!(lock(&errors).is_empty());
+    session.dispose().await;
+}
+
+// senpi `releaseHeldExtensionHandlers` (senpi#3650, #4054): the deadline's release also stops
+// waiting on a raw agent subscriber that holds the run, so the turn settles without waiting out
+// the agent's listener budget.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_release_also_releases_a_held_raw_agent_subscriber() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let _held = session.agent.subscribe(Arc::new(move |event, _signal| {
+        let sender = matches!(event, maho_agent::types::AgentEvent::AgentStart)
+            .then(|| lock(&entered_tx).take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+
+    let release = async {
+        entered.await.expect("the raw subscriber holds agent_start");
+        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(&session)
+    };
+    // Without the agent release the held subscriber keeps the run until the 60 s listener budget.
+    let (prompted, released) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(session.prompt("start", Default::default()), release)
+    })
+    .await
+    .expect("the release lets the held run settle");
+    prompted.expect("prompt admitted");
+
+    assert_eq!(released, 1);
+    assert!(!session.is_streaming());
+    let last = session
+        .agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("the run ended with an assistant message");
+    assert_eq!(
+        last.stop_reason,
+        maho_ai::types::StopReason::Stop,
+        "{:?}",
+        last.error_message
+    );
+    session.dispose().await;
+}
+
+// senpi#4608: a provider request that receives no bytes shows `provider_wait` after 15 s, cleared
+// when it ends.
+#[tokio::test(start_paused = true)]
+async fn a_silent_provider_request_is_a_provider_wait_session_event() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let silent = maho_ai::utils::event_stream::AssistantMessageEventStream::assistant();
+    session
+        .agent
+        .set_stream_function(Arc::new(move |_model, _context, _options| silent.clone()));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let (wait_tx, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ProviderWait { silent_since } = event {
+            let _ = wait_tx.send(*silent_since);
+        }
+    }));
+
+    let shown = async {
+        let shown = waits.recv().await.expect("the wait is shown");
+        session.abort().await;
+        shown
+    };
+    // Without the provider_wait subscription no wait arrives and this times out.
+    let (_prompted, shown) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(session.prompt("start", Default::default()), shown)
+    })
+    .await
+    .expect("the silent request shows its wait");
+
+    assert!(shown.is_some());
+    assert_eq!(
+        waits.try_recv().ok(),
+        Some(None),
+        "the ended request clears the wait"
+    );
+    session.dispose().await;
+}
+
+// senpi#4054 (ce3cc093a4, issue-4054-settlement "settles via escape"):   an Esc that joins the open agent_end
 // boundary signals the raw subscriber holding the core's finalization, so the run settles without waiting
 // out that subscriber's 60-second budget.
 #[tokio::test]
@@ -10016,6 +10765,105 @@ async fn the_turn_deadline_stops_a_held_run_and_releases_its_handlers() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].event, "turn_start");
     assert_eq!(errors[0].error, "handler released by the turn deadline");
+    session.dispose().await;
+}
+
+/// senpi#8804 / `b77f3c15ce`: a run held by an unbounded subscriber ignores both abort graces and
+/// `release_held_extension_handlers`, so the deadline tracker force-settles it via
+/// `abandon_turn_for_deadline` and leaves `current_deadline_unsettled()` true until new user input.
+#[tokio::test(start_paused = true)]
+async fn the_turn_deadline_force_settles_an_unabortable_run_and_marks_it_unsettled() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(1_000)),
+        ]))
+    });
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let _unbounded = session
+        .agent
+        .subscribe_unbounded(Arc::new(move |event, _signal| {
+            let holds = matches!(
+                &event,
+                maho_agent::types::AgentEvent::MessageStart { message, .. }
+                    if message.as_assistant().is_some()
+            );
+            let sender = holds.then(|| lock(&started_tx).take()).flatten();
+            Box::pin(async move {
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+    assert!(!session.current_deadline_unsettled());
+
+    let held = async {
+        started_rx.await.expect("unbounded subscriber entered");
+        assert!(session.agent_run_active.load(Ordering::SeqCst));
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(session.prompt("start", Default::default()), held)
+    })
+    .await
+    .expect("deadline force-settles the unabortable run");
+
+    assert!(!session.is_streaming());
+    assert_eq!(
+        session.current_deadline().map(|deadline| deadline.kind),
+        Some(crate::turn_deadline::TurnDeadlineKind::MaxRuntime)
+    );
+    assert!(
+        session.current_deadline_unsettled(),
+        "force-settled deadline run must stay marked unsettled after settlement"
+    );
+    let terminal = session
+        .messages()
+        .into_iter()
+        .rev()
+        .find_map(|message| message.as_assistant().cloned())
+        .expect("terminal assistant message");
+    assert_eq!(terminal.stop_reason, maho_ai::types::StopReason::Aborted);
+    assert_eq!(
+        terminal.error_message.as_deref(),
+        Some(crate::turn_deadline::DEADLINE_ABANDONED_RUN_MESSAGE)
+    );
+
+    // Admitted user input clears the deadline hold and unsettled flag.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.prompt("continue", Default::default()),
+    )
+    .await
+    .expect("bounded follow-up prompt")
+    .expect("follow-up prompt succeeds");
+    assert!(!session.current_deadline_unsettled());
+    assert_eq!(session.current_deadline(), None);
     session.dispose().await;
 }
 
@@ -10926,6 +11774,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
                         data: "aW1hZ2Uy".into(),
                         mime_type: "image/jpeg".into(),
                     },
+                    maho_ext_api::ToolContent::Audio {
+                        data: "AQID".into(),
+                        mime_type: "audio/wav".into(),
+                    },
+                    maho_ext_api::ToolContent::Video {
+                        data: "BAUG".into(),
+                        mime_type: "video/mp4".into(),
+                    },
                 ]),
                 Default::default(),
             )
@@ -10973,6 +11829,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
     assert_eq!(value["content"][2]["data"], "aW1hZ2Uy");
     assert_eq!(value["content"][1]["mimeType"], "image/png");
     assert_eq!(value["content"][2]["mimeType"], "image/jpeg");
+    assert_eq!(
+        value["content"][3],
+        serde_json::json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        value["content"][4],
+        serde_json::json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
     assert!(!session.agent.has_queued_messages());
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
@@ -12606,7 +13470,7 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::TurnEnd {
-                message: make_user_message("turn", None, None),
+                message: make_user_message("turn", None, None, None),
                 tool_results: Vec::new(),
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -12626,8 +13490,8 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
 async fn replacement_is_retained_in_later_turn_events() {
     // Given an earlier message_end replacement and a later turn_end carrying the original.
     let session = test_session();
-    let original = make_user_message("original", None, None);
-    let replacement = make_user_message("replacement", None, None);
+    let original = make_user_message("original", None, None, None);
+    let replacement = make_user_message("replacement", None, None, None);
     session
         .state()
         .message_replacements
@@ -16138,7 +17002,7 @@ async fn late_queued_input_requires_final_admission_without_consuming_queue() {
             serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
         )]))
     });
-    let additions = [make_user_message("small prompt", None, None)];
+    let additions = [make_user_message("small prompt", None, None, None)];
     session
         .enforce_final_provider_admission(&additions)
         .await
@@ -16226,6 +17090,92 @@ async fn context_usage_ignores_compaction_on_an_abandoned_branch() {
         session.get_context_usage().expect("usage").tokens,
         Some(1000)
     );
+}
+
+fn assert_compacted_walk(manager: &SessionManager, expected: bool, label: &str) {
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage_materialized(manager),
+        expected,
+        "materialized: {label}"
+    );
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage(manager),
+        expected,
+        "walk: {label}"
+    );
+}
+
+#[test]
+fn compacted_without_usage_walk_matches_the_materialized_branch_tail() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    let assistant = |content: &str, stop_reason: StopReason, input: u64| {
+        let mut message = faux_assistant_message(
+            content,
+            FauxAssistantMessageOptions {
+                stop_reason: Some(stop_reason),
+                ..Default::default()
+            },
+        );
+        message.usage.input = input;
+        serde_json::to_value(&message).expect("assistant")
+    };
+    let big = "x".repeat(64 * 1024);
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    assert_compacted_walk(&manager, false, "empty");
+
+    let root = manager.append_message(json!({"role": "user", "content": "first", "timestamp": 0}));
+    let before = manager.append_message(assistant("answer", StopReason::Stop, 1000));
+    assert_compacted_walk(&manager, false, "no compaction");
+
+    manager.append_compaction(
+        "digest",
+        root["id"].as_str().expect("root"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the compaction");
+
+    manager.append_message(json!({"role": "user", "content": big.clone(), "timestamp": 1}));
+    manager.append_message(assistant(&big, StopReason::Aborted, 1000));
+    manager.append_message(assistant("failed", StopReason::Error, 1000));
+    manager.append_message(assistant("empty usage", StopReason::Stop, 0));
+    // Valid stop reason and usage, but no `AssistantMessage`: the full parse rejects it.
+    let mut unparsable = assistant("no timestamp", StopReason::Stop, 1000);
+    unparsable
+        .as_object_mut()
+        .expect("object")
+        .remove("timestamp");
+    manager.append_message(unparsable);
+    assert_compacted_walk(&manager, true, "no usable usage after the compaction");
+
+    let usable = manager.append_message(assistant(&big, StopReason::Stop, 1000));
+    manager.append_message(assistant("aborted", StopReason::Aborted, 1000));
+    assert_compacted_walk(&manager, false, "usable usage after the compaction");
+    manager.drop_materialized_cache();
+    assert_compacted_walk(&manager, false, "usable usage, no materialized view");
+
+    manager.append_compaction(
+        "second digest",
+        usable["id"].as_str().expect("usable"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the second compaction");
+
+    manager
+        .set_leaf(usable["id"].as_str())
+        .expect("usable leaf");
+    assert_compacted_walk(&manager, false, "leaf before the second compaction");
+    manager
+        .set_leaf(before["id"].as_str())
+        .expect("pre-compaction leaf");
+    assert_compacted_walk(&manager, false, "leaf before any compaction");
+    manager.reset_leaf();
+    assert_compacted_walk(&manager, false, "null leaf");
 }
 
 #[tokio::test]
@@ -16584,7 +17534,8 @@ async fn compaction_preserves_only_its_matching_hook_diagnostic() {
                 .expect("diagnostic");
                 if replace_prefix {
                     let mut messages = captured.messages();
-                    messages[0] = make_user_message("revision-neutral replacement", None, None);
+                    messages[0] =
+                        make_user_message("revision-neutral replacement", None, None, None);
                     captured.agent.set_messages(messages);
                 }
                 let result = maho_ext_api::CompactionResult {
@@ -18381,6 +19332,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
+        details: None,
     }));
     assert!(
         session
@@ -18760,6 +19712,7 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
     failed.error_cause = Some(maho_ai::types::AssistantErrorCause::ModelConfig {
         model: failed.model.clone(),
+        pool_empty: None,
     });
     let session = retry_session(Vec::new(), 3);
     session.with_session_manager_mut(|manager| {
@@ -18797,6 +19750,295 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
             "model_not_found: the model does not exist".to_owned()
         )]
     );
+}
+
+/// senpi test/suite/regressions/omo-10832-model-config-hop-to-next-rung.test.ts: a gateway that still routes a
+/// model but has no account with capacity for it answers `400 unknown provider for model ...`, a model
+/// configuration error. With `retry.modelConfigFallback` on, the turn continues on the next designated rung that
+/// is another model, with the same transcript, so a tool that already ran is never run again. Off (the default),
+/// the turn ends as senpi#4282 requires.
+mod model_config_fallback_hop {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxCore, FauxModelDefinition, FauxResponseStep, RegisterFauxProviderOptions,
+        faux_provider, faux_streams,
+    };
+
+    const ERROR_TEXT: &str = r#"400 {"error":{"message":"unknown provider for model faux-1","type":"invalid_request_error"}}"#;
+
+    fn unknown_provider() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(ERROR_TEXT.to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// `createHarness({ models: [faux-1, faux-2], settings: { retry } })`: a session over a faux provider carrying
+    /// both models, a configured key so the switch's auth gate admits it, and the given `retry` settings.
+    fn hop_session(retry: serde_json::Value) -> (AgentSession, Arc<FauxCore>) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(
+                ["faux-1", "faux-2"]
+                    .map(|id| FauxModelDefinition {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let streams = faux_streams(provider.core.clone());
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": retry})).expect("settings"),
+            )
+            .expect("save settings");
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        (session, provider.core.clone())
+    }
+
+    fn retry_settings(chain: &[&str], model_config_fallback: Option<bool>) -> serde_json::Value {
+        let mut retry = json!({
+            "enabled": true, "maxRetries": 3, "baseDelayMs": 1,
+            "fallbackChains": { "faux/faux-1": chain },
+        });
+        if let Some(enabled) = model_config_fallback {
+            retry["modelConfigFallback"] = json!(enabled);
+        }
+        retry
+    }
+
+    /// A session for one case of the chain and setting, the counting tool registered, and the harness's three
+    /// responses queued: a tool call, the model configuration error, and the rung's answer.
+    fn tool_then_unknown_provider(
+        chain: &[&str],
+        model_config_fallback: Option<bool>,
+    ) -> (
+        AgentSession,
+        Arc<FauxCore>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (session, core) = hop_session(retry_settings(chain, model_config_fallback));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tool = test_tool("count_once");
+        let counted = runs.clone();
+        tool.execute = Arc::new(move |_, _, _, _| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                AgentToolResult::text("ran")
+            })
+        });
+        session.register_tool_definition(test_definition("count_once"), empty_source_info(), tool);
+        session.set_active_tools_by_name(vec!["count_once".to_owned()]);
+        let mut tool_message =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        tool_message.content = vec![maho_ai::types::ContentBlock::ToolCall(
+            maho_ai::types::ToolCall {
+                id: "count-1".into(),
+                name: "count_once".into(),
+                arguments: serde_json::Map::new(),
+                ..Default::default()
+            },
+        )];
+        tool_message.stop_reason = StopReason::ToolUse;
+        core.set_responses(vec![
+            FauxResponseStep::from(tool_message),
+            FauxResponseStep::from(unknown_provider()),
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "rung answer",
+                Default::default(),
+            )),
+        ]);
+        (session, core, runs)
+    }
+
+    /// The model configuration reports and the fallback switches the session emitted while the test drove it.
+    #[derive(Default)]
+    struct Observed {
+        model_config_errors: Vec<(String, String, String)>,
+        applied: Vec<String>,
+    }
+
+    fn watch(session: &AgentSession) -> (Arc<Mutex<Observed>>, AgentSessionSubscription) {
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let seen = observed.clone();
+        let subscription = session.subscribe(Arc::new(move |event| match event {
+            AgentSessionEvent::ModelConfigError {
+                model,
+                provider,
+                error_excerpt,
+            } => lock(&seen).model_config_errors.push((
+                model.clone(),
+                provider.clone(),
+                error_excerpt.clone(),
+            )),
+            AgentSessionEvent::RetryFallbackApplied { to, .. } => {
+                lock(&seen).applied.push(to.clone())
+            }
+            _ => {}
+        }));
+        (observed, subscription)
+    }
+
+    async fn prompt(session: &AgentSession) {
+        // A turn that ends on the error is not under test here: the transcript and the events are.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hello", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt");
+    }
+
+    fn models_called(core: &Arc<FauxCore>) -> Vec<String> {
+        core.get_call_log()
+            .into_iter()
+            .map(|entry| entry.model_id)
+            .collect()
+    }
+
+    fn last_assistant(session: &AgentSession) -> maho_ai::types::AssistantMessage {
+        session
+            .messages()
+            .into_iter()
+            .rev()
+            .find_map(|message| message.as_assistant().cloned())
+            .expect("an assistant message")
+    }
+
+    #[tokio::test]
+    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
+        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-2"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
+        assert_eq!(last_assistant(&session).stop_reason, StopReason::Stop);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("rung answer")
+        );
+    }
+
+    #[tokio::test]
+    async fn on_still_reports_the_configuration_error_when_the_hop_handles_the_turn() {
+        let (session, _core, _runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(
+            lock(&observed).model_config_errors,
+            vec![(
+                "faux/faux-1".to_owned(),
+                "faux".to_owned(),
+                ERROR_TEXT.to_owned()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn on_ends_the_turn_when_the_next_rung_is_the_same_model() {
+        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-1:high"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(lock(&observed).applied.is_empty());
+        let last = last_assistant(&session);
+        assert_eq!(last.stop_reason, StopReason::Error);
+        assert!(matches!(
+            last.error_cause,
+            Some(maho_ai::types::AssistantErrorCause::ModelConfig { .. })
+        ));
+    }
+
+    /// senpi#4282 stays the default: with the setting off, or unset, the turn ends with no fallback.
+    #[tokio::test]
+    async fn off_and_unset_end_the_turn_with_no_fallback() {
+        for setting in [Some(false), None] {
+            let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], setting);
+            let (observed, _subscription) = watch(&session);
+            prompt(&session).await;
+
+            assert_eq!(
+                models_called(&core),
+                vec!["faux-1", "faux-1"],
+                "{setting:?}"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{setting:?}");
+            assert!(lock(&observed).applied.is_empty(), "{setting:?}");
+            assert_eq!(lock(&observed).model_config_errors.len(), 1, "{setting:?}");
+            let last = last_assistant(&session);
+            assert_eq!(last.stop_reason, StopReason::Error, "{setting:?}");
+            assert!(
+                matches!(
+                    last.error_cause,
+                    Some(maho_ai::types::AssistantErrorCause::ModelConfig { .. })
+                ),
+                "{setting:?}"
+            );
+        }
+    }
 }
 
 // senpi#7495: when the whole session lies inside keepRecentTokens, an automatic compaction splits the newest turn
@@ -19773,6 +21015,353 @@ async fn deferred_post_compaction_inputs_deliver_once_after_first_response() {
     }
 }
 
+fn install_one_shot_refused_compaction(session: &AgentSession) {
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":true,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"previous task","timestamp":0}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+}
+
+async fn attach_one_shot_compaction_refusal(session: &AgentSession) {
+    let should_refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:compaction-refused>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let refuse = should_refuse.swap(false, Ordering::SeqCst);
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let recovery = (!refuse).then(|| maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            });
+            Box::pin(async move {
+                if let Some(compaction) = recovery {
+                    return Ok(maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            compaction: Some(compaction),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        cancel: Some(true),
+                        rejection_cause: Some(
+                            maho_ext_api::CompactionRejectionCause::CircuitBreaker,
+                        ),
+                        reason: Some("refused".to_owned()),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+}
+
+#[tokio::test]
+async fn prompt_that_fails_after_its_run_started_still_settles() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let ok = maho_ai::providers::faux::faux_assistant_message("follow-up ok", Default::default());
+    let session = retry_session(vec![failed, ok], 0);
+    install_one_shot_refused_compaction(&session);
+    attach_one_shot_compaction_refusal(&session).await;
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = settled.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentSettled) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("current task", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect_err("the refused compaction fails the prompt");
+    assert_eq!(error, "Compaction rejected: refused");
+    assert!(
+        !session.agent_run_active.load(Ordering::SeqCst),
+        "the failed run is not left active"
+    );
+    assert_eq!(
+        settled.load(Ordering::SeqCst),
+        1,
+        "the failed run settles once"
+    );
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("follow-up task", Default::default()),
+    )
+    .await
+    .expect("bounded follow-up prompt")
+    .expect("subsequent prompt runs instead of staying queued");
+    assert_eq!(next, PromptDisposition::Started);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("follow-up ok")
+    );
+    assert_eq!(settled.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn continue_session_that_fails_after_run_started_still_settles() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let ok = maho_ai::providers::faux::faux_assistant_message(
+        "recovered after continue",
+        Default::default(),
+    );
+    let session = retry_session(vec![failed, ok], 0);
+    install_one_shot_refused_compaction(&session);
+    attach_one_shot_compaction_refusal(&session).await;
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = settled.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentSettled) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    session
+        .follow_up("queued continuation", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.continue_session(),
+    )
+    .await
+    .expect("bounded continue")
+    .expect_err("refused compaction fails continue_session");
+    assert!(
+        matches!(&err, ContinueSessionError::Failed(msg) if msg == "Compaction rejected: refused"),
+        "unexpected error: {err:?}"
+    );
+    assert!(!session.agent_run_active.load(Ordering::SeqCst));
+    assert_eq!(settled.load(Ordering::SeqCst), 1);
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("after continue failure", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("subsequent prompt starts");
+    assert_eq!(next, PromptDisposition::Started);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("recovered after continue")
+    );
+    assert_eq!(settled.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn custom_message_turn_that_fails_after_run_started_still_settles() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let ok = maho_ai::providers::faux::faux_assistant_message(
+        "recovered after custom",
+        Default::default(),
+    );
+    let session = retry_session(vec![failed, ok], 0);
+    install_one_shot_refused_compaction(&session);
+    attach_one_shot_compaction_refusal(&session).await;
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = settled.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentSettled) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let message = maho_agent::harness::messages::CustomMessage {
+        role: "custom".to_owned(),
+        custom_type: "extension-wakeup".to_owned(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text("wake".into()),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.trigger_custom_message_turn(
+            message,
+            None,
+            session.user_abort_generation.load(Ordering::SeqCst),
+        ),
+    )
+    .await
+    .expect("bounded custom turn")
+    .expect_err("refused compaction fails custom turn");
+    assert_eq!(err, "Compaction rejected: refused");
+    assert!(!session.agent_run_active.load(Ordering::SeqCst));
+    assert_eq!(settled.load(Ordering::SeqCst), 1);
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("after custom failure", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("subsequent prompt starts");
+    assert_eq!(next, PromptDisposition::Started);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("recovered after custom")
+    );
+    assert_eq!(settled.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn kept_person_queue_settles_on_success_and_on_finish_error() {
+    for expect_fail in [false, true] {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let second = if expect_fail {
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("prompt is too long".to_owned()),
+                    ..Default::default()
+                },
+            )
+        } else {
+            maho_ai::providers::faux::faux_assistant_message("kept ok", Default::default())
+        };
+        let responses = vec![
+            second,
+            maho_ai::providers::faux::faux_assistant_message("after kept", Default::default()),
+        ];
+        let provider = maho_ai::providers::faux::faux_provider(
+            maho_ai::providers::faux::RegisterFauxProviderOptions {
+                tokens_per_second: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .expect("faux provider");
+        provider.set_responses(responses.into_iter().map(Into::into).collect());
+        let streams = maho_ai::providers::faux::faux_streams(provider.core.clone());
+        let held = std::sync::atomic::AtomicBool::new(false);
+        let session = test_session_with_stream_function(false);
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                if !held.swap(true, Ordering::SeqCst) {
+                    let _ = started.send(());
+                    return maho_ai::types::AssistantMessageEventStream::assistant();
+                }
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        if expect_fail {
+            install_one_shot_refused_compaction(&session);
+            attach_one_shot_compaction_refusal(&session).await;
+        }
+        let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = settled.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentSettled) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let stop = async {
+            starts.recv().await.expect("first request started");
+            session
+                .follow_up(
+                    "kept person task",
+                    None,
+                    QueuedInputOptions {
+                        source: Some(InputSource::Rpc),
+                        person_started: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("follow up");
+            session.stop_for_run();
+            session.abort_keep_queued().await;
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(session.prompt("start", Default::default()), stop)
+        })
+        .await
+        .expect("bounded stop");
+        let before_kept = settled.load(Ordering::SeqCst);
+        let parked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.continue_kept_person_queue(),
+        )
+        .await
+        .expect("bounded kept run");
+        assert!(parked.is_empty());
+        assert!(!session.agent_run_active.load(Ordering::SeqCst));
+        assert_eq!(settled.load(Ordering::SeqCst), before_kept + 1);
+        if !expect_fail {
+            assert_eq!(
+                session.get_last_assistant_text().as_deref(),
+                Some("kept ok")
+            );
+        }
+        session.resume_session().await.expect("resume");
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("after kept", Default::default()),
+        )
+        .await
+        .expect("bounded follow-up")
+        .expect("prompt starts after kept run");
+        assert_eq!(next, PromptDisposition::Started);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("after kept")
+        );
+    }
+}
+
 #[tokio::test]
 async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
     let failed = maho_ai::providers::faux::faux_assistant_message(
@@ -20605,9 +22194,12 @@ async fn oversized_transcript_holds_repairable_switch_without_durable_change() {
             serde_json::json!({"keepRecentTokens": 8000}),
         )]))
     });
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"x".repeat(200_000),
+        None,
+        None,
+        None,
+    )]);
     let mut model = test_model();
     model.id = "smaller".to_owned();
     model.context_window = 64_000;
@@ -20636,6 +22228,7 @@ async fn equal_window_switch_accounts_for_smaller_usable_context() {
     let available = budget.context_window - budget.required_tokens;
     session.agent.set_messages(vec![make_user_message(
         &"x".repeat((available * 4 - 8_000) as usize),
+        None,
         None,
         None,
     )]);
@@ -20927,7 +22520,7 @@ async fn new_session_clears_context_and_changes_identity() {
     let id = session.session_id();
     session
         .agent
-        .set_messages(vec![make_user_message("old", None, None)]);
+        .set_messages(vec![make_user_message("old", None, None, None)]);
     assert!(session.new_session(None).await.expect("new"));
     assert_ne!(session.session_id(), id);
     assert!(session.messages().is_empty());
@@ -23234,10 +24827,12 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     session.queue_expanded_input(
         "hello".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -23254,6 +24849,33 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_prompt_keeps_its_details() {
+    // senpi#3888: the metadata stamped on a queued user message (an ask-user answer's origin) has to survive
+    // queueing, both on the queue record's message and through the paths that later hand it out.
+    let session = test_session();
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "q-1"});
+    session.queue_expanded_input(
+        "hello".to_string(),
+        None,
+        Vec::new(),
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Interactive),
+        Some("sl:C1:1.2".to_string()),
+        Some(details.clone()),
+        false,
+    );
+    let queued = session.state().queued_messages.clone();
+    assert_eq!(queued.len(), 1, "the prompt is queued");
+    match queued[0].1.try_as_llm() {
+        Some(maho_ai::types::Message::User(user)) => {
+            assert_eq!(user.details, Some(details))
+        }
+        other => panic!("expected a user message, got {other:?}"),
+    }
+}
+
 /// senpi#4064 (ledger row 110): when queued image-only inputs arrive out of order, the delivered one leaves by
 /// identity, not by the first empty text. The state-level twin of
 /// test/suite/regressions/issue-3588-multi-block-queued-input-leaves-queue.test.ts.
@@ -23268,9 +24890,11 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
         session.queue_expanded_input(
             String::new(),
             Some(vec![image(data)]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -23311,9 +24935,11 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -23352,10 +24978,12 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
     session.queue_expanded_input(
         String::new(),
         Some(vec![image.clone()]),
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         false,
     );
     let queued_id = session.get_queued_inputs()[0].queued_id.clone();
@@ -23398,14 +25026,16 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
     session.queue_expanded_input(
         "queued".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
-    let stray = make_user_message("queued", None, Some("never-queued".to_string()));
+    let stray = make_user_message("queued", None, Some("never-queued".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&stray, "queued");
 
@@ -23425,9 +25055,11 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
                 data: data.to_owned(),
                 mime_type: "image/png".to_owned(),
             }]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -23463,10 +25095,12 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             false,
         );
     }
@@ -23475,7 +25109,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         .iter()
         .map(|input| input.queued_id.clone())
         .collect();
-    let delivered = make_user_message("same", None, Some("late-1".to_string()));
+    let delivered = make_user_message("same", None, Some("late-1".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&delivered, "same");
 
@@ -23512,9 +25146,11 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
+            None,
             None,
             false,
         );
@@ -23522,9 +25158,11 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
     session.queue_expanded_input(
         "answer".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         true,
     );
@@ -23564,9 +25202,11 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
+            None,
             None,
             ahead,
         );
@@ -23596,10 +25236,12 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         session.queue_expanded_input(
             "same".to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            None,
             false,
         );
     }
@@ -23611,10 +25253,12 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     session.queue_expanded_input(
         "only".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         false,
     );
     assert_eq!(
@@ -25608,6 +27252,90 @@ mod model_switch_marker {
         prompt(&session, "hit a local limit failure with no chain").await;
 
         assert_eq!(*lock(&observed), 0);
+    }
+
+    /// senpi 9e0581f7c0 (senpi#8758): a fallback walk that ran out of rungs reports only
+    /// `retry_fallback_exhausted`; the turn-end unavailable notice belongs to a model no chain governs, not to
+    /// the walk's last (fallback) rung, and the exhausted flag is consumed so a subsequent turn on an
+    /// unchained model reports unavailable.
+    #[tokio::test]
+    async fn an_exhausted_chain_reports_no_unavailable_event_at_turn_end() {
+        let limit = r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned();
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackRevertPolicy": "never"})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit.clone()),
+                    ..Default::default()
+                },
+            )),
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit.clone()),
+                    ..Default::default()
+                },
+            )),
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit),
+                    ..Default::default()
+                },
+            )),
+        ]);
+        // (exhausted chain keys, models reported unavailable) observed over the turn.
+        type Observed = (Vec<String>, Vec<String>);
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| match event {
+            AgentSessionEvent::RetryFallbackExhausted { chain_key, .. } => {
+                lock(&captured).0.push(chain_key.clone());
+            }
+            AgentSessionEvent::RetryFallbackUnavailable { model, .. } => {
+                lock(&captured).1.push(model.clone());
+            }
+            _ => {}
+        }));
+        prompt(&session, "exhaust the chain on a usage limit").await;
+
+        assert_eq!(session.model().id, "faux-2");
+        assert!(
+            !session.has_configured_fallback_chain(),
+            "fallbackRevertPolicy: never must keep the session on the unchained fallback rung"
+        );
+        {
+            let events = lock(&observed);
+            assert_eq!(events.0, vec![PRIMARY.to_owned()]);
+            assert!(
+                events.1.is_empty(),
+                "an exhausted chain must not also report unavailable: {:?}",
+                events.1
+            );
+        }
+
+        // Once the fallback state is cleared (as a manual model selection does), the next turn
+        // starting on `FALLBACK` must report unavailable rather than inheriting a stale flag.
+        let current_model = session.model();
+        if let Some(controller) = session.retry_fallback.lock().await.as_mut() {
+            controller.clear_for_manual_model_change(&current_model);
+            session.state().spent_accounts = controller.spent_accounts();
+        }
+        prompt(
+            &session,
+            "hit a usage limit directly on the unchained model",
+        )
+        .await;
+        let events = lock(&observed);
+        assert_eq!(events.1, vec![FALLBACK.to_owned()]);
     }
 
     #[tokio::test]
@@ -27893,7 +29621,7 @@ fn queue_once_on_agent_start(
             AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
         ) && !queued.swap(true, Ordering::SeqCst)
         {
-            agent.follow_up(make_user_message(text, None, None));
+            agent.follow_up(make_user_message(text, None, None, None));
         }
     }))
 }
@@ -28057,6 +29785,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -28086,6 +29815,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {

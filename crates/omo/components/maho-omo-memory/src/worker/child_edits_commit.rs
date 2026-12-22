@@ -211,4 +211,168 @@ mod tests {
             "feat(reflection): record the stub fact\n\nUpdates:\n- add the fact\n"
         );
     }
+
+    #[cfg(unix)]
+    fn init_repo_with_worktree(
+        root: &Path,
+    ) -> (memory_core::git::GitMemoryRepo, ReflectionWorktree) {
+        use memory_core::git::repo::GitMemoryRepoOptions;
+        use std::process::Command;
+        let repo_dir = root.join("repo");
+        let repo = memory_core::git::GitMemoryRepo::new(GitMemoryRepoOptions::new(
+            &repo_dir,
+            "agent-parent",
+        ))
+        .expect("open repo");
+        repo.init(None).expect("init repo");
+        std::fs::create_dir_all(repo_dir.join("system")).expect("mkdir system");
+        std::fs::write(repo_dir.join("system/base.md"), "base\n").expect("write base");
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git add")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "seed",
+                ])
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git commit")
+                .success()
+        );
+        let exec = memory_core::git::system_git_exec();
+        let worktree = memory_core::reflection::create_reflection_worktree(
+            &repo,
+            "run-commit-test",
+            &root.join("worktrees"),
+            exec.as_ref(),
+            None,
+        )
+        .expect("worktree");
+        (repo, worktree)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_reflection_child_edits_stages_commits_and_attaches_parent_agent_id() {
+        use std::process::Command;
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_worktree(root.path());
+        let run_dir = root.path().join("run");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::write(
+            run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME),
+            "feat(reflection): add fact\n\nAgent-ID: forged-child\n",
+        )
+        .expect("write commit message");
+        let edited = worktree.dir.join("system/fact.md");
+        std::fs::write(&edited, "fact\n").expect("write fact");
+        // Emptying a tracked file deletes it and commits the deletion.
+        let tracked = worktree.dir.join("system/base.md");
+        std::fs::write(&tracked, "").expect("empty tracked");
+        // A symlink to an empty file is never unlinked by `remove_if_emptied`.
+        let empty_target = root.path().join("outside-empty.md");
+        std::fs::write(&empty_target, "").expect("write empty target");
+        let symlink_path = worktree.dir.join("link-empty.md");
+        std::os::unix::fs::symlink(&empty_target, &symlink_path).expect("symlink");
+
+        let result =
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "reflection")
+                .expect("commit");
+        assert_eq!(result, ChildEditsCommit::Committed);
+        assert!(edited.exists());
+        assert!(!tracked.exists(), "emptied tracked file must be removed");
+        assert!(
+            std::fs::symlink_metadata(&symlink_path).is_ok(),
+            "symlink must not be removed by remove_if_emptied"
+        );
+        assert!(empty_target.exists());
+        let log = Command::new("git")
+            .args(["log", "-1", "--format=%B"])
+            .current_dir(&worktree.dir)
+            .output()
+            .expect("git log");
+        let message = String::from_utf8_lossy(&log.stdout);
+        assert!(message.contains("feat(reflection): add fact"), "{message}");
+        assert!(message.contains("Agent-ID: agent-parent"), "{message}");
+        assert!(!message.contains("forged-child"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_reflection_child_edits_handles_default_message_empty_untracked_and_tampering() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_worktree(root.path());
+        let run_dir = root.path().join("run-default");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+
+        // An untracked empty file alone is removed and leaves nothing staged -> Untouched.
+        let untracked_empty = worktree.dir.join("untracked-empty.md");
+        std::fs::write(&untracked_empty, "").expect("write untracked empty");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("untracked empty"),
+            ChildEditsCommit::Untouched
+        );
+        assert!(!untracked_empty.exists());
+
+        // Missing commit-message.txt falls back to `chore(<kind>): update memory`.
+        std::fs::write(worktree.dir.join("system/default.md"), "new\n").expect("write default");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("default commit"),
+            ChildEditsCommit::Committed
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "-1", "--format=%B"])
+            .current_dir(&worktree.dir)
+            .output()
+            .expect("git log");
+        let message = String::from_utf8_lossy(&log.stdout);
+        assert!(
+            message.starts_with("chore(dream): update memory"),
+            "{message}"
+        );
+        assert!(message.contains("Agent-ID: agent-parent"), "{message}");
+
+        // Clean worktree -> Untouched.
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("clean"),
+            ChildEditsCommit::Untouched
+        );
+
+        // Tampering common config -> Untouched.
+        std::fs::write(worktree.dir.join("system/tamper.md"), "tamper\n").expect("write tamper");
+        let orig_config = std::fs::read_to_string(&worktree.common_config_path).ok();
+        std::fs::write(&worktree.common_config_path, "[core]\n\ttampered = true\n")
+            .expect("tamper common config");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("tampered common config"),
+            ChildEditsCommit::Untouched
+        );
+        if let Some(orig) = orig_config {
+            std::fs::write(&worktree.common_config_path, orig).expect("restore common config");
+        }
+
+        // Tampering `.git` file -> Untouched without running git.
+        std::fs::write(&worktree.git_file_path, "gitdir: /nonexistent\n").expect("tamper git file");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+                .expect("tampered git file"),
+            ChildEditsCommit::Untouched
+        );
+    }
 }

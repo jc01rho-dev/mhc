@@ -45,7 +45,12 @@ fn agent_sessions_directory(env: &BTreeMap<String, String>, home_dir: &str) -> S
             );
         }
     }
-    let branded = join(home_dir, ".omo");
+    let branded = crate::setup::agent_dir::omo_home_from_env(
+        std::path::Path::new(home_dir),
+        env.get("OMO_HOME").map(String::as_str),
+    )
+    .to_string_lossy()
+    .into_owned();
     let canonical = join(&branded, "agent");
     let exists = |path: &str| Path::new(path).exists();
     if exists(&join(&canonical, "settings.json")) {

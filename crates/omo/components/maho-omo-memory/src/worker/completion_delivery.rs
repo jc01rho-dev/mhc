@@ -484,4 +484,45 @@ mod tests {
         assert!(!notices[0].contains("raw provider"));
         assert!(!notices[0].contains("private-path"));
     }
+
+    #[test]
+    fn non_merged_failure_outcomes_still_render_with_and_without_dropped_count() {
+        use super::super::completion_renderers::render_reflection_completion_spec;
+
+        for outcome in ["failed", "timed_out", "merge_conflict"] {
+            let mut plain = record("run-plain", "agent-test", "2026-08-16T12:00:00.000Z");
+            plain.outcome = outcome.into();
+            let spec = render_reflection_completion_spec(&plain)
+                .unwrap_or_else(|| panic!("outcome {outcome} must render a notice"));
+            assert!(
+                !spec.title.starts_with("Reflection dropped"),
+                "{outcome}: {}",
+                spec.title
+            );
+            assert!(spec.extra.is_empty(), "{outcome}: {:?}", spec.extra);
+
+            let mut with_drop = record("run-drop", "agent-test", "2026-08-16T12:00:00.000Z");
+            with_drop.outcome = outcome.into();
+            with_drop.dropped_count = Some(2);
+            with_drop.drop_reason = Some("frontmatter".into());
+            let spec = render_reflection_completion_spec(&with_drop)
+                .unwrap_or_else(|| panic!("outcome {outcome} with drop must render a notice"));
+            assert!(
+                !spec.title.starts_with("Reflection dropped"),
+                "{outcome}: {}",
+                spec.title
+            );
+            assert!(
+                spec.extra
+                    .iter()
+                    .any(|line| line.text.contains("Reflection dropped 2 memory entries")),
+                "{outcome}: {:?}",
+                spec.extra
+            );
+        }
+
+        let mut empty = record("run-empty", "agent-test", "2026-08-16T12:00:00.000Z");
+        empty.outcome = "no_changes".into();
+        assert!(render_reflection_completion_spec(&empty).is_none());
+    }
 }

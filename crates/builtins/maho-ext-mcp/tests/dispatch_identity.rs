@@ -639,6 +639,7 @@ async fn binding_registered_tools_serve_only_calls_from_the_bound_session() {
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("seed catalog");

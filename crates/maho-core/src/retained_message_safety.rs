@@ -159,8 +159,16 @@ fn safe_result(value: &Value) -> bool {
             v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
         })
 }
-const CONFIGURATION_UPDATE_EFFORTS: &[&str] =
-    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CONFIGURATION_UPDATE_EFFORTS: &[&str] = &[
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 fn safe_configuration_update(value: &Value) -> bool {
     value
         .get("effort")

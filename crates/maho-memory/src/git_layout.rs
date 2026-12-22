@@ -23,10 +23,9 @@ pub struct LinkedWorktreeSource {
     /// The checkout path the identity hashes when `memory.auto_identity: "git"` is set: the main
     /// checkout joined with the subpath, without a trailing separator at the root.
     pub hash_source: PathBuf,
-    /// The path hashed when `memory.auto_identity` is unset. It is the main checkout joined with
-    /// the subpath by plain `Path::join`, which leaves a trailing separator when the subpath is
-    /// empty. Stores created before the key existed are named after this hash, so an unset key keeps
-    /// using it.
+    /// The path hashed when `memory.auto_identity` is unset (plain `Path::join`, which leaves a
+    /// trailing separator when the subpath is empty so pre-existing linked-worktree stores keep
+    /// their hash). Exposed on `LinkedWorktreeSource`; not yet wired into `maho-memory` callers.
     pub legacy_hash_source: PathBuf,
     pub slug_source: String,
 }
@@ -307,6 +306,7 @@ mod tests {
     fn the_legacy_source_of_a_worktree_root_keeps_the_trailing_separator() {
         let source =
             resolve_linked_worktree_source(Path::new(&linked()), &linked_worktree_probe()).unwrap();
+        assert_eq!(source.hash_source.to_string_lossy(), under("main"));
         assert_eq!(
             source.legacy_hash_source.to_string_lossy(),
             format!("{}{}", under("main"), std::path::MAIN_SEPARATOR)

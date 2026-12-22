@@ -11,7 +11,9 @@ use std::{
 };
 
 use super::proxy::{create_mcp_proxy_tool, mcp_proxy_renderers};
-use super::register::{build_mcp_tool_definitions, map_mcp_catalog_names, mcp_tool_renderers};
+use super::register::{
+    McpGuardDefaults, create_mcp_tool_definition, map_mcp_catalog_names, mcp_tool_renderers,
+};
 use crate::active_set::register_rendered_tools_preserving_active_set_with;
 use crate::catalog::McpToolCatalogEntry;
 use crate::config_schema::{McpSettings, OutputGuardSettings};
@@ -141,11 +143,51 @@ pub struct McpTierBRegistrationInput {
     pub agent_dir: std::path::PathBuf,
     pub artifacts: Arc<McpOutputArtifacts>,
     pub output_guard: Option<OutputGuardSettings>,
+    /// tier-b.ts `previous`: this session's last registration, offered for a server change only.
+    pub previous: Option<McpTierBPrevious>,
+}
+
+/// tier-b.ts `RegisteredTool`: a prepared full definition and the catalog entry it was built from.
+#[derive(Clone)]
+pub struct McpRegisteredTool {
+    pub server: String,
+    pub tool: String,
+    pub full: ToolDefinition,
+}
+
+/// The parts of a previous registration a server change may reuse (tier-b.ts `input.previous`).
+///
+/// DIVERGENCE: upstream reuses a definition whose catalog entry is the same object; the native catalog
+/// entries are values, so a definition is reused when its server kept its catalog (`reused_servers`) and
+/// the name still maps to the same server tool.
+#[derive(Clone, Default)]
+pub struct McpTierBPrevious {
+    pub tools: BTreeMap<String, McpRegisteredTool>,
+    /// Proxy gateway name per server.
+    pub gateways: BTreeMap<String, String>,
+    /// Names still registered as stubs.
+    pub stubbed: BTreeSet<String>,
+    /// Servers whose catalog and connection did not change since that registration.
+    pub reused_servers: BTreeSet<String>,
 }
 
 pub struct McpTierBRegistration {
     pub searchable: Vec<SearchableMcpTool>,
     pub activate: FeederActivate,
+    pub tools: BTreeMap<String, McpRegisteredTool>,
+    pub gateways: BTreeMap<String, String>,
+    pub stubbed: Arc<Mutex<BTreeSet<String>>>,
+}
+impl McpTierBRegistration {
+    /// The reusable parts of this registration for a later server change.
+    pub fn previous(&self, reused_servers: BTreeSet<String>) -> McpTierBPrevious {
+        McpTierBPrevious {
+            tools: self.tools.clone(),
+            gateways: self.gateways.clone(),
+            stubbed: poisoned(&self.stubbed).clone(),
+            reused_servers,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -155,22 +197,11 @@ pub struct McpTierBRegistry {
     pub owned_names: BTreeSet<String>,
     pub managed_names: BTreeSet<String>,
     pub promoted_names: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Set by a server-change refresh and consumed by the next registration (service.ts `#registerDirectTools(
+    /// binding, previous)`): unchanged servers keep their definitions instead of being registered again.
+    pub previous: Option<crate::expose::session::McpSessionReuse>,
 }
 
-fn with_mcp_tool_renderers(
-    definitions: Vec<ToolDefinition>,
-) -> Vec<(
-    ToolDefinition,
-    Option<crate::tool_registrar::McpToolRenderers>,
-)> {
-    definitions
-        .into_iter()
-        .map(|definition| {
-            let renderers = mcp_tool_renderers(&definition.name);
-            (definition, Some(renderers))
-        })
-        .collect()
-}
 fn union_stable(current: &[String], added: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     current
@@ -195,18 +226,25 @@ pub fn register_mcp_tier_b_tools(
         ));
     }
     let named = map_mcp_catalog_names(&input.registered_entries);
-    let searchable: Vec<SearchableMcpTool> = named
-        .iter()
-        .map(|named| SearchableMcpTool {
+    let previous = input.previous.as_ref();
+    // tier-b.ts: a name whose prior registration came from the same catalog entry keeps its prepared
+    // definition (`prior?.entry === entry ? prior : prepareTool(entry, name)`).
+    let mut tools: BTreeMap<String, McpRegisteredTool> = BTreeMap::new();
+    let mut reused: BTreeSet<String> = BTreeSet::new();
+    let mut searchable: Vec<SearchableMcpTool> = Vec::new();
+    let mut documents: Vec<ToolSearchDocument> = Vec::new();
+    for named in named {
+        let prior = previous
+            .filter(|previous| previous.reused_servers.contains(&named.entry.server))
+            .and_then(|previous| previous.tools.get(&named.name))
+            .filter(|prior| prior.server == named.entry.server && prior.tool == named.entry.tool);
+        searchable.push(SearchableMcpTool {
             name: named.name.clone(),
             tool_name: named.entry.tool.clone(),
             description: named.entry.description.clone(),
             server: named.entry.server.clone(),
-        })
-        .collect();
-    let documents: Vec<ToolSearchDocument> = named
-        .iter()
-        .map(|named| ToolSearchDocument {
+        });
+        documents.push(ToolSearchDocument {
             name: named.name.clone(),
             label: named.entry.tool.clone(),
             aliases: vec![named.entry.tool.clone()],
@@ -217,34 +255,62 @@ pub fn register_mcp_tier_b_tools(
             group: named.entry.server.clone(),
             owner_label: named.entry.server.clone(),
             registration_id: derive_mcp_registration_id(&named.entry.server, &named.entry.tool),
-        })
-        .collect();
-    let full_defs = build_mcp_tool_definitions(
-        &input.registered_entries,
-        input.agent_dir.clone(),
-        input.artifacts.clone(),
-        input.output_guard.clone(),
-    );
+        });
+        let tool = match prior {
+            Some(prior) => {
+                reused.insert(named.name.clone());
+                prior.clone()
+            }
+            None => McpRegisteredTool {
+                server: named.entry.server.clone(),
+                tool: named.entry.tool.clone(),
+                full: create_mcp_tool_definition(
+                    named.entry,
+                    &named.name,
+                    McpGuardDefaults {
+                        agent_dir: input.agent_dir.clone(),
+                        artifacts: input.artifacts.clone(),
+                        output_guard: input.output_guard.clone(),
+                    },
+                ),
+            },
+        };
+        tools.insert(named.name, tool);
+    }
     let full_by_name: Arc<BTreeMap<String, ToolDefinition>> = Arc::new(
-        full_defs
+        tools
             .iter()
-            .map(|definition| (definition.name.clone(), definition.clone()))
+            .map(|(name, tool)| (name.clone(), tool.full.clone()))
             .collect(),
     );
     let mut gateway_names: Vec<String> = Vec::new();
     let mut server_gateway_names: Vec<String> = Vec::new();
+    let mut gateways: BTreeMap<String, String> = BTreeMap::new();
     for (server, entries) in &input.proxy_gateways {
-        let tool = create_mcp_proxy_tool(
-            server,
-            entries,
-            input.agent_dir.clone(),
-            input.artifacts.clone(),
-            input.output_guard.clone(),
-        );
-        let renderers = mcp_proxy_renderers(&tool.name);
-        registrar.register_tool_with_renderers(tool.clone(), renderers)?;
-        server_gateway_names.push(tool.name.clone());
-        gateway_names.push(tool.name);
+        // tier-b.ts: an unchanged server's gateway stays registered under its name.
+        let prior = previous
+            .filter(|previous| previous.reused_servers.contains(server))
+            .and_then(|previous| previous.gateways.get(server))
+            .cloned();
+        let name = match prior {
+            Some(name) => name,
+            None => {
+                let tool = create_mcp_proxy_tool(
+                    server,
+                    entries,
+                    input.agent_dir.clone(),
+                    input.artifacts.clone(),
+                    input.output_guard.clone(),
+                );
+                let renderers = mcp_proxy_renderers(&tool.name);
+                let name = tool.name.clone();
+                registrar.register_tool_with_renderers(tool, renderers)?;
+                name
+            }
+        };
+        gateways.insert(server.clone(), name.clone());
+        server_gateway_names.push(name.clone());
+        gateway_names.push(name);
     }
     for tool in &input.utility_tools {
         registrar.register_tool(tool.clone())?;
@@ -255,19 +321,14 @@ pub fn register_mcp_tier_b_tools(
         .map(|named| named.name)
         .chain(gateway_names.iter().cloned())
         .collect();
-    let managed_names: BTreeSet<String> = full_defs
-        .iter()
-        .map(|definition| definition.name.clone())
+    let managed_names: BTreeSet<String> = tools
+        .keys()
+        .cloned()
         .chain(gateway_names.iter().cloned())
         .collect();
     registry.managed_names = managed_names.clone();
     let stub_swap = input.search_mode && input.settings.stub_swap == Some(true);
-    let registered_names: Arc<BTreeSet<String>> = Arc::new(
-        full_defs
-            .iter()
-            .map(|definition| definition.name.clone())
-            .collect(),
-    );
+    let registered_names: Arc<BTreeSet<String>> = Arc::new(tools.keys().cloned().collect());
     let catalog_names: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let stubbed: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let promoted: Arc<Mutex<BTreeSet<String>>> = registry
@@ -326,8 +387,8 @@ pub fn register_mcp_tier_b_tools(
     }
     {
         let mut catalog = poisoned(&catalog_names);
-        for definition in &full_defs {
-            catalog.insert(definition.name.clone());
+        for name in tools.keys() {
+            catalog.insert(name.clone());
         }
         for name in &server_gateway_names {
             catalog.insert(name.clone());
@@ -343,80 +404,52 @@ pub fn register_mcp_tier_b_tools(
         .cloned()
         .collect();
     registry.owned_names.extend(managed_names.iter().cloned());
-    if !input.search_mode {
-        let intended = order_active_set(
-            &current_base
-                .iter()
-                .cloned()
-                .chain(active_mcp_names.iter().cloned())
-                .collect::<Vec<_>>(),
-            &reference,
-            &poisoned(&catalog_names),
-        );
-        register_rendered_tools_preserving_active_set_with(
-            registrar.as_ref(),
-            with_mcp_tool_renderers(full_defs),
-            Some(intended),
-        )?;
-        return Ok(McpTierBRegistration {
-            searchable,
-            activate,
-        });
-    }
-    if !stub_swap {
-        let intended = order_active_set(
-            &current_base
-                .iter()
-                .cloned()
-                .chain(active_mcp_names.iter().cloned())
-                .collect::<Vec<_>>(),
-            &reference,
-            &poisoned(&catalog_names),
-        );
-        register_rendered_tools_preserving_active_set_with(
-            registrar.as_ref(),
-            with_mcp_tool_renderers(full_defs),
-            Some(intended),
-        )?;
-        return Ok(McpTierBRegistration {
-            searchable,
-            activate,
-        });
-    }
+    // stubSwap: every search-mode tool is registered as a tiny stub and kept active so the tools array is
+    // length-stable; direct and promoted tools stay full. Without stubSwap every tool registers in full.
     let direct_active: BTreeSet<String> = active_mcp_names.iter().cloned().collect();
     let promoted_snapshot: BTreeSet<String> = poisoned(&promoted).clone();
     let mut to_register: Vec<(
         ToolDefinition,
         Option<crate::tool_registrar::McpToolRenderers>,
     )> = Vec::new();
-    for definition in full_defs {
-        if direct_active.contains(&definition.name) || promoted_snapshot.contains(&definition.name)
-        {
-            let renderers = mcp_tool_renderers(&definition.name);
-            to_register.push((definition, Some(renderers)));
+    for (name, tool) in &tools {
+        let stub = stub_swap && !direct_active.contains(name) && !promoted_snapshot.contains(name);
+        if !stub {
+            // tier-b.ts: an unchanged full definition that is still registered in full is not registered again.
+            if reused.contains(name)
+                && previous.is_some_and(|previous| !previous.stubbed.contains(name))
+            {
+                continue;
+            }
+            to_register.push((tool.full.clone(), Some(mcp_tool_renderers(name))));
             continue;
         }
-        poisoned(&stubbed).insert(definition.name.clone());
+        // DIVERGENCE: a stub's promotion goes through this registration's `activate`, so a stub is registered
+        // again on every registration instead of being kept from the previous one.
+        poisoned(&stubbed).insert(name.clone());
         let activate = activate.clone();
-        let stub_name = definition.name.clone();
-        let promote_name = definition.name.clone();
+        let promote_name = name.clone();
         to_register.push((
             build_mcp_stub_definition(
-                &stub_name,
+                name,
                 Some(McpStubPromotion {
-                    full: definition,
+                    full: tool.full.clone(),
                     promote: Arc::new(move || activate(std::slice::from_ref(&promote_name))),
                 }),
             ),
-            Some(mcp_stub_renderers(&stub_name)),
+            Some(mcp_stub_renderers(name)),
         ));
     }
-    let all_mcp_names: Vec<String> = full_by_name.keys().cloned().collect();
+    let intended_mcp_names: Vec<String> = if stub_swap {
+        tools.keys().cloned().collect()
+    } else {
+        active_mcp_names
+    };
     let intended = order_active_set(
         &current_base
             .iter()
             .cloned()
-            .chain(all_mcp_names)
+            .chain(intended_mcp_names)
             .collect::<Vec<_>>(),
         &reference,
         &poisoned(&catalog_names),
@@ -429,5 +462,8 @@ pub fn register_mcp_tier_b_tools(
     Ok(McpTierBRegistration {
         searchable,
         activate,
+        tools,
+        gateways,
+        stubbed,
     })
 }

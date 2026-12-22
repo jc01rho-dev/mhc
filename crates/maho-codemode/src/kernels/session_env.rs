@@ -74,6 +74,7 @@ pub fn session_environment_from_context(
         maho_ext_api::ThinkingLevel::High => "high",
         maho_ext_api::ThinkingLevel::Xhigh => "xhigh",
         maho_ext_api::ThinkingLevel::Max => "max",
+        maho_ext_api::ThinkingLevel::Persistent => "persistent",
     });
     session_environment_from(&SessionEnvironmentSource {
         cwd: &cwd,

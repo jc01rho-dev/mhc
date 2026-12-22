@@ -1865,10 +1865,12 @@ pub type ProviderHeaderTransform = Arc<
         + Send
         + Sync,
 >;
+pub type ProviderPayloadTransform =
+    Arc<dyn Fn(JsonValue, Option<Model>) -> ExtensionFuture<'static, JsonValue> + Send + Sync>;
 pub struct ProviderRequestPreparation {
     pub messages: Vec<AgentMessage>,
-    pub transform_payload:
-        Arc<dyn Fn(JsonValue) -> ExtensionFuture<'static, JsonValue> + Send + Sync>,
+    /// `model` is the request's model, so a `before_provider_request` policy can judge an auxiliary call too.
+    pub transform_payload: ProviderPayloadTransform,
     pub transform_headers: ProviderHeaderTransform,
 }
 #[derive(Clone, Debug, Default)]
@@ -4034,6 +4036,9 @@ pub enum ExtensionEvent {
         /// senpi `ContextEvent.source`: a prepared projection may not advance live agent state.
         source: ContextEventSource,
     },
+    /// Fired before a provider request is sent. Can replace the payload, or refuse the request by
+    /// returning a `ProviderRequestRefusedError` failure: the request is not sent and the call fails
+    /// with that error.
     BeforeProviderRequest {
         payload: JsonValue,
         model: Option<Model>,
@@ -4945,6 +4950,9 @@ pub struct SendUserMessageOptions {
     /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
     /// (senpi#3785).
     pub ahead: bool,
+    /// Optional JSON-serializable metadata persisted on the delivered user message
+    /// (senpi#3888: an ask-user answer's origin).
+    pub details: Option<JsonValue>,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {
@@ -5023,6 +5031,11 @@ pub trait ExtensionActions: Send + Sync {
     /// part of the post-Enter freeze on large sessions).
     fn has_tool(&self, name: &str) -> Result<bool, ExtensionFailure> {
         Ok(self.get_all_tools()?.iter().any(|tool| tool.name == name))
+    }
+    /// The session's tool exclusion entries (`--exclude-tools`: names and `prefix*` patterns). A
+    /// session overrides it and a wrapper must forward it: delegated children inherit this list.
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(Vec::new())
     }
     /// `send_user_message` with the origin captured at call admission.
     fn send_user_message_with_origin(
@@ -6676,6 +6689,18 @@ impl ExtensionRuntime {
                 ExtensionFailure::new("Extension actions are unavailable during registration")
             })
     }
+    /// The bound session's tool exclusion entries; none before a session is bound. Fails once the
+    /// runtime is retired.
+    pub fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.assert_active()?;
+        let actions = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .actions
+            .clone();
+        actions.map_or_else(|| Ok(Vec::new()), |actions| actions.excluded_tool_names())
+    }
     pub fn get_flag(&self, name: &str) -> Option<FlagValue> {
         self.assert_active_or_panic();
         let existing = self
@@ -8212,7 +8237,8 @@ pub enum AgentSessionEvent {
     },
     /// senpi `session_recovered` (senpi#4295): a torn session-file tail was set aside. Replayed to later subscribers
     /// until the next prompt, so the person is told once wherever they look. `cause` is `disk_full`,
-    /// `write_failed` or `unknown`.
+    /// `write_failed`, `file_missing` or `unknown`. `file_missing` means the session file vanished while the session
+    /// ran (mhc only): nothing was cut, `backup_path` is the session file and `dropped_bytes` is 0.
     SessionRecovered {
         cause: String,
         backup_path: String,

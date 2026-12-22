@@ -58,16 +58,13 @@ impl MemoryUserActivity {
     /// Claims the session's one reconciliation pass: `None` when it already reconciled or a pass is in
     /// flight. The returned task is current until [`Self::finish_reconcile`], `abandon_reconcile` or `reset`.
     pub fn begin_reconcile(&self, session_id: &str) -> Option<u64> {
-        if self.has_reconciled(session_id) {
+        let mut in_flight = lock(&self.in_flight);
+        if self.has_reconciled(session_id) || in_flight.contains_key(session_id) {
             return None;
         }
         let task = self
             .next_task
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut in_flight = lock(&self.in_flight);
-        if in_flight.contains_key(session_id) {
-            return None;
-        }
         in_flight.insert(session_id.to_string(), task);
         Some(task)
     }

@@ -708,6 +708,25 @@ mod tests {
         assert!(args.args.iter().any(|arg| arg == "--no-model-fallback"));
     }
     #[test]
+    fn prepare_reflection_spawn_removes_a_stale_commit_message_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (run, worktree, policy) = reflection_fixture(root.path());
+        let first =
+            prepare_reflection_spawn(reflection_input(root.path(), &run, &worktree, &policy))
+                .unwrap();
+        std::fs::write(
+            &first.paths.commit_message,
+            "stale previous attempt message",
+        )
+        .unwrap();
+
+        let second =
+            prepare_reflection_spawn(reflection_input(root.path(), &run, &worktree, &policy))
+                .unwrap();
+        assert!(!second.paths.commit_message.exists());
+    }
+
+    #[test]
     fn reflection_payload_metadata_and_retry() {
         let root = tempfile::tempdir().unwrap();
         let (mut run, worktree, policy) = reflection_fixture(root.path());

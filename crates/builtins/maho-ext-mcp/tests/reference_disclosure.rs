@@ -70,6 +70,7 @@ fn persists_a_redacted_catalog_without_changing_the_callers_resources() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     write_mcp_cached_server(root.path(), "fixture", catalog.clone()).expect("write cache");
     assert_eq!(
@@ -111,6 +112,7 @@ fn persists_catalog_booleans_and_numbers_unchanged_while_redacting_text() {
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("write cache");

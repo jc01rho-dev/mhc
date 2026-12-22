@@ -1164,9 +1164,9 @@ impl MemoryWiring {
         // pin `wiring-shutdown.ts` work settle: the retired recovery pass may be finishing a durable transition
         // it already admitted, so the drain lets it finish; a pass that outlives the deadline is left running.
         if let Some(reconciling) = reconciling {
-            let remaining = std::time::Duration::from_secs_f64(
-                ((deadline - now()).max(0.0) / 1000.0).min(u64::MAX as f64),
-            );
+            let remaining =
+                std::time::Duration::try_from_secs_f64((deadline - now()).max(0.0) / 1000.0)
+                    .unwrap_or(std::time::Duration::MAX);
             match tokio::time::timeout(remaining, reconciling).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => warn("reconcile-settle", Some(&error.to_string())),
@@ -1176,9 +1176,9 @@ impl MemoryWiring {
         // pin `wiring.ts` raceDetached "recall-store-settle": after "status-settle", before the reflection-live shutdown,
         // so the recall term-store save finishes. A save that outlives the deadline is left running.
         if let Some(settle) = self.seams.recall_store_settle.clone() {
-            let remaining = std::time::Duration::from_secs_f64(
-                ((deadline - now()).max(0.0) / 1000.0).min(u64::MAX as f64),
-            );
+            let remaining =
+                std::time::Duration::try_from_secs_f64((deadline - now()).max(0.0) / 1000.0)
+                    .unwrap_or(std::time::Duration::MAX);
             let work = tokio::task::spawn_blocking(move || settle());
             if tokio::time::timeout(remaining, work).await.is_err() {
                 warn("recall-store-settle", None);

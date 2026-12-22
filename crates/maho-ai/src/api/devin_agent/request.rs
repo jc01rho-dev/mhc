@@ -295,8 +295,8 @@ fn tool_result_prompt(
 fn split_content(content: &[ContentBlock]) -> (String, Vec<ImageData>) {
     let mut text = String::new();
     let mut images: Vec<ImageData> = Vec::new();
-    for block in content {
-        match block {
+    for block in content.iter().map(crate::utils::text::text_or_image) {
+        match &block {
             ContentBlock::Text(block) => text.push_str(&block.text),
             ContentBlock::Image(block) => images.push(ImageData {
                 base64_data: block.data.clone(),
@@ -307,4 +307,308 @@ fn split_content(content: &[ContentBlock]) -> (String, Vec<ImageData>) {
         }
     }
     (text, images)
+}
+
+/// JSON view of the chat request handed to the `onPayload` hook. Exposes the prompt,
+/// message history, tool definitions, model identity and completion configuration so hooks
+/// can inspect or rewrite them before the protobuf frame is encoded.
+pub fn chat_request_payload(request: &GetChatMessageRequest) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("prompt".to_owned(), serde_json::json!(request.prompt));
+    let messages: Vec<serde_json::Value> = request
+        .chat_message_prompts
+        .iter()
+        .map(|entry| {
+            let tool_calls: Vec<serde_json::Value> = entry
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    serde_json::json!({
+                        "id": call.id,
+                        "name": call.name,
+                        "argumentsJson": call.arguments_json,
+                    })
+                })
+                .collect();
+            let images: Vec<serde_json::Value> = entry
+                .images
+                .iter()
+                .map(|image| {
+                    serde_json::json!({
+                        "mimeType": image.mime_type,
+                        "caption": image.caption,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "messageId": entry.message_id,
+                "source": entry.source,
+                "prompt": entry.prompt,
+                "toolCallId": entry.tool_call_id,
+                "toolResultIsError": entry.tool_result_is_error,
+                "thinking": entry.thinking,
+                "toolCalls": tool_calls,
+                "images": images,
+            })
+        })
+        .collect();
+    object.insert(
+        "chatMessagePrompts".to_owned(),
+        serde_json::Value::Array(messages),
+    );
+    let tools: Vec<serde_json::Value> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "jsonSchemaString": tool.json_schema_string,
+                "strict": tool.strict,
+            })
+        })
+        .collect();
+    object.insert("tools".to_owned(), serde_json::Value::Array(tools));
+    object.insert(
+        "chatModelName".to_owned(),
+        serde_json::json!(request.chat_model_name),
+    );
+    object.insert(
+        "chatModelUid".to_owned(),
+        serde_json::json!(request.chat_model_uid),
+    );
+    object.insert(
+        "cascadeId".to_owned(),
+        serde_json::json!(request.cascade_id),
+    );
+    if let Some(configuration) = &request.configuration {
+        object.insert(
+            "configuration".to_owned(),
+            serde_json::json!({
+                "maxTokens": configuration.max_tokens,
+                "temperature": configuration.temperature,
+                "topP": configuration.top_p,
+                "stopPatterns": configuration.stop_patterns,
+            }),
+        );
+    }
+    serde_json::Value::Object(object)
+}
+
+/// Applies changes returned by an `onPayload` hook back onto the `GetChatMessageRequest`
+/// before protobuf encoding. Only recognized fields with matching types are updated; extra
+/// keys are ignored so provider-agnostic hooks remain safe.
+pub fn apply_chat_request_payload(
+    request: &mut GetChatMessageRequest,
+    payload: &serde_json::Value,
+) {
+    let Some(object) = payload.as_object() else {
+        return;
+    };
+    if let Some(prompt) = object.get("prompt").and_then(serde_json::Value::as_str) {
+        request.prompt = prompt.to_owned();
+    }
+    if let Some(name) = object
+        .get("chatModelName")
+        .and_then(serde_json::Value::as_str)
+    {
+        request.chat_model_name = name.to_owned();
+    }
+    if let Some(uid) = object
+        .get("chatModelUid")
+        .and_then(serde_json::Value::as_str)
+    {
+        request.chat_model_uid = uid.to_owned();
+    }
+    if let Some(cascade_id) = object.get("cascadeId").and_then(serde_json::Value::as_str) {
+        request.cascade_id = cascade_id.to_owned();
+    }
+    if let Some(cfg_value) = object
+        .get("configuration")
+        .and_then(serde_json::Value::as_object)
+        && let Some(cfg) = request.configuration.as_mut()
+    {
+        if let Some(max_tokens) = cfg_value
+            .get("maxTokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.max_tokens = max_tokens;
+        }
+        if let Some(temperature) = cfg_value
+            .get("temperature")
+            .and_then(serde_json::Value::as_f64)
+        {
+            let clamped = temperature.max(MIN_TEMPERATURE);
+            cfg.temperature = clamped;
+            cfg.first_temperature = clamped;
+        }
+        if let Some(top_p) = cfg_value.get("topP").and_then(serde_json::Value::as_f64) {
+            cfg.top_p = top_p;
+        }
+        if let Some(patterns) = cfg_value
+            .get("stopPatterns")
+            .and_then(serde_json::Value::as_array)
+            && patterns.iter().all(serde_json::Value::is_string)
+        {
+            cfg.stop_patterns = patterns
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    if let Some(messages) = object
+        .get("chatMessagePrompts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (target, item) in request.chat_message_prompts.iter_mut().zip(messages.iter()) {
+            apply_message_prompt_patch(target, item);
+        }
+        if messages.len() < request.chat_message_prompts.len() {
+            request.chat_message_prompts.truncate(messages.len());
+        } else if messages.len() > request.chat_message_prompts.len() {
+            for item in &messages[request.chat_message_prompts.len()..] {
+                let mut entry = ChatMessagePrompt {
+                    message_id: String::new(),
+                    source: ChatMessageSource::User as i32,
+                    prompt: String::new(),
+                    num_tokens: 0,
+                    safe_for_code_telemetry: false,
+                    tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
+                    prompt_cache_options: None,
+                    tool_result_is_error: false,
+                    images: Vec::new(),
+                    thinking: String::new(),
+                    signature: String::new(),
+                    thinking_redacted: false,
+                    signature_type: String::new(),
+                };
+                apply_message_prompt_patch(&mut entry, item);
+                request.chat_message_prompts.push(entry);
+            }
+        }
+    }
+    if let Some(tools) = object.get("tools").and_then(serde_json::Value::as_array) {
+        for (target, item) in request.tools.iter_mut().zip(tools.iter()) {
+            apply_tool_definition_patch(target, item);
+        }
+        if tools.len() < request.tools.len() {
+            request.tools.truncate(tools.len());
+        } else if tools.len() > request.tools.len() {
+            for item in &tools[request.tools.len()..] {
+                let mut tool = ChatToolDefinition {
+                    name: String::new(),
+                    description: String::new(),
+                    json_schema_string: String::from("{}"),
+                    attribution_field_names: Vec::new(),
+                    server_name: String::new(),
+                    read_only_hint: None,
+                    computer_use_config: None,
+                    is_custom_tool: None,
+                    strict: false,
+                };
+                apply_tool_definition_patch(&mut tool, item);
+                request.tools.push(tool);
+            }
+        }
+    }
+}
+
+fn apply_message_prompt_patch(target: &mut ChatMessagePrompt, item: &serde_json::Value) {
+    let Some(obj) = item.as_object() else {
+        return;
+    };
+    if let Some(id) = obj.get("messageId").and_then(serde_json::Value::as_str) {
+        target.message_id = id.to_owned();
+    }
+    if let Some(source) = obj
+        .get("source")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+    {
+        target.source = source;
+    }
+    if let Some(prompt) = obj.get("prompt").and_then(serde_json::Value::as_str) {
+        target.prompt = prompt.to_owned();
+    }
+    if let Some(tool_call_id) = obj.get("toolCallId").and_then(serde_json::Value::as_str) {
+        target.tool_call_id = tool_call_id.to_owned();
+    }
+    if let Some(is_error) = obj
+        .get("toolResultIsError")
+        .and_then(serde_json::Value::as_bool)
+    {
+        target.tool_result_is_error = is_error;
+    }
+    if let Some(thinking) = obj.get("thinking").and_then(serde_json::Value::as_str) {
+        target.thinking = thinking.to_owned();
+    }
+    if let Some(calls) = obj.get("toolCalls").and_then(serde_json::Value::as_array) {
+        for (call, call_value) in target.tool_calls.iter_mut().zip(calls.iter()) {
+            if let Some(call_obj) = call_value.as_object() {
+                if let Some(id) = call_obj.get("id").and_then(serde_json::Value::as_str) {
+                    call.id = id.to_owned();
+                }
+                if let Some(name) = call_obj.get("name").and_then(serde_json::Value::as_str) {
+                    call.name = name.to_owned();
+                }
+                if let Some(args) = call_obj
+                    .get("argumentsJson")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    call.arguments_json = args.to_owned();
+                }
+            }
+        }
+        if calls.len() < target.tool_calls.len() {
+            target.tool_calls.truncate(calls.len());
+        } else if calls.len() > target.tool_calls.len() {
+            for call_value in &calls[target.tool_calls.len()..] {
+                if let Some(call_obj) = call_value.as_object() {
+                    target.tool_calls.push(ChatToolCall {
+                        id: call_obj
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: call_obj
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        arguments_json: call_obj
+                            .get("argumentsJson")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("{}")
+                            .to_owned(),
+                        invalid_json_str: String::new(),
+                        invalid_json_err: String::new(),
+                        is_custom_tool_call: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn apply_tool_definition_patch(target: &mut ChatToolDefinition, item: &serde_json::Value) {
+    let Some(obj) = item.as_object() else {
+        return;
+    };
+    if let Some(name) = obj.get("name").and_then(serde_json::Value::as_str) {
+        target.name = name.to_owned();
+    }
+    if let Some(description) = obj.get("description").and_then(serde_json::Value::as_str) {
+        target.description = description.to_owned();
+    }
+    if let Some(schema) = obj
+        .get("jsonSchemaString")
+        .and_then(serde_json::Value::as_str)
+    {
+        target.json_schema_string = schema.to_owned();
+    }
+    if let Some(strict) = obj.get("strict").and_then(serde_json::Value::as_bool) {
+        target.strict = strict;
+    }
 }

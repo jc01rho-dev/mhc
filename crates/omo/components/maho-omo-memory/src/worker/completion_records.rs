@@ -88,7 +88,7 @@ pub fn read_completion_record(path: &Path) -> Option<ReflectionCompletionRecord>
         _ => return None,
     };
     let dropped_count = match value.get("droppedCount") {
-        None => None,
+        None | Some(serde_json::Value::Null) => None,
         Some(raw) => Some(usize::try_from(raw.as_u64()?).ok()?),
     };
     Some(ReflectionCompletionRecord {

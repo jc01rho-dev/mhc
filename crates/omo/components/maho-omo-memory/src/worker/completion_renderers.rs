@@ -122,7 +122,7 @@ pub fn render_reflection_completion_spec(
             drop_why(record.drop_reason.as_deref()),
         )
     });
-    if record.outcome != "merged" {
+    if record.outcome == "no_changes" {
         return drop.map(|(title, why)| NoticeSpec {
             glyph: "⚠".into(),
             title,

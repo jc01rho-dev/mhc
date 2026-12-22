@@ -276,10 +276,10 @@ pub async fn run_child_bootstrap_with_entry(
             // The evidence is published before the TERM, so the supervisor and a later signal
             // handler see this deadline even if this clock steps back (4bdf2cef7f).
             if runtime_platform(&term_env) == SupervisorRuntimePlatform::Posix {
-                if let Err(error) = term_deadline
-                    .record()
-                    .and_then(|()| signal_own_supervisor_group(own_pid, "SIGTERM", &term_env))
-                {
+                if let Err(error) = term_deadline.record() {
+                    maho_ext_api::diagnostic(&error.to_string());
+                }
+                if let Err(error) = signal_own_supervisor_group(own_pid, "SIGTERM", &term_env) {
                     maho_ext_api::diagnostic(&error.to_string());
                 }
             } else {
@@ -589,19 +589,20 @@ pub async fn run_supervisor(
             });
             // Record the deadline before the TERM (4bdf2cef7f): the bootstrap's handler and both
             // durable results then keep the timeout even if a clock steps back.
-            let result = term_deadline
-                .record()
-                .and_then(|()| match runtime_platform(&term_env) {
-                    SupervisorRuntimePlatform::Posix => {
-                        crate::worker::supervisor_process_identity::signal_supervisor_process_group(
-                            pid, "SIGTERM", &term_env,
-                        )
-                    }
-                    SupervisorRuntimePlatform::Win32 => {
-                        record_supervisor_graceful_deadline(Some(pid), &term_env)
-                    }
-                });
-            if let Err(error) = result {
+            if let Err(error) = term_deadline.record() {
+                maho_ext_api::diagnostic(&error.to_string());
+            }
+            let signal_result = match runtime_platform(&term_env) {
+                SupervisorRuntimePlatform::Posix => {
+                    crate::worker::supervisor_process_identity::signal_supervisor_process_group(
+                        pid, "SIGTERM", &term_env,
+                    )
+                }
+                SupervisorRuntimePlatform::Win32 => {
+                    record_supervisor_graceful_deadline(Some(pid), &term_env)
+                }
+            };
+            if let Err(error) = signal_result {
                 maho_ext_api::diagnostic(&error.to_string());
             }
         })

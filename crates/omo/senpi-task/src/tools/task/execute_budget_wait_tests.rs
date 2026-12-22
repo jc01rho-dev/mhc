@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 
-use crate::manager::manager_tests::fakes::{base_spec, default_manager, started, wait_terminal};
+use crate::manager::manager_tests::fakes::{
+    base_spec, default_manager, started, wait_terminal, wait_until,
+};
 use crate::tools::task::foreground_wait::{
     ForegroundWaitInput, ForegroundWaitOptions, ForegroundWaitResult, PROMPT_CACHE_SAFE_WAIT_ENV,
     PromptCacheSafeWaitSeconds, TaskToolContext, resolve_prompt_cache_safe_wait_seconds,
@@ -101,6 +103,7 @@ fn given_a_running_foreground_child_when_its_prompt_cache_safe_budget_expires_th
         signal: None,
         ctx: &budgeted,
         options: fired_deadline(),
+        promote: true,
     })
     .expect("budget expiry converts instead of failing");
 
@@ -139,6 +142,7 @@ fn given_no_getter_and_no_env_budget_when_a_foreground_child_waits_then_no_deadl
         signal: None,
         ctx: &ctx(),
         options: fired_deadline(),
+        promote: true,
     })
     .expect("unbounded wait settles");
 
@@ -170,6 +174,7 @@ fn given_a_budgeted_foreground_child_when_it_settles_before_the_deadline_then_it
         signal: None,
         ctx: &budgeted,
         options: pending_deadline(),
+        promote: true,
     })
     .expect("settled child resolves");
 
@@ -221,6 +226,7 @@ fn given_a_foreground_batch_with_changing_budgets_when_waits_start_per_item_then
                 signal: None,
                 ctx: &budgeted,
                 options,
+                promote: true,
             })
             .expect("batch item wait resolves")
         })
@@ -254,4 +260,45 @@ fn given_a_foreground_batch_with_changing_budgets_when_waits_start_per_item_then
         let settled = wait_terminal(&harness.manager, task_id);
         assert_eq!(settled.status.as_str(), "completed");
     }
+}
+
+/// RevTask #4: `promote: false` (sent by the eval `agent()` bridge) keeps waiting past the
+/// budget and returns the run inline instead of a promotion notice.
+#[test]
+fn given_a_budgeted_foreground_child_when_promotion_is_switched_off_then_it_waits_past_the_fired_deadline()
+ {
+    // given a foreground run that has not settled yet, under an already-fired budget deadline.
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let budgeted = context_with_budget(Arc::new(|| Some(270)));
+    let input = ForegroundWaitInput {
+        manager: &harness.manager,
+        task_id: &task.task_id,
+        signal: None,
+        ctx: &budgeted,
+        options: fired_deadline(),
+        promote: false,
+    };
+    let completed = std::thread::scope(|scope| {
+        let wait = scope.spawn(|| wait_for_foreground_task(&input));
+        wait_until("the unpromoted wait is registered", || {
+            harness.manager.waiter_count(&task.task_id) > 0
+        });
+        // when: the child settles after the wait began, past the budget
+        harness
+            .in_process
+            .wait_handle(&task.task_id)
+            .complete("done Kept");
+        wait.join().expect("wait thread joined")
+    });
+
+    // then the run was not promoted and its answer is returned inline.
+    match completed.expect("promote: false wait settles") {
+        ForegroundWaitResult::Completed { record } => {
+            assert_eq!(record.status.as_str(), "completed");
+            assert_eq!(record.final_response.as_deref(), Some("done Kept"));
+        }
+        ForegroundWaitResult::Promoted { .. } => panic!("expected an inline completion"),
+    }
+    assert!(!harness.manager.was_background(&task.task_id));
 }

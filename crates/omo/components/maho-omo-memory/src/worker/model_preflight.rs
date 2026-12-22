@@ -167,7 +167,13 @@ impl ModelPreflight {
         if missed && let Some(catalog) = catalog {
             let offline = ["OMO_OFFLINE", "SENPI_OFFLINE", "PI_OFFLINE"]
                 .iter()
-                .any(|name| probe.env.contains_key(*name));
+                .any(|name| {
+                    probe.env.get(*name).is_some_and(|value| {
+                        let trimmed = value.trim();
+                        !trimmed.is_empty()
+                            && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false")
+                    })
+                });
             let refresh_catalog = std::sync::Arc::clone(catalog);
             let options = senpi_task::host::CatalogRefreshOptions {
                 allow_network: !offline,
@@ -321,28 +327,38 @@ async fn probe_child_models_mode(
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     // Held until the child is reaped, so a host exit before the deadline still ends it and the
     // exit hook never signals a pid this probe no longer owns.
-    let _registration = child.id().map(ProbeRegistration::register);
+    let mut registration = child.id().map(ProbeRegistration::register);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let run = async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let (status, read_stdout, read_stderr) = tokio::join!(
-            child.wait(),
-            read_pipe(stdout_pipe.as_mut(), &mut stdout),
-            read_pipe(stderr_pipe.as_mut(), &mut stderr),
-        );
-        read_stdout?;
-        read_stderr?;
-        Ok::<_, std::io::Error>((status?, stdout, stderr))
+    let collected = {
+        let run = async {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let wait_and_unregister = async {
+                let status = child.wait().await;
+                // Unregister as soon as the child is reaped so a grandchild keeping pipes open
+                // cannot leave a reused PID in `LIVE_PROBES`.
+                drop(registration.take());
+                status
+            };
+            let (status, read_stdout, read_stderr) = tokio::join!(
+                wait_and_unregister,
+                read_pipe(stdout_pipe.as_mut(), &mut stdout),
+                read_pipe(stderr_pipe.as_mut(), &mut stderr),
+            );
+            read_stdout?;
+            read_stderr?;
+            Ok::<_, std::io::Error>((status?, stdout, stderr))
+        };
+        tokio::time::timeout(Duration::from_millis(timeout_ms), run).await
     };
-    let collected = tokio::time::timeout(Duration::from_millis(timeout_ms), run).await;
     let (status, stdout, stderr) = match collected {
         Ok(collected) => collected.map_err(|e| e.to_string())?,
         Err(_) => {
             // The deadline kills the child and reaps it; a grandchild holding the pipes is not awaited.
             let _ = child.start_kill();
             let _ = child.wait().await;
+            drop(registration.take());
             return Err(format!(
                 "model catalog probe timed out after {timeout_ms}ms"
             ));

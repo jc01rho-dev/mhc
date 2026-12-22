@@ -38,7 +38,9 @@ fn text(result: &ToolResult) -> String {
         .iter()
         .filter_map(|content| match content {
             ToolContent::Text { text, .. } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -127,6 +129,32 @@ async fn edit_refuses_a_fifo_before_reading_it() {
         error.to_string(),
         "Could not edit file: pipe. It is a special file, not a regular file."
     );
+    assert!(
+        std::fs::symlink_metadata(&pipe)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+}
+
+#[tokio::test]
+async fn compute_edits_diff_refuses_a_fifo_before_opening_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = fifo(dir.path());
+    let edits = [maho_tools::edit_diff::Edit {
+        old_text: "a".into(),
+        new_text: "b".into(),
+    }];
+
+    let error = tokio::time::timeout(
+        BOUNDED,
+        maho_tools::edit_diff::compute_edits_diff("pipe", &edits, dir.path()),
+    )
+    .await
+    .expect("a special file is refused without opening it")
+    .expect_err("the diff is refused");
+
+    assert!(matches!(error, ToolError::Message(_)));
     assert!(
         std::fs::symlink_metadata(&pipe)
             .unwrap()
@@ -225,4 +253,19 @@ async fn custom_read_operations_own_their_filesystem() {
 
     let result = execute(&tool, json!({"path": "pipe"})).await.unwrap();
     assert_eq!(text(&result), "custom");
+}
+
+#[tokio::test]
+async fn write_to_directory_fails_with_eisdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let subdir_path = subdir.to_string_lossy().to_string();
+    let tool = create_write_tool_definition(dir.path().into(), WriteToolOptions::default());
+    let error = execute(&tool, json!({"path": subdir_path, "content": "test"}))
+        .await
+        .expect_err("write to directory should fail");
+    let msg = error.to_string();
+    assert!(msg.contains("EISDIR"), "{msg}");
+    assert!(msg.contains(subdir.to_string_lossy().as_ref()), "{msg}");
 }

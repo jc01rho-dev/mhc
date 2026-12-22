@@ -31,11 +31,20 @@ const LAUNCH_WINDOW_MS: i64 = 60_000;
 /// 24 h rule does not set it aside again, and the next session promotes and launches it. The active
 /// reservation itself is settled by the rest of the pass as before; the triggers then request whatever the
 /// current state needs. A deferred pass that meets a held scheduler lock sets nothing aside.
+/// Outcome of checking the stale pending queue before prelaunch reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleQueueCheck {
+    /// Queue check completed (whether or not a stale pending run was set aside).
+    Checked,
+    /// Scheduler lock contention deferred this pass; caller must skip prelaunch and pass completion.
+    Deferred,
+}
+
 pub fn set_aside_stale_queue(
     context: &RunFinalizationContext<'_>,
     recovery: &dyn ReflectionRecoveryPort,
     defer_on_scheduler_contention: bool,
-) -> Result<(), String> {
+) -> Result<StaleQueueCheck, String> {
     let is_stale = |state: &ReservationState, pending_written_at: Option<i64>| {
         is_stale_queue(context, recovery, state, pending_written_at)
     };
@@ -44,11 +53,11 @@ pub fn set_aside_stale_queue(
         .set_aside_pending(&is_stale, defer_on_scheduler_contention.then_some(0))
     {
         Ok(Some(run)) => run,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(StaleQueueCheck::Checked),
         Err(memory_core::reflection::ReservationError::Contention(_))
             if defer_on_scheduler_contention =>
         {
-            return Ok(());
+            return Ok(StaleQueueCheck::Deferred);
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -79,7 +88,7 @@ pub fn set_aside_stale_queue(
             .warn
             .map(|warn| warn as &dyn Fn(&str, &std::collections::BTreeMap<String, String>)),
     );
-    Ok(())
+    Ok(StaleQueueCheck::Checked)
 }
 
 fn is_stale_queue(

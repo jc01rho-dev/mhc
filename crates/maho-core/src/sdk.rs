@@ -712,21 +712,9 @@ pub async fn create_agent_session(
                         },
                         block_images,
                     };
-                    // The typed agent messages and the JSON session messages share one serde shape;
-                    // a message that cannot cross it keeps the typed conversion (without the image policy)
-                    // rather than losing conversation content.
-                    let values = messages
-                        .iter()
-                        .map(crate::agent_session::session_message_to_value)
-                        .collect::<Result<Vec<_>, _>>();
-                    let converted = values.and_then(|values| {
-                        crate::messages::convert_to_llm_for_transport(&values, &options)
-                            .into_iter()
-                            .map(serde_json::from_value::<maho_ai::types::Message>)
-                            .collect::<Result<Vec<_>, _>>()
-                    });
-                    converted
-                        .unwrap_or_else(|_| maho_agent::harness::messages::convert_to_llm(messages))
+                    // Converted on the typed messages (no per-request JSON round trip); the output
+                    // equals the JSON conversion's, see `convert_agent_messages_for_transport`.
+                    crate::messages::convert_agent_messages_for_transport(messages, &options)
                 })
             })
         }),
@@ -1001,6 +989,7 @@ fn thinking_to_model_level(level: ThinkingLevel) -> ModelThinkingLevel {
         ThinkingLevel::High => ModelThinkingLevel::High,
         ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
         ThinkingLevel::Max => ModelThinkingLevel::Max,
+        ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
     }
 }
 
@@ -1673,6 +1662,7 @@ mod tests {
                 content: UserContent::Text("hi".into()),
                 timestamp: 1,
                 client_message_id: None,
+                details: None,
             })),
             AgentMessage::Custom(CustomAgentMessage::Custom(CustomMessage {
                 role: "custom".into(),
@@ -1736,6 +1726,7 @@ mod tests {
             (Some(60_000), Some(60_000))
         );
         assert_eq!(agent.max_retry_delay_ms(), Some(60_000));
+        assert_eq!(agent.transport_silence_timeout_ms(), Some(60_000));
         assert_eq!(agent.transport(), Some(maho_ai::types::Transport::Auto));
         assert_eq!(agent.steering_mode(), maho_agent::types::QueueMode::All);
         assert_eq!(agent.follow_up_mode(), maho_agent::types::QueueMode::All);
@@ -1771,6 +1762,7 @@ mod tests {
             })]),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         }))];
         let context = created
             .session

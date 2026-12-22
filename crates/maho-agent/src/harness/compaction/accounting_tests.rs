@@ -15,6 +15,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }))
 }
 
@@ -70,7 +71,7 @@ fn compacted_path() -> Vec<Entry> {
 }
 
 #[test]
-fn media_bytes_sum_only_image_payloads() {
+fn media_bytes_sum_image_audio_and_video_payloads() {
     let image = |data: &str| {
         ContentBlock::Image(ImageContent {
             data: data.to_owned(),
@@ -81,6 +82,7 @@ fn media_bytes_sum_only_image_payloads() {
         content: UserContent::Blocks(vec![image("abcd")]),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     let tool_result = AgentMessage::Llm(Message::ToolResult(
         serde_json::from_value(json!({
@@ -92,6 +94,22 @@ fn media_bytes_sum_only_image_payloads() {
     ));
     assert_eq!(estimate_messages_media_bytes(&[user_image, tool_result]), 9);
     assert_eq!(estimate_messages_media_bytes(&[user("text only")]), 0);
+    let media = AgentMessage::Llm(Message::User(UserMessage {
+        content: UserContent::Blocks(vec![
+            ContentBlock::Audio(maho_ai::types::AudioContent {
+                data: "abcd".into(),
+                mime_type: "audio/wav".into(),
+            }),
+            ContentBlock::Video(maho_ai::types::VideoContent {
+                data: "12345".into(),
+                mime_type: "video/mp4".into(),
+            }),
+        ]),
+        timestamp: 0,
+        client_message_id: None,
+        details: None,
+    }));
+    assert_eq!(estimate_messages_media_bytes(&[media]), 9);
 }
 
 #[test]

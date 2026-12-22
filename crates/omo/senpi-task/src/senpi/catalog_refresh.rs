@@ -52,9 +52,16 @@ pub fn recheck_after_catalog_refresh<T>(
     if !missed(&first) {
         return first;
     }
+    let is_offline = |value: &str| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false")
+    };
     let offline = match env {
-        Some(env) => OFFLINE_ENV_NAMES.iter().any(|name| env.contains_key(*name)),
-        None => std::env::vars().any(|(key, _)| OFFLINE_ENV_NAMES.contains(&key.as_str())),
+        Some(env) => OFFLINE_ENV_NAMES
+            .iter()
+            .any(|name| env.get(*name).is_some_and(|value| is_offline(value))),
+        None => std::env::vars()
+            .any(|(key, value)| OFFLINE_ENV_NAMES.contains(&key.as_str()) && is_offline(&value)),
     };
     let options = CatalogRefreshOptions {
         allow_network: !offline,

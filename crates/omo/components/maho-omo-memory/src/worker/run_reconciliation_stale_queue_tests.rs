@@ -549,3 +549,70 @@ fn given_the_same_machine_id_under_a_changed_hostname_when_the_session_reconcile
     assert!(!fixture.reflection().join("pending.json").exists());
     assert_eq!(fixture.set_aside().len(), 1);
 }
+
+#[test]
+fn given_a_held_scheduler_lock_and_defer_on_contention_when_reconciling_then_stale_queue_returns_deferred_and_skips_prelaunch_and_pass_complete()
+ {
+    use memory_core::locks::{
+        AcquireLockOptions, CreateLockRecordOptions, create_lock_record,
+        reflection_scheduler_lock_path, with_lock,
+    };
+
+    let fixture = stale_dream_with_queued_run(reserved_at() + 15 * MINUTE);
+    let holder = create_lock_record(
+        "reflection-scheduler",
+        CreateLockRecordOptions { run_id: None },
+    )
+    .unwrap();
+    let launch = |run: &ReservedRun| panic!("a deferred pass must not launch {}", run.run_id);
+    let now = reserved_at() + 19 * DAY;
+    let now_ms = move || now;
+    let complete_flag = std::cell::Cell::new(false);
+    let on_complete = |_: super::super::run_reconciliation::ReconcilePassState| {
+        complete_flag.set(true);
+    };
+    let context = RunFinalizationContext {
+        identity: &fixture.identity,
+        reservation: &fixture.store,
+        launch: Some(&launch),
+        now_ms: &now_ms,
+        receipts: None,
+        warn: None,
+    };
+    let machine = Machine::with_alive(&[]);
+    let (deferred, results) = with_lock(
+        &reflection_scheduler_lock_path(&fixture.identity.paths.locks),
+        &holder,
+        &AcquireLockOptions {
+            wait_timeout_ms: Some(0),
+            ..Default::default()
+        },
+        || -> Result<(super::StaleQueueCheck, Vec<(String, String)>), String> {
+            let check = set_aside_stale_queue(&context, &machine, true)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let runs = rt.block_on(
+                super::super::run_reconciliation::reconcile_reflection_runs_observed(
+                    &context,
+                    &machine,
+                    None,
+                    true,
+                    None,
+                    Some(&on_complete),
+                ),
+            )?;
+            Ok((check, runs))
+        },
+    )
+    .expect("lock acquired")
+    .expect("deferred pass succeeds");
+    assert_eq!(deferred, super::StaleQueueCheck::Deferred);
+    assert!(results.is_empty());
+    assert!(
+        !complete_flag.get(),
+        "deferred pass must not report on_pass_complete"
+    );
+    assert!(fixture.reflection().join("pending.json").exists());
+}
