@@ -5557,8 +5557,9 @@ mod new_session_tests {
         assert!(other.get("deadlineUnsettled").is_none());
     }
     // senpi#8804: a turn the runtime deadline stopped and had to force-settle reaches a client as an
-    // `agent_end` record carrying the deadline that stopped it and the unsettled flag; no other record
-    // of that turn carries either key.
+    // `agent_end` record carrying the deadline that stopped it and the unsettled flag; `turn_deadline_stop`
+    // carries its own `deadline` (kind/limitMs/elapsedMs) while the run settles, and no record carries
+    // `deadlineUnsettled` except `agent_end`.
     // Drives a full native turn through RpcConnectionHandler::handle_input_line; see the stack note on
     // when_idle_start_answers_before_the_admitted_turn_ends.
     #[test]
@@ -5672,7 +5673,14 @@ mod new_session_tests {
         assert_eq!(end["deadlineUnsettled"], true, "{end}");
         assert!(!earlier.is_empty(), "records before agent_end");
         for record in &earlier {
-            assert!(record.get("deadline").is_none(), "{record}");
+            if record["type"] == "turn_deadline_stop" {
+                // senpi lifecycle-session-binding.ts `deadlineStopped`: the stop names the same deadline.
+                assert_eq!(record["deadline"]["kind"], "max_runtime", "{record}");
+                assert_eq!(record["deadline"]["limitMs"], 1_000, "{record}");
+                assert!(record["deadline"]["elapsedMs"].is_u64(), "{record}");
+            } else {
+                assert!(record.get("deadline").is_none(), "{record}");
+            }
             assert!(record.get("deadlineUnsettled").is_none(), "{record}");
         }
         rpc.release().await;
