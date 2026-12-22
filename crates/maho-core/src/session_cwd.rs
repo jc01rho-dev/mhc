@@ -127,6 +127,44 @@ pub async fn session_cwd_not_directory(
     })
 }
 
+/// senpi `assertSessionCwdExists` after senpi#8554: one asynchronous probe. A cwd the probe cannot reach is missing
+/// when the session has a file (a session with no file keeps today's behaviour); one that exists must be a folder.
+///
+/// ADAPTATION: senpi first answers an unmounted automount path as missing without touching it; maho-core does not
+/// depend on maho-machine-ops, so the probe here is a plain metadata read.
+pub async fn assert_session_cwd_exists_async(
+    session_cwd: &str,
+    session_file: Option<&str>,
+    fallback_cwd: &str,
+) -> Result<(), crate::agent_session::SessionSwitchFailure> {
+    if session_cwd.is_empty() {
+        return Ok(());
+    }
+    let Ok(metadata) = tokio::fs::metadata(session_cwd).await else {
+        return match session_file {
+            Some(file) => Err(MissingSessionCwdError {
+                issue: SessionCwdIssue {
+                    session_file: Some(file.to_owned()),
+                    session_cwd: session_cwd.to_owned(),
+                    fallback_cwd: fallback_cwd.to_owned(),
+                },
+            }
+            .into()),
+            None => Ok(()),
+        };
+    };
+    if metadata.is_dir() {
+        return Ok(());
+    }
+    Err(SessionCwdNotDirectoryError {
+        issue: SessionCwdNotDirectoryIssue {
+            session_file: session_file.map(str::to_owned),
+            session_cwd: session_cwd.to_owned(),
+        },
+    }
+    .into())
+}
+
 pub fn assert_session_cwd_exists(
     session_manager: &dyn SessionCwdSource,
     fallback_cwd: &str,
@@ -855,5 +893,51 @@ mod tests {
         assert_eq!(moved, target_dir.join("s.jsonl"));
         assert!(!session_file.exists());
         assert!(moved.exists());
+    }
+
+    // senpi#8554: the one asynchronous probe refuses a cwd that went away, typed, and only for a session with a file.
+    #[tokio::test]
+    async fn the_async_assert_refuses_a_missing_cwd_only_for_a_session_with_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone").to_string_lossy().into_owned();
+        let failure = assert_session_cwd_exists_async(&gone, Some("/s.jsonl"), "/fallback")
+            .await
+            .expect_err("a missing cwd is refused");
+        assert!(failure.not_directory.is_none());
+        let issue = failure.missing_cwd.expect("typed as missing_cwd").issue;
+        assert_eq!(issue.session_cwd, gone);
+        assert_eq!(issue.session_file.as_deref(), Some("/s.jsonl"));
+        assert_eq!(issue.fallback_cwd, "/fallback");
+        assert!(
+            assert_session_cwd_exists_async(&gone, None, "/fallback")
+                .await
+                .is_ok(),
+            "a session with no file is not refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_async_assert_refuses_a_file_cwd_and_accepts_a_folder_or_no_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("hostname");
+        std::fs::write(&file, "a file, not a folder\n").expect("write");
+        let file = file.to_string_lossy().into_owned();
+        for session_file in [Some("/s.jsonl"), None] {
+            let failure = assert_session_cwd_exists_async(&file, session_file, "/fallback")
+                .await
+                .expect_err("a file cwd is refused");
+            assert!(failure.missing_cwd.is_none());
+            let issue = failure.not_directory.expect("typed as not_directory").issue;
+            assert_eq!(issue.session_cwd, file);
+            assert_eq!(issue.session_file.as_deref(), session_file);
+        }
+        let folder = dir.path().to_string_lossy().into_owned();
+        for accepted in [folder.as_str(), ""] {
+            assert!(
+                assert_session_cwd_exists_async(accepted, Some("/s.jsonl"), "/fallback")
+                    .await
+                    .is_ok()
+            );
+        }
     }
 }

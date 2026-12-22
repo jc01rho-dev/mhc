@@ -428,7 +428,7 @@ pub struct ClearedQueue {
     pub ordered: Vec<QueuedInput>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct QueuedInputOptions {
     /// Audio and video attachments carried alongside input-handler images.
     pub media: Vec<maho_ai::types::ContentBlock>,
@@ -437,6 +437,12 @@ pub struct QueuedInputOptions {
     /// source says a person started it (`person_started_input`).
     pub person_started: bool,
     pub enqueue_order: Option<u64>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
+    pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
+    pub on_queue_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub source: Option<InputSource>,
     /// Internal: the input already went through `prompt()`, so a held session was already released for it.
     pub from_prompt: bool,
@@ -539,7 +545,11 @@ pub struct PromptOptions {
     /// means the start won, and an abandonment arriving afterwards finds nothing to cut short. The caller that
     /// abandons and the session that starts therefore never both act on one prompt.
     pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub enqueue_order: Option<u64>,
     pub prompt_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
     pub session_title_prompt: Option<SessionTitlePrompt>,
     /// Internal: the caller already reported this input to `on_human_input_admitted`.
     pub human_input_reported: bool,
@@ -4152,6 +4162,7 @@ impl SessionExtensionActions {
                         None,
                         Some(InputSource::Extension),
                         None,
+                        None,
                         options.details.clone(),
                         options.ahead,
                     );
@@ -5279,6 +5290,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
         client_message_id: user.client_message_id.clone(),
+        client_turn_id: user.client_turn_id.clone(),
         details: user.details.clone(),
     })
     .into()
@@ -9747,6 +9759,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
             );
@@ -9875,27 +9888,41 @@ impl AgentSession {
             }
             let mode = options.streaming_behavior.ok_or_else(||
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned())?;
-            heap_future(|| {
+            let queued_disposition = heap_future(|| {
                 self.queue_user_input(
                     text,
                     options.images,
                     mode,
                     QueuedInputOptions {
                         source: options.source,
+                        enqueue_order: options.enqueue_order,
                         from_prompt: true,
                         media: options.media,
                         client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                        on_queued_input: options.on_queued_input.clone(),
+                        preflight_abort: options.preflight_abort.clone(),
+                        preflight_claim: options.preflight_claim.clone(),
+                        on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
+                            Arc::new(move || admitted(PromptDisposition::Queued))
+                                as Arc<dyn Fn() + Send + Sync>
+                        }),
                         details: options.details.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
                         ahead: options.ahead,
-                        ..Default::default()
                     },
                 )
             })
             .await?;
+            if queued_disposition == PromptDisposition::Handled {
+                return Ok(PromptDisposition::Handled);
+            }
+            if options.prompt_admitted.is_some() {
+                *disposition_reported = true;
+            }
             // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
             // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
@@ -10093,15 +10120,46 @@ impl AgentSession {
             // a response callback there is nothing to order against, so the update goes out with the queue change
             // itself. With one, the guard flushes it after the answer and still emits it when this future is dropped
             // in between: the queue has changed either way.
+            if !preflight_claimed() {
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
+            let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+                if options.ahead {
+                    self.order_ahead_of_queued()
+                } else {
+                    self.reserve_queued_input_order()
+                }
+            });
+            if let Some(on_queued_input) = &options.on_queued_input {
+                on_queued_input(crate::client_message_identity::PreparedClientInput {
+                    identity: crate::client_message_identity::ClientMessageIdentity {
+                        client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                    },
+                    text: text.clone(),
+                    images: images.clone(),
+                    mode: match mode {
+                        StreamingBehavior::Steer => {
+                            crate::client_message_identity::QueueMode::Steer
+                        }
+                        StreamingBehavior::FollowUp => {
+                            crate::client_message_identity::QueueMode::FollowUp
+                        }
+                    },
+                    enqueue_order,
+                    source: options.source,
+                });
+            }
             let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             let queued_id = self.queue_expanded_input_with_announce(
                 text,
                 images,
                 options.media,
                 mode,
-                None,
+                Some(enqueue_order),
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
                 admitted.is_none(),
@@ -10366,6 +10424,7 @@ impl AgentSession {
             &text,
             images,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.media,
         );
@@ -10897,7 +10956,7 @@ impl AgentSession {
         images: Option<Vec<ImageContent>>,
         mode: StreamingBehavior,
         options: QueuedInputOptions,
-    ) -> Result<(), String> {
+    ) -> Result<PromptDisposition, String> {
         let origin = input_origin_of(options.source);
         if origin == InputOrigin::Person
             && !options.from_prompt
@@ -10918,7 +10977,7 @@ impl AgentSession {
                 },
             ))
             .await?;
-            return Ok(());
+            return Ok(PromptDisposition::Queued);
         }
         if origin == InputOrigin::Person && !options.from_prompt {
             self.begin_person_input();
@@ -10946,7 +11005,7 @@ impl AgentSession {
             )
             .await?
         else {
-            return Ok(());
+            return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
         let expand = options.expand_prompt_templates.unwrap_or(true);
@@ -10975,18 +11034,69 @@ impl AgentSession {
             .await;
             return Err(rejection.to_string());
         }
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
+        if options
+            .preflight_claim
+            .as_ref()
+            .is_some_and(|claim| !claim())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let text = expanded;
-        let queued_id = self.queue_expanded_input(
+        let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+            if options.ahead {
+                self.order_ahead_of_queued()
+            } else {
+                self.reserve_queued_input_order()
+            }
+        });
+        if let Some(on_queued_input) = &options.on_queued_input {
+            on_queued_input(crate::client_message_identity::PreparedClientInput {
+                identity: crate::client_message_identity::ClientMessageIdentity {
+                    client_message_id: options.client_message_id.clone(),
+                    client_turn_id: options.client_turn_id.clone(),
+                },
+                text: text.clone(),
+                images: images.clone(),
+                mode: match mode {
+                    StreamingBehavior::Steer => crate::client_message_identity::QueueMode::Steer,
+                    StreamingBehavior::FollowUp => {
+                        crate::client_message_identity::QueueMode::FollowUp
+                    }
+                },
+                enqueue_order,
+                source: options.source,
+            });
+        }
+        let update = options
+            .on_queue_admitted
+            .as_ref()
+            .map(|_| QueueUpdateOnDrop::armed(self));
+        let queued_id = self.queue_expanded_input_with_announce(
             text,
             images,
             options.media,
             mode,
-            options.enqueue_order,
+            Some(enqueue_order),
             options.source,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.ahead,
+            update.is_none(),
         );
+        if let Some(admitted) = &options.on_queue_admitted {
+            admitted();
+        }
+        if let Some(update) = update {
+            update.flush();
+        }
         if person_started_input(options.source, options.person_started) {
             self.state().person_queued_ids.insert(queued_id);
         }
@@ -10995,7 +11105,7 @@ impl AgentSession {
             disposition: maho_ext_api::InputDisposition::Queued,
         })
         .await;
-        Ok(())
+        Ok(PromptDisposition::Queued)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11008,6 +11118,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
     ) -> String {
@@ -11019,6 +11130,7 @@ impl AgentSession {
             enqueue_order,
             source,
             client_message_id,
+            client_turn_id,
             details,
             ahead,
             true,
@@ -11037,6 +11149,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
         announce: bool,
@@ -11044,8 +11157,14 @@ impl AgentSession {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
-        let message =
-            make_user_message_with_media(&text, images, client_message_id, details, media);
+        let message = make_user_message_with_media(
+            &text,
+            images,
+            client_message_id,
+            client_turn_id,
+            details,
+            media,
+        );
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
@@ -11108,6 +11227,45 @@ impl AgentSession {
         queued_id
     }
 
+    /// Restore already-prepared input without running input handlers or template expansion again.
+    pub fn restore_prepared_input(
+        &self,
+        input: crate::client_message_identity::PreparedClientInput,
+    ) {
+        let mode = match input.mode {
+            crate::client_message_identity::QueueMode::Steer => StreamingBehavior::Steer,
+            crate::client_message_identity::QueueMode::FollowUp => StreamingBehavior::FollowUp,
+        };
+        self.queue_expanded_input(
+            input.text,
+            input.images,
+            Vec::new(),
+            mode,
+            Some(input.enqueue_order),
+            input.source,
+            input.identity.client_message_id,
+            input.identity.client_turn_id,
+            None,
+            false,
+        );
+    }
+
+    pub async fn queue_rpc_input(
+        &self,
+        text: &str,
+        images: Option<Vec<ImageContent>>,
+        mode: StreamingBehavior,
+        options: QueuedInputOptions,
+    ) -> Result<PromptDisposition, String> {
+        if is_human_input(options.source) {
+            self.human_input_admitted(match mode {
+                StreamingBehavior::Steer => HumanInputKind::Steer,
+                StreamingBehavior::FollowUp => HumanInputKind::FollowUp,
+            });
+        }
+        Box::pin(self.queue_user_input(text, images, mode, options)).await
+    }
+
     pub async fn steer(
         &self,
         text: &str,
@@ -11117,7 +11275,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::Steer);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options))
+            .await
+            .map(|_| ())
     }
 
     pub async fn follow_up(
@@ -11129,7 +11289,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::FollowUp);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options))
+            .await
+            .map(|_| ())
     }
 
     pub fn fence_run(&self, run_ref: Value) -> Result<(), String> {
@@ -14998,6 +15160,7 @@ impl AgentSession {
                         content: maho_ai::types::UserContent::Text("OK".to_owned()),
                         timestamp: session.fallback_now() as i64,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     })],
                     tools: None,
@@ -18076,10 +18239,37 @@ impl AgentSession {
         exclude_from_context: bool,
         id: Option<String>,
     ) -> Result<maho_tools::bash_executor::BashResult, String> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, false)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// senpi connection-handler `bash` (senpi#8554): [`Self::execute_user_bash`] for an RPC client. A retained
+    /// session can outlive its worktree, so its cwd is checked first and refused typed (`missing_cwd` or
+    /// `not_directory`); operations an extension supplied may run remotely and skip the check.
+    pub async fn execute_user_bash_in_session_cwd(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, true)
+            .await
+    }
+
+    async fn run_user_bash(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+        check_cwd: bool,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
         // A session the host marked restrictive (a role policy that withholds bash) runs no terminal
         // command, client-submitted user bash included. Plain tool exclusions restrict only the model.
         if self.state().user_bash_denied {
-            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".to_owned());
+            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".into());
         }
         match self.user_bash_hook(command, exclude_from_context).await? {
             maho_ext_api::EventResult::UserBash {
@@ -18090,15 +18280,36 @@ impl AgentSession {
                 Ok(result)
             }
             maho_ext_api::EventResult::UserBash {
-                operations,
+                operations: Some(operations),
                 result: None,
-            } => {
-                self.execute_bash(command, on_chunk, exclude_from_context, id, operations)
-                    .await
-            }
+            } => self
+                .execute_bash(
+                    command,
+                    on_chunk,
+                    exclude_from_context,
+                    id,
+                    Some(operations),
+                )
+                .await
+                .map_err(SessionSwitchFailure::from),
             _ => {
+                if check_cwd {
+                    let (session_cwd, session_file) = self.with_session_manager(|manager| {
+                        (
+                            manager.cwd().to_owned(),
+                            manager.session_file().map(str::to_owned),
+                        )
+                    });
+                    crate::session_cwd::assert_session_cwd_exists_async(
+                        &session_cwd,
+                        session_file.as_deref(),
+                        &self.cwd(),
+                    )
+                    .await?;
+                }
                 self.execute_bash(command, on_chunk, exclude_from_context, id, None)
                     .await
+                    .map_err(SessionSwitchFailure::from)
             }
         }
     }
@@ -20140,6 +20351,17 @@ impl AgentSession {
 
     pub fn is_streaming(&self) -> bool {
         self.agent.is_streaming()
+    }
+
+    pub fn streaming_client_message_id(&self) -> Option<String> {
+        self.agent
+            .state()
+            .streaming_message
+            .as_ref()
+            .and_then(|message| match message.try_as_llm() {
+                Some(maho_ai::types::Message::User(user)) => user.client_message_id.clone(),
+                _ => None,
+            })
     }
 
     pub fn is_idle(&self) -> bool {
@@ -28732,13 +28954,14 @@ fn make_user_message(
     client_message_id: Option<String>,
     details: Option<Value>,
 ) -> AgentMessage {
-    make_user_message_with_media(text, images, client_message_id, details, Vec::new())
+    make_user_message_with_media(text, images, client_message_id, None, details, Vec::new())
 }
 
 fn make_user_message_with_media(
     text: &str,
     images: Option<Vec<ImageContent>>,
     client_message_id: Option<String>,
+    client_turn_id: Option<String>,
     details: Option<Value>,
     media: Vec<maho_ai::types::ContentBlock>,
 ) -> AgentMessage {
@@ -28759,6 +28982,7 @@ fn make_user_message_with_media(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),
         client_message_id,
+        client_turn_id,
         details,
     })
     .into()

@@ -283,6 +283,7 @@ fn context() -> Context {
             content: UserContent::Text("Read a.txt".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         tools: Some(vec![read_tool()]),
@@ -937,6 +938,7 @@ async fn audio_input_that_the_transport_cannot_send_becomes_the_omitted_note() {
         })]),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     })];
     let message = result(stream(

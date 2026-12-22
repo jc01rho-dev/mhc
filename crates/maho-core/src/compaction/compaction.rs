@@ -1295,6 +1295,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
         })]),
         timestamp: chrono::Utc::now().timestamp_millis(),
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     });
     match source_context {

@@ -2335,6 +2335,7 @@ async fn context_clones_and_isolates_original_messages() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))];
     assert!(
@@ -2351,6 +2352,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))
 }
@@ -2467,6 +2469,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             content: UserContent::Text(text.into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2479,6 +2482,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 content: UserContent::Text("changed".into()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })),
             messages[1].clone(),
@@ -2525,6 +2529,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2622,6 +2627,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -3606,6 +3612,7 @@ async fn message_end_chains_same_role_replacements() {
                         content: UserContent::Text(text.into()),
                         timestamp: 1,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     }))),
                 })
@@ -3616,6 +3623,7 @@ async fn message_end_chains_same_role_replacements() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let result = runner(vec![
@@ -3632,6 +3640,7 @@ async fn message_end_chains_same_role_replacements() {
             content: UserContent::Text("two".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     );
@@ -3642,6 +3651,7 @@ async fn message_end_no_replacement_returns_none() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     assert!(
@@ -3658,6 +3668,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {

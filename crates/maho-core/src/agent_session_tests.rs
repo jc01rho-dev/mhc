@@ -2459,6 +2459,8 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
     messages.push(AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
             client_message_id: None,
+
+            client_turn_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
             details: None,
@@ -4349,6 +4351,86 @@ async fn plain_bash_exclusion_keeps_user_bash() {
         hook_runs.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the refusal precedes the user-bash hook"
+    );
+    session.dispose().await;
+}
+
+// senpi#8554: a retained session can outlive its worktree, so an RPC client's bash is refused typed before any shell.
+#[tokio::test]
+async fn user_bash_in_a_lost_session_cwd_is_refused_typed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is gone");
+    };
+    assert!(failure.not_directory.is_none());
+    let missing = failure.missing_cwd.expect("typed as missing_cwd");
+    assert_eq!(missing.issue.session_cwd, gone);
+
+    let file = temp.path().join("file");
+    std::fs::write(&file, "not a folder").expect("write");
+    let file = file.to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&file, Some(&sessions), None));
+    let Err(failure) = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+    else {
+        panic!("bash ran in a session whose cwd is a file");
+    };
+    assert!(failure.missing_cwd.is_none());
+    let refused = failure.not_directory.expect("typed as not_directory");
+    assert_eq!(refused.issue.session_cwd, file);
+}
+
+// senpi#8554: an extension that answers the command itself may run it remotely, so the local cwd is not checked.
+#[tokio::test]
+async fn an_extension_that_answers_user_bash_skips_the_session_cwd_check() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sessions = temp.path().join("sessions").to_string_lossy().into_owned();
+    let gone = temp.path().join("gone").to_string_lossy().into_owned();
+    let session = test_session_with_manager(SessionManager::create(&gone, Some(&sessions), None));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:remote-bash>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::UserBash,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::UserBash {
+                    operations: None,
+                    result: Some(maho_tools::bash_executor::BashResult {
+                        output: "ran remotely".into(),
+                        exit_code: Some(0),
+                        cancelled: false,
+                        truncated: false,
+                        full_output_path: None,
+                    }),
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session
+        .execute_user_bash_in_session_cwd("echo hi", None, true, None)
+        .await
+        .map_err(|failure| failure.message);
+    assert_eq!(
+        result.map(|result| result.output),
+        Ok("ran remotely".to_owned())
     );
     session.dispose().await;
 }
@@ -8270,6 +8352,42 @@ async fn an_edit_keeps_the_input_in_its_original_place() {
     );
 }
 
+#[tokio::test]
+async fn prepared_queue_callback_precedes_insertion_and_restore_keeps_identity() {
+    let session = test_session();
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let seen = observed.clone();
+    let check = session.clone();
+    session
+        .queue_rpc_input(
+            "hello",
+            None,
+            StreamingBehavior::FollowUp,
+            QueuedInputOptions {
+                client_message_id: Some("client-1".into()),
+                client_turn_id: Some("turn-1".into()),
+                on_queued_input: Some(Arc::new(move |prepared| {
+                    assert!(check.get_queued_inputs().is_empty());
+                    *seen.lock().unwrap() = Some(prepared);
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queue");
+    let prepared = observed.lock().unwrap().take().expect("prepared");
+    assert_eq!(
+        prepared.identity.client_message_id.as_deref(),
+        Some("client-1")
+    );
+    assert_eq!(prepared.identity.client_turn_id.as_deref(), Some("turn-1"));
+    let restored = test_session();
+    restored.restore_prepared_input(prepared);
+    let queued = restored.get_queued_inputs();
+    assert_eq!(queued[0].client_message_id.as_deref(), Some("client-1"));
+    assert_eq!(queued[0].text, "hello");
+}
+
 /// senpi 1971: "tells two queued inputs with the same text apart".
 #[tokio::test]
 async fn two_queued_inputs_with_the_same_text_are_told_apart() {
@@ -9516,6 +9634,8 @@ fn session_stats_aggregate_over_entries() {
 fn message_fingerprint_formats_correctly() {
     let msg = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
         details: None,
@@ -19477,6 +19597,8 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     *lock(&session.recovery_identity) = None;
     let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
         details: None,
@@ -25072,6 +25194,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
         None,
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -25102,6 +25225,7 @@ async fn a_queued_prompt_keeps_its_details() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         Some(details.clone()),
         false,
     );
@@ -25133,6 +25257,7 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -25180,6 +25305,7 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
             Some(InputSource::Interactive),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25222,6 +25348,7 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         None,
         false,
     );
@@ -25271,6 +25398,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
         Some(InputSource::Interactive),
         None,
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
@@ -25298,6 +25426,7 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -25339,6 +25468,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             None,
             false,
         );
@@ -25391,6 +25521,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25401,6 +25532,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         None,
         true,
@@ -25447,6 +25579,7 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             ahead,
         );
     }
@@ -25481,6 +25614,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             Some(InputSource::Interactive),
             Some(id.to_string()),
             None,
+            None,
             false,
         );
     }
@@ -25497,6 +25631,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         None,
         false,
     );
@@ -30024,6 +30159,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     session.agent.set_messages(vec![message]);
@@ -30054,6 +30190,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);

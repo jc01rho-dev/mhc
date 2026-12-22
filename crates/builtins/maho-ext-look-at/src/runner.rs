@@ -301,6 +301,7 @@ pub fn build_user_message(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }
 }

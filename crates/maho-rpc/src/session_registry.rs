@@ -39,6 +39,9 @@ pub struct RpcSessionLaunchProfile {
     /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`); the standing answer a handover
     /// reopens this session with.
     pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
+    /// Host-internal: a successor reopens a session that was live on its predecessor, or a client wakes a park
+    /// (senpi#7020 / senpi#8551); never read from the wire.
+    pub continued: bool,
 }
 pub struct SessionIdentity {
     pub kind: maho_ext_api::SessionKind,

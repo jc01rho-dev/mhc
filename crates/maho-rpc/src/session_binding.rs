@@ -1093,6 +1093,7 @@ mod tests {
                         Ok(crate::client_admission_record::AdmissionDisposition::Started)
                     })
                 },
+                None,
             )
             .await
             .unwrap();

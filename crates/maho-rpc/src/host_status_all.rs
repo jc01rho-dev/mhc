@@ -159,6 +159,18 @@ async fn endpoint_status(
         _ => false,
     };
     report["stale_old_engine"] = stale.into();
+    // senpi `host-status-all.ts` (#8645): a routable `rpc_host` endpoint whose supervisor named `reclaim_reason:
+    // "owner_gone" on a ready protocol report says so on its status row; the report never authorizes stopping it.
+    if endpoint.endpoint_kind == EndpointKind::RpcHost
+        && verdict == crate::host_endpoints::EndpointLiveness::Routable
+        && answered
+            .as_ref()
+            .and_then(|host| host.reclaim_reason.as_deref())
+            == Some(crate::host_admission::RECLAIM_REASON_OWNER_GONE)
+    {
+        report["reclaimable"] = true.into();
+        report["reclaim_reason"] = crate::host_admission::RECLAIM_REASON_OWNER_GONE.into();
+    }
     Ok(report)
 }
 
