@@ -181,9 +181,11 @@ pub fn did_agent_end_cleanly(messages: &[maho_agent::types::AgentMessage]) -> bo
 }
 /// True when the persisted continuation stop specifically paused an unanswered question (#5160).
 pub fn is_awaiting_input_stop(goal: &Goal) -> bool {
-    goal.continuation_stopped_detail
-        .as_ref()
-        .is_some_and(|detail| detail.reason == "awaiting-input")
+    goal.continuation_stopped_at.is_some()
+        && goal
+            .continuation_stopped_detail
+            .as_ref()
+            .is_some_and(|detail| detail.reason == "awaiting-input")
 }
 pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalContinuationVerdict {
     use GoalContinuationVerdict::Deny;

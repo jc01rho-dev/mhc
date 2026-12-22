@@ -694,6 +694,18 @@ impl MonitorRegistry {
                             .into_iter()
                             .collect()
                     } else {
+                        // The watch task read `paused` before the lock; a pause or stop that landed
+                        // while this closure waited must not deliver a deferred notice or check.
+                        if file.paused || file.settled {
+                            return FileCheckPass {
+                                deferred_event: None,
+                                events: Vec::new(),
+                                settled: false,
+                                summary: None,
+                                delivered: false,
+                                on_delivered: None,
+                            };
+                        }
                         // Upstream `#checkFile`: a deferred restore notice runs first, once the
                         // record is live, unpaused and unparked, before this pass checks the file.
                         if let Some(deferred) = file.deferred_restore.take() {

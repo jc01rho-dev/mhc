@@ -656,9 +656,12 @@ pub async fn prepare_claude_login(
             return Err(linked_login_error(&pair.0, None));
         }
         pair
-    } else {
+    } else if is_account_dir(&dir.resolved) {
         // Wait out a concurrent refresh even if the CLI store is opaque to the engine.
         prepare_owner_login(&dir, run, boundary, false).await?
+    } else {
+        // An unlinked slot whose directory is missing or a link has no owner lock to take.
+        read_login_for_preparation(&dir, boundary, false).await
     };
     let credential_digest = login_digest(&dir.resolved, &prepared_login);
     let access_token = match (&owner, &owner_login.read) {

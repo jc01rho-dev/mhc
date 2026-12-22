@@ -284,9 +284,6 @@ pub fn decide_external_paths(
         match walked {
             Ok(true) => {}
             Ok(false) => return Decision::ask(),
-            Err(error) if crate::path_facts::is_worker_unavailable(&error) => {
-                return Decision::ask();
-            }
             Err(error) => {
                 if !settle_unresolved(&mut spellings, value, &error) {
                     return Decision::ask();

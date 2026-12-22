@@ -233,7 +233,15 @@ pub async fn execute_configured_bash_with_launch(
     // Both PTY launch paths: `options.env` holds the whole base environment (`get_shell_env()` or the launch's map),
     // so a pager absent from it is unset for the command.
     for (key, value) in UNSET_PAGER_DEFAULTS {
-        if !options.env.iter().any(|(name, _)| name.as_str() == *key) {
+        // Windows environment names are case-insensitive, so a lower-case pager name is the same variable.
+        let present = options.env.iter().any(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name.as_str() == *key
+            }
+        });
+        if !present {
             options = options.env(*key, *value);
         }
     }

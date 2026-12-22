@@ -17,15 +17,34 @@ const MOVE_HEADER: &str = "*** Move to:";
 fn read_result_paths(details: Option<&Value>) -> Option<Vec<String>> {
     let result = details?.get("result")?;
     let applied = result.get("appliedFiles")?.as_array()?;
-    let deleted: Vec<&str> = result
+    // Replay the operations in order: a path deleted and then added or moved back is
+    // in place at the end, so only files whose last operation is a delete drop out.
+    let mut deleted: Vec<&str> = Vec::new();
+    for preview in result
         .pointer("/details/appliedOperations")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|operation| operation.get("preview"))
-        .filter(|preview| preview.get("operation").and_then(Value::as_str) == Some("delete"))
-        .filter_map(|preview| preview.get("filePath").and_then(Value::as_str))
-        .collect();
+    {
+        let Some(path) = preview.get("filePath").and_then(Value::as_str) else {
+            continue;
+        };
+        match preview.get("operation").and_then(Value::as_str) {
+            Some("delete") => {
+                if !deleted.contains(&path) {
+                    deleted.push(path);
+                }
+            }
+            Some(_) => {
+                deleted.retain(|gone| *gone != path);
+                if let Some(moved) = preview.get("movePath").and_then(Value::as_str) {
+                    deleted.retain(|gone| *gone != moved);
+                }
+            }
+            None => {}
+        }
+    }
     Some(
         applied
             .iter()

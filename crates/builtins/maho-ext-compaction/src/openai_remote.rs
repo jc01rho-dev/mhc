@@ -11,8 +11,9 @@ use maho_ext_api::CompactionResult;
 use serde_json::{Value, json};
 
 pub use crate::openai_remote_replay::{
-    OpenAiRemoteReplayBoundary, has_remote_compaction_checkpoint,
-    mark_openai_remote_replay_boundary, rewrite_openai_payload_with_remote_compaction,
+    OPENAI_REMOTE_REPLAY_BOUNDARY_SCOPE, OpenAiRemoteReplayBoundary,
+    has_remote_compaction_checkpoint, mark_openai_remote_replay_boundary,
+    rewrite_openai_payload_with_remote_compaction,
 };
 
 pub const SENPI_COMPACTION_EVENT: &str = "senpi:compaction";

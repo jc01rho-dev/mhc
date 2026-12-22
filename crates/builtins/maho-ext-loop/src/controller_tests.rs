@@ -310,6 +310,7 @@ async fn host_shutdown_session_abort_does_not_pause_the_loop() {
         panic!("expected dynamic")
     };
     assert_eq!(lifecycle.phase(), crate::types::LoopPhase::Suspended);
+    session.dispose().await;
 }
 
 #[tokio::test]

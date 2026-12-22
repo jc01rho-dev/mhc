@@ -173,6 +173,7 @@ pub fn parse_goal_file(raw: &str, legacy: bool) -> Result<GoalFile, GoalError> {
     }
     if fields.get("continuationStoppedAt").is_none_or(|v| !safe(v)) {
         fields.remove("continuationStoppedAt");
+        fields.remove("continuationStoppedDetail");
     }
     if let Some(detail) = fields.get_mut("continuationStoppedDetail") {
         let valid = detail.as_object_mut().is_some_and(|object| {
