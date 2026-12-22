@@ -535,33 +535,37 @@ fn nested_spans(
                 if i + 6 > end {
                     break;
                 }
-                let Some(code) = parse_hex4(text, i + 2) else {
-                    return Vec::new();
-                };
-                if (0xD800..=0xDBFF).contains(&code) {
-                    if i + 12 <= end
-                        && bytes.get(i + 6) == Some(&b'\\')
-                        && bytes.get(i + 7) == Some(&b'u')
-                        && let Some(low) = parse_hex4(text, i + 8)
-                        && (0xDC00..=0xDFFF).contains(&low)
-                    {
-                        12
-                    } else if i + 6 == end
-                        || (i + 12 > end
+                let width = match parse_hex4(text, i + 2) {
+                    Some(code) if (0xD800..=0xDBFF).contains(&code) => {
+                        if i + 12 <= end
                             && bytes.get(i + 6) == Some(&b'\\')
-                            && (i + 7 == end
-                                || (bytes.get(i + 7) == Some(&b'u')
-                                    && bytes[i + 8..end].iter().all(|b| b.is_ascii_hexdigit()))))
-                    {
-                        break;
-                    } else {
-                        // A lone surrogate is valid JSON (RFC 8259) but not a Rust char; keep
-                        // scanning the rest of the string so later credentials are still masked.
-                        6
+                            && bytes.get(i + 7) == Some(&b'u')
+                            && let Some(low) = parse_hex4(text, i + 8)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            12
+                        } else if i + 6 == end
+                            || (i + 12 > end
+                                && bytes.get(i + 6) == Some(&b'\\')
+                                && (i + 7 == end
+                                    || (bytes.get(i + 7) == Some(&b'u')
+                                        && bytes[i + 8..end]
+                                            .iter()
+                                            .all(|b| b.is_ascii_hexdigit()))))
+                        {
+                            break;
+                        } else {
+                            // A lone surrogate is valid JSON (RFC 8259) but not a Rust char; keep
+                            // scanning the rest of the string so later credentials are still masked.
+                            6
+                        }
                     }
-                } else {
-                    6
-                }
+                    Some(_) => 6,
+                    // A malformed `\u` escape (an invalid hex digit or a `\u` cut short) substitutes
+                    // and keeps scanning like any other malformed escape, so a human record later in
+                    // the same string is still masked.
+                    None => 2,
+                };
             } else {
                 let Some(next) = text[i + 1..end].chars().next() else {
                     break;
@@ -889,6 +893,15 @@ mod tests {
         let mut out = stream.push_bytes(&raw);
         out.extend_from_slice(&stream.finish_bytes());
         assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn a_malformed_unicode_escape_before_a_nested_human_record_still_redacts_it() {
+        let input = r#"{"payload":"{\"path\":\"C:\\\\users\\\\\\uZZZZ\",\"kind\":\"human\",\"v\":1,\"secretKey\":\"fixture-pass\",\"sealedKey\":\"fixture-box\"}"}"#;
+        let redacted = redact_identity_text(input);
+        assert!(!redacted.contains("fixture-pass"), "{redacted}");
+        assert!(!redacted.contains("fixture-box"), "{redacted}");
+        assert!(redacted.contains(IDENTITY_MASK), "{redacted}");
     }
 
     #[test]

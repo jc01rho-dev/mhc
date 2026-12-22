@@ -9182,6 +9182,15 @@ impl AgentSession {
                 );
             }
         }
+        // senpi `4a883c8089` (`releaseStart(false)`): a preflight abandoned before this prompt
+        // began records no pending human input, starts no input hold and settles no disposition.
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let input_hold = Arc::new(self.external_admission.begin_input(
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
@@ -9220,12 +9229,15 @@ impl AgentSession {
                         .notify_inputs_settled();
                 }
             });
+            // An already-aborted signal never fires a listener added after it: give the input back
+            // here instead of falling through into a prompt whose preflight is already abandoned.
             if signal.aborted() {
                 if let Some(outcome) = &outcome {
                     outcome.settle(false);
                 }
                 lock(&preflight_abort_state).aborted = true;
                 input_hold.end();
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
         }
         options.human_input_reported = true;

@@ -896,6 +896,12 @@ pub(crate) mod test_session {
         /// When set, the next `restore_queued_input` parks until the channel fires (`reduceHistory` stall).
         pub restore_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         pub restore_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        /// Counts `queued_input_restored` reports (a successful reopen reports its queue once).
+        pub restored_notices: std::sync::atomic::AtomicUsize,
+        /// When true, `restore_queued_input` refuses the restore (a reopened queue that fails).
+        pub restore_fails: std::sync::atomic::AtomicBool,
+        /// When true, `drain_held` reports a draining generation (senpi#8533).
+        pub draining: std::sync::atomic::AtomicBool,
     }
 
     pub type AppendGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -926,6 +932,9 @@ pub(crate) mod test_session {
                 header_writes: 0.into(),
                 restore_gate: Mutex::default(),
                 restore_entered: Mutex::default(),
+                restored_notices: 0.into(),
+                restore_fails: false.into(),
+                draining: false.into(),
             }
         }
         pub fn custom(&self, custom_type: &str) -> Vec<Value> {
@@ -1003,13 +1012,25 @@ pub(crate) mod test_session {
                 let _ = entered.send(());
             }
             let gate = self.restore_gate.lock().unwrap().take();
+            let fails = self.restore_fails.load(std::sync::atomic::Ordering::SeqCst);
             async move {
                 if let Some(gate) = gate {
                     let _ = gate.await;
                 }
-                Ok(())
+                if fails {
+                    Err("restore refused".into())
+                } else {
+                    Ok(())
+                }
             }
             .boxed()
+        }
+        fn queued_input_restored(&self) {
+            self.restored_notices
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn drain_held(&self) -> bool {
+            self.draining.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn clear_queue(&self, _abort_will_follow: bool) -> usize {
             self.cleared
@@ -1545,6 +1566,95 @@ mod tests {
             AdmissionState::Completed { outcome: Some(ref outcome) } if outcome.kind == EffectOutcomeKind::Cleared
         ));
         ClientAdmissions::forget("ca-queue");
+    }
+
+    #[tokio::test]
+    async fn a_reopen_reports_its_restored_queue_only_when_the_restore_succeeded() {
+        let queued = |session: &Arc<dyn EffectSession>| {
+            session.append_custom_entry(
+                CLIENT_ADMISSION_ENTRY,
+                json!({
+                    "clientMessageId":"q1",
+                    "durableSessionId":session.durable_session_id(),
+                    "fingerprint":"f",
+                    "disposition":"queued",
+                    "state":"queued",
+                    "prepared":{"text":"first","mode":"followUp","enqueueOrder":1.0}
+                }),
+            );
+        };
+        let (fake, session) = session("ca-restore-report");
+        queued(&session);
+        let _ledger = ClientAdmissions::for_session(&session).await;
+        assert_eq!(
+            fake.restored_notices
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a restored queue is reported once"
+        );
+        assert_eq!(fake.restored.lock().unwrap().len(), 1);
+        ClientAdmissions::forget("ca-restore-report");
+
+        let (refusing, refusing_session) = session("ca-restore-fails");
+        queued(&refusing_session);
+        refusing
+            .restore_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ledger = ClientAdmissions::for_session(&refusing_session).await;
+        assert_eq!(
+            refusing
+                .restored_notices
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a restore that failed reports no restored queue"
+        );
+        assert_eq!(refusing.restored.lock().unwrap().len(), 1);
+        ClientAdmissions::forget("ca-restore-fails");
+    }
+
+    #[tokio::test]
+    async fn an_id_less_prompt_is_host_minted_only_while_the_session_drains() {
+        let (fake, session) = session("ca-drain-prompt");
+        let ledger = ClientAdmissions::for_session(&session).await;
+        let direct = |hooks: AdmissionHooks| {
+            assert_eq!(hooks.client_message_id, None);
+            assert!(
+                hooks.admissions.is_none(),
+                "an un-minted prompt keeps no record"
+            );
+            async { Ok(AdmissionDisposition::Started) }.boxed()
+        };
+        let answer = ledger
+            .admit(&json!({"type":"prompt","message":"x"}), direct, None)
+            .await
+            .unwrap();
+        assert_eq!(answer, None);
+        assert!(
+            fake.custom(CLIENT_ADMISSION_ENTRY).is_empty(),
+            "an id-less prompt on a steady session writes no host-minted record"
+        );
+        ClientAdmissions::forget("ca-drain-prompt");
+
+        let (draining, draining_session) = session("ca-drain-prompt-held");
+        draining
+            .draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let draining_ledger = ClientAdmissions::for_session(&draining_session).await;
+        let answer = draining_ledger
+            .admit(&json!({"type":"prompt","message":"x"}), start, None)
+            .await
+            .unwrap();
+        assert_eq!(answer, None);
+        let stored = draining.custom(CLIENT_ADMISSION_ENTRY).pop().unwrap();
+        assert!(
+            stored["clientMessageId"]
+                .as_str()
+                .unwrap()
+                .starts_with("host:durable-ca-drain-prompt-held:"),
+            "a draining generation host-mints an id-less prompt: {stored}"
+        );
+        assert_eq!(stored["hostMinted"], true);
+        ClientAdmissions::forget("ca-drain-prompt-held");
     }
 
     #[tokio::test]

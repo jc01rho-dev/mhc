@@ -349,6 +349,8 @@ pub struct RetirementLock {
     lock_path: PathBuf,
     /// The record this acquisition published; release/assert compare it verbatim.
     owner: String,
+    /// Set once the owner record is handed back, so the drop releases it exactly once.
+    released: bool,
     /// senpi#8819 `syncPath(path, kind)`: a marker flushes through a writable handle (Windows refuses a read-only
     /// flush), and a directory flushes only off Windows, which cannot open a directory as a file.
     durability: FsJournalDurability,
@@ -407,6 +409,7 @@ impl RetirementLock {
             id,
             lock_path,
             owner,
+            released: false,
             durability,
         })
     }
@@ -477,9 +480,22 @@ impl RetirementLock {
         Ok(retirement)
     }
 
-    pub fn release(self) -> Result<(), String> {
+    pub fn release(mut self) -> Result<(), String> {
+        self.released = true;
         release_retirement_lock(&self.lock_path, &self.owner);
         Ok(())
+    }
+}
+
+/// A lock dropped without [`RetirementLock::release`] (an error return, a panic or a cancelled future) hands its owner
+/// record back, the same guarantee the upstream `finally { held.release() }` gives: the file must not stay behind as a
+/// live owner's lock that nothing will ever release.
+impl Drop for RetirementLock {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            release_retirement_lock(&self.lock_path, &self.owner);
+        }
     }
 }
 
@@ -1615,6 +1631,21 @@ mod tests {
 
     /// A marker or store flush that fails after the marker write or removal refuses the operation instead of
     /// reporting it durable.
+    #[tokio::test]
+    async fn a_dropped_lock_hands_its_owner_record_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let dropped = RetirementLock::acquire(agent_dir.clone(), "dropped".into())
+            .await
+            .unwrap();
+        drop(dropped);
+        let next = RetirementLock::acquire(agent_dir.clone(), "next".into())
+            .await
+            .expect("a dropped lock releases the owner record it published");
+        next.release().unwrap();
+    }
+
     #[tokio::test]
     async fn a_failed_marker_or_store_flush_refuses_record_and_clear() {
         fn no_handles(_: &Path, _: bool) -> io::Result<std::fs::File> {

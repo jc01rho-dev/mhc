@@ -2392,6 +2392,10 @@ impl SessionManager {
         match written {
             Ok(()) => {
                 self.first_unpersisted_entry = None;
+                // The file on disk is now the complete serialized history (every line newline-terminated),
+                // so a torn tail recorded for the old file no longer describes it.
+                self.tail_may_be_torn = false;
+                self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
                 Ok(())
             }
             Err(error) => {
@@ -2400,6 +2404,9 @@ impl SessionManager {
                 // still reported: durability is not the same thing as a clean write.
                 if is_replace_committed(&error) {
                     self.first_unpersisted_entry = None;
+                    self.tail_may_be_torn = false;
+                    self.torn_tail_cause =
+                        crate::session_write_recovery::SessionRecoveryCause::Unknown;
                 }
                 self.last_write_error = Some(error.to_string());
                 crate::hidden_stdout_log::append_debug_note(&format!(
@@ -2498,11 +2505,16 @@ impl SessionManager {
             Ok(()) => {
                 self.last_write_error = None;
                 self.first_unpersisted_entry = None;
+                self.tail_may_be_torn = false;
+                self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
                 Ok(())
             }
             Err(error) => {
                 if is_replace_committed(&error) {
                     self.first_unpersisted_entry = None;
+                    self.tail_may_be_torn = false;
+                    self.torn_tail_cause =
+                        crate::session_write_recovery::SessionRecoveryCause::Unknown;
                 }
                 self.last_write_error = Some(error.to_string());
                 Err(error)
@@ -2720,7 +2732,12 @@ impl SessionManager {
         let order = self.file_entries.len() - 1;
         self.last_write_error = None;
         if let Err(error) = self.persist_entry(order) {
-            if self.flushed && self.first_unpersisted_entry.is_none() {
+            // A committed replace (`is_replace_committed`) already left this entry on disk: the rewrite
+            // path keeps `first_unpersisted_entry` clear for it, so a retry must not write it again.
+            if self.flushed
+                && self.first_unpersisted_entry.is_none()
+                && !is_replace_committed(&error)
+            {
                 self.first_unpersisted_entry = Some(order);
             }
             self.last_write_error = Some(error.to_string());

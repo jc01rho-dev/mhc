@@ -30281,6 +30281,57 @@ async fn an_abandoned_preflight_never_starts_its_turn_or_writes_the_transcript()
     session.dispose().await;
 }
 
+/// senpi#8514 (4a883c8089): a preflight signal already aborted when the prompt arrives hands the
+/// input straight back: no pending human input, no lifecycle human_input record and no disposition.
+#[tokio::test]
+async fn an_already_aborted_preflight_refuses_the_prompt_and_records_no_human_input() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "should-never-run",
+            Default::default(),
+        )],
+        0,
+    );
+    let before_rev = lock(&session.lifecycle).current["humanInputRevision"].clone();
+    let before_entries = session.with_session_manager(|manager| manager.entries().len());
+    let dispositions = Arc::new(Mutex::new(Vec::new()));
+    let observed = dispositions.clone();
+    let controller = maho_ai::utils::abort::AbortController::new();
+    controller.abort(None);
+    let result = session
+        .prompt(
+            "already abandoned",
+            PromptOptions {
+                preflight_abort: Some(controller.signal()),
+                prompt_admitted: Some(Arc::new(move |disposition| {
+                    lock(&observed).push(disposition)
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert!(
+        lock(&dispositions).is_empty(),
+        "an already abandoned preflight settles no disposition"
+    );
+    assert!(
+        session.messages().is_empty(),
+        "no provider turn runs after the abandonment"
+    );
+    assert_eq!(
+        lock(&session.lifecycle).current["humanInputRevision"],
+        before_rev,
+        "already abandoned preflight must not bump humanInputRevision"
+    );
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries().len()),
+        before_entries,
+        "already abandoned preflight must write no lifecycle entry"
+    );
+    session.dispose().await;
+}
+
 /// senpi#8514 (4a883c8089 + 60470a99d9): an abandoned preflight opening a new epoch records no
 /// lifecycle human input, while a pending input into an open epoch still writes at once.
 #[tokio::test]
