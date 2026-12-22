@@ -31412,6 +31412,7 @@ mod retry_cancellation_queue {
         })
         .await
         .expect("bounded prompt")
+        .0
         .expect("prompt");
         assert!(
             lock(&observed)
