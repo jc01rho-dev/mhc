@@ -10115,13 +10115,16 @@ impl AgentSession {
             // a response callback there is nothing to order against, so the update goes out with the queue change
             // itself. With one, the guard flushes it after the answer and still emits it when this future is dropped
             // in between: the queue has changed either way.
-            let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             if !preflight_claimed() {
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
-            let enqueue_order = options
-                .enqueue_order
-                .unwrap_or_else(|| self.reserve_queued_input_order());
+            let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+                if options.ahead {
+                    self.order_ahead_of_queued()
+                } else {
+                    self.reserve_queued_input_order()
+                }
+            });
             if let Some(on_queued_input) = &options.on_queued_input {
                 on_queued_input(crate::client_message_identity::PreparedClientInput {
                     identity: crate::client_message_identity::ClientMessageIdentity {
@@ -10142,6 +10145,7 @@ impl AgentSession {
                     source: options.source,
                 });
             }
+            let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             let queued_id = self.queue_expanded_input_with_announce(
                 text,
                 images,
@@ -11040,9 +11044,13 @@ impl AgentSession {
             return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
         }
         let text = expanded;
-        let enqueue_order = options
-            .enqueue_order
-            .unwrap_or_else(|| self.reserve_queued_input_order());
+        let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+            if options.ahead {
+                self.order_ahead_of_queued()
+            } else {
+                self.reserve_queued_input_order()
+            }
+        });
         if let Some(on_queued_input) = &options.on_queued_input {
             on_queued_input(crate::client_message_identity::PreparedClientInput {
                 identity: crate::client_message_identity::ClientMessageIdentity {
@@ -11244,6 +11252,12 @@ impl AgentSession {
         mode: StreamingBehavior,
         options: QueuedInputOptions,
     ) -> Result<PromptDisposition, String> {
+        if is_human_input(options.source) {
+            self.human_input_admitted(match mode {
+                StreamingBehavior::Steer => HumanInputKind::Steer,
+                StreamingBehavior::FollowUp => HumanInputKind::FollowUp,
+            });
+        }
         Box::pin(self.queue_user_input(text, images, mode, options)).await
     }
 

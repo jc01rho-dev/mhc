@@ -182,6 +182,9 @@ async fn host_admission(
     }
     let downgrade_consent = if options.allow_downgrade {
         host.instance_id.as_deref().and_then(|id| {
+            if !crate::host_daemon_registration::is_generation_id(id) {
+                return None;
+            }
             crate::host_downgrade_consent::grant_downgrade_consent(
                 &crate::host_daemon_paths::generation_paths(paths, id).dir,
             )

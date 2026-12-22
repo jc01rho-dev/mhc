@@ -1073,6 +1073,29 @@ impl HostCore {
             self.respond_record(connection, &handle, refusal(code));
             return;
         }
+        // If this future is dropped while it awaits, the claim must not stay in Closing.
+        struct FinishCloseOnDrop<'a> {
+            handles: &'a std::sync::Mutex<crate::session_dormant::DormantHandles>,
+            path: &'a str,
+            handle: &'a str,
+            armed: bool,
+        }
+        impl Drop for FinishCloseOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .finish_close(self.path, self.handle, false);
+                }
+            }
+        }
+        let mut close_guard = FinishCloseOnDrop {
+            handles: &self.dormant_handles,
+            path: &end.park.session_path,
+            handle: &handle,
+            armed: true,
+        };
         let (answer, cleared) = if let Some(retire) = retire {
             match self.retire_dormant(retire, &end.park).await {
                 Err(Some(failure)) => {
@@ -1127,6 +1150,7 @@ impl HostCore {
                 (refusal(crate::rpc_types::RPC_ERROR_SESSION_BUSY), false)
             }
         };
+        close_guard.armed = false;
         self.dormant_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

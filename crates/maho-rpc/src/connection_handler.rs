@@ -1570,7 +1570,7 @@ async fn run_queued_client_input(
             std::sync::Arc::new(move || ticket.try_settle())
                 as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
         });
-        let result = session.prompt(message, maho_core::agent_session::PromptOptions {
+        let result = maho_agent::heap_future::heap_future(|| session.prompt(message, maho_core::agent_session::PromptOptions {
             images, streaming_behavior: Some(mode), enqueue_order: order.map(|order| order as u64), source: Some(maho_ext_api::InputSource::Rpc), person_started,
             client_message_id: hooks.client_message_id.clone(), client_turn_id: hooks.client_turn_id.clone(),
             on_queued_input: Some(callback), signal: Some(signal.clone()), preflight_abort: Some(signal.clone()), preflight_claim: claim,
@@ -1590,7 +1590,7 @@ async fn run_queued_client_input(
                     sink(record);
                 }
             })), ..Default::default()
-        }).await;
+        })).await;
         if responded.load(std::sync::atomic::Ordering::SeqCst) || signal.aborted() {
             return None;
         }
@@ -1635,7 +1635,10 @@ async fn run_client_input_inner(
     ticket: Option<std::sync::Arc<crate::prompt_preflights::PreflightTicket>>,
 ) -> Option<RpcResponse> {
     if !matches!(command.body, RpcCommandBody::Prompt { .. }) {
-        return run_queued_client_input(session, command, sink, hooks, signal, ticket).await;
+        return maho_agent::heap_future::heap_future(|| {
+            run_queued_client_input(session, command, sink, hooks, signal, ticket)
+        })
+        .await;
     }
     let RpcCommandBody::Prompt {
         message,
