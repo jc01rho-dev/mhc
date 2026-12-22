@@ -3,8 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use indexmap::IndexMap;
-
+use crate::bounded_cache::{BoundedCache, BoundedCacheOptions, utf16_bytes};
 use crate::components::latex::latex_to_unicode;
 use crate::components::markdown_lexer::Lexer;
 use crate::components::markdown_token::Token;
@@ -69,24 +68,152 @@ pub struct MarkdownOptions {
     pub render_latex: Option<bool>,
 }
 
-const RENDER_CACHE_MAX: usize = 256;
-const PARSE_CACHE_MAX: usize = 128;
-const HIGHLIGHT_CACHE_MAX: usize = 512;
+const MIB: usize = 1024 * 1024;
 const MAX_HIGHLIGHT_BYTES: usize = 200_000;
 const MAX_HIGHLIGHT_LINES: usize = 2000;
 
-type LruCache<T> = LazyLock<Mutex<IndexMap<String, CacheEntry<T>>>>;
+type LruCache<T> = LazyLock<Mutex<BoundedCache<String, CacheEntry<T>>>>;
 
 static NEXT_STYLE_ID: AtomicU64 = AtomicU64::new(0);
-static RENDER_CACHE: LruCache<Arc<Vec<String>>> = LazyLock::new(|| Mutex::new(IndexMap::new()));
-static PARSE_CACHE: LruCache<Arc<Vec<Token>>> = LazyLock::new(|| Mutex::new(IndexMap::new()));
-static HIGHLIGHT_CACHE: LazyLock<Mutex<IndexMap<String, Arc<Vec<String>>>>> =
-    LazyLock::new(|| Mutex::new(IndexMap::new()));
+static RENDER_CACHE: LruCache<Arc<Vec<String>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.render".into(),
+        max_entries: 256,
+        max_bytes: 12 * MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, entry: &CacheEntry<Arc<Vec<String>>>| {
+            utf16_bytes(key) + entry.source_bytes() + lines_bytes(&entry.value)
+        },
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static PARSE_CACHE: LruCache<Arc<Vec<Token>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.parse".into(),
+        max_entries: 128,
+        max_bytes: 12 * MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, entry: &CacheEntry<Arc<Vec<Token>>>| {
+            utf16_bytes(key) + utf16_bytes(&entry.source) + token_tree_bytes(&entry.value)
+        },
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static CONTENT_KEY_CACHE: LazyLock<Mutex<BoundedCache<String, String>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.content-key".into(),
+        max_entries: 128,
+        max_bytes: MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, value| utf16_bytes(key) + utf16_bytes(value),
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static HIGHLIGHT_CACHE: LazyLock<Mutex<BoundedCache<String, Arc<Vec<String>>>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(BoundedCacheOptions {
+            name: "markdown.highlight".into(),
+            max_entries: 512,
+            max_bytes: 8 * MIB,
+            max_entry_bytes: Some(8 * MIB),
+            ttl: None,
+            size_of: |key, lines| utf16_bytes(key) + lines_bytes(lines),
+            same_value: |_, _| false,
+            on_evict: None,
+        }))
+    });
 static HIGHLIGHT_CALL_COUNT: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
+
+fn lines_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|line| utf16_bytes(line)).sum()
+}
+
+fn token_tree_bytes(tokens: &[Token]) -> usize {
+    tokens
+        .iter()
+        .map(|token| {
+            let contents = match token {
+                Token::Space { .. }
+                | Token::Hr { .. }
+                | Token::Checkbox { .. }
+                | Token::Br { .. } => 0,
+                Token::Code { lang, text, .. } => {
+                    utf16_bytes(text) + lang.as_deref().map_or(0, utf16_bytes)
+                }
+                Token::Heading { text, tokens, .. }
+                | Token::Paragraph { text, tokens, .. }
+                | Token::Strong { text, tokens, .. }
+                | Token::Em { text, tokens, .. }
+                | Token::Del { text, tokens, .. } => {
+                    utf16_bytes(text) + token_tree_bytes(tokens.tokens())
+                }
+                Token::Link {
+                    href,
+                    title,
+                    text,
+                    tokens,
+                    ..
+                }
+                | Token::Image {
+                    href,
+                    title,
+                    text,
+                    tokens,
+                    ..
+                } => {
+                    utf16_bytes(href)
+                        + title.as_deref().map_or(0, utf16_bytes)
+                        + utf16_bytes(text)
+                        + token_tree_bytes(tokens.tokens())
+                }
+                Token::Blockquote { text, tokens, .. } | Token::ListItem { text, tokens, .. } => {
+                    utf16_bytes(text) + token_tree_bytes(tokens)
+                }
+                Token::List { items, .. } => token_tree_bytes(items),
+                Token::Html { text, .. }
+                | Token::Escape { text, .. }
+                | Token::Codespan { text, .. }
+                | Token::LatexBlock { text, .. }
+                | Token::LatexInline { text, .. }
+                | Token::LatexLiteral { text, .. } => utf16_bytes(text),
+                Token::Def {
+                    tag, href, title, ..
+                } => utf16_bytes(tag) + utf16_bytes(href) + title.as_deref().map_or(0, utf16_bytes),
+                Token::Table { header, rows, .. } => header
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .map(|cell| utf16_bytes(&cell.text) + token_tree_bytes(cell.tokens.tokens()))
+                    .sum(),
+                Token::Text { text, tokens, .. } => {
+                    utf16_bytes(text)
+                        + tokens
+                            .as_ref()
+                            .map_or(0, |inline| token_tree_bytes(inline.tokens()))
+                }
+            };
+            utf16_bytes(token.raw()) + contents
+        })
+        .sum()
+}
 
 struct CacheEntry<T> {
     source: Arc<str>,
+    /// Rendered text when it differs from `source`; senpi counts it only then, so an identical
+    /// transformed text is not counted twice.
+    transformed: Option<Arc<str>>,
     value: T,
+}
+
+impl<T> CacheEntry<T> {
+    fn source_bytes(&self) -> usize {
+        utf16_bytes(&self.source) + self.transformed.as_deref().map_or(0, utf16_bytes)
+    }
 }
 
 /// Shared-cache keys for one non-streaming render, plus the source both entries hold.
@@ -94,6 +221,7 @@ struct CacheKeys {
     content_key: String,
     render_key: String,
     source: Arc<str>,
+    transformed: Option<Arc<str>>,
 }
 
 fn lex_markdown(source: &str) -> Vec<Token> {
@@ -119,21 +247,26 @@ pub fn warm_lexer() {
     drop(warm);
 }
 
-fn cache_set<T>(cache: &mut IndexMap<String, T>, key: String, value: T, max_size: usize) {
-    cache.shift_remove(&key);
-    cache.insert(key, value);
-    if cache.len() > max_size {
-        cache.shift_remove_index(0);
-    }
-}
-
 fn content_key(text: &str) -> String {
+    let text = text.to_owned();
+    if let Some(key) = CONTENT_KEY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&text)
+    {
+        return key.clone();
+    }
     let mut hash: u32 = 2_166_136_261;
     for unit in text.encode_utf16() {
         hash ^= u32::from(unit);
         hash = hash.wrapping_mul(16_777_619);
     }
-    format!("{}:{}", text.encode_utf16().count(), radix36(hash))
+    let key = format!("{}:{}", text.encode_utf16().count(), radix36(hash));
+    CONTENT_KEY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set(text, key.clone());
+    key
 }
 
 fn radix36(mut value: u32) -> String {
@@ -160,6 +293,10 @@ pub fn clear_render_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
     HIGHLIGHT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    CONTENT_KEY_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
@@ -291,7 +428,7 @@ impl Markdown {
             None => Arc::new(lex_markdown(&normalized_text)),
             Some(keys) => {
                 let cached = {
-                    let cache = PARSE_CACHE
+                    let mut cache = PARSE_CACHE
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cache
@@ -306,14 +443,13 @@ impl Markdown {
                         let mut cache = PARSE_CACHE
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache_set(
-                            &mut cache,
+                        cache.set(
                             keys.content_key.clone(),
                             CacheEntry {
                                 source: Arc::clone(&keys.source),
+                                transformed: None,
                                 value: Arc::clone(&tokens),
                             },
-                            PARSE_CACHE_MAX,
                         );
                         tokens
                     }
@@ -394,14 +530,13 @@ impl Markdown {
             let mut cache = RENDER_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache_set(
-                &mut cache,
+            cache.set(
                 keys.render_key,
                 CacheEntry {
                     source: keys.source,
+                    transformed: keys.transformed,
                     value: Arc::new(result.clone()),
                 },
-                RENDER_CACHE_MAX,
             );
         }
 
@@ -449,7 +584,7 @@ impl Markdown {
         .join("\u{0}");
 
         {
-            let cache = RENDER_CACHE
+            let mut cache = RENDER_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(&render_key)
@@ -468,6 +603,7 @@ impl Markdown {
             content_key: normalized_content_key,
             render_key,
             source: Arc::from(normalized_text),
+            transformed: (normalized_text != self.text).then(|| Arc::from(self.text.as_str())),
         })
     }
 
@@ -633,10 +769,8 @@ impl Markdown {
             let mut cache = HIGHLIGHT_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = cache.get_index_of(&key) {
-                let last = cache.len() - 1;
-                cache.move_index(index, last);
-                return cache.get_index(last).map(|(_, cached)| Arc::clone(cached));
+            if let Some(cached) = cache.get(&key) {
+                return Some(Arc::clone(cached));
             }
         }
         *HIGHLIGHT_CALL_COUNT
@@ -646,12 +780,7 @@ impl Markdown {
         let mut cache = HIGHLIGHT_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache_set(
-            &mut cache,
-            key,
-            Arc::clone(&highlighted),
-            HIGHLIGHT_CACHE_MAX,
-        );
+        cache.set(key, Arc::clone(&highlighted));
         Some(highlighted)
     }
 
@@ -1466,3 +1595,43 @@ fn trim_partial_closing_fences(tokens: &mut [Token]) {
 
 static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
     LazyLock::new(|| crate::components::markdown_helpers::Rule::new(r"^(`{3,}|~{3,})", ""));
+
+#[cfg(test)]
+mod cache_tests {
+    use super::token_tree_bytes;
+    use crate::components::markdown_token::{Align, Inline, TableCell, Token};
+
+    #[test]
+    fn counts_nested_table_and_link_strings_in_utf16_bytes() {
+        let link = Token::Link {
+            raw: "R".into(),
+            href: "ab".into(),
+            title: Some("t".into()),
+            text: "x".into(),
+            tokens: Inline::Resolved(vec![Token::Text {
+                raw: "界".into(),
+                text: "z".into(),
+                tokens: None,
+                escaped: false,
+            }]),
+            autolink: false,
+        };
+        let table = Token::Table {
+            raw: "table".into(),
+            header: vec![TableCell {
+                text: "😀".into(),
+                tokens: Inline::Resolved(vec![link]),
+                header: true,
+                align: Align::None,
+            }],
+            align: vec![Align::None],
+            rows: vec![vec![TableCell {
+                text: "q".into(),
+                tokens: Inline::Resolved(Vec::new()),
+                header: false,
+                align: Align::None,
+            }]],
+        };
+        assert_eq!(token_tree_bytes(&[table]), 30);
+    }
+}
