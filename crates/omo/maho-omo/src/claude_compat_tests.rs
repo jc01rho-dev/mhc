@@ -350,7 +350,7 @@ struct Actions {
     switches: Arc<Switches>,
     task_entered: Arc<Notify>,
     task_cancelled: Arc<Notify>,
-    task_runs: AtomicUsize,
+    task_runs: Arc<AtomicUsize>,
 }
 impl ExtensionSessionActions for Actions {
     fn set_session_name(&self, _: &str) -> Result<(), ExtensionFailure> {
