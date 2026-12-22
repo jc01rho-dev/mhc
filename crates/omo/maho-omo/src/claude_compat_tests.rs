@@ -626,6 +626,7 @@ async fn a_session_abort_cancels_a_routed_command_and_posts_no_result() {
     // cancellation: a wait that stops polling the command would never let it observe the abort.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::select! {
+            biased;
             () = cancelled => {}
             result = &mut running => panic!("the command ended before its task was cancelled: {result:?}"),
         }
