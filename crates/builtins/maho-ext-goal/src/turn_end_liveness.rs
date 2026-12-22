@@ -107,10 +107,11 @@ fn held_reason(input: &TurnEndLivenessInput) -> Option<String> {
         Some("deadline-stop".into())
     } else if input.ended_by == "user-abort" {
         Some("user-abort".into())
+    } else if input.ledger_hold.is_some() {
+        // A session-wide hold-ledger kind still names it first (senpi#3900).
+        input.ledger_hold.clone()
     } else if input.required_compaction {
         Some("required-compaction".into())
-    } else if input.ledger_hold.is_some() {
-        input.ledger_hold.clone()
     } else if input.is_child_session {
         Some("child-session".into())
     } else if input.goal_stopped {

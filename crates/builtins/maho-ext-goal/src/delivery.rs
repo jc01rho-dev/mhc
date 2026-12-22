@@ -880,6 +880,9 @@ impl GoalDelivery {
                         continuation_pending,
                     });
                 } else {
+                    // Reported now: a report left pending from an earlier turn would mix with this
+                    // turn's agent_end when a later AgentStart/AgentSettled consumed it.
+                    *self.pending_report.lock().map_err(failure)? = None;
                     let continuation = ctx.last_agent_end_continuation()?;
                     let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                         ctx,

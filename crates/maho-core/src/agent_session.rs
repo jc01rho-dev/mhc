@@ -6312,6 +6312,8 @@ impl AgentSession {
                         state.agent_end_continuation =
                             Some(if pending.retry { "retry" } else { "queued" });
                     }
+                    // The new run is not the aborted one's kept queue.
+                    state.resume_queue_after_abort = false;
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
                     state.queued_input_ages.note_run_started();
                     *lock(&self.stop_interrupt) = None;
@@ -11843,6 +11845,8 @@ impl AgentSession {
                 .begin(maho_ext_api::AbortSource::User);
         }
         if !keep_queued {
+            // A stop that drops the queue ends any kept-queue continuation an earlier abort asked for.
+            self.state().resume_queue_after_abort = false;
             self.agent.suppress_queued_message_drain();
         }
         self.agent.abort(None);
@@ -14546,6 +14550,14 @@ impl AgentSession {
                     && self.consume_post_compaction_usage_exemption()
                 {
                     if self.flush_post_compaction_deferred_messages() {
+                        {
+                            // senpi `_scheduleContinuationAfterCurrentEvent({}, false, undefined, true)`:
+                            // the recovery run repeats this turn, so its continuation reads as a retry.
+                            let mut state = self.state();
+                            if let Some(pending) = state.pending_agent_end.as_mut() {
+                                pending.retry = true;
+                            }
+                        }
                         if let Err(error) = heap_future(|| {
                             self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
@@ -14947,13 +14959,20 @@ impl AgentSession {
                     self.reset_hint_tier_state();
                     // senpi#3900: a queued follow-up starts its own turn. Drop the retry's tool barrier,
                     // but leave settlement to the queue decision after the abort generation is checked.
-                    if self.agent.has_queued_messages() {
+                    let had_queued = self.agent.has_queued_messages();
+                    if had_queued {
                         self.clear_tool_barrier();
                     } else {
                         heap_future(|| self.emit_agent_settled()).await;
                     }
                     self.emit(AgentSessionEvent::AutoRetryEnd { success: false, attempt, final_error: Some("Retry cancelled".to_owned()) });
-                    return Ok(TurnRetryOutcome::RetryCancelled);
+                    // Without a queued input the run is already settled here; only a queued follow-up
+                    // leaves its own turn to the queue decision.
+                    return Ok(if had_queued {
+                        TurnRetryOutcome::RetryCancelled
+                    } else {
+                        TurnRetryOutcome::Settled
+                    });
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
             }
@@ -23606,6 +23625,9 @@ impl AgentSession {
             .required_compaction_admission_error
             .take()
             .is_some();
+        // Taken before the early return: an abort that raced a run already ended must not leave the
+        // flag to mark a later, unrelated turn's end as `queued`.
+        let resume_queue = std::mem::take(&mut self.state().resume_queue_after_abort);
         if !self.agent_run_active.load(Ordering::SeqCst) {
             self.state().abort_provenance.close_agent_end_boundary();
             return;
@@ -23613,7 +23635,6 @@ impl AgentSession {
         self.agent_run_active.store(false, Ordering::SeqCst);
         // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
         // run, so this end resolves as `queued`; a required-compaction refusal still holds it.
-        let resume_queue = std::mem::take(&mut self.state().resume_queue_after_abort);
         let kept = (resume_queue && self.can_run_kept_queue())
             || self.stop_kept_person_input_has_kept_input();
         {

@@ -71,6 +71,11 @@ pub fn collect_turn_end_liveness_input(
         } else {
             WakeExpectation::PendingMessages
         });
+    } else if continuation == Some("queued") {
+        // The host already decided this end continues through a queued input; by the time the
+        // report runs the queue can be drained already, so keep the expectation the queued
+        // continuation stands for instead of reading as a settled end.
+        expectations.push(WakeExpectation::PendingMessages);
     }
     if crate::todo_owed_backstop::called_ask_user(&event.messages)
         || crate::todo_owed_backstop::ends_with_question(
@@ -87,24 +92,26 @@ pub fn collect_turn_end_liveness_input(
         .filter_map(|hold| hold["kind"].as_str())
         .next()
         .map(str::to_owned);
+    // A decided continuation owns the retry flag: a decided retry stays one, any other decided
+    // continuation classifies the end as settled (senpi#3900).
+    let will_retry = match continuation {
+        None => event.will_retry,
+        Some("retry") => true,
+        Some(_) => false,
+    };
     Ok(TurnEndLivenessInput {
         is_child_session: ctx.session_manager.is_child_session(),
         mode: ctx.mode,
         ended_by: match continuation {
             None => classify_turn_end(event),
             Some(_) => {
-                // A decided continuation classifies the end as settled, not as a retry (senpi#3900).
                 let mut classified = event.clone();
-                classified.will_retry = false;
+                classified.will_retry = will_retry;
                 classify_turn_end(&classified)
             }
         },
         ledger_hold,
-        will_retry: match continuation {
-            None => event.will_retry,
-            Some("retry") => true,
-            Some(_) => false,
-        },
+        will_retry,
         deadline_stop,
         required_compaction: continuation == Some("required-compaction"),
         goal_stopped: goal
