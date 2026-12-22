@@ -647,7 +647,7 @@ mod tests {
         let source = fake(&[1, 2]);
         let reductions = HistoryReductions::new();
         let key = std::ptr::from_ref(&SUM) as usize;
-        reductions.seed_keyed(key, SUM.initial as usize, SUM.add as usize, 0, 2, 99);
+        reductions.seed_keyed(key, SUM.initial as usize, SUM.add as usize, 0, 2, 99_i64);
         assert_eq!(reductions.reduce(&SUM, &source), 99);
         assert_eq!(source.read_all_calls.get(), 0);
         source.entries.borrow_mut().push(json!({ "n": 1 }));
@@ -666,7 +666,7 @@ mod tests {
             0,
             2,
             "b".into(),
-            30,
+            30_i64,
         );
         let mut visited = 0usize;
         let state = reductions.reduce_branch_keyed(
