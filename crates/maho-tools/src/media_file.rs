@@ -245,11 +245,11 @@ mod tests {
         let audio = media_part("audio/wav", &[0, 255, 128, 1]).expect("audio part");
         assert_eq!(audio.kind, MediaKind::Audio);
         assert_eq!(audio.mime_type, "audio/wav");
-        assert_eq!(audio.data, "AP+AQQ==");
+        assert_eq!(audio.data, "AP+AAQ==");
         assert_eq!(
             audio.into_content_block(),
             ContentBlock::Audio(AudioContent {
-                data: "AP+AQQ==".into(),
+                data: "AP+AAQ==".into(),
                 mime_type: "audio/wav".into(),
             })
         );
