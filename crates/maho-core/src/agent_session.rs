@@ -2530,6 +2530,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                 .with_session_manager(|manager| manager.reduce_history_keyed(key, initial, add))
         })
     }
+    fn reduce_branch_history_memoized(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> Value,
+        add: fn(&mut Value, &Value),
+    ) -> Value {
+        self.session.upgrade().map_or_else(initial, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.reduce_branch_history_keyed(key, tip, initial, add)
+            })
+        })
+    }
     fn for_each_entry(&self, visit: &mut dyn FnMut(maho_ext_api::SessionEntry)) {
         maho_ext_api::SessionManager::for_each_entry_where(self, &|_| true, visit);
     }
@@ -7231,15 +7244,9 @@ impl AgentSession {
     /// because of it. A directory outside any repository records nothing, as before.
     async fn record_repository_identity(&self) {
         fn has_recorded_identity(manager: &SessionManager) -> bool {
-            let mut found = false;
-            manager.for_each_entry(
-                &|entry| entry["customType"] == "repository-identity",
-                &mut |entry| {
-                    found |= crate::session_move::bundle::parse_repository_identity(&entry["data"])
-                        .is_some();
-                },
-            );
-            found
+            manager
+                .reduce_history(&crate::repository_identity::LATEST_RECORDED_IDENTITY)
+                .is_some()
         }
         let (session_id, cwd, recorded) = self.with_session_manager(|manager| {
             (
@@ -10564,6 +10571,7 @@ impl AgentSession {
                     },
                     text: text.clone(),
                     images: images.clone(),
+                    media: options.media.clone(),
                     mode: match mode {
                         StreamingBehavior::Steer => {
                             crate::client_message_identity::QueueMode::Steer
@@ -11493,6 +11501,7 @@ impl AgentSession {
                 },
                 text: text.clone(),
                 images: images.clone(),
+                media: options.media.clone(),
                 mode: match mode {
                     StreamingBehavior::Steer => crate::client_message_identity::QueueMode::Steer,
                     StreamingBehavior::FollowUp => {
@@ -11668,7 +11677,7 @@ impl AgentSession {
         self.queue_expanded_input(
             input.text,
             input.images,
-            Vec::new(),
+            input.media,
             mode,
             Some(input.enqueue_order),
             input.source,

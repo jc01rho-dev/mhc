@@ -205,6 +205,15 @@ fn the_first_persona_record_of_the_history_decides() {
     );
     let no_folder = [record(json!({}), "")];
     assert!(recorded_session_persona(&no_folder).unwrap().is_err());
+    let mut folded = (FIRST_PERSONA_RECORD.initial)();
+    for entry in [
+        json!({"type":"message"}),
+        record(json!({"tools":"read"}), "/w"),
+        record(json!({"excludeTools":["write"]}), "/w"),
+    ] {
+        (FIRST_PERSONA_RECORD.add)(&mut folded, &entry);
+    }
+    assert_eq!(folded, RecordedPersona::Invalid);
 }
 
 // Review LOW 3: a persona record whose entry write fails is refused `persona_record_unwritten`, never run in memory.

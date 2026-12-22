@@ -8437,6 +8437,12 @@ async fn prepared_queue_callback_precedes_insertion_and_restore_keeps_identity()
             QueuedInputOptions {
                 client_message_id: Some("client-1".into()),
                 client_turn_id: Some("turn-1".into()),
+                media: vec![maho_ai::types::ContentBlock::Audio(
+                    maho_ai::types::AudioContent {
+                        data: "AQID".into(),
+                        mime_type: "audio/wav".into(),
+                    },
+                )],
                 on_queued_input: Some(Arc::new(move |prepared| {
                     assert!(check.get_queued_inputs().is_empty());
                     *seen.lock().unwrap() = Some(prepared);
@@ -8452,6 +8458,7 @@ async fn prepared_queue_callback_precedes_insertion_and_restore_keeps_identity()
         Some("client-1")
     );
     assert_eq!(prepared.identity.client_turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(prepared.media.len(), 1, "the callback sees the media");
     let restored = test_session();
     restored.restore_prepared_input(prepared);
     let queued = restored.get_queued_inputs();

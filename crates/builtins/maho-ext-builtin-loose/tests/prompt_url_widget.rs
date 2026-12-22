@@ -1,5 +1,6 @@
 use maho_ext_builtin_loose::prompt_url_widget::{
-    PromptKind, desired_session_name, extract_prompt_match, format_author,
+    PromptKind, desired_session_name, extract_prompt_match, format_author, latest_prompt_url_add,
+    latest_prompt_url_initial,
 };
 use serde_json::json;
 
@@ -9,6 +10,34 @@ fn pr_match_takes_precedence_over_issue_match() {
     let found = extract_prompt_match(prompt).expect("match");
     assert_eq!(found.kind, PromptKind::Pr);
     assert_eq!(found.url, "https://github.com/a/b/pull/2");
+}
+
+#[test]
+fn the_history_fold_keeps_the_newest_user_prompt_url() {
+    let message =
+        |role: &str, text: &str| json!({"type":"message","message":{"role":role,"content":text}});
+    let mut state = latest_prompt_url_initial();
+    for entry in [
+        message(
+            "user",
+            "Analyze GitHub issue(s): https://github.com/a/b/issues/1",
+        ),
+        message(
+            "user",
+            "You are given one or more GitHub PR URLs: https://github.com/a/b/pull/2",
+        ),
+        message("user", "thanks"),
+        message(
+            "assistant",
+            "Analyze GitHub issue(s): https://github.com/a/b/issues/3",
+        ),
+    ] {
+        latest_prompt_url_add(&mut state, &entry);
+    }
+    assert_eq!(
+        state,
+        json!({"kind":"pr","url":"https://github.com/a/b/pull/2"})
+    );
 }
 
 #[test]

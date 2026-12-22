@@ -15,40 +15,102 @@ pub fn collect_assistant_text(content: &Value) -> Option<String> {
         .collect::<String>();
     (!text.is_empty()).then_some(text)
 }
-pub fn read_persisted_assistant_texts(entries: &[Value]) -> Vec<String> {
-    let mut texts: Vec<String> = Vec::new();
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(message) = entry.get("message") else {
-            continue;
-        };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let stop_reason = message.get("stopReason").and_then(Value::as_str);
-        if stop_reason == Some("aborted") || stop_reason == Some("error") {
-            continue;
-        }
-        let content = message.get("content");
-        let has_tool_call = content.and_then(Value::as_array).is_some_and(|blocks| {
+/// The fold's `'static` address keys its state in the session's history memo (upstream: the exported
+/// reducer object). Nothing is read from it; it exists to be stable, and it is not a zero-sized type so
+/// the linker cannot fold its address onto another static's.
+pub struct PersistedAssistantTextsFold {
+    pub identity: u8,
+}
+pub static PERSISTED_ASSISTANT_TEXTS_FOLD: PersistedAssistantTextsFold =
+    PersistedAssistantTextsFold { identity: 0 };
+
+pub fn persisted_assistant_texts_key() -> usize {
+    std::ptr::from_ref(&PERSISTED_ASSISTANT_TEXTS_FOLD) as usize
+}
+
+pub fn persisted_assistant_texts_initial() -> Value {
+    serde_json::json!([])
+}
+
+const RESTORED_TURN_LIMIT: usize = 8;
+
+fn has_tool_call(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
             blocks
                 .iter()
                 .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
-        });
-        if has_tool_call {
-            texts.clear();
-            continue;
-        }
-        if let Some(text) = content.and_then(collect_assistant_text) {
-            texts.push(text);
+        })
+}
+
+/// A completed tool call clears the window. An unfinished or empty turn leaves it alone.
+enum RestoredReply {
+    Skip,
+    Reset,
+    Text(String),
+}
+
+fn restored_reply(entry: &Value) -> RestoredReply {
+    if entry.get("type").and_then(Value::as_str) != Some("message") {
+        return RestoredReply::Skip;
+    }
+    let Some(message) = entry.get("message") else {
+        return RestoredReply::Skip;
+    };
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return RestoredReply::Skip;
+    }
+    let stop_reason = message.get("stopReason").and_then(Value::as_str);
+    if stop_reason == Some("aborted") || stop_reason == Some("error") {
+        return RestoredReply::Skip;
+    }
+    if has_tool_call(message) {
+        return RestoredReply::Reset;
+    }
+    match message.get("content").and_then(collect_assistant_text) {
+        Some(text) => RestoredReply::Text(text),
+        None => RestoredReply::Skip,
+    }
+}
+
+/// `persistedAssistantTexts`: the text-only replies since the agent last called a tool, the window
+/// the cross-turn lane restores and compares within (senpi#4537).
+pub fn persisted_assistant_texts_add(state: &mut Value, entry: &Value) {
+    match restored_reply(entry) {
+        RestoredReply::Skip => {}
+        RestoredReply::Reset => *state = persisted_assistant_texts_initial(),
+        RestoredReply::Text(text) => {
+            if let Some(texts) = state.as_array_mut() {
+                texts.push(Value::String(text));
+                if texts.len() > RESTORED_TURN_LIMIT {
+                    texts.remove(0);
+                }
+            }
         }
     }
-    if texts.len() > 8 {
-        texts.drain(..texts.len() - 8);
-    }
-    texts
+}
+
+pub fn persisted_assistant_texts_of(state: &Value) -> Vec<String> {
+    state
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_at_load(
+        persisted_assistant_texts_key(),
+        persisted_assistant_texts_initial,
+        persisted_assistant_texts_add,
+    );
 }
 /// Normalized trigram state for the current turn's text up to its last ASCII whitespace.
 /// Normalization never crosses ASCII whitespace (case folding context, hex/digit folds and
@@ -347,6 +409,13 @@ mod tests {
         let result = lane.observe_text_delta(TEXT, true);
         assert!(!result);
     }
+    fn persisted_texts(entries: &[Value]) -> Vec<String> {
+        let mut state = persisted_assistant_texts_initial();
+        for entry in entries {
+            persisted_assistant_texts_add(&mut state, entry);
+        }
+        persisted_assistant_texts_of(&state)
+    }
     #[test]
     fn persisted_history_drops_aborted_and_errored_text_but_keeps_earlier_history() {
         let entries = vec![
@@ -354,7 +423,7 @@ mod tests {
             serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"cut"}]}}),
             serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"boom"},{"type":"toolCall","name":"z"}]}}),
         ];
-        assert_eq!(read_persisted_assistant_texts(&entries), vec!["kept"]);
+        assert_eq!(persisted_texts(&entries), vec!["kept"]);
     }
     #[test]
     fn note_tool_work_clears_the_committed_prefix_and_the_baseline() {
@@ -372,12 +441,12 @@ mod tests {
             serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"y"}]}}),
             serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"after"}]}}),
         ];
-        assert_eq!(read_persisted_assistant_texts(&entries), vec!["after"]);
+        assert_eq!(persisted_texts(&entries), vec!["after"]);
     }
     #[test]
     fn persisted_history_retains_last_eight_assistant_texts() {
         let entries=(0..10).map(|i| serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":i.to_string()}]}})).collect::<Vec<_>>();
-        let result = read_persisted_assistant_texts(&entries);
+        let result = persisted_texts(&entries);
         assert_eq!(result.len(), 8);
         assert_eq!(result[0], "2");
         assert_eq!(result[7], "9");

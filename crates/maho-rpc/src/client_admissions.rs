@@ -670,10 +670,20 @@ impl ClientAdmissions {
             if let Some(delivery) =
                 delivery_under(self.session.as_ref(), &client_message_id, &written)
             {
-                // Compare by message digest: the delivery's text (and images) against this command's.
+                // Compare by message digest: the delivery's text (and attachments) against this command's.
                 let message = command["message"].as_str().unwrap_or_default();
-                let images = command["images"].as_array().map(Vec::as_slice);
-                if delivery.digest != message_digest(message, images) {
+                let combined: Vec<Value> = match (
+                    command["type"].as_str(),
+                    command.get("content").and_then(Value::as_array),
+                ) {
+                    (Some("prompt"), Some(content)) => content
+                        .iter()
+                        .cloned()
+                        .chain(command["images"].as_array().into_iter().flatten().cloned())
+                        .collect(),
+                    _ => command["images"].as_array().cloned().unwrap_or_default(),
+                };
+                if delivery.digest != message_digest(message, Some(combined.as_slice())) {
                     return Err(AdmitError::Conflict(ClientMessageIdConflict {
                         client_message_id: client_message_id.clone(),
                     }));
@@ -693,6 +703,7 @@ impl ClientAdmissions {
                             client_message_id: Some(client_message_id.clone()),
                             client_turn_id: client_turn_id.clone(),
                             text: message.to_owned(),
+                            content: None,
                             images: None,
                             mode: crate::client_admission_record::PreparedInputMode::FollowUp,
                             enqueue_order: 0.0,
@@ -1265,6 +1276,40 @@ mod tests {
             )
             .await;
         assert!(matches!(with_image, Err(AdmitError::Conflict(_))));
+        let with_audio = ledger
+            .admit(
+                &json!({
+                    "type":"prompt","message":"in flight","clientMessageId":"N1",
+                    "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+                }),
+                never_delivers,
+                None,
+            )
+            .await;
+        assert!(matches!(with_audio, Err(AdmitError::Conflict(_))));
+        // A delivery noted with attachments answers the same attachments, media before images.
+        let audio = json!({"type":"audio","data":"AQID","mimeType":"audio/wav"});
+        let image = json!({"type":"image","data":"AA==","mimeType":"image/png"});
+        fake.admitted.lock().unwrap().insert(
+            "N2".into(),
+            DeliveryAdmission {
+                digest: message_digest("in flight", Some(&[audio.clone(), image.clone()])),
+                started: false,
+            },
+        );
+        let same_media = ledger
+            .admit(
+                &json!({
+                    "type":"prompt","message":"in flight","clientMessageId":"N2",
+                    "content":[audio],"images":[image]
+                }),
+                never_delivers,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_media["disposition"], "queued");
         ClientAdmissions::forget("ca-book-noted");
     }
 
@@ -1421,7 +1466,10 @@ mod tests {
         for data in [
             json!({"clientMessageId":"r","durableSessionId":durable,"fingerprint":"f","disposition":"started","state":"running"}),
             json!({"clientMessageId":"q2","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":prepared("second",2.0)}),
-            json!({"clientMessageId":"q1","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":prepared("first",1.0)}),
+            json!({"clientMessageId":"q1","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":{
+                "text":"first","mode":"followUp","enqueueOrder":1.0,
+                "content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"}]
+            }}),
             json!({"note":"not an admission"}),
         ] {
             session.append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
@@ -1441,6 +1489,15 @@ mod tests {
             .map(|prepared| prepared.text.clone())
             .collect();
         assert_eq!(restored, ["first", "second"]);
+        assert_eq!(
+            fake.restored.lock().unwrap()[0].content,
+            Some(vec![crate::client_admission_record::PreparedMedia {
+                r#type: "audio".into(),
+                data: "AQID".into(),
+                mime_type: "audio/wav".into(),
+            }]),
+            "the media reopens with its input"
+        );
         assert!(ledger.has_identities());
         ClientAdmissions::forget("ca-reopen");
     }
@@ -1458,6 +1515,7 @@ mod tests {
                             client_message_id: hooks.client_message_id.clone(),
                             client_turn_id: None,
                             text: "t".into(),
+                            content: None,
                             images: None,
                             mode: crate::client_admission_record::PreparedInputMode::Steer,
                             enqueue_order: 1.0,

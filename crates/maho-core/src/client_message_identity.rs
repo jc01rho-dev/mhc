@@ -1,6 +1,6 @@
 //! Port of senpi packages/coding-agent/src/core/client-message-identity.ts.
 
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
 use maho_ext_api::InputSource;
 use serde_json::Value;
 
@@ -24,6 +24,8 @@ pub struct PreparedClientInput {
     pub identity: ClientMessageIdentity,
     pub text: String,
     pub images: Option<Vec<ImageContent>>,
+    /// The audio and video parts (senpi `content`).
+    pub media: Vec<ContentBlock>,
     pub mode: QueueMode,
     pub enqueue_order: u64,
     /// The input's `input` event source, kept so restored input is re-stamped with it. `None`: unknown origin.
@@ -90,6 +92,7 @@ mod tests {
             identity: ClientMessageIdentity::default(),
             text: "t".into(),
             images: None,
+            media: Vec::new(),
             mode: QueueMode::Steer,
             enqueue_order: 1,
             source: Some(InputSource::Rpc),
