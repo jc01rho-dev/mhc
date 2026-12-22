@@ -30481,6 +30481,7 @@ mod fallback_recovery_on_wakes {
     };
 
     type RecordedCalls = Arc<Mutex<Vec<String>>>;
+    type RecordedReverts = Arc<Mutex<Vec<(String, String)>>>;
 
     fn temporary_error() -> maho_ai::types::AssistantMessage {
         maho_ai::providers::faux::faux_assistant_message(
@@ -30659,10 +30660,8 @@ mod fallback_recovery_on_wakes {
             .expect("wake turn settles");
     }
 
-    fn reverted(
-        session: &AgentSession,
-    ) -> (Arc<Mutex<Vec<(String, String)>>>, AgentSessionSubscription) {
-        let reverts: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    fn reverted(session: &AgentSession) -> (RecordedReverts, AgentSessionSubscription) {
+        let reverts = RecordedReverts::default();
         let captured = reverts.clone();
         let subscription = session.subscribe(Arc::new(move |event| {
             if let AgentSessionEvent::RetryFallbackReverted { from, to, .. } = event {
@@ -30999,6 +30998,9 @@ mod retry_cancellation_queue {
     use super::*;
     use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
 
+    /// Each observed event with the continuation the context reported at that moment.
+    type RecordedContinuations = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
     fn overloaded() -> maho_ai::types::AssistantMessage {
         maho_ai::providers::faux::faux_assistant_message(
             "",
@@ -31169,7 +31171,7 @@ mod retry_cancellation_queue {
     #[tokio::test]
     async fn a_settled_run_reports_its_continuation_to_extensions() {
         let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
-        let observed: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+        let observed = RecordedContinuations::default();
         let mut extension = maho_ext_api::LoadedExtension::new(
             "<inline:continuation>",
             session.cwd().into(),
