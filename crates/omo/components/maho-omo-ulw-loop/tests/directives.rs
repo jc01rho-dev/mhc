@@ -30,6 +30,7 @@ fn component_api() -> ExtensionApi {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
                 maho_omo_ulw_loop::omo_command::CommandResult {
