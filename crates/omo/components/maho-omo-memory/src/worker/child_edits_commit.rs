@@ -216,7 +216,7 @@ mod tests {
     fn init_repo_with_worktree(
         root: &Path,
     ) -> (memory_core::git::GitMemoryRepo, ReflectionWorktree) {
-        use memory_core::git::repo::GitMemoryRepoOptions;
+        use memory_core::git::repo_types::GitMemoryRepoOptions;
         use std::process::Command;
         let repo_dir = root.join("repo");
         let repo = memory_core::git::GitMemoryRepo::new(GitMemoryRepoOptions::new(

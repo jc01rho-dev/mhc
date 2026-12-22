@@ -606,8 +606,7 @@ fn given_a_held_scheduler_lock_and_defer_on_contention_when_reconciling_then_sta
             Ok((check, runs))
         },
     )
-    .expect("lock acquired")
-    .expect("deferred pass succeeds");
+    .expect("lock acquired");
     assert_eq!(deferred, super::StaleQueueCheck::Deferred);
     assert!(results.is_empty());
     assert!(
