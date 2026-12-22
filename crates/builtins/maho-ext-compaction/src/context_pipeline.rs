@@ -806,12 +806,12 @@ mod tests {
             json!({"type":"message","id":"h","parentId":"g","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"after","timestamp":6}}),
         ];
         let (raw, entry_ids): (Vec<Value>, Vec<Option<String>>) =
-            maho_core::messages::build_context_entries(&branch, None)
+            maho_core::session_manager::build_context_entries(&branch, None)
                 .iter()
                 .flat_map(|entry| {
-                    maho_core::messages::session_entry_to_context_messages(entry)
+                    maho_core::session_manager::session_entry_to_context_messages(entry)
                         .into_iter()
-                        .map(|message| (message, entry["id"].as_str().map(str::to_owned)))
+                        .map(move |message| (message, entry["id"].as_str().map(str::to_owned)))
                 })
                 .unzip();
 
