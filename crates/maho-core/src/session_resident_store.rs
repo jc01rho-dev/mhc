@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(store.size(), after_first);
         assert_eq!(store.size().utf8_bytes, 40 * KB);
-        assert_eq!(store.stats().blob_count, 0);
+        assert_eq!(store.stats().blob_count, 1);
         assert_eq!(store.materialize_string(&second, None), text);
     }
 

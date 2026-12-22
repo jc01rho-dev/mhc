@@ -11424,7 +11424,14 @@ async fn compaction_interrupted_by(
 async fn a_required_compaction_reruns_after_a_tool_change_up_to_the_rerun_bound() {
     let (outcome, hooks, ends) = compaction_interrupted_by(
         |session| {
-            session.set_active_tools_by_name(vec!["kept".into()]);
+            // Every attempt changes the active tools again, so every rerun is invalidated in
+            // turn and the loop ends on the rerun bound, not on a compaction that completes.
+            let next = if session.get_active_tool_names().len() > 1 {
+                vec!["kept".into()]
+            } else {
+                vec!["kept".into(), "late".into()]
+            };
+            session.set_active_tools_by_name(next);
             true
         },
         "threshold",
@@ -11432,7 +11439,7 @@ async fn a_required_compaction_reruns_after_a_tool_change_up_to_the_rerun_bound(
     .await;
     assert!(outcome.is_err());
     assert_eq!(hooks, 1 + super::MAX_INVALIDATED_COMPACTION_RERUNS);
-    assert_eq!(ends, [true, true, false]);
+    assert_eq!(ends, [true, true, true]);
 }
 
 #[tokio::test]
@@ -11685,14 +11692,40 @@ async fn an_explicit_stop_is_not_rerun_by_a_later_state_change() {
 /// much of the session mirror its index maps.
 #[tokio::test]
 async fn memory_report_figures_count_runtime_messages_and_indexed_entries() {
-    let session = test_session();
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("hello", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
     let before = session.runtime_message_figures();
     assert_eq!(before.count, 0);
     assert_eq!(before.utf16_units, 0);
     assert_eq!(before.representation_bytes, 0);
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        session.prompt("hello", Default::default()),
+        session.prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        ),
     )
     .await
     .expect("bounded prompt")
@@ -11711,7 +11744,8 @@ async fn memory_report_figures_count_runtime_messages_and_indexed_entries() {
 fn index_figures_count_file_entries_and_ids_the_index_maps() {
     let session = test_session();
     let before = session.with_session_manager(|manager| manager.index_figures());
-    assert_eq!(before.file_entries, before.indexed_entries);
+    // The session header is a file entry the index skips, so the index is one shorter.
+    assert_eq!(before.file_entries, before.indexed_entries + 1);
     session.with_session_manager_mut(|manager| {
         manager.append_message(json!({"role":"user","content":"one","timestamp":1}));
         manager.append_message(json!({"role":"user","content":"two","timestamp":2}));
@@ -11758,25 +11792,25 @@ async fn a_stale_deadline_abandon_leaves_a_newer_turn_running() {
         }));
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let started_tx = Arc::new(Mutex::new(Some(started_tx)));
-    let _held = session
-        .agent
-        .subscribe_unbounded(Arc::new(move |event, _signal| {
-            let holds = matches!(
-                &event,
-                maho_agent::types::AgentEvent::MessageStart { message, .. }
-                    if message.as_assistant().is_some()
-            );
-            let sender = holds.then(|| lock(&started_tx).take()).flatten();
-            Box::pin(async move {
-                if let Some(sender) = sender {
-                    let _ = sender.send(());
-                    std::future::pending::<()>().await;
-                }
-            })
-        }));
+    // A bounded subscriber holds the run through `listener_waits`, so `release_held_extension_handlers`
+    // can free the run the stale abandon leaves running (an unbounded one only `abandon_run` frees).
+    let _held = session.agent.subscribe(Arc::new(move |event, _signal| {
+        let holds = matches!(
+            &event,
+            maho_agent::types::AgentEvent::MessageStart { message, .. }
+                if message.as_assistant().is_some()
+        );
+        let sender = holds.then(|| lock(&started_tx).take()).flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
     let mut prompted = Box::pin(session.prompt("start", Default::default()));
     let entered = async {
-        started_rx.await.expect("unbounded subscriber entered");
+        started_rx.await.expect("held subscriber entered");
     };
     tokio::select! {
         () = entered => {}
