@@ -1230,7 +1230,7 @@ enum RewriteOutcome {
     /// The directory refused the temp file a rewrite needs (senpi `SessionStagingError`); `last_write_error`
     /// names the reason.
     StagingRefused,
-    /// Any other refusal, including an incomplete transcript; `last_write_error` names the reason.
+    /// Any other refusal: a lost hold or fence, an incomplete transcript or a failed write.
     Failed,
 }
 
@@ -2223,23 +2223,26 @@ impl SessionManager {
             return false;
         }
         // senpi#8483: the mirror cannot tell whether another process has started a conversation; only a
-        // file still holding exactly these lines is discarded, and a competing append survives.
-        let discarded = crate::session_discard::discard_unchanged_transcript(
-            &session_file,
-            &self.file_entries,
-            || {
+        // file still holding exactly these lines is discarded, and a competing append survives. The lines are the
+        // written form: a long string the resident store holds is a token in the mirror only.
+        let written: Vec<Value> = self
+            .file_entries
+            .iter()
+            .map(|entry| self.materialize_for_write(entry).into_owned())
+            .collect();
+        let discarded =
+            crate::session_discard::discard_unchanged_transcript(&session_file, &written, || {
                 !crate::session_write_reservation::has_other_live_session_writer(
                     &session_file,
                     &owner,
                 )
-            },
-        )
-        .unwrap_or_else(|error| {
-            crate::hidden_stdout_log::append_debug_note(&format!(
-                "cannot discard session {session_file}: {error}"
-            ));
-            false
-        });
+            })
+            .unwrap_or_else(|error| {
+                crate::hidden_stdout_log::append_debug_note(&format!(
+                    "cannot discard session {session_file}: {error}"
+                ));
+                false
+            });
         if !discarded || self.session_file.as_deref() != Some(session_file.as_str()) {
             return false;
         }
@@ -3081,6 +3084,11 @@ impl SessionManager {
     /// resolve, `first_kept_entry_id` is not on the active leaf's branch, or any entry inside the window
     /// points to a dropped pre-window parent other than the boundary parent, the mirror is left whole.
     fn trim_mirror_to(&mut self, first_kept_entry_id: Option<&str>, compaction_id: Option<&str>) {
+        // The file of a deferred migration still holds the old version: whole-history reads must keep coming from
+        // the migrated mirror (senpi#8483).
+        if self.deferred_migration.is_some() {
+            return;
+        }
         let position = |id: Option<&str>| {
             self.file_entries
                 .iter()
@@ -6138,6 +6146,10 @@ mod tests {
             "\n",
             r#"{"type":"message","id":"a","parentId":null,"timestamp":"2026-09-24T01:00:01.000Z","message":{"role":"hookMessage","content":"x"}}"#,
             "\n",
+            r#"{"type":"message","id":"b","parentId":"a","timestamp":"2026-09-24T01:00:02.000Z","message":{"role":"user","content":"kept"}}"#,
+            "\n",
+            r#"{"type":"compaction","id":"c","parentId":"b","timestamp":"2026-09-24T01:00:03.000Z","summary":"sum","firstKeptEntryId":"b","tokensBefore":7}"#,
+            "\n",
         );
         std::fs::write(&path, original).expect("write");
         // Opened before the directory lost write access: without its holder directory the open itself is refused.
@@ -6155,6 +6167,8 @@ mod tests {
         )
         .map(|mut manager| {
             let version = manager.header().expect("header")["version"].clone();
+            // The history before the compaction is read from the migrated mirror, not from the old file.
+            assert_eq!(manager.entries()[0]["message"]["role"], "custom");
             manager.append_message(json!({"role": "user", "content": "next", "timestamp": 1}));
             let refused = manager.last_persistence_error().map(str::to_owned);
             (version, refused)
@@ -8778,6 +8792,20 @@ mod discard_header_only_file_tests {
         assert!(manager.discard_header_only_file());
         assert!(!exists(&file));
         assert!(!manager.is_flushed());
+    }
+
+    // A string past the resident store's threshold is a token in the mirror and the text in the file.
+    #[test]
+    fn discards_a_header_only_file_whose_bookkeeping_holds_a_long_string() {
+        let (_dir, mut manager, file) = started();
+        manager.persist_header_now().expect("header");
+        manager.append_custom_marked(
+            "pi-rules.scan",
+            Some(json!({"rules": "r".repeat(64 * 1024)})),
+            true,
+        );
+        assert!(manager.discard_header_only_file());
+        assert!(!exists(&file));
     }
 
     // senpi#8483: the TUI that created the header can close with an older view than the writer.
