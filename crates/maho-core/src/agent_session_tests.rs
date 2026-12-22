@@ -1652,6 +1652,97 @@ async fn handled_prompt_admission_receipt_settles_once_after_input_handler() {
 }
 
 #[tokio::test]
+async fn an_extension_command_prompt_reports_its_handled_admission_receipt() {
+    let session = retry_session(Vec::new(), 0);
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:command>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.commands.push(maho_ext_api::RegisteredCommand {
+        name: "receipt-cmd".into(),
+        source_info: maho_ext_api::SourceInfo {
+            path: "/ext/command".into(),
+            ..Default::default()
+        },
+        description: None,
+        argument_hint: None,
+        handler: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+    });
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let observed = receipts.clone();
+    let result = session
+        .prompt(
+            "/receipt-cmd",
+            PromptOptions {
+                prompt_admitted: Some(Arc::new(move |disposition| {
+                    lock(&observed).push(disposition)
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+    session.dispose().await;
+    assert_eq!(result, Ok(PromptDisposition::Handled));
+    assert_eq!(*lock(&receipts), [PromptDisposition::Handled]);
+}
+
+#[tokio::test]
+async fn a_queued_prompt_an_input_handler_consumed_reports_its_handled_admission_receipt() {
+    let session = retry_session(Vec::new(), 0);
+    session.state().prompt_start_pending = true;
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:queued-handled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Handled,
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let observed = receipts.clone();
+    let result = session
+        .prompt(
+            "consumed while queued",
+            PromptOptions {
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+                prompt_admitted: Some(Arc::new(move |disposition| {
+                    lock(&observed).push(disposition)
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+    session.state().prompt_start_pending = false;
+    session.dispose().await;
+    assert_eq!(result, Ok(PromptDisposition::Handled));
+    assert_eq!(*lock(&receipts), [PromptDisposition::Handled]);
+}
+
+#[tokio::test]
 async fn rejected_and_cancelled_prompt_never_publish_success_admission() {
     let session = retry_session(Vec::new(), 0);
     let receipts = Arc::new(Mutex::new(Vec::new()));

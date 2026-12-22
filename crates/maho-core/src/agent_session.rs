@@ -9885,6 +9885,10 @@ impl AgentSession {
         }
         if text.starts_with('/') && heap_future(|| self.try_execute_extension_command(text)).await?
         {
+            *disposition_reported = true;
+            if let Some(admitted) = &options.prompt_admitted {
+                admitted(PromptDisposition::Handled);
+            }
             return Ok(PromptDisposition::Handled);
         }
         // senpi `prompt()`: manual compaction owns admission; only extension prompts may wait on it.
@@ -10060,6 +10064,8 @@ impl AgentSession {
                 );
                 self.run_kept_queue();
             }
+            // `queue_user_input` reports a queued input through `on_queue_admitted`; an input it
+            // handled itself (an input handler consumed it) reports nothing, so `prompt` reports it.
             return Ok(PromptDisposition::Queued);
         }
         let _admission = if let Some(signal) = &options.signal {
@@ -11124,6 +11130,9 @@ impl AgentSession {
             )
             .await?
         else {
+            if let Some(admitted) = &options.on_queue_admitted {
+                admitted();
+            }
             return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
