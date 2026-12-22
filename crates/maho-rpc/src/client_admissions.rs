@@ -321,13 +321,12 @@ impl ClientAdmissions {
                 receive
             })
             .clone();
-        let result = ready
+        ready
             .wait_for(Option::is_some)
             .await
             .map_err(|_| "RPC admission restoration was dropped".to_owned())?
             .clone()
-            .expect("restoration result");
-        result
+            .expect("restoration result")
     }
 
     pub fn has_identities(&self) -> bool {

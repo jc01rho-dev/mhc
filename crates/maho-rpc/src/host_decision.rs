@@ -479,7 +479,6 @@ mod tests {
             launch_profile: Some(profile(&["/plugin"])),
             restoring: None,
             memory_pressure: None,
-            restoring: None,
             agent_dir: None,
             handover: None,
             install_path: None,
