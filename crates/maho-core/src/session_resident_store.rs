@@ -457,6 +457,11 @@ impl ResidentStringStore {
         let Some(dir) = self.resolved_blobs_dir() else {
             return false;
         };
+        // Recreating a removed directory must not leave the ids it held marked as written: the next spill would drop
+        // their strings without writing them.
+        if inner.spilled_dir.as_deref() == Some(dir.as_str()) {
+            validate_spilled(inner, &dir);
+        }
         if std::fs::create_dir_all(&dir).is_err() || !write_blob_file(&dir, id, text) {
             return false;
         }

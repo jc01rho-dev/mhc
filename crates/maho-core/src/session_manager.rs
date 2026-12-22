@@ -4862,6 +4862,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("session dir");
         let dir = dir.path().to_string_lossy();
         let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("header");
         let first =
             manager.append_message(json!({"role":"user","content":"original","timestamp":1}));
         let original = manager.session_file().expect("file").to_owned();
