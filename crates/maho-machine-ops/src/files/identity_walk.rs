@@ -181,8 +181,9 @@ impl IdentityWalk {
         self.dirs
             .iter()
             .filter(|dir| inside(&self.start, dir))
-            .map(|dir| {
-                let rest = rest_after(&self.start, dir);
+            .map(|dir| (dir, rest_after(&self.start, dir)))
+            .filter(|(_, rest)| !rest.as_os_str().is_empty())
+            .map(|(_, rest)| {
                 let mut escaped = String::from("/");
                 for (index, component) in rest.components().enumerate() {
                     if index > 0 {

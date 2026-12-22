@@ -393,9 +393,13 @@ impl RetirementLock {
         let mut lock_os = marker.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
-        let owner = take_retirement_lock(&lock_path).await.map_err(|_| {
-            RetirementFault::LockUnavailable {
-                store: store.clone(),
+        let owner = take_retirement_lock(&lock_path).await.map_err(|error| {
+            if crate::lockfile_policy::is_lock_error(&error) {
+                RetirementFault::LockUnavailable {
+                    store: store.clone(),
+                }
+            } else {
+                unavailable()
             }
         })?;
         Ok(Self {
@@ -814,9 +818,9 @@ async fn take_retirement_lock(path: &Path) -> io::Result<String> {
 /// Upstream `releaseLock`: unlink only while the file still holds this acquisition's record; a lock
 /// that changed hands is left to its holder.
 fn release_retirement_lock(path: &Path, owner: &str) {
-    if std::fs::read_to_string(path).ok().as_deref() == Some(owner) {
-        let _ = std::fs::remove_file(path);
-    }
+    // Rename aside and verify before unlinking, so a lock that changed hands after our read
+    // is put back rather than deleted.
+    let _ = crate::schedule::runner_lease::break_stale_lock(path, owner);
 }
 
 /// Why a retirement could not be recorded: the store refused it (a typed fault) or the session has no transcript.

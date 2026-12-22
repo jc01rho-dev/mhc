@@ -555,7 +555,9 @@ fn nested_spans(
                     {
                         break;
                     } else {
-                        return Vec::new();
+                        // A lone surrogate is valid JSON (RFC 8259) but not a Rust char; keep
+                        // scanning the rest of the string so later credentials are still masked.
+                        6
                     }
                 } else {
                     6
@@ -570,13 +572,14 @@ fn nested_spans(
                 break;
             }
             let piece = &text[i..i + width];
-            let unescaped = decode_string(piece, '"');
-            if unescaped == piece {
-                if i + width >= end {
-                    break;
-                }
-                return Vec::new();
-            }
+            let decoded_piece = decode_string(piece, '"');
+            let replacement = String::from('\u{FFFD}');
+            let unescaped = if decoded_piece == piece {
+                // Lone surrogate or malformed escape: substitute and keep going.
+                replacement
+            } else {
+                decoded_piece
+            };
             let before = decoded.len();
             decoded.push_str(&unescaped);
             for _ in before..decoded.len() {

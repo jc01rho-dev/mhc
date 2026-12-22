@@ -2332,6 +2332,7 @@ impl SessionManager {
     fn rewrite_file_locked(&mut self, session_file: &str) {
         if let Err(error) = self.write_fence.assert_owned(session_file) {
             eprintln!("cannot rewrite session: {error}");
+            self.last_write_error = Some(error.to_string());
             return;
         }
         crate::session_write_reservation::reserve_session_write(session_file);
@@ -2362,10 +2363,22 @@ impl SessionManager {
                 self.first_unpersisted_entry = None;
             }
             Err(error) => {
-                self.last_write_error = Some(error.to_string());
-                crate::hidden_stdout_log::append_debug_note(&format!(
-                    "cannot rewrite session {session_file}: {error}"
-                ));
+                // The rename landed and only the directory sync failed: the file on disk is the
+                // new one, so the rewrite did not leave an unpersisted tail behind.
+                if error
+                    .get_ref()
+                    .and_then(|inner| {
+                        inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
+                    })
+                    .is_some()
+                {
+                    self.first_unpersisted_entry = None;
+                } else {
+                    self.last_write_error = Some(error.to_string());
+                    crate::hidden_stdout_log::append_debug_note(&format!(
+                        "cannot rewrite session {session_file}: {error}"
+                    ));
+                }
             }
         }
     }
@@ -2461,8 +2474,20 @@ impl SessionManager {
                 Ok(())
             }
             Err(error) => {
-                self.last_write_error = Some(error.to_string());
-                Err(error)
+                if error
+                    .get_ref()
+                    .and_then(|inner| {
+                        inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
+                    })
+                    .is_some()
+                {
+                    self.last_write_error = None;
+                    self.first_unpersisted_entry = None;
+                    Ok(())
+                } else {
+                    self.last_write_error = Some(error.to_string());
+                    Err(error)
+                }
             }
         }
     }
@@ -5157,6 +5182,23 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                 }
                 ControlFlow::Continue(())
             });
+            // Entries that only reached memory (a failed append after trimming) are part of the
+            // branch graph too, numbered after the ones on disk.
+            let disk_seq = seq;
+            let tail_start = manager.first_unpersisted_entry;
+            if let Some(first) = tail_start {
+                for entry in manager.file_entries.iter().skip(first) {
+                    let current = seq;
+                    seq += 1;
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        let parent = entry
+                            .get("parentId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        graph.insert(id.to_owned(), (parent, current));
+                    }
+                }
+            }
             if !graph.contains_key(tip) {
                 return;
             }
@@ -5189,6 +5231,14 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                     }
                     ControlFlow::Continue(())
                 });
+                for order in path_seqs.iter().copied().filter(|order| *order >= disk_seq) {
+                    if wanted.remove(&order)
+                        && let Some(first) = tail_start
+                        && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
+                    {
+                        visit(entry.clone());
+                    }
+                }
             } else {
                 let mut collected: HashMap<usize, Value> = HashMap::with_capacity(path_seqs.len());
                 visit_persisted_entries(session_file, &mut |entry| {
@@ -5202,6 +5252,13 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                     }
                     ControlFlow::Continue(())
                 });
+                for order in path_seqs.iter().copied().filter(|order| *order >= disk_seq) {
+                    if let Some(first) = tail_start
+                        && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
+                    {
+                        collected.insert(order, entry.clone());
+                    }
+                }
                 for order in path_seqs {
                     if let Some(entry) = collected.remove(&order) {
                         visit(entry);

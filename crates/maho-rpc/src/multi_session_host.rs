@@ -1740,6 +1740,7 @@ impl HostCore {
     }
     async fn late_input_parkable(&self, handle: &str) -> bool {
         self.has_session(handle).await
+            && self.pending_preflight_count(handle) == 0
             && !self
                 .handoff_closed
                 .lock()
@@ -1852,7 +1853,16 @@ impl HostCore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for handle in &refused {
-                    pending.remove(handle);
+                    // A handle the pass skipped (busy, preflight, or already closed) keeps its
+                    // reservation until a later pass actually parks it or the session is gone.
+                    let parked = self
+                        .handoff_closed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(handle);
+                    if parked || !open.contains(handle) {
+                        pending.remove(handle);
+                    }
                 }
             }
         }

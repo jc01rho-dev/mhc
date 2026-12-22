@@ -8,8 +8,8 @@ use regex::Regex;
 use super::identity_scope::ScopeState;
 use super::identity_tail::{ceil_char_boundary, undecided_tail};
 use super::identity_text::{
-    Awaiting, IDENTITY_MASK, MAX_GAP, Span, Undecided, identity_spans, may_hold_identity, splice,
-    string_end,
+    Awaiting, IDENTITY_MASK, MAX_GAP, Span, Undecided, identity_spans, may_hold_identity,
+    normalize, splice, string_end,
 };
 
 const HISTORY: usize = 65536;
@@ -187,8 +187,14 @@ impl IdentityOutputStream {
                     escaped: trailing_odd_backslash(body),
                 });
             } else {
-                let prefix_end = ceil_char_boundary(body, 5);
-                let prefix = body[..prefix_end].to_ascii_lowercase();
+                // A JSON escape such as \u0074vk1: hides the prefix in the raw text; match it
+                // against the normalized view of the leading bytes instead.
+                let prefix_end = ceil_char_boundary(body, 32);
+                let normalized = normalize(&body[..prefix_end]).view;
+                let prefix = normalized
+                    .get(..normalized.len().min(5))
+                    .unwrap_or(normalized.as_str())
+                    .to_ascii_lowercase();
                 if prefix.starts_with("tvk1:") {
                     self.discard = Some(DiscardState::Token { tvk: true });
                 } else if prefix.starts_with("age-") {

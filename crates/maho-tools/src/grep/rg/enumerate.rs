@@ -147,7 +147,14 @@ pub async fn enumerate_candidates(
         let mut prune: Vec<String> = policy
             .globs()
             .iter()
-            .flat_map(|glob| ["-g".to_owned(), format!("!{glob}")])
+            .flat_map(|glob| {
+                [
+                    "-g".to_owned(),
+                    format!("!{glob}"),
+                    "-g".to_owned(),
+                    format!("!{glob}/**"),
+                ]
+            })
             .collect();
         // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
         // Anchor with a leading `/` so a same-named directory deeper in the tree stays searchable.
