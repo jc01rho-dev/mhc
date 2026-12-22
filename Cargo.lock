@@ -3708,6 +3708,7 @@ dependencies = [
  "maho-isolation",
  "maho-lsp",
  "maho-lsp-daemon",
+ "maho-machine-ops",
  "maho-mcp-builtins",
  "maho-memory",
  "maho-memory-core",
@@ -3943,6 +3944,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]

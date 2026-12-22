@@ -40,7 +40,7 @@ async fn video_attachment() {
         .expect("read video");
     assert_eq!(
         result.content[1],
-        ToolContent::Image {
+        ToolContent::Video {
             data: "ZmFrZS1tcDQtYnl0ZXM=".into(),
             mime_type: "video/mp4".into()
         }

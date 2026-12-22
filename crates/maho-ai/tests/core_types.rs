@@ -71,7 +71,8 @@ fn credential_served_recently_and_model_config_cause_round_trip_under_ts_keys() 
     assert_eq!(
         message.error_cause,
         Some(maho_ai::types::AssistantErrorCause::ModelConfig {
-            model: "faux/m".into()
+            model: "faux/m".into(),
+            pool_empty: None
         })
     );
     let value = serde_json::to_value(&message).expect("serialize");
@@ -83,6 +84,18 @@ fn credential_served_recently_and_model_config_cause_round_trip_under_ts_keys() 
     message.credential_served_recently = None;
     let value = serde_json::to_value(&message).expect("serialize");
     assert!(value.get("credentialServedRecently").is_none());
+    // omo#17080: a proxy's empty credential pool marks the cause with `poolEmpty: true`.
+    message.error_cause = Some(maho_ai::types::AssistantErrorCause::ModelConfig {
+        model: "faux/m".into(),
+        pool_empty: Some(true),
+    });
+    let value = serde_json::to_value(&message).expect("serialize");
+    assert_eq!(
+        value["errorCause"],
+        json!({ "type": "model_config", "model": "faux/m", "poolEmpty": true })
+    );
+    let parsed: AssistantMessage = serde_json::from_value(value).expect("deserialize");
+    assert_eq!(parsed.error_cause, message.error_cause);
 
     let options = maho_ai::types::ProviderRequestOptions {
         cwd: Some("/work/session".into()),

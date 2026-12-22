@@ -52,6 +52,7 @@ fn level_name(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 

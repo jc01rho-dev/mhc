@@ -456,22 +456,32 @@ pub async fn compute_edits_diff(
     cwd: &std::path::Path,
 ) -> Result<EditDiffResult, ToolError> {
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
-    let text = match maho_machine_ops::read_tool_text(&absolute).await {
-        Ok(text) => text,
-        Err(error) if error.code == maho_machine_ops::OpErrorCode::PolicyDenied => {
-            return Err(ToolError::Message(error.message));
-        }
-        Err(error) => {
-            let code = match error.code {
-                maho_machine_ops::OpErrorCode::NotFound => "ENOENT",
-                maho_machine_ops::OpErrorCode::PermissionDenied => "EACCES",
-                _ => "UNKNOWN",
-            };
-            return Err(ToolError::Message(format!(
-                "Could not edit file: {path}. Error code: {code}."
-            )));
-        }
-    };
+    crate::path_utils::refuse_identity_file(&absolute).await?;
+    crate::path_utils::refuse_special_file(&absolute, path, "edit").await?;
+    let mut file =
+        match maho_machine_ops::open_tool_file(&absolute, maho_machine_ops::ToolFileOpen::read())
+            .await
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.is_filesystem_not_answering()
+                    || error.code == maho_machine_ops::OpErrorCode::PolicyDenied =>
+            {
+                return Err(ToolError::Message(error.message));
+            }
+            Err(error) => {
+                let code = preview_error_code(&error);
+                return Err(ToolError::Message(format!(
+                    "Could not edit file: {path}. Error code: {code}."
+                )));
+            }
+        };
+    let mut bytes = Vec::new();
+    {
+        use tokio::io::AsyncReadExt;
+        file.read_to_end(&mut bytes).await?;
+    }
+    let text = String::from_utf8_lossy(&bytes);
     // Strip BOM before matching (LLM won't include invisible BOM in oldText).
     let normalized = normalize_to_lf(text.strip_prefix('\u{feff}').unwrap_or(&text));
     let result = apply_edits_to_normalized_content(&normalized, edits, path)?;
@@ -482,9 +492,26 @@ pub async fn compute_edits_diff(
     ))
 }
 
+fn preview_error_code(error: &maho_machine_ops::MachineOpError) -> &'static str {
+    use maho_machine_ops::OpErrorCode;
+    use std::io::ErrorKind;
+    match error.io_kind {
+        Some(ErrorKind::NotFound) => "ENOENT",
+        Some(ErrorKind::NotADirectory) => "ENOTDIR",
+        Some(ErrorKind::IsADirectory) => "EISDIR",
+        Some(ErrorKind::PermissionDenied) => "EACCES",
+        _ => match error.code {
+            OpErrorCode::NotFound => "ENOENT",
+            OpErrorCode::PermissionDenied => "EACCES",
+            _ => "UNKNOWN",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::diff_lines;
+    use crate::definition::ToolError;
 
     #[tokio::test]
     async fn compute_edits_diff_reports_a_missing_file_with_its_error_code() {
@@ -496,10 +523,56 @@ mod tests {
         let error = super::compute_edits_diff("missing.txt", &edits, directory.path())
             .await
             .expect_err("missing");
-        assert_eq!(
-            error.to_string(),
-            "Could not edit file: missing.txt. Error code: ENOENT."
-        );
+        let ToolError::Message(message) = &error else {
+            panic!("missing file preview returns a message: {error:?}");
+        };
+        assert!(message.contains("ENOENT"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compute_edits_diff_reports_a_path_beneath_a_file_as_enotdir() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("plain.txt"), "a\n").expect("write");
+        let edits = [super::Edit {
+            old_text: "a".into(),
+            new_text: "b".into(),
+        }];
+        let error = super::compute_edits_diff("plain.txt/child.txt", &edits, directory.path())
+            .await
+            .expect_err("path beneath a file is not editable");
+        assert!(error.to_string().contains("ENOTDIR"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compute_edits_diff_reports_a_directory_with_eisdir_kind() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(directory.path().join("folder")).expect("mkdir");
+        let edits = [super::Edit {
+            old_text: "a".into(),
+            new_text: "b".into(),
+        }];
+        let error = super::compute_edits_diff("folder", &edits, directory.path())
+            .await
+            .expect_err("directory is not editable");
+        let ToolError::Io(error) = error else {
+            panic!("directory preview returns an io error");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
+    }
+
+    #[test]
+    fn preview_error_code_uses_the_original_io_kind() {
+        let code = |kind| {
+            super::preview_error_code(&maho_machine_ops::MachineOpError::from(
+                std::io::Error::new(kind, "failed"),
+            ))
+        };
+        assert_eq!(code(std::io::ErrorKind::NotFound), "ENOENT");
+        assert_eq!(code(std::io::ErrorKind::NotADirectory), "ENOTDIR");
+        assert_eq!(code(std::io::ErrorKind::IsADirectory), "EISDIR");
+        assert_eq!(code(std::io::ErrorKind::PermissionDenied), "EACCES");
     }
 
     #[tokio::test]

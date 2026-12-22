@@ -17,48 +17,43 @@ pub trait EditOperations: Send + Sync {
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()>;
 }
 pub struct LocalEditOperations;
-fn map_edit_op_error(error: maho_machine_ops::MachineOpError) -> ToolError {
-    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
-        return ToolError::Message(error.message);
-    }
-    let kind = match error.code {
-        maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
-        maho_machine_ops::OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
-        _ => std::io::ErrorKind::Other,
-    };
-    ToolError::Io(std::io::Error::new(kind, error.message))
-}
-
 impl EditOperations for LocalEditOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
         Box::pin(async move {
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            let mut buffer = Vec::new();
             use tokio::io::AsyncReadExt;
-            let mut file =
-                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
-                    .await
-                    .map_err(map_edit_op_error)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).await?;
-            Ok(bytes)
+            file.read_to_end(&mut buffer)
+                .await
+                .map_err(|e| crate::definition::node_fs_error(e, "read", path))?;
+            Ok(buffer)
         })
     }
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            maho_machine_ops::write_whole(path, content.as_bytes())
+            maho_machine_ops::files::identity_access::write_whole(path, content.as_bytes())
                 .await
-                .map_err(map_edit_op_error)
+                .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            Ok(())
         })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            maho_machine_ops::check_identity_access(path)
-                .await
-                .map_err(map_edit_op_error)?;
-            tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .await?;
+            let _file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen {
+                    read: true,
+                    write: true,
+                    create: false,
+                },
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
             Ok(())
         })
     }
@@ -139,11 +134,12 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
             check_filesystem_policy(policy.as_ref(), &path, FilesystemOperation::Write, "edit")
                 .await?;
             call.signal.check()?;
+            if local {
+                crate::path_utils::refuse_identity_file(&path).await?;
+                crate::path_utils::refuse_special_file(&path, &input.path, "edit").await?;
+            }
             if let Err(error) = ops.access(&path).await {
                 call.signal.check()?;
-                if error.to_string().contains("IDENTITY_FILE_REFUSED") {
-                    return Err(error);
-                }
                 let message = match &error {
                     ToolError::Io(error) => format!(
                         "Error code: {}",
@@ -160,9 +156,6 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
                     "Could not edit file: {}. {message}.",
                     input.path
                 )));
-            }
-            if local {
-                crate::path_utils::refuse_special_file(&path, &input.path, "edit").await?;
             }
             call.signal.check()?;
             let buffer = ops.read_file(&path).await?;

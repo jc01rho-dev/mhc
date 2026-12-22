@@ -571,7 +571,7 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
                     .and_then(Value::as_str)
                     .map(weighted_chars)
                     .unwrap_or(0),
-                Some("image") => ESTIMATED_IMAGE_CHARS,
+                Some(kind) if kind != "text" => ESTIMATED_IMAGE_CHARS,
                 _ => 0,
             })
             .sum(),
@@ -582,7 +582,10 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
 /// Payload bytes of one content block: an image's base64 `data`, or the `source.data` of an
 /// Anthropic-shaped image block. Any other block contributes nothing.
 fn content_block_media_bytes(block: &Value) -> usize {
-    if block.get("type").and_then(Value::as_str) != Some("image") {
+    if !matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "audio" | "video")
+    ) {
         return 0;
     }
     block
@@ -1312,6 +1315,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
         })]),
         timestamp: chrono::Utc::now().timestamp_millis(),
         client_message_id: None,
+        details: None,
     });
     match source_context {
         Some(source_context) => {

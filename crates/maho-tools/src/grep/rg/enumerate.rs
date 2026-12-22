@@ -144,11 +144,22 @@ pub async fn enumerate_candidates(
         let policy = identity_walk(&root.path)
             .await
             .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?;
-        let prune: Vec<String> = policy
+        let mut prune: Vec<String> = policy
             .globs()
             .iter()
             .flat_map(|glob| ["-g".to_owned(), format!("!{glob}")])
             .collect();
+        // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
+        // Anchor with a leading `/` so a same-named directory deeper in the tree stays searchable.
+        for dir in excluded_directories {
+            if let Ok(rel) = dir.strip_prefix(&root.path)
+                && !rel.as_os_str().is_empty()
+            {
+                let escaped = escape_rg_glob(&rel.to_string_lossy());
+                prune.extend(["-g".into(), format!("!/{escaped}")]);
+                prune.extend(["-g".into(), format!("!/{escaped}/**")]);
+            }
+        }
         // rg --sort uses the serial ignore walker, which still opens rule files in skipped
         // directories; the parallel walker prunes before add_child(). Order is sorted below.
         let order: Vec<String> = if prune.is_empty() {
@@ -163,16 +174,6 @@ pub async fn enumerate_candidates(
             args.extend(order);
             args.extend(walk.iter().cloned());
             args.extend(prune);
-            // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
-            for dir in excluded_directories {
-                if let Ok(rel) = dir.strip_prefix(&root.path)
-                    && !rel.as_os_str().is_empty()
-                {
-                    let escaped = escape_rg_glob(&rel.to_string_lossy());
-                    args.extend(["-g".into(), format!("!{escaped}")]);
-                    args.extend(["-g".into(), format!("!{escaped}/**")]);
-                }
-            }
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
             split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
         };

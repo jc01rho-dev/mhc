@@ -21,23 +21,44 @@ pub enum WriteBaseline {
     Present { content: String },
     Unavailable,
 }
-pub async fn read_local_write_baseline_checked(path: &Path) -> Result<WriteBaseline, ToolError> {
-    match maho_machine_ops::read_tool_text(path).await {
-        Ok(content) => Ok(WriteBaseline::Present { content }),
-        Err(error) if error.code == maho_machine_ops::OpErrorCode::PolicyDenied => {
-            Err(ToolError::Message(error.message))
-        }
-        Err(error) if error.code == maho_machine_ops::OpErrorCode::NotFound => {
-            Ok(WriteBaseline::Missing)
-        }
-        Err(_) => Ok(WriteBaseline::Unavailable),
+pub async fn read_local_write_baseline(path: &Path) -> WriteBaseline {
+    match read_local_write_baseline_checked(path).await {
+        Ok(baseline) => baseline,
+        // The best-effort baseline cannot fail the public infallible contract (re-exported by
+        // maho-interactive); a stall is reported authoritatively by the bounded write that follows.
+        Err(_) => WriteBaseline::Unavailable,
     }
 }
 
-pub async fn read_local_write_baseline(path: &Path) -> WriteBaseline {
-    read_local_write_baseline_checked(path)
-        .await
-        .unwrap_or(WriteBaseline::Unavailable)
+pub async fn read_local_write_baseline_checked(path: &Path) -> Result<WriteBaseline, ToolError> {
+    let mut file = match maho_machine_ops::files::identity_access::open_tool_file(
+        path,
+        maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+    )
+    .await
+    {
+        Ok(file) => file,
+        Err(error) => {
+            if error.io_kind == Some(std::io::ErrorKind::NotFound) {
+                return Ok(WriteBaseline::Missing);
+            }
+            if error.is_filesystem_not_answering()
+                || error.code == maho_machine_ops::OpErrorCode::PolicyDenied
+            {
+                return Err(crate::path_utils::machine_op_error_to_tool_error(error));
+            }
+            return Ok(WriteBaseline::Unavailable);
+        }
+    };
+    use tokio::io::AsyncReadExt;
+    let mut buffer = Vec::new();
+    match file.read_to_end(&mut buffer).await {
+        Ok(_) => Ok(WriteBaseline::Present {
+            content: String::from_utf8_lossy(&buffer).into_owned(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WriteBaseline::Missing),
+        Err(_) => Ok(WriteBaseline::Unavailable),
+    }
 }
 pub fn create_write_details(
     path: &str,
@@ -85,33 +106,17 @@ pub struct LocalWriteOperations;
 impl WriteOperations for LocalWriteOperations {
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            maho_machine_ops::write_whole(path, content.as_bytes())
+            maho_machine_ops::files::identity_access::write_whole(path, content.as_bytes())
                 .await
                 .map_err(|error| {
-                    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
-                        ToolError::Message(error.message)
-                    } else {
-                        let kind = match error.code {
-                            maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
-                            maho_machine_ops::OpErrorCode::PermissionDenied => {
-                                std::io::ErrorKind::PermissionDenied
-                            }
-                            _ => std::io::ErrorKind::Other,
-                        };
-                        ToolError::Io(node_fs_error(
-                            std::io::Error::new(kind, error.message),
-                            "open",
-                            path,
-                        ))
-                    }
-                })
+                    crate::path_utils::machine_op_error_to_node_tool_error(error, "open", path)
+                })?;
+            Ok(())
         })
     }
     fn mkdir<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            Ok(tokio::fs::create_dir_all(path)
-                .await
-                .map_err(|e| node_fs_error(e, "mkdir", path))?)
+            crate::path_utils::bounded_lookup("mkdir", path, tokio::fs::create_dir_all(path)).await
         })
     }
 }
@@ -153,6 +158,7 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
             call.signal.check()?;
             if local {
                 crate::path_utils::refuse_special_file(&path, &input.path, "write").await?;
+                crate::path_utils::refuse_identity_file(&path).await?;
             }
             let may_read = local
                 && check_filesystem_policy(

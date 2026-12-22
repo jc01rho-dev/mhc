@@ -1040,6 +1040,7 @@ mod tests {
             content: UserContent::Text("Hi".into()),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         }));
         c.observe_activity(&AgentEvent::MessageStart {
             message: user,

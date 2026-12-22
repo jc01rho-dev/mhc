@@ -744,12 +744,30 @@ fn classifies_a_model_configuration_error_on_the_raw_text_then_keeps_only_the_re
     assert_eq!(
         message.error_cause,
         Some(AssistantErrorCause::ModelConfig {
-            model: "faux/faux-1".into()
+            model: "faux/faux-1".into(),
+            pool_empty: Some(true)
         })
     );
     let text = message.error_message.expect("error message");
     assert!(text.contains("model_not_found"));
     assert!(!text.contains(&secret()));
+}
+
+// omo#17080: only a proxy's "unknown provider for model" marks an empty credential pool the session may retry.
+#[test]
+fn marks_no_empty_pool_for_any_other_model_configuration_wording() {
+    let mut message = failed_message(
+        r#"404 {"error":{"message":"The model `faux-1` does not exist","code":"model_not_found"}}"#,
+        StopReason::Error,
+    );
+    sanitize_provider_error_message(&mut message);
+    assert_eq!(
+        message.error_cause,
+        Some(AssistantErrorCause::ModelConfig {
+            model: "faux/faux-1".into(),
+            pool_empty: None
+        })
+    );
 }
 
 #[test]

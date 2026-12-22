@@ -637,8 +637,11 @@ def skills_mcp_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pa
     threading.Thread(target=model.serve_forever, daemon=True).start()
     (agent / "models.json").write_text(models_json(model.server_port))
     try:
+        # The status command awaits the background attach and deferred registration before the next
+        # prompt. Exercise the registered tool without polling the model or relying on startup timing.
         run = subprocess.run(
-            [mhc, "-p", "--offline", "--no-session", "--model", "offline/offline", "use the smoke skill and the mcp tool"],
+            [mhc, "-p", "--offline", "--no-session", "--model", "offline/offline",
+             "/mcp status", "use the smoke skill and the mcp tool"],
             cwd=work, env={**env, "MAHO_SKILLS_ROOT": str(bundled)}, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=180,
         )
@@ -654,7 +657,8 @@ def skills_mcp_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pa
         return f"the skill tool is not offered (offered: {sorted(offered)})"
     if "mcp_smokefake_echo" not in offered:
         return f"the configured MCP server's tool is not offered (offered: {sorted(offered)})\nstderr: {run.stderr}"
-    builtin = sorted(name for name in offered if name.startswith(("mcp_context7", "mcp_grep_app")))
+    all_offered = set().union(*(tool_names(request) for request in SkillMcpModel.requests))
+    builtin = sorted(name for name in all_offered if name.startswith(("mcp_context7", "mcp_grep_app")))
     if builtin:
         return f"builtin remote MCP tools offered in offline mode: {builtin}"
     prompt = system_text(first)

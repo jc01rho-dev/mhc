@@ -177,7 +177,9 @@ pub struct EngineHealthRow {
     pub failure: Option<EngineFailure>,
 }
 
-/// A `devices.list` row: `{device, label, kind, platform, last_seen_ms, online}`.
+/// A `devices.list` row: `{device, label, kind, platform, last_seen_ms, online, managed?,
+/// presence?, current?}`. A reader ignores fields it does not define, so a newer service may add
+/// one and a legacy row without the optional fields still decodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRow {
     pub device: String,
@@ -187,7 +189,30 @@ pub struct DeviceRow {
     #[serde(default)]
     pub last_seen_ms: Option<i64>,
     pub online: bool,
+    /// #993: only when the request asked (`managed: true`) and the roster is v2: the peer is hosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<bool>,
+    /// Decision 0026 section 7: only when the request asked (`presence: true`); `online` keeps its
+    /// existing meaning (an asleep peer is still offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<DevicePresence>,
+    /// #1122: only on this device's own row, listed when the request asked (`own: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
 }
+
+/// Decision 0026 section 7: a device's advertised availability. The wire vocabulary is closed: an
+/// unknown value fails to decode, matching the owner's `oneOf` check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicePresence {
+    Online,
+    Asleep,
+    Offline,
+}
+
+/// The valid [`DevicePresence`] values on the wire, in vocabulary order.
+pub const DEVICE_PRESENCES: [&str; 3] = ["online", "asleep", "offline"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

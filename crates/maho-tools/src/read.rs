@@ -80,49 +80,38 @@ pub trait ReadOperations: Send + Sync {
         })
     }
 }
-fn map_open_error(
-    error: maho_machine_ops::MachineOpError,
-    syscall: &str,
-    path: &Path,
-) -> ToolError {
-    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
-        return ToolError::Message(error.message);
-    }
-    let kind = match error.code {
-        maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
-        maho_machine_ops::OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
-        _ => std::io::ErrorKind::Other,
-    };
-    ToolError::Io(node_fs_error(
-        std::io::Error::new(kind, error.message),
-        syscall,
-        path,
-    ))
-}
-
 pub struct LocalReadOperations;
 impl ReadOperations for LocalReadOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file =
-                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
-                    .await
-                    .map_err(|e| map_open_error(e, "open", path))?;
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(|error| {
+                crate::path_utils::machine_op_error_to_node_tool_error(error, "open", path)
+            })?;
             let mut buffer = Vec::new();
+            use tokio::io::AsyncReadExt;
             file.read_to_end(&mut buffer)
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?;
+                .map_err(|e| crate::definition::node_fs_error(e, "read", path))?;
             Ok(buffer)
         })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
             reject_dataless(path).await?;
-            maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
-                .await
-                .map_err(|e| map_open_error(e, "access", path))?;
+            let _file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(|error| {
+                crate::path_utils::machine_op_error_to_node_tool_error(error, "access", path)
+            })?;
             Ok(())
         })
     }
@@ -130,28 +119,39 @@ impl ReadOperations for LocalReadOperations {
         Box::pin(async move {
             use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file =
-                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
-                    .await
-                    .map_err(|e| map_open_error(e, "open", path))?;
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(|error| {
+                crate::path_utils::machine_op_error_to_node_tool_error(error, "open", path)
+            })?;
             let mut bytes = vec![0; 4100];
-            let count = file.read(&mut bytes).await?;
+            let count = file
+                .read(&mut bytes)
+                .await
+                .map_err(|e| node_fs_error(e, "read", path))?;
             bytes.truncate(count);
             Ok(detect_supported_image_mime_type(&bytes).map(str::to_owned))
         })
     }
     fn read_checked<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, (Option<String>, Vec<u8>)> {
         Box::pin(async move {
-            use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file =
-                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
-                    .await
-                    .map_err(|e| map_open_error(e, "open", path))?;
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(|error| {
+                crate::path_utils::machine_op_error_to_node_tool_error(error, "open", path)
+            })?;
             let mut buffer = Vec::new();
+            use tokio::io::AsyncReadExt;
             file.read_to_end(&mut buffer)
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?;
+                .map_err(|e| node_fs_error(e, "read", path))?;
             let mime = detect_supported_image_mime_type(&buffer[..buffer.len().min(4100)])
                 .map(str::to_owned);
             Ok((mime, buffer))
@@ -572,7 +572,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     &input.path,
                     call.context.map_or(cwd.as_path(), ToolContext::cwd),
                 )
-                .await;
+                .await?;
                 check_filesystem_policy(
                     options.filesystem_policy.as_ref(),
                     &path,
@@ -582,6 +582,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                 .await?;
                 if local {
                     crate::path_utils::refuse_special_file(&path, &input.path, "read").await?;
+                    crate::path_utils::refuse_identity_file(&path).await?;
                 }
                 let (mime, buffer) = execution_policy
                     .run(&call.signal, {
@@ -974,5 +975,51 @@ mod read_input_tests {
         );
         assert!(parse(serde_json::json!({"limit": 1.5})).is_err());
         assert!(parse(serde_json::json!({"limit": -1})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::{LocalReadOperations, ReadOperations, ToolError};
+    use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn missing_read_reports_node_enoent_with_path() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("missing.txt");
+        let error = LocalReadOperations
+            .read_checked(&missing)
+            .await
+            .expect_err("a missing file cannot be read");
+        let ToolError::Io(error) = error else {
+            panic!("missing read returns an io error");
+        };
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        let message = error.to_string();
+        assert!(message.starts_with("ENOENT:"), "{message}");
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_read_reports_node_eisdir_with_path() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let error = LocalReadOperations
+            .read_checked(directory.path())
+            .await
+            .expect_err("a directory cannot be read");
+        let ToolError::Io(error) = error else {
+            panic!("directory read returns an io error");
+        };
+        assert_eq!(error.kind(), ErrorKind::IsADirectory);
+        let message = error.to_string();
+        assert!(message.starts_with("EISDIR:"), "{message}");
+        assert!(
+            message.contains(&directory.path().display().to_string()),
+            "{message}"
+        );
     }
 }

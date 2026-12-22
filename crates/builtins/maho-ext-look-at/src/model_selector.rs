@@ -23,6 +23,7 @@ fn normalize(level: Option<ModelThinkingLevel>) -> Option<ThinkingLevel> {
         Some(ModelThinkingLevel::High) => Some(ThinkingLevel::High),
         Some(ModelThinkingLevel::Xhigh) => Some(ThinkingLevel::Xhigh),
         Some(ModelThinkingLevel::Max) => Some(ThinkingLevel::Max),
+        Some(ModelThinkingLevel::Persistent) => Some(ThinkingLevel::Persistent),
     }
 }
 fn resolve_entry(entry: &str, candidates: &[Model]) -> Option<ResolvedVisionModel> {

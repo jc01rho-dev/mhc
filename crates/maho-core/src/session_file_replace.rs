@@ -218,6 +218,96 @@ pub fn replace_file_atomically(
         .map_err(|cause| std::io::Error::new(cause.kind(), SessionReplaceCommitted { cause }))
 }
 
+/// Creates `file_path` with `chunks` only when no file exists there yet, refusing to overwrite
+/// a file a peer recreated meanwhile (`ErrorKind::AlreadyExists`).
+pub fn create_file_atomically_if_absent(
+    file_path: &Path,
+    chunks: &[&[u8]],
+    capture: Option<CaptureIdentity<'_>>,
+) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(file_path).is_ok() {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("session file already exists: {}", file_path.display()),
+        ));
+    }
+    let mut identity: Option<Option<FileIdentity>> = None;
+    let mut record = |value: Option<FileIdentity>| identity = Some(value);
+    let mut captured: Option<CaptureIdentity<'_>> = if capture.is_some() {
+        Some(&mut record as CaptureIdentity<'_>)
+    } else {
+        None
+    };
+    let target = ReplaceTarget {
+        path: file_path.to_owned(),
+        mode: None,
+    };
+    let directory = target
+        .path
+        .parent()
+        .map(Path::to_owned)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base = target
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp_path = directory.join(format!(".{base}.{}.tmp", uuid::Uuid::new_v4()));
+    let Some(temp) = open_temp(&temp_path)? else {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target.path)?;
+        write_durably(file, chunks, &target, file_path, &mut captured)?;
+        if let (Some(capture), Some(identity)) = (capture, identity) {
+            capture(identity);
+        }
+        return Ok(());
+    };
+    let written = write_durably(temp, chunks, &target, file_path, &mut captured).and_then(|()| {
+        match std::fs::hard_link(&temp_path, &target.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target.path)?;
+                write_durably(file, chunks, &target, file_path, &mut captured)
+            }
+            Err(error) => Err(error),
+        }
+    });
+    let cleanup = std::fs::remove_file(&temp_path);
+    if let Err(error) = written {
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(clean_err) if clean_err.kind() == ErrorKind::NotFound => Err(error),
+            Err(clean_err) => Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "session file recreate failed and its temporary file could not be removed: {error}; {clean_err}"
+                ),
+            )),
+        };
+    }
+    if let Err(clean_err) = cleanup
+        && clean_err.kind() != ErrorKind::NotFound
+    {
+        return Err(clean_err);
+    }
+    if let (Some(capture), Some(identity)) = (capture, identity) {
+        capture(identity);
+    }
+    sync_directory(&directory)
+        .map_err(|cause| std::io::Error::new(cause.kind(), SessionReplaceCommitted { cause }))
+}
+
 /// Replacement is in place; only the directory fsync after rename failed (senpi `committed: true`).
 #[derive(Debug, thiserror::Error)]
 #[error("Session replacement committed but directory sync failed: {cause}")]

@@ -286,8 +286,13 @@ pub async fn register_mcp_service_direct_tools(
         let registrar = Arc::downgrade(&registrar);
         Arc::new(move |name: &str| registrar.upgrade()?.live_tool_definition(name))
     };
+    // Take a pending reuse snapshot before the preparation await: a cancelled refresh must not leave
+    // a stale `previous` for the next registration. It is put back synchronously right before the
+    // call that consumes it (register_direct_mcp_tools takes it before its first await).
+    let previous = registry.previous.take();
     let prepared =
         prepare_mcp_service_registration_entries_with(config, entries, binding, Some(tools)).await;
+    registry.previous = previous;
     crate::expose::session::register_direct_mcp_tools(
         registrar,
         config,

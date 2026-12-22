@@ -36,6 +36,9 @@ pub enum OwnedRefreshError<E> {
         code: RefusalCode,
         device_revoked: bool,
     },
+    /// A definitive service refusal (e.g. 403 `terms_not_accepted`) that consumes no
+    /// token: the pre-send record was restored and the typed refusal is rethrown.
+    DefinitiveRefusal(Box<ApiRefusal>),
 }
 
 impl<E> std::fmt::Debug for OwnedRefreshError<E> {
@@ -58,6 +61,11 @@ impl<E> std::fmt::Debug for OwnedRefreshError<E> {
                 .field("code", code)
                 .field("device_revoked", device_revoked)
                 .finish(),
+            Self::DefinitiveRefusal(error) => f
+                .debug_struct("DefinitiveRefusal")
+                .field("code", &error.code)
+                .field("status", &error.status)
+                .finish(),
         }
     }
 }
@@ -76,6 +84,7 @@ impl<E> std::fmt::Display for OwnedRefreshError<E> {
                 f.write_str("The refresh outcome is unknown. Retry before the recovery deadline.")
             }
             Self::SessionEnded { .. } => f.write_str("The session ended. Sign in again."),
+            Self::DefinitiveRefusal(error) => f.write_str(error.message.as_str()),
         }
     }
 }
@@ -197,6 +206,17 @@ where
                 code: error.code,
                 device_revoked: revoked(error.code.as_str()),
             });
+        }
+        // terms_not_accepted (#16992) refuses this transmission without consuming the
+        // token: restore the record to what it was before the send (an earlier
+        // unanswered attempt, if any, keeps its identity and deadline) and rethrow.
+        Err(RotationError::Refused(error))
+            if error.status == 403 && error.code.as_str() == "terms_not_accepted" =>
+        {
+            (options.write)(current.clone())
+                .await
+                .map_err(OwnedRefreshError::Storage)?;
+            return Err(OwnedRefreshError::DefinitiveRefusal(error));
         }
         Err(RotationError::Refused(_) | RotationError::Transport) => {
             let now = (options.clock)().await;

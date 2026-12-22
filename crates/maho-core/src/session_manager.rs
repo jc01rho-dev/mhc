@@ -1198,6 +1198,8 @@ pub struct SessionManager {
     /// The session file whose disappearance was reported as unsaved, so a file that stays missing is reported once,
     /// not on every append.
     unsaved_missing_file: Option<String>,
+    /// Index in `file_entries` of the earliest entry not yet persisted after a failed flushed append.
+    first_unpersisted_entry: Option<usize>,
     /// Set when an append to the flushed file failed and may have left a partial last line.
     tail_may_be_torn: bool,
     /// Why the tail may be torn, for the notice the person gets when it is set aside.
@@ -1283,6 +1285,7 @@ impl SessionManager {
         let manager = Self {
             last_write_error: None,
             unsaved_missing_file: None,
+            first_unpersisted_entry: None,
             tail_may_be_torn: false,
             torn_tail_cause: crate::session_write_recovery::SessionRecoveryCause::Unknown,
             pending_recoveries: Vec::new(),
@@ -1826,6 +1829,7 @@ impl SessionManager {
         } else {
             crate::session_write_recovery::SessionRecoveryCause::Unknown
         };
+        self.first_unpersisted_entry = None;
         self.tail_may_be_torn = false;
         self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
         self.session_file = Some(resolved_file);
@@ -2097,6 +2101,7 @@ impl SessionManager {
         self.settled_cache = crate::session_settled::NOT_SETTLED;
         self.usage_totals = UsageTotals::default();
         self.flushed = false;
+        self.first_unpersisted_entry = None;
         self.deferred_migration_hash = None;
         timestamp
     }
@@ -2279,6 +2284,7 @@ impl SessionManager {
         }
         self.owned_header_file = None;
         self.flushed = false;
+        self.first_unpersisted_entry = None;
         self.transcript_file.reset();
         true
     }
@@ -2351,11 +2357,16 @@ impl SessionManager {
         if let Some(identity) = captured {
             self.capture_written_base(identity);
         }
-        if let Err(error) = written {
-            self.last_write_error = Some(error.to_string());
-            crate::hidden_stdout_log::append_debug_note(&format!(
-                "cannot rewrite session {session_file}: {error}"
-            ));
+        match written {
+            Ok(()) => {
+                self.first_unpersisted_entry = None;
+            }
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                crate::hidden_stdout_log::append_debug_note(&format!(
+                    "cannot rewrite session {session_file}: {error}"
+                ));
+            }
         }
     }
 
@@ -2410,13 +2421,49 @@ impl SessionManager {
                 "some message contents were kept only in the session directory, which is gone",
             ));
         }
+        self.check_session_hold().map_err(std::io::Error::other)?;
+        if !self.persist {
+            return Ok(());
+        }
+        self.write_fence
+            .assert_owned(session_file)
+            .map_err(std::io::Error::other)?;
         if let Some(parent) = Path::new(session_file).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.rewrite_file();
-        match self.last_write_error.take() {
-            Some(error) => Err(std::io::Error::other(error)),
-            None => Ok(()),
+        let _lock = crate::session_file_lock::lock_transcript(session_file)?;
+        crate::session_write_reservation::reserve_session_write(session_file);
+        let mut content = String::new();
+        for entry in &self.file_entries {
+            content.push_str(&serialize_entry(&self.materialize_for_write(entry)));
+            content.push('\n');
+        }
+        let mut captured: Option<Option<crate::session_file_identity::FileIdentity>> = None;
+        let mut record = |identity: Option<crate::session_file_identity::FileIdentity>| {
+            captured = Some(identity)
+        };
+        let written = crate::session_file_replace::create_file_atomically_if_absent(
+            Path::new(session_file),
+            &[content.as_bytes()],
+            if self.captures_transcript_base {
+                Some(&mut record as crate::session_file_replace::CaptureIdentity<'_>)
+            } else {
+                None
+            },
+        );
+        if let Some(identity) = captured {
+            self.capture_written_base(identity);
+        }
+        match written {
+            Ok(()) => {
+                self.last_write_error = None;
+                self.first_unpersisted_entry = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                Err(error)
+            }
         }
     }
 
@@ -2451,21 +2498,38 @@ impl SessionManager {
         }
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
+            let start = self.first_unpersisted_entry.unwrap_or(order).min(order);
             // SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's appendFileSync recreates a session file that is gone holding only the newest entry (no header, parent ids into lost entries) or throws when its directory is gone, and nothing tells the person; mhc never appends to a vanished file: it writes the whole history back from memory (or refuses when memory no longer holds all of it) and warns once.
             if std::fs::metadata(&session_file)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
-                return self.rewrite_vanished_file(&session_file);
+                let result = self.rewrite_vanished_file(&session_file);
+                if result.is_err() {
+                    self.first_unpersisted_entry = Some(start);
+                }
+                return result;
             }
             // Present again: a later disappearance is a new one.
             self.unsaved_missing_file = None;
-            let lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            let lock = match crate::session_file_lock::lock_transcript(&session_file) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.first_unpersisted_entry = Some(start);
+                    return Err(error);
+                }
+            };
             let mut separator = false;
             if self.tail_may_be_torn {
-                let repair = crate::session_write_recovery::truncate_to_last_complete_line(
+                let repair = match crate::session_write_recovery::truncate_to_last_complete_line(
                     Path::new(&session_file),
                     self.torn_tail_cause,
-                )?;
+                ) {
+                    Ok(repair) => repair,
+                    Err(error) => {
+                        self.first_unpersisted_entry = Some(start);
+                        return Err(error);
+                    }
+                };
                 self.tail_may_be_torn = false;
                 match repair {
                     Some(crate::session_write_recovery::TailRepair::Complete) => separator = true,
@@ -2475,23 +2539,35 @@ impl SessionManager {
                     None => {}
                 }
             }
-            let persisted_entry = self.materialize_for_write(&self.file_entries[order]);
-            let appended = append_line(&session_file, &persisted_entry, separator);
-            // The rewrite below takes the same non-reentrant transcript lock itself; release ours first.
+            for index in start..=order {
+                let persisted_entry = self.materialize_for_write(&self.file_entries[index]);
+                match append_line(&session_file, &persisted_entry, separator) {
+                    Ok(()) => {
+                        separator = false;
+                    }
+                    // Removed since the check above: `append_line` never creates the file.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The rewrite below takes the same non-reentrant transcript lock itself; release ours first.
+                        drop(lock);
+                        let result = self.rewrite_vanished_file(&session_file);
+                        if result.is_err() {
+                            self.first_unpersisted_entry = Some(index);
+                        }
+                        return result;
+                    }
+                    Err(error) => {
+                        drop(lock);
+                        self.first_unpersisted_entry = Some(index);
+                        self.tail_may_be_torn = true;
+                        self.torn_tail_cause =
+                            crate::session_write_recovery::session_recovery_cause(&error);
+                        return Err(error);
+                    }
+                }
+            }
             drop(lock);
-            return match appended {
-                Ok(()) => Ok(()),
-                // Removed since the check above: `append_line` never creates the file.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.rewrite_vanished_file(&session_file)
-                }
-                Err(error) => {
-                    self.tail_may_be_torn = true;
-                    self.torn_tail_cause =
-                        crate::session_write_recovery::session_recovery_cause(&error);
-                    Err(error)
-                }
-            };
+            self.first_unpersisted_entry = None;
+            return Ok(());
         }
         let durable_lifecycle = {
             let entry = &self.file_entries[order];
@@ -2587,8 +2663,12 @@ impl SessionManager {
         // senpi's appendFileSync throws to the appending caller; the append_* surface here returns
         // the entry rather than a Result, so a failed write is reported instead of dropped.
         self.file_entries.push(entry);
+        let order = self.file_entries.len() - 1;
         self.last_write_error = None;
-        if let Err(error) = self.persist_entry(self.file_entries.len() - 1) {
+        if let Err(error) = self.persist_entry(order) {
+            if self.flushed && self.first_unpersisted_entry.is_none() {
+                self.first_unpersisted_entry = Some(order);
+            }
             self.last_write_error = Some(error.to_string());
             crate::output_guard::maho_write_stderr(&format!(
                 "Failed to persist session entry to {}: {error}\n",
@@ -3108,8 +3188,8 @@ impl SessionManager {
     }
 
     fn trim_mirror_after_compaction(&mut self, compaction: &Value) {
-        // An unflushed mirror is the only copy of its entries, so it is never trimmed.
-        if !self.persist || !self.flushed {
+        // An unflushed mirror or one with pending unpersisted appends holds the only copy of those entries.
+        if !self.persist || !self.flushed || self.first_unpersisted_entry.is_some() {
             return;
         }
         let first_kept_entry_id = compaction
@@ -4645,6 +4725,7 @@ impl SessionManager {
             self.sync_session_file_ownership();
             self.check_session_hold()?;
             self.file_entries = file_entries;
+            self.first_unpersisted_entry = None;
             self.invalidate_entries_cache();
             // The new mirror holds the whole branch (senpi resets `mirrorTrimmed`/`trimmedIds`); a
             // trimmed flag would send whole-history readers to a file not written yet. With it
@@ -4674,6 +4755,7 @@ impl SessionManager {
         }
 
         self.file_entries = file_entries;
+        self.first_unpersisted_entry = None;
         self.invalidate_entries_cache();
         self.session_id = new_session_id;
         self.mirror_trimmed = false;
