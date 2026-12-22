@@ -212,6 +212,7 @@ async fn discovers_a_modern_server_once_connects_without_legacy_traffic_and_logs
 enum Discover {
     Status(u16),
     UnsupportedVersion,
+    Sse,
     MethodNotFound,
 }
 
@@ -244,6 +245,21 @@ async fn legacy_server(
                         "data": {"supported": ["2025-06-18", "2025-03-26"]},
                     },
                 })),
+            )
+                .into_response(),
+            Discover::Sse => (
+                [("Content-Type", "text/event-stream")],
+                format!(
+                    "event: message\ndata: {}\n\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": {
+                            "code": -32601,
+                            "message": "Method 'server/discover' is not available.",
+                        },
+                    })
+                ),
             )
                 .into_response(),
             Discover::MethodNotFound => Json(json!({
@@ -396,6 +412,12 @@ async fn keeps_legacy_requests_byte_identical_after_an_http_404_discovery_reject
 #[tokio::test]
 async fn keeps_legacy_requests_byte_identical_after_an_http_32022_discovery_rejection() {
     keeps_legacy_requests_byte_identical(Discover::UnsupportedVersion).await;
+}
+
+/// dispatch.test.ts "keeps legacy requests byte-identical after an HTTP %s discovery rejection" ("SSE", senpi#7826).
+#[tokio::test]
+async fn keeps_legacy_requests_byte_identical_after_an_sse_discovery_rejection() {
+    keeps_legacy_requests_byte_identical(Discover::Sse).await;
 }
 
 async fn modern_error_server(

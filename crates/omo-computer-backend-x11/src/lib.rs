@@ -10,4 +10,4 @@ pub use backend::{X11Backend, X11_BACKEND};
 pub use capture::{
     list_windows, process_facts, CapturedFrame, ProcessFacts, X11Capture, X11Connection,
 };
-pub use monitors::{xft_dpi, ScaleSource};
+pub use monitors::{xft_dpi, MonitorReading, ScaleSource};

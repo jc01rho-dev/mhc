@@ -34,7 +34,7 @@ pub fn sanitize_base(value: &str) -> String {
 }
 
 pub fn codegraph_data_root(home_dir: &Path) -> PathBuf {
-    home_dir.join(".omo").join("codegraph")
+    crate::home_directory::omo_home_path(home_dir).join("codegraph")
 }
 
 pub fn canonicalize_codegraph_path(path: &Path) -> PathBuf {

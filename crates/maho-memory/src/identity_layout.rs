@@ -54,7 +54,29 @@ pub struct MemoryIdentityPaths {
 }
 
 pub fn default_memory_root() -> PathBuf {
-    home_directory().join(".omo").join("memory")
+    omo_home_from_env(&home_directory(), std::env::var("OMO_HOME").ok().as_deref()).join("memory")
+}
+
+pub(crate) fn omo_home_from_env(
+    home: &std::path::Path,
+    configured: Option<&str>,
+) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// Resolve the memory root: the override when it is set and non-blank, resolved against `cwd`.

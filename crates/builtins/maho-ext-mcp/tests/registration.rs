@@ -230,6 +230,7 @@ fn input(
         agent_dir: std::env::temp_dir(),
         artifacts: Arc::new(McpOutputArtifacts::default()),
         output_guard: None,
+        previous: None,
     }
 }
 
@@ -269,6 +270,7 @@ fn seed_cache(
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("write the seeded mcp catalog");
@@ -986,6 +988,7 @@ async fn cached_service_registration_connects_on_first_call_and_reads_current_cl
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     });
     let prepared = maho_ext_mcp::service_register::prepare_mcp_service_registration_entries(
         service.config.as_ref().unwrap(),

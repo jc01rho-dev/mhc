@@ -6,6 +6,11 @@
 //! `shell` (`Bun.$`) stay in the child's ledgered group. The worker blocks until the ack in every case, so the real
 //! call and every stdin write happen only after the server recorded the launch.
 //!
+//! Windows (senpi#4230): the tool job lets every process its members start leave silently, so a recorded command must
+//! be assigned to it. `Bun.spawn` reports its pid for the server to assign; `Bun.spawnSync` runs through the job-mode
+//! launch shim, which assigns the command before it runs; `Bun.$` starts commands whose pids nobody learns, so it is
+//! refused.
+//!
 //! Upstream's `bypass` (a node:child_process launch that Bun routes through `Bun.spawn` must not be gated twice) has no
 //! counterpart: `GatedChildProcess` here calls `std::process` directly, never this gate, so one launch is one gate.
 use std::path::{Path, PathBuf};
@@ -17,17 +22,25 @@ use crate::gated_child_process::{
 use crate::go_shim::ErrnoException;
 use crate::launch_env_names::process_env;
 use crate::protocol::{LaunchApi, LaunchContainment, LaunchLifetime};
+use crate::shim_launch::{ShimConfig, ShimLaunchError};
+use crate::windows_command_line::windows_command_line;
 
 /// The Bun launch globals, gated.
 #[derive(Clone)]
 pub struct GatedBun {
     client: SharedClient,
     posix: bool,
+    /// Windows: the job-mode launch shim a synchronous launch runs through.
+    shim: ShimConfig,
 }
 
 /// `installGatedBun(bun, client)`: `posix` is `process.platform !== "win32"`, injectable so both are testable anywhere.
-pub fn install_gated_bun(client: SharedClient, posix: bool) -> GatedBun {
-    GatedBun { client, posix }
+pub fn install_gated_bun(client: SharedClient, posix: bool, shim: ShimConfig) -> GatedBun {
+    GatedBun {
+        client,
+        posix,
+        shim,
+    }
 }
 
 /// Bun.spawn without an `env` hands the child the environment the process STARTED with; passing the current one keeps
@@ -93,7 +106,7 @@ impl GatedBun {
             return inherited_spawn(
                 &self.client,
                 LaunchApi::BunSpawn,
-                LaunchContainment::Inherited,
+                self.inherited(),
                 cmd.first().map_or("", String::as_str),
                 cmd.get(1..).unwrap_or(&[]),
                 &with_current_env(options),
@@ -125,36 +138,74 @@ impl GatedBun {
         )
     }
 
-    /// `Bun.spawnSync`.
+    fn inherited(&self) -> LaunchContainment {
+        if self.posix {
+            LaunchContainment::Inherited
+        } else {
+            LaunchContainment::Job
+        }
+    }
+
+    /// `Bun.spawnSync`. On Windows it runs through the job-mode launch shim.
     pub fn spawn_sync(
         &self,
         cmd: &[String],
         options: &SpawnOptions,
     ) -> Result<SyncOutput, GatedSpawnError> {
-        run_inherited_sync(
+        let program = cmd.first().map_or("", String::as_str);
+        let args = cmd.get(1..).unwrap_or(&[]);
+        let options = with_current_env(options);
+        if self.posix {
+            return run_inherited_sync(
+                &self.client,
+                LaunchApi::BunSpawnSync,
+                LaunchContainment::Inherited,
+                program,
+                args,
+                &options,
+            );
+        }
+        let env = options.env.clone().unwrap_or_else(process_env);
+        let mut argv = vec![program.to_string()];
+        argv.extend(args.iter().cloned());
+        let line = windows_command_line(&argv);
+        match crate::gated_child_process::run_job_shim_sync(
             &self.client,
             LaunchApi::BunSpawnSync,
-            LaunchContainment::Inherited,
-            cmd.first().map_or("", String::as_str),
-            cmd.get(1..).unwrap_or(&[]),
-            &with_current_env(options),
-        )
+            &self.shim,
+            &line,
+            &env,
+            options.cwd.as_deref(),
+        ) {
+            Ok(run) => Ok(SyncOutput {
+                pid: run.pid,
+                status: run.status,
+                signal: None,
+                stdout: run.stdout,
+                stderr: run.stderr,
+            }),
+            Err(GatedSpawnError::Shim(error)) if error.code == "ENOENT" => {
+                Err(GatedSpawnError::Enoent(Box::new(bun_enoent_error(program))))
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Bun's `$` shell: the interpolated line runs through the platform shell in the child's own group.
+    /// Bun's `$` shell: the interpolated line runs through the platform shell in the child's own group. On Windows it
+    /// starts commands whose pids nobody learns, so it is refused.
     pub fn shell(&self, line: &str, options: &SpawnOptions) -> Result<SyncOutput, GatedSpawnError> {
-        let (program, args): (&str, [&str; 2]) = if self.posix {
-            ("/bin/sh", ["-c", line])
-        } else {
-            ("cmd.exe", ["/c", line])
-        };
-        let args = args.map(String::from);
+        if !self.posix {
+            return Err(GatedSpawnError::Shim(ShimLaunchError::new(
+                "tool_child_launch_unsupported",
+                "Bun.$ cannot keep its commands in the Windows tool job; use Bun.spawn or node:child_process",
+            )));
+        }
         run_inherited_sync(
             &self.client,
             LaunchApi::BunShell,
             LaunchContainment::Inherited,
-            program,
-            &args,
+            "/bin/sh",
+            &["-c".to_string(), line.to_string()],
             &with_current_env(options),
         )
     }
@@ -183,7 +234,10 @@ mod tests {
                 worker_id: None,
             },
         )));
-        (install_gated_bun(client, true), messages)
+        (
+            install_gated_bun(client, true, ShimConfig::default()),
+            messages,
+        )
     }
 
     fn launches(
@@ -292,5 +346,135 @@ mod tests {
                 LaunchLifetime::Owned
             )]
         );
+    }
+
+    #[cfg(unix)]
+    fn win32_job_shim(report: &str, exit: i32) -> ShimConfig {
+        let script = format!(
+            "printf '%s' '{report}' > \"$SENPI_LAUNCH_SHIM_REPORT\";              printf '%s\\n' \"$SENPI_INTERNAL_ROLE\" \"$SENPI_TOOL_CHILD_JOB\" \"$SENPI_LAUNCH_SHIM_COMMAND_LINE\";              exit {exit}"
+        );
+        let reentry = serde_json::json!({ "command": "/bin/sh", "args": ["-c", script] });
+        ShimConfig {
+            reentry: Some(reentry.to_string()),
+            job_name: Some("Local\\senpi-tool-child-test".to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn win32_rig(shim: ShimConfig) -> (GatedBun, Arc<Mutex<Vec<WorkerLaunchMessage>>>) {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&messages);
+        let client = Arc::new(Mutex::new(WorkerLaunchClient::new(
+            WorkerLaunchClientOptions {
+                clock: BarrierClock::create(4).expect("clock"),
+                post: Box::new(move |message| sink.lock().expect("lock").push(message)),
+                job_id: Box::new(|| "j1".to_string()),
+                skip_ack_wait: true,
+                ack_timeout_ms: Some(5_000),
+                worker_id: None,
+            },
+        )));
+        (install_gated_bun(client, false, shim), messages)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn win32_spawn_records_job_containment_and_reports_started_pid() {
+        let (bun, messages) = win32_rig(ShimConfig::default());
+        let quiet = SpawnOptions {
+            stdio: [StdioKind::Ignore; 3],
+            ..SpawnOptions::default()
+        };
+        let child = bun.spawn(&cmd(&["true"]), &quiet).expect("spawn");
+        assert_eq!(child.wait().exit_code, Some(0));
+        assert_eq!(
+            launches(&messages),
+            vec![(
+                LaunchApi::BunSpawn,
+                LaunchContainment::Job,
+                LaunchLifetime::Owned
+            )]
+        );
+        let started: Vec<_> = messages
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|message| match message {
+                WorkerLaunchMessage::Started { pid, breakaway, .. } => Some((*pid, *breakaway)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![(child.pid, false)]);
+    }
+
+    // senpi#8555 review P1: Windows Bun.spawnSync runs through the job shim; Bun.$ is refused.
+    #[cfg(unix)]
+    #[test]
+    fn win32_spawn_sync_runs_through_job_shim_and_refuses_missing_or_unassignable() {
+        let (bun, messages) = win32_rig(win32_job_shim(r#"{"pid":4321}"#, 5));
+        let out = bun
+            .spawn_sync(&cmd(&["x.exe", "a b"]), &SpawnOptions::default())
+            .expect("spawn_sync");
+        assert_eq!(out.pid, 4321);
+        assert_eq!(out.status, Some(5));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "launch-shim\nLocal\\senpi-tool-child-test\nx.exe \"a b\"\n"
+        );
+        assert_eq!(
+            launches(&messages),
+            vec![(
+                LaunchApi::BunSpawnSync,
+                LaunchContainment::Job,
+                LaunchLifetime::Owned
+            )]
+        );
+        assert!(matches!(
+            messages.lock().expect("lock").last(),
+            Some(WorkerLaunchMessage::Done {
+                exit_code: Some(5),
+                ..
+            })
+        ));
+
+        let (missing, _) = win32_rig(win32_job_shim(
+            r#"{"code":"ENOENT","message":"CreateProcessW failed (win32 error 2)"}"#,
+            70,
+        ));
+        let err = missing
+            .spawn_sync(&cmd(&["missing.exe"]), &SpawnOptions::default())
+            .expect_err("ENOENT");
+        assert!(matches!(err, GatedSpawnError::Enoent(ref e) if e.code == "ENOENT"));
+
+        let (refused, refused_msgs) = win32_rig(win32_job_shim(
+            r#"{"code":"tool_child_job_assign_failed","message":"tool_child_job_assign_failed: no job"}"#,
+            70,
+        ));
+        let err = refused
+            .spawn_sync(&cmd(&["x.exe"]), &SpawnOptions::default())
+            .expect_err("refusal");
+        assert_eq!(err.to_string(), "tool_child_job_assign_failed: no job");
+        assert!(matches!(
+            refused_msgs.lock().expect("lock").last(),
+            Some(WorkerLaunchMessage::Done {
+                exit_code: Some(1),
+                ..
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn win32_shell_is_refused_before_anything_starts() {
+        let (bun, messages) = win32_rig(ShimConfig::default());
+        let err = bun
+            .shell("echo hi", &SpawnOptions::default())
+            .expect_err("Bun.$ refused on win32");
+        assert!(
+            err.to_string()
+                .starts_with("tool_child_launch_unsupported: "),
+            "{err}"
+        );
+        assert!(launches(&messages).is_empty());
     }
 }

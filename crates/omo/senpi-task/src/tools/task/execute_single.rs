@@ -64,6 +64,7 @@ pub struct RunSpawnInput<'a> {
     pub on_update: Option<Arc<TaskToolUpdate>>,
     pub ctx: &'a TaskToolContext,
     pub options: ForegroundWaitOptions,
+    pub promote: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -361,6 +362,7 @@ pub fn run_spawn(
         on_update,
         ctx,
         options,
+        promote,
     } = input;
     if signal.is_some_and(AbortSignal::aborted) {
         return Ok(status_result("cancelled", "Parent aborted before spawn"));
@@ -535,6 +537,7 @@ pub fn run_spawn(
         signal,
         ctx,
         options,
+        promote,
     });
     let outcome = match waited {
         Ok(ForegroundWaitResult::Promoted { budget_seconds }) => Ok(result(
@@ -544,6 +547,7 @@ pub fn run_spawn(
             ),
             TaskToolDetails {
                 run_in_background: Some(true),
+                promoted: vec![started.task_id().to_string()],
                 ..started_details(&started, &detail_params, execution_mode, skills.clone())
             },
         )),

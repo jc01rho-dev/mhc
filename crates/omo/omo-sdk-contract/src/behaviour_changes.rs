@@ -142,6 +142,7 @@ pub const BEHAVIOUR_CHANGES: &[BehaviourChange] = &[
             "threads.wait",
             "threads.follow",
             "threads.interrupt",
+            "threads.restart",
             "threads.close",
             "threads.setModel",
             "threads.setReasoning",

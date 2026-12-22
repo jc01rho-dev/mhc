@@ -2,8 +2,11 @@
 //!
 //! Session messages are unvalidated JSON on disk, so this module keeps the TS runtime's untyped
 //! shape: messages are serde_json::Value objects and unknown fields survive every transformation.
-//! The typed maho_ai::types::Message conversion happens at the provider boundary.
+//! The typed maho_ai::types::Message conversion happens at the provider boundary;
+//! `convert_agent_messages_for_transport` runs the same transport conversion on typed messages.
 
+use maho_agent::types::{AgentMessage, CustomAgentMessage};
+use maho_ai::types::{AssistantMessage, ContentBlock, Message, Usage, UserContent, UserMessage};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -22,6 +25,14 @@ const BACKTICK: char = '\u{60}';
 
 pub fn is_context_excluded_custom_message(_custom_type: &str) -> bool {
     false
+}
+
+pub(crate) fn is_context_excluded_agent_message(message: &AgentMessage) -> bool {
+    matches!(
+        message,
+        AgentMessage::Custom(CustomAgentMessage::Custom(custom))
+            if is_context_excluded_custom_message(&custom.custom_type)
+    )
 }
 
 pub fn filter_context_excluded_messages(messages: Vec<Value>) -> Vec<Value> {
@@ -172,20 +183,11 @@ pub fn sanitize_legacy_wire_turn_id(record: &mut Value) {
     }
 }
 
-pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
-    let notes = crate::user_language::reply_language_notes(messages);
-    let mut noted = Vec::with_capacity(messages.len() + notes.len());
-    let mut note_iter = notes.iter().peekable();
-    for (index, message) in messages.iter().enumerate() {
-        noted.push(message);
-        if note_iter.peek().is_some_and(|(after, _)| *after == index)
-            && let Some((_, note)) = note_iter.next()
-        {
-            noted.push(note);
-        }
-    }
-    let mut converted: Vec<Value> = Vec::with_capacity(noted.len());
-    for message in noted {
+// PERF-DIVERGENCE(senpi coding-agent messages.ts): convertToLlm maps the input array, sharing passthrough message objects; we take the history by value and move passthrough messages and custom content blocks into the output instead of deep-copying them.
+pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
+    let messages = crate::user_language::insert_reply_language_notes(messages);
+    let mut converted: Vec<Value> = Vec::with_capacity(messages.len());
+    for mut message in messages {
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -197,8 +199,11 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     continue;
                 }
                 converted.push(with_context_provenance(
-                    message,
-                    user_message(vec![text_block(bash_execution_to_text(message))], timestamp),
+                    &message,
+                    user_message(
+                        vec![text_block(bash_execution_to_text(&message))],
+                        timestamp,
+                    ),
                 ));
             }
             "custom" => {
@@ -209,13 +214,13 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                 if is_context_excluded_custom_message(custom_type) {
                     continue;
                 }
-                let content = match message.get("content") {
-                    Some(Value::String(text)) => vec![text_block(text.clone())],
-                    Some(Value::Array(blocks)) => blocks.clone(),
+                let content = match message.get_mut("content").map(Value::take) {
+                    Some(Value::String(text)) => vec![text_block(text)],
+                    Some(Value::Array(blocks)) => blocks,
                     _ => Vec::new(),
                 };
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(content, timestamp),
                 ));
             }
@@ -225,7 +230,7 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(
                         vec![text_block(format!(
                             "{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"
@@ -254,11 +259,11 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     ));
                 }
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(vec![text_block(text)], timestamp),
                 ));
             }
-            _ => converted.push(message.clone()),
+            _ => converted.push(message),
         }
     }
     drop_failed_assistant_turns(converted)
@@ -348,12 +353,16 @@ fn image_content_id(data: &str) -> String {
     hex::encode(Sha256::digest(data.as_bytes()))[..IMAGE_ID_LENGTH].to_owned()
 }
 
-fn elision_placeholder(ids: &[String]) -> Value {
+fn elision_placeholder_text(ids: &[String]) -> String {
     let label = if ids.len() == 1 { "id" } else { "ids" };
-    text_block(format!(
+    format!(
         "{IMAGE_ELISION_PLACEHOLDER} (image {label}: {})",
         ids.join(", ")
-    ))
+    )
+}
+
+fn elision_placeholder(ids: &[String]) -> Value {
+    text_block(elision_placeholder_text(ids))
 }
 
 pub fn replace_elided_images(content: &[Value], is_elided: impl Fn(usize) -> bool) -> Vec<Value> {
@@ -390,17 +399,43 @@ fn block_data_len(block: &Value) -> usize {
         .unwrap_or(0)
 }
 
-pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> Vec<Value> {
+fn value_is_assistant(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("assistant")
+}
+
+/// Content array of a user or tool-result message: the blocks the image policy may replace.
+fn value_image_content(message: &Value) -> Option<&[Value]> {
+    let role = message.get("role").and_then(Value::as_str);
+    if role != Some("user") && role != Some("toolResult") {
+        return None;
+    }
+    match message.get("content") {
+        Some(Value::Array(content)) => Some(content.as_slice()),
+        _ => None,
+    }
+}
+
+fn value_image_len(block: &Value) -> Option<usize> {
+    block_is_image(block).then(|| block_data_len(block))
+}
+
+/// The (message index, block index) pairs `elideOldImages` replaces, shared by the JSON and the
+/// typed transport conversion. `image_content` yields the content array of a user or tool-result
+/// message and `image_len` the payload length of an image block (None for any other block).
+fn select_elided_images<M, B>(
+    messages: &[M],
+    is_assistant: fn(&M) -> bool,
+    image_content: fn(&M) -> Option<&[B]>,
+    image_len: fn(&B) -> Option<usize>,
+    options: &ElideOldImagesOptions,
+) -> std::collections::HashSet<(usize, usize)> {
     let budget_bytes = options.budget_bytes.unwrap_or(TRANSPORT_IMAGE_BUDGET_BYTES);
     let always_keep_newest = options.always_keep_newest.unwrap_or(1);
     let max_historical_images = options.max_historical_images;
     let limit_history = max_historical_images.is_some();
     let last_assistant_index = messages
         .iter()
-        .enumerate()
-        .filter(|(_, message)| message.get("role").and_then(Value::as_str) == Some("assistant"))
-        .map(|(index, _)| index)
-        .next_back()
+        .rposition(is_assistant)
         .map(|index| index as i64)
         .unwrap_or(-1);
 
@@ -411,19 +446,13 @@ pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> 
     let mut cutoff_reached = false;
 
     for message_index in (0..messages.len()).rev() {
-        let message = &messages[message_index];
-        let role = message.get("role").and_then(Value::as_str);
-        if role != Some("user") && role != Some("toolResult") {
-            continue;
-        }
-        let Some(Value::Array(content)) = message.get("content") else {
+        let Some(content) = image_content(&messages[message_index]) else {
             continue;
         };
         for block_index in (0..content.len()).rev() {
-            let block = &content[block_index];
-            if !block_is_image(block) {
+            let Some(bytes) = image_len(&content[block_index]) else {
                 continue;
-            }
+            };
             let is_current_turn = limit_history && (message_index as i64) > last_assistant_index;
             let is_protected_history = limit_history
                 && !is_current_turn
@@ -441,46 +470,57 @@ pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> 
             if is_current_turn
                 || is_protected_history
                 || kept_images < always_keep_newest
-                || image_bytes + block_data_len(block) <= budget_bytes
+                || image_bytes + bytes <= budget_bytes
             {
                 kept_images += 1;
                 if !is_current_turn {
                     kept_historical_images += 1;
                 }
-                image_bytes += block_data_len(block);
+                image_bytes += bytes;
                 continue;
             }
             cutoff_reached = true;
             to_elide.insert((message_index, block_index));
         }
     }
+    to_elide
+}
 
+// PERF-DIVERGENCE(senpi coding-agent messages.ts): elideOldImages returns the input array when nothing is elided and maps the rest; we take the history by value, return that same vector when nothing is elided and move every message that keeps its content instead of deep-copying it.
+pub fn elide_old_images(messages: Vec<Value>, options: &ElideOldImagesOptions) -> Vec<Value> {
+    let to_elide = select_elided_images(
+        &messages,
+        value_is_assistant,
+        value_image_content,
+        value_image_len,
+        options,
+    );
     if to_elide.is_empty() {
-        return messages.to_vec();
+        return messages;
     }
 
     messages
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(message_index, message)| {
             let role = message.get("role").and_then(Value::as_str);
             if role != Some("user") && role != Some("toolResult") {
-                return message.clone();
+                return message;
             }
             let Some(Value::Array(content)) = message.get("content") else {
-                return message.clone();
+                return message;
             };
             if !content
                 .iter()
                 .enumerate()
                 .any(|(block_index, _)| to_elide.contains(&(message_index, block_index)))
             {
-                return message.clone();
+                return message;
             }
             let replaced = replace_elided_images(content, |block_index| {
                 to_elide.contains(&(message_index, block_index))
             });
-            let mut updated = message.clone();
+            let mut updated = message;
             updated["content"] = Value::Array(dedupe_consecutive_placeholder(
                 &replaced,
                 IMAGE_ELISION_PLACEHOLDER,
@@ -491,12 +531,12 @@ pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> 
 }
 
 pub fn convert_to_llm_for_transport(
-    messages: &[Value],
+    messages: Vec<Value>,
     options: &TransportConvertOptions,
 ) -> Vec<Value> {
     let converted = convert_to_llm(messages);
     if !options.block_images {
-        return elide_old_images(&converted, &options.elide);
+        return elide_old_images(converted, &options.elide);
     }
     converted
         .into_iter()
@@ -521,7 +561,7 @@ pub fn convert_to_llm_for_transport(
                     }
                 })
                 .collect();
-            let mut updated = message.clone();
+            let mut updated = message;
             updated["content"] = Value::Array(dedupe_consecutive_placeholder(
                 &replaced,
                 BLOCKED_IMAGE_PLACEHOLDER,
@@ -529,6 +569,329 @@ pub fn convert_to_llm_for_transport(
             updated
         })
         .collect()
+}
+
+/// The provider transport conversion the Agent runs on every request: `convert_to_llm_for_transport`
+/// over the session's typed agent messages, producing the provider messages a JSON round trip of
+/// each message through that function and back would produce.
+// PERF-DIVERGENCE(senpi coding-agent sdk.ts / messages.ts): convertToLlmForTransport maps the message objects directly; the port used to serialize every agent message to JSON, convert the JSON and deserialize each result on every provider request (O(transcript) on the runtime thread), and now runs the same projection, failed-turn filter and image policy on the typed messages, applying the few normalizations that round trip made.
+pub fn convert_agent_messages_for_transport(
+    messages: Vec<AgentMessage>,
+    options: &TransportConvertOptions,
+) -> Vec<Message> {
+    // The JSON conversion dispatches on a custom message's `role` field, the typed one on its
+    // variant; they only disagree when a hand-built message carries another kind's role.
+    if messages.iter().any(has_non_canonical_custom_role) {
+        return convert_agent_messages_via_json(messages, options);
+    }
+    // A non-finite cost that survives the failed-turn filter fails to deserialize after the JSON
+    // round trip, which kept the plain projection without the reply-language notes or the image
+    // policy; one on a dropped failed turn never reaches the deserializer (omo#11527).
+    if messages.iter().any(agent_message_has_non_finite_usage_cost) {
+        let plain = maho_agent::harness::messages::convert_to_llm_ref(&messages);
+        if plain.iter().any(has_non_finite_usage_cost) {
+            return plain;
+        }
+    }
+    // Same projection, context-exclusion filter and failed-turn filter as the JSON `convert_to_llm`
+    // (`CompactionSummaryMessage::to_llm` already appends `reply_language_note` when `userLanguage`
+    // is set), with the same reply-language notes; the messages are moved, not copied, either way.
+    let mut converted = match crate::user_language::reply_language_edits(&messages) {
+        Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
+            messages.into_iter().map(std::borrow::Cow::Owned),
+            edits,
+        ),
+        None => {
+            let filtered = if messages.iter().any(is_context_excluded_agent_message) {
+                messages
+                    .into_iter()
+                    .filter(|message| !is_context_excluded_agent_message(message))
+                    .collect()
+            } else {
+                messages
+            };
+            maho_agent::harness::messages::convert_to_llm(filtered)
+        }
+    };
+    converted.iter_mut().for_each(normalize_as_json_round_trip);
+    if options.block_images {
+        block_typed_images(&mut converted);
+        return converted;
+    }
+    elide_old_typed_images(converted, &options.elide)
+}
+
+/// The JSON round trip the transport conversion ran before it was typed; kept for the hand-built
+/// custom messages whose role field disagrees with their kind.
+fn convert_agent_messages_via_json(
+    messages: Vec<AgentMessage>,
+    options: &TransportConvertOptions,
+) -> Vec<Message> {
+    let values = messages
+        .iter()
+        .map(crate::agent_session::session_message_to_value)
+        .collect::<Result<Vec<_>, _>>();
+    let converted = values.and_then(|values| {
+        convert_to_llm_for_transport(values, options)
+            .into_iter()
+            .map(serde_json::from_value::<Message>)
+            .collect::<Result<Vec<_>, _>>()
+    });
+    converted.unwrap_or_else(|_| maho_agent::harness::messages::convert_to_llm(messages))
+}
+
+fn has_non_canonical_custom_role(message: &AgentMessage) -> bool {
+    let AgentMessage::Custom(custom) = message else {
+        return false;
+    };
+    let role = match custom {
+        CustomAgentMessage::BashExecution(message) => &message.role,
+        CustomAgentMessage::Custom(message) => &message.role,
+        CustomAgentMessage::BranchSummary(message) => &message.role,
+        CustomAgentMessage::CompactionSummary(message) => &message.role,
+    };
+    role.as_str() != maho_agent::harness::messages::custom_agent_message_role(custom)
+}
+
+fn usage_cost_is_finite(usage: &Usage) -> bool {
+    let cost = usage.cost;
+    [
+        cost.input,
+        cost.output,
+        cost.cache_read,
+        cost.cache_write,
+        cost.total,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+}
+
+fn agent_message_has_non_finite_usage_cost(message: &AgentMessage) -> bool {
+    match message {
+        AgentMessage::Llm(message) => has_non_finite_usage_cost(message),
+        AgentMessage::Custom(_) => false,
+    }
+}
+
+fn has_non_finite_usage_cost(message: &Message) -> bool {
+    match message {
+        Message::Assistant(assistant) => !usage_cost_is_finite(&assistant.usage),
+        Message::ToolResult(result) => result
+            .usage
+            .as_ref()
+            .is_some_and(|usage| !usage_cost_is_finite(usage)),
+        Message::System(_) | Message::User(_) | Message::ConfigurationUpdate(_) => false,
+    }
+}
+
+fn is_non_finite(value: Option<f64>) -> bool {
+    value.is_some_and(|value| !value.is_finite())
+}
+
+fn is_non_finite_diagnostic_code(
+    code: Option<&maho_ai::utils::diagnostics::DiagnosticCode>,
+) -> bool {
+    matches!(
+        code,
+        Some(maho_ai::utils::diagnostics::DiagnosticCode::Number(number)) if !number.is_finite()
+    )
+}
+
+fn assistant_has_json_lossy_fields(assistant: &AssistantMessage) -> bool {
+    matches!(
+        assistant
+            .deferred
+            .as_ref()
+            .and_then(|deferred| deferred.data.as_ref()),
+        Some(Value::Null)
+    ) || assistant
+        .prompt_cache_diagnostics
+        .as_ref()
+        .is_some_and(|diagnostics| {
+            is_non_finite(diagnostics.cache_missed_tokens)
+                || is_non_finite(diagnostics.comparison_reusable_tokens)
+        })
+        || assistant.diagnostics.iter().flatten().any(|diagnostic| {
+            diagnostic
+                .error
+                .as_ref()
+                .is_some_and(|error| is_non_finite_diagnostic_code(error.code.as_ref()))
+        })
+}
+
+/// What a JSON round trip changes on a provider message: an optional JSON value holding null and an
+/// optional non-finite number (serialized as null) both read back as absent.
+fn normalize_as_json_round_trip(message: &mut Message) {
+    match message {
+        Message::ToolResult(result) => {
+            if matches!(result.details, Some(Value::Null)) {
+                result.details = None;
+            }
+        }
+        Message::System(system) => {
+            for tool in &mut system.tools_added {
+                if matches!(tool.output_schema, Some(Value::Null)) {
+                    tool.output_schema = None;
+                }
+            }
+        }
+        Message::Assistant(assistant) => {
+            if !assistant_has_json_lossy_fields(assistant) {
+                return;
+            }
+            let assistant = std::sync::Arc::make_mut(assistant);
+            if let Some(deferred) = assistant.deferred.as_mut()
+                && matches!(deferred.data, Some(Value::Null))
+            {
+                deferred.data = None;
+            }
+            if let Some(diagnostics) = assistant.prompt_cache_diagnostics.as_mut() {
+                diagnostics.cache_missed_tokens = diagnostics
+                    .cache_missed_tokens
+                    .filter(|value| value.is_finite());
+                diagnostics.comparison_reusable_tokens = diagnostics
+                    .comparison_reusable_tokens
+                    .filter(|value| value.is_finite());
+            }
+            for diagnostic in assistant.diagnostics.iter_mut().flatten() {
+                if let Some(error) = diagnostic.error.as_mut()
+                    && is_non_finite_diagnostic_code(error.code.as_ref())
+                {
+                    error.code = None;
+                }
+            }
+        }
+        Message::User(_) | Message::ConfigurationUpdate(_) => {}
+    }
+}
+
+fn typed_is_assistant(message: &Message) -> bool {
+    matches!(message, Message::Assistant(_))
+}
+
+/// Content array of a user or tool-result message (a plain-text user message has none).
+fn typed_image_content(message: &Message) -> Option<&[ContentBlock]> {
+    match message {
+        Message::User(UserMessage {
+            content: UserContent::Blocks(content),
+            ..
+        }) => Some(content.as_slice()),
+        Message::ToolResult(result) => Some(result.content.as_slice()),
+        _ => None,
+    }
+}
+
+fn typed_image_content_mut(message: &mut Message) -> Option<&mut Vec<ContentBlock>> {
+    match message {
+        Message::User(UserMessage {
+            content: UserContent::Blocks(content),
+            ..
+        }) => Some(content),
+        Message::ToolResult(result) => Some(&mut result.content),
+        _ => None,
+    }
+}
+
+fn typed_image_len(block: &ContentBlock) -> Option<usize> {
+    match block {
+        ContentBlock::Image(image) => Some(image.data.len()),
+        _ => None,
+    }
+}
+
+/// Typed `dedupe_consecutive_placeholder`.
+fn dedupe_consecutive_typed_placeholder(
+    content: Vec<ContentBlock>,
+    placeholder: &str,
+) -> Vec<ContentBlock> {
+    let is_placeholder = |block: &ContentBlock| matches!(block, ContentBlock::Text(text) if text.text.starts_with(placeholder));
+    let mut out: Vec<ContentBlock> = Vec::with_capacity(content.len());
+    for block in content {
+        let is_duplicate = is_placeholder(&block) && out.last().is_some_and(is_placeholder);
+        if !is_duplicate {
+            out.push(block);
+        }
+    }
+    out
+}
+
+/// Typed `replace_elided_images`.
+fn replace_elided_typed_images(
+    content: Vec<ContentBlock>,
+    is_elided: impl Fn(usize) -> bool,
+) -> Vec<ContentBlock> {
+    let mut replaced = Vec::with_capacity(content.len());
+    let mut pending = Vec::new();
+    for (index, block) in content.into_iter().enumerate() {
+        if let ContentBlock::Image(image) = &block
+            && is_elided(index)
+        {
+            pending.push(image_content_id(&image.data));
+            continue;
+        }
+        if !pending.is_empty() {
+            replaced.push(ContentBlock::text(elision_placeholder_text(&pending)));
+            pending.clear();
+        }
+        replaced.push(block);
+    }
+    if !pending.is_empty() {
+        replaced.push(ContentBlock::text(elision_placeholder_text(&pending)));
+    }
+    replaced
+}
+
+/// Typed `elide_old_images`.
+fn elide_old_typed_images(
+    mut messages: Vec<Message>,
+    options: &ElideOldImagesOptions,
+) -> Vec<Message> {
+    let to_elide = select_elided_images(
+        &messages,
+        typed_is_assistant,
+        typed_image_content,
+        typed_image_len,
+        options,
+    );
+    if to_elide.is_empty() {
+        return messages;
+    }
+    for (message_index, message) in messages.iter_mut().enumerate() {
+        let Some(content) = typed_image_content_mut(message) else {
+            continue;
+        };
+        if !(0..content.len()).any(|block_index| to_elide.contains(&(message_index, block_index))) {
+            continue;
+        }
+        let replaced = replace_elided_typed_images(std::mem::take(content), |block_index| {
+            to_elide.contains(&(message_index, block_index))
+        });
+        *content = dedupe_consecutive_typed_placeholder(replaced, IMAGE_ELISION_PLACEHOLDER);
+    }
+    messages
+}
+
+/// Typed image blocking of `convert_to_llm_for_transport` (the `images.blockImages` setting).
+fn block_typed_images(messages: &mut [Message]) {
+    for message in messages {
+        let Some(content) = typed_image_content_mut(message) else {
+            continue;
+        };
+        if !content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image(_)))
+        {
+            continue;
+        }
+        let replaced = std::mem::take(content)
+            .into_iter()
+            .map(|block| match block {
+                ContentBlock::Image(_) => ContentBlock::text(BLOCKED_IMAGE_PLACEHOLDER),
+                other => other,
+            })
+            .collect();
+        *content = dedupe_consecutive_typed_placeholder(replaced, BLOCKED_IMAGE_PLACEHOLDER);
+    }
 }
 
 #[cfg(test)]
@@ -588,7 +951,7 @@ mod tests {
             json!({ "role": "branchSummary", "summary": "s", "fromId": "a", "timestamp": 4 }),
             json!({ "role": "compactionSummary", "summary": "c", "tokensBefore": 5, "timestamp": 6 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 5);
         assert_eq!(converted[0]["role"], "user");
         assert_eq!(converted[1]["role"], "user");
@@ -620,7 +983,7 @@ mod tests {
             json!({"role":"toolResult", "toolCallId":"b", "content":[{"type":"text", "text":output}], "timestamp":7}),
             json!({"role":"assistant", "content":[], "stopReason":"stop", "timestamp":8}),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         let roles: Vec<_> = converted
             .iter()
             .map(|message| message["role"].as_str())
@@ -654,7 +1017,7 @@ mod tests {
             json!({ "role": "compactionSummary", "summary": "c", "tokensBefore": 5, "timestamp": 4, "__piContextProvenance": provenance }),
             json!({ "role": "custom", "customType": "t", "content": "plain", "display": false, "timestamp": 5 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         for message in &converted[..4] {
             assert_eq!(
                 message[maho_ai::context_provenance::CONTEXT_PROVENANCE_FIELD],
@@ -673,7 +1036,7 @@ mod tests {
         let messages = vec![
             json!({ "role": "bashExecution", "command": "x", "output": "", "excludeFromContext": true, "timestamp": 1 }),
         ];
-        assert!(convert_to_llm(&messages).is_empty());
+        assert!(convert_to_llm(messages).is_empty());
         assert!(!is_context_excluded_custom_message(
             GOAL_CONTINUATION_MESSAGE_TYPE
         ));
@@ -716,7 +1079,7 @@ mod tests {
             json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t2" }], "stopReason": "error", "timestamp": 3 }),
             json!({ "role": "toolResult", "toolCallId": "t2", "toolName": "x", "content": [], "isError": false, "timestamp": 4 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0]["stopReason"], "toolUse");
         assert_eq!(converted[1]["toolCallId"], "t1");
@@ -729,7 +1092,7 @@ mod tests {
             json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t1" }], "stopReason": "toolUse", "timestamp": 2 }),
             json!({ "role": "toolResult", "toolCallId": "t1", "content": [], "timestamp": 3 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[1]["role"], "toolResult");
     }
@@ -801,7 +1164,7 @@ mod tests {
             always_keep_newest: Some(1),
             ..Default::default()
         };
-        let elided = elide_old_images(&messages, &options);
+        let elided = elide_old_images(messages, &options);
         assert_eq!(elided[2]["content"][0]["type"], "image");
         assert_eq!(elided[1]["content"][0]["type"], "image");
         assert_eq!(elided[0]["content"][0]["type"], "text");
@@ -817,7 +1180,7 @@ mod tests {
     #[test]
     fn elide_old_images_returns_the_input_when_everything_fits() {
         let messages = vec![image_message(1, 1)];
-        let elided = elide_old_images(&messages, &ElideOldImagesOptions::default());
+        let elided = elide_old_images(messages.clone(), &ElideOldImagesOptions::default());
         assert_eq!(elided, messages);
     }
 
@@ -828,7 +1191,7 @@ mod tests {
             block_images: true,
             ..Default::default()
         };
-        let converted = convert_to_llm_for_transport(&messages, &options);
+        let converted = convert_to_llm_for_transport(messages, &options);
         assert_eq!(converted[0]["content"][0]["type"], "text");
         assert_eq!(
             converted[0]["content"][0]["text"],
@@ -836,11 +1199,38 @@ mod tests {
         );
     }
     #[test]
+    fn transport_conversion_keeps_untouched_messages_byte_identical() {
+        let user = json!({ "role": "user", "content": [{ "type": "text", "text": "hi" }, { "type": "image", "data": "aa", "mimeType": "image/png" }], "timestamp": 1 });
+        let assistant = json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t1", "name": "read", "arguments": { "path": "a" } }], "stopReason": "toolUse", "timestamp": 2 });
+        let tool_result = json!({ "role": "toolResult", "toolCallId": "t1", "toolName": "read", "content": [{ "type": "text", "text": "body" }], "isError": false, "timestamp": 3 });
+        let custom = json!({ "role": "custom", "customType": "t", "content": [{ "type": "text", "text": "wake" }], "display": false, "timestamp": 4, "__piContextProvenance": { "origin": "extension" } });
+        let messages = vec![user.clone(), assistant.clone(), tool_result.clone(), custom];
+        let options = TransportConvertOptions {
+            elide: ElideOldImagesOptions {
+                budget_bytes: Some(TRANSPORT_IMAGE_BUDGET_BYTES),
+                always_keep_newest: Some(1),
+                max_historical_images: None,
+            },
+            block_images: false,
+        };
+        let converted = convert_to_llm_for_transport(messages, &options);
+        let expected = vec![
+            user,
+            assistant,
+            tool_result,
+            json!({ "role": "user", "content": [{ "type": "text", "text": "wake" }], "timestamp": 4, "__piContextProvenance": { "origin": "extension" } }),
+        ];
+        assert_eq!(
+            serde_json::to_string(&converted).expect("serialize"),
+            serde_json::to_string(&expected).expect("serialize")
+        );
+    }
+    #[test]
     fn compaction_summary_carries_the_reply_language_note() {
         let messages = vec![
             json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 5, "timestamp": 6, "userLanguage": "Korean"}),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         let text = converted[0]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(&crate::user_language::reply_language_note("Korean", false)));
     }
@@ -853,7 +1243,7 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}}], "stopReason": "toolUse", "timestamp": 2}),
             json!({"role": "toolResult", "toolCallId": "call-1", "toolName": "read", "content": [{"type": "text", "text": long}], "isError": false, "timestamp": 3}),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         let notes: Vec<&str> = converted
             .iter()
             .filter_map(|message| message["content"].as_array())
@@ -866,5 +1256,270 @@ mod tests {
             vec![crate::user_language::reply_language_note("Korean", false)]
         );
         assert_eq!(converted.last().unwrap()["role"], "user");
+    }
+
+    fn agent_message(value: Value) -> AgentMessage {
+        serde_json::from_value(value).expect("agent message")
+    }
+
+    fn typed_image(fill: &str) -> Value {
+        json!({ "type": "image", "data": fill.repeat(8), "mimeType": "image/png" })
+    }
+
+    fn assistant_value(stop: &str, content: Value, timestamp: i64) -> Value {
+        json!({ "role": "assistant", "content": content, "api": "a", "provider": "p", "model": "m",
+            "usage": { "input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3,
+                "cost": { "input": 0.5, "output": 0.25, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.75 } },
+            "stopReason": stop, "timestamp": timestamp })
+    }
+
+    fn assistant_mut(message: &mut AgentMessage) -> &mut AssistantMessage {
+        let AgentMessage::Llm(Message::Assistant(assistant)) = message else {
+            panic!("assistant message");
+        };
+        std::sync::Arc::make_mut(assistant)
+    }
+
+    /// Every message kind, images in user, custom and tool-result content (adjacent ones, and one
+    /// next to an existing placeholder), a failed turn with its tool result, an excluded bash run,
+    /// and the optional fields a JSON round trip reads back as absent.
+    fn transport_transcript() -> Vec<AgentMessage> {
+        let mut system = agent_message(json!({ "role": "system", "content": "sys",
+            "toolsAdded": [{ "name": "t", "description": "d", "parameters": { "type": "object" } }], "timestamp": 0 }));
+        if let AgentMessage::Llm(Message::System(system)) = &mut system {
+            system.tools_added[0].output_schema = Some(Value::Null);
+        }
+        let mut tool_use = agent_message(assistant_value(
+            "toolUse",
+            json!([{ "type": "thinking", "thinking": "plan" }, { "type": "toolCall", "id": "call_1", "name": "read", "arguments": { "path": "a", "n": 1 } }]),
+            5,
+        ));
+        let assistant = assistant_mut(&mut tool_use);
+        assistant.deferred = serde_json::from_value(
+            json!({ "provider": "p", "modelId": "m", "api": "a", "id": "d" }),
+        )
+        .expect("deferred");
+        assistant.deferred.as_mut().expect("deferred").data = Some(Value::Null);
+        assistant.prompt_cache_diagnostics = serde_json::from_value(
+            json!({ "type": "miss", "cacheMissedTokens": 1.0, "comparisonReusableTokens": 2.0 }),
+        )
+        .expect("prompt cache diagnostics");
+        assistant
+            .prompt_cache_diagnostics
+            .as_mut()
+            .expect("prompt cache diagnostics")
+            .cache_missed_tokens = Some(f64::INFINITY);
+        assistant.diagnostics = serde_json::from_value(
+            json!([{ "type": "retry", "timestamp": 5, "error": { "message": "m", "code": 1.5 } }]),
+        )
+        .expect("diagnostics");
+        assistant.diagnostics.as_mut().expect("diagnostics")[0]
+            .error
+            .as_mut()
+            .expect("error")
+            .code = Some(maho_ai::utils::diagnostics::DiagnosticCode::Number(
+            f64::NAN,
+        ));
+        let mut tool_result = agent_message(
+            json!({ "role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+            "content": [typed_image("d"), { "type": "text", "text": format!("{IMAGE_ELISION_PLACEHOLDER} (image id: old)") }, typed_image("e")],
+            "isError": false, "timestamp": 6 }),
+        );
+        if let AgentMessage::Llm(Message::ToolResult(result)) = &mut tool_result {
+            result.details = Some(Value::Null);
+        }
+        vec![
+            system,
+            agent_message(json!({ "role": "user", "content": "hi", "timestamp": 1 })),
+            agent_message(
+                json!({ "role": "user", "content": [{ "type": "text", "text": "look" }, typed_image("a"), typed_image("b")], "timestamp": 2 }),
+            ),
+            agent_message(
+                json!({ "role": "custom", "customType": GOAL_CONTINUATION_MESSAGE_TYPE, "content": "wake", "display": false, "details": { "k": 1 }, "timestamp": 3 }),
+            ),
+            agent_message(
+                json!({ "role": "custom", "customType": "t", "content": [{ "type": "text", "text": "shot" }, typed_image("c")], "display": true, "timestamp": 4 }),
+            ),
+            tool_use,
+            tool_result,
+            agent_message(
+                json!({ "role": "bashExecution", "command": "make", "output": "err", "exitCode": 1, "cancelled": false, "truncated": true, "fullOutputPath": "/tmp/out", "timestamp": 7 }),
+            ),
+            agent_message(
+                json!({ "role": "bashExecution", "command": "x", "output": "", "cancelled": false, "truncated": false, "excludeFromContext": true, "timestamp": 8 }),
+            ),
+            agent_message(assistant_value(
+                "error",
+                json!([{ "type": "toolCall", "id": "call_2", "name": "read", "arguments": {} }]),
+                9,
+            )),
+            agent_message(
+                json!({ "role": "toolResult", "toolCallId": "call_2", "toolName": "read", "content": [typed_image("g")], "isError": true, "timestamp": 10 }),
+            ),
+            agent_message(
+                json!({ "role": "branchSummary", "summary": "branch", "fromId": "x", "timestamp": 11 }),
+            ),
+            agent_message(
+                json!({ "role": "compactionSummary", "summary": "compact", "tokensBefore": 9, "details": { "files": [] }, "timestamp": 12 }),
+            ),
+            agent_message(
+                json!({ "role": "compactionSummary", "summary": "compact-ko", "tokensBefore": 10, "userLanguage": "Korean", "userLanguageRequested": true, "timestamp": 12 }),
+            ),
+            agent_message(
+                json!({ "role": "configurationUpdate", "content": [{ "type": "text", "text": "effort" }], "effort": "high", "timestamp": 13 }),
+            ),
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "done" }]),
+                14,
+            )),
+            agent_message(
+                json!({ "role": "user", "content": [typed_image("f"), { "type": "text", "text": "now" }], "timestamp": 15 }),
+            ),
+        ]
+    }
+
+    fn has_text_starting_with(messages: &[Message], prefix: &str) -> bool {
+        messages
+            .iter()
+            .filter_map(typed_image_content)
+            .flatten()
+            .any(|block| matches!(block, ContentBlock::Text(text) if text.text.starts_with(prefix)))
+    }
+
+    fn has_image(messages: &[Message]) -> bool {
+        messages
+            .iter()
+            .filter_map(typed_image_content)
+            .flatten()
+            .any(|block| matches!(block, ContentBlock::Image(_)))
+    }
+
+    fn elide_options(
+        budget_bytes: usize,
+        max_historical_images: Option<usize>,
+    ) -> TransportConvertOptions {
+        TransportConvertOptions {
+            elide: ElideOldImagesOptions {
+                budget_bytes: Some(budget_bytes),
+                always_keep_newest: Some(1),
+                max_historical_images,
+            },
+            block_images: false,
+        }
+    }
+
+    #[test]
+    fn typed_transport_conversion_matches_the_json_round_trip() {
+        let transcript = transport_transcript();
+        let blocked = TransportConvertOptions {
+            block_images: true,
+            ..elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None)
+        };
+        for options in [
+            elide_options(20, None),
+            elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, Some(1)),
+            elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None),
+            blocked,
+        ] {
+            let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+            let via_json = convert_agent_messages_via_json(transcript.clone(), &options);
+            assert_eq!(typed, via_json, "options: {options:?}");
+            assert!(has_text_starting_with(&typed, COMPACTION_SUMMARY_PREFIX));
+            assert!(typed.iter().filter_map(typed_image_content).flatten().any(
+                |block| matches!(block, ContentBlock::Text(text) if text.text.contains(&crate::user_language::reply_language_note("Korean", true)))
+            ));
+            // The failed turn and its tool result are dropped, the excluded bash run skipped.
+            assert_eq!(typed.len(), transcript.len() - 3);
+            if options.block_images {
+                assert!(!has_image(&typed));
+                assert!(has_text_starting_with(&typed, BLOCKED_IMAGE_PLACEHOLDER));
+            } else if options.elide.budget_bytes == Some(20)
+                || options.elide.max_historical_images.is_some()
+            {
+                assert!(has_image(&typed));
+                assert!(has_text_starting_with(&typed, &grouped_elision_prefix()));
+            } else {
+                assert!(!has_text_starting_with(&typed, &grouped_elision_prefix()));
+            }
+        }
+    }
+
+    /// The placeholder of the two adjacent images in the third message, written only when the
+    /// policy elides them (the tool result already holds a single-id placeholder).
+    fn grouped_elision_prefix() -> String {
+        format!("{IMAGE_ELISION_PLACEHOLDER} (image ids")
+    }
+
+    #[test]
+    fn typed_transport_conversion_matches_the_json_round_trip_on_a_non_finite_cost() {
+        let options = elide_options(20, None);
+        // A kept turn whose cost cannot cross JSON: the image policy is skipped for the whole request.
+        let mut transcript = transport_transcript();
+        assistant_mut(&mut transcript[5]).usage.cost.total = f64::NAN;
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        let via_json = convert_agent_messages_via_json(transcript, &options);
+        assert_eq!(format!("{typed:?}"), format!("{via_json:?}"));
+        assert!(!has_text_starting_with(&typed, &grouped_elision_prefix()));
+        // On a dropped failed turn it never reaches the deserializer, so the policy still applies.
+        let mut transcript = transport_transcript();
+        assistant_mut(&mut transcript[9]).usage.cost.total = f64::NAN;
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        let via_json = convert_agent_messages_via_json(transcript, &options);
+        assert_eq!(typed, via_json);
+        assert!(has_text_starting_with(&typed, &grouped_elision_prefix()));
+    }
+
+    #[test]
+    fn typed_transport_conversion_follows_the_role_field_of_a_hand_built_custom_message() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        let transcript = vec![AgentMessage::Custom(CustomAgentMessage::Custom(
+            maho_agent::harness::messages::CustomMessage {
+                role: "user".to_owned(),
+                custom_type: "t".to_owned(),
+                content: maho_agent::harness::messages::CustomMessageContent::Text("x".to_owned()),
+                display: false,
+                details: None,
+                timestamp: 1,
+            },
+        ))];
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(typed, convert_agent_messages_via_json(transcript, &options));
+        assert!(matches!(
+            &typed[..],
+            [Message::User(UserMessage { content: UserContent::Text(text), .. })] if text == "x"
+        ));
+    }
+
+    #[test]
+    fn typed_transport_conversion_inserts_the_same_reply_language_notes() {
+        let long = "The build finished and every check reported green on this head. ".repeat(80);
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        // The live path: the user's Korean, a long tool output and the assistant (or end) after it.
+        let transcript = vec![
+            agent_message(
+                json!({ "role": "user", "content": "아직이야? 얼마나 진행됐어", "timestamp": 1 }),
+            ),
+            agent_message(assistant_value(
+                "toolUse",
+                json!([{ "type": "toolCall", "id": "call-1", "name": "read", "arguments": {} }]),
+                2,
+            )),
+            agent_message(
+                json!({ "role": "toolResult", "toolCallId": "call-1", "toolName": "read", "content": [{ "type": "text", "text": long }], "isError": false, "timestamp": 3 }),
+            ),
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "done" }]),
+                4,
+            )),
+        ];
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        let via_json = convert_agent_messages_via_json(transcript, &options);
+        assert_eq!(typed, via_json);
+        assert!(has_text_starting_with(
+            &typed,
+            &crate::user_language::reply_language_note("Korean", false)
+        ));
     }
 }

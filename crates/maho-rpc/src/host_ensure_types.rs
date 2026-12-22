@@ -30,6 +30,10 @@ pub struct EnsureHostOptions {
     pub host_args: Vec<String>,
     /// Extensions the spawned host loads; they form its launch profile.
     pub extensions: Vec<String>,
+    /// senpi#8586: the host this ensure starts runs `--no-extensions` (a task host). The ensure declares the
+    /// requirement, so a running host that discovers extensions is refused `profile_isolation_unmet` instead of
+    /// attached to.
+    pub no_extensions: bool,
     /// Environment for the spawned host; a `None` value removes an inherited variable.
     pub env: HashMap<String, Option<String>>,
     /// Whether a newer build may take the socket over from the running host. Defaults to `Never`.
@@ -51,6 +55,7 @@ impl Default for EnsureHostOptions {
             policy: None,
             host_args: vec![],
             extensions: vec![],
+            no_extensions: false,
             env: HashMap::new(),
             upgrade: HostUpgradePolicy::Never,
             readiness_ms: 10_000,
@@ -86,5 +91,6 @@ mod tests {
             options.agent_dir.is_none() && options.policy.is_none() && options.key_root.is_none()
         );
         assert!(options.host_args.is_empty() && options.env.is_empty());
+        assert!(!options.no_extensions);
     }
 }
