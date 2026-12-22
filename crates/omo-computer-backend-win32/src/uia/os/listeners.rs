@@ -18,8 +18,8 @@ use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
 use super::owner::root_of;
 use crate::uia::handlers::{
-    AUTOMATION_EVENTS, FOCUS_KIND, Handler, HandlerSet, PROPERTIES, automation_kind, property_kind,
-    structure_kind,
+    automation_kind, property_kind, structure_kind, Handler, HandlerSet, AUTOMATION_EVENTS,
+    FOCUS_KIND, PROPERTIES,
 };
 use crate::uia::seam::Change;
 

@@ -4,7 +4,7 @@ use omo_computer_core::listing::{Rect, WindowIdentity, WindowInfo};
 use omo_computer_core::params::Point;
 use omo_computer_core::untrusted::UntrustedText;
 
-use super::{TargetRef, resolve};
+use super::{resolve, TargetRef};
 use crate::gate::{Identity, Resolution, VerbKind};
 
 fn listed(id: &str, pid: u32, bounds: Rect, z: u32, focused: bool) -> WindowInfo {
