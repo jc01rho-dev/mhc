@@ -50,7 +50,7 @@ impl OAuthAuth for FixtureOAuth {
             let path = self
                 .environment
                 .lock()
-                .unwrap()
+                .expect("environment")
                 .get(CLAUDE_CODE_EXECUTABLE_ENV)
                 .cloned();
             if !path
@@ -137,11 +137,17 @@ impl Fixture {
         let get_environment = Arc::clone(&environment);
         let set_environment = Arc::clone(&environment);
         let env = ClaudeCodeEnvironment {
-            get: Arc::new(move |key| get_environment.lock().unwrap().get(key).cloned()),
+            get: Arc::new(move |key| {
+                get_environment
+                    .lock()
+                    .expect("environment")
+                    .get(key)
+                    .cloned()
+            }),
             set: Arc::new(move |key, value| {
                 set_environment
                     .lock()
-                    .unwrap()
+                    .expect("environment")
                     .insert(key.to_owned(), value.to_owned());
             }),
         };

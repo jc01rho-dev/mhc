@@ -32,7 +32,7 @@ impl AuthInteraction for Interaction {
     }
     fn notify(&self, event: AuthEvent) {
         if let AuthEvent::Progress { message } = event {
-            self.progress.lock().unwrap().push(message);
+            self.progress.lock().expect("progress").push(message);
         }
     }
 }
@@ -46,7 +46,10 @@ impl OAuthLoginCallbacks for Interaction {
         Box::pin(async { panic!("unexpected login selection") })
     }
     fn on_progress(&self, message: &str) {
-        self.progress.lock().unwrap().push(message.to_owned());
+        self.progress
+            .lock()
+            .expect("progress")
+            .push(message.to_owned());
     }
     fn signal(&self) -> Option<AbortSignal> {
         Some(self.controller.signal())
@@ -85,7 +88,7 @@ async fn registered_oauth_login_waits_for_install_and_receives_progress() {
         .expect("login succeeds");
     assert_eq!(fixture.login_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
-    assert!(interaction.progress.lock().unwrap().len() >= 2);
+    assert!(interaction.progress.lock().expect("progress").len() >= 2);
     let path = fixture
         .environment
         .lock()
@@ -212,7 +215,7 @@ async fn failed_download_is_reported_and_the_next_login_retries() {
             .get(CLAUDE_CODE_EXECUTABLE_ENV)
             .is_none()
     );
-    assert!(interaction.progress.lock().unwrap().len() >= 2);
+    assert!(interaction.progress.lock().expect("progress").len() >= 2);
     let runtime = fixture.runtime.clone();
     let retry = tokio::spawn(async move {
         runtime
