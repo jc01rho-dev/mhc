@@ -1,4 +1,6 @@
+use maho_ai::models::models_are_equal;
 use maho_ai::types::{AssistantMessage, ContentBlock, StopReason};
+use maho_ext_api::ScopedModel;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,7 @@ pub fn resolve_requested_model(
     tier: CompletionTier,
     current: Option<&maho_ai::model::Model>,
     available: &[maho_ai::model::Model],
+    scope: &[ScopedModel],
 ) -> Result<maho_ai::model::Model, CompletionError> {
     if tier == CompletionTier::Default {
         return current
@@ -59,6 +62,13 @@ pub fn resolve_requested_model(
     }
     let mut selected = None::<&maho_ai::model::Model>;
     for model in available {
+        if !scope.is_empty()
+            && !scope
+                .iter()
+                .any(|scoped| models_are_equal(Some(&scoped.model), Some(model)))
+        {
+            continue;
+        }
         if selected.is_none_or(|previous| {
             let cost = model.cost.input + model.cost.output;
             let previous = previous.cost.input + previous.cost.output;
@@ -71,7 +81,21 @@ pub fn resolve_requested_model(
             selected = Some(model);
         }
     }
-    selected.cloned().ok_or_else(||CompletionError(format!("completion() could not resolve the \"{}\" model tier: no configured models are available.",if tier==CompletionTier::Smol {"smol"} else {"slow"})))
+    selected.cloned().ok_or_else(|| {
+        let tier_name = if tier == CompletionTier::Smol {
+            "smol"
+        } else {
+            "slow"
+        };
+        let reason = if scope.is_empty() {
+            "no configured models are available"
+        } else {
+            "no available model is in this session's model scope"
+        };
+        CompletionError(format!(
+            "completion() could not resolve the \"{tier_name}\" model tier: {reason}."
+        ))
+    })
 }
 
 pub fn format_completion(

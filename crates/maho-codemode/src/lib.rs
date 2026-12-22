@@ -412,6 +412,13 @@ pub fn register(
                     }
                     _ => None,
                 };
+                // senpi#8614: a provider-only switch still changes the environment a lazily
+                // started kernel sees, so refresh it before the same-model-id return.
+                if let Some(runtime) = &state.runtime {
+                    runtime.manager.set_model_environment(
+                        kernels::session_env::model_environment_from_context(context),
+                    );
+                }
                 if state.runtime.is_none() || id.is_none() || id == state.model_id {
                     return Ok(());
                 }
@@ -940,6 +947,7 @@ async fn complete_with_signal(
             tier,
             context.model.as_ref(),
             &context.model_registry.get_available(),
+            &context.scoped_models,
         )?);
     }
     let cancellation = maho_ext_api::AbortSignal::default();

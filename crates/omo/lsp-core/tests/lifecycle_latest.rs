@@ -217,8 +217,8 @@ impl ManagedLspClient for RecordingFakeClient {
         Box::pin(async {
             Ok(LspDiagnosticsResult {
                 items: vec![],
-                transient_error: None,
                 unconfirmed: None,
+                transient_error: None,
             })
         })
     }

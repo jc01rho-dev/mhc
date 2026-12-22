@@ -17,9 +17,9 @@ maho-omo-start-work-continuation = { path = "../maho-omo-start-work-continuation
 maho-utils.workspace = true
 
 [dev-dependencies]
+filetime.workspace = true
 maho-test-support = { path = "../../../maho-test-support", features = ["sdk"] }
 maho-ext-host = { path = "../../../maho-ext-host" }
-filetime.workspace = true
 tempfile = "=3.27.0"
 tokio = { version = "=1.52.3", features = ["macros", "rt"] }
 
