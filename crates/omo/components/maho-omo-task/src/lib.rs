@@ -23,6 +23,7 @@ pub mod dag_tool;
 pub mod dag_verification_context;
 pub mod dag_wake;
 pub mod dag_wake_source;
+pub mod delegated_provider_gate;
 pub mod engine;
 pub mod engine_hold_reader;
 pub mod engine_host_wiring;

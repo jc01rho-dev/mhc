@@ -620,6 +620,7 @@ fn cancellation_waits_for_a_late_admission_result_to_be_attached() {
                     status: TaskStatus::Running,
                     name: "a".into(),
                     resolved_model: None,
+                    route: None,
                     queue_position: None,
                     name_warning: None,
                 },

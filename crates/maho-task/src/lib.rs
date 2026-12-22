@@ -1,7 +1,8 @@
 //! Delegated subagent tasks for mhc (MIT; see `PROVENANCE.md`).
 //!
-//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task` and `scout`,
-//! markdown files with YAML frontmatter, the `agents` config section), unique task ids, a
+//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task`, `scout` and the
+//! ulw-loop `gate-reviewer`, markdown files with YAML frontmatter, the `agents` config section),
+//! unique task ids, a
 //! concurrency limit, foreground and background runs whose results come back as a `<task-result>`
 //! envelope, and follow-up runs that continue a task in its own session. Children run as
 //! non-interactive `mhc -p` processes ([`runner::ProcessRunner`]); models come from
@@ -11,6 +12,7 @@
 //! checks plug in through `maho_lsp::hooks`. [`control`] adds `task_send`, the full
 //! `task_cancel` contract and `/task-kill` (`docs/cleanroom/specs/task-control.md`).
 pub mod agents;
+pub mod child_model_scope;
 pub mod control;
 pub mod credentials;
 pub mod extension;
@@ -26,17 +28,23 @@ pub mod summary;
 pub mod transport;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
+pub use child_model_scope::{
+    ChildModelScopeEmptyError, ChildModelScopeUnknownError, child_model_scope,
+};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use extension::{
-    AddonCommand, AddonHandler, AddonTool, KILL_COMMAND, Notifier, TOOL_NAMES, TaskAddon,
-    TaskExtension, TaskScope, TrustSource, session_trust,
+    AddonCommand, AddonHandler, AddonTool, HoldChange, KILL_COMMAND, Notifier, TOOL_NAMES,
+    TaskAddon, TaskExtension, TaskScope, TrustSource, session_trust,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
-pub use manager::{SpawnRequest, TaskManager, TaskManagerOptions};
+pub use manager::{
+    AllowedProvidersSource, AvailableModelsSource, PermissionSource, SpawnRequest, TaskManager,
+    TaskManagerOptions,
+};
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{PendingMessage, StateDir, TaskRecord, TaskStatus};
-pub use runner::{CancelToken, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
+pub use runner::{CancelToken, ChildPermissions, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
 pub use settings::{Lineage, PARENT_SESSION_ENV, SpawnedBy, TaskSettings, current_spawned_by};
 pub use summary::{format_duration, format_result, format_result_envelope, status_line};
 pub use transport::{

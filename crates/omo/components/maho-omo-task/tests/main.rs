@@ -45,8 +45,12 @@ pub mod dag_viewer_client;
 pub mod dag_wake;
 #[path = "dag_wake_source.rs"]
 pub mod dag_wake_source;
+#[path = "delegated_provider_gate.rs"]
+pub mod delegated_provider_gate;
 #[path = "engine_runners.rs"]
 pub mod engine_runners;
+#[path = "engine_runners_allowlist.rs"]
+pub mod engine_runners_allowlist;
 #[path = "eval_handle_host.rs"]
 pub mod eval_handle_host;
 #[path = "event_registration.rs"]
@@ -75,6 +79,8 @@ pub mod model_routing_rpc;
 pub mod parent_notifier;
 #[path = "pause_resume_runtime.rs"]
 pub mod pause_resume_runtime;
+#[path = "planner_allowed_providers.rs"]
+pub mod planner_allowed_providers;
 #[path = "planner_distribution.rs"]
 pub mod planner_distribution;
 #[path = "planner_effort.rs"]

@@ -495,6 +495,9 @@ pub struct ReconcileOutcome {
 pub struct ClaimRequest {
     pub now: i64,
     pub delivery_id: String,
+    /// A registered drain must still own this endpoint when the store takes the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
     pub self_identity: ProcessIdentity,
     pub lane: EffectiveLane,
 }
@@ -502,8 +505,21 @@ pub struct ClaimRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimOutcome {
-    Claimed { row: Box<DeliveryRow> },
-    Lost { state: Option<DeliveryState> },
+    Claimed {
+        row: Box<DeliveryRow>,
+    },
+    Lost {
+        state: Option<DeliveryState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ClaimLostReason>,
+    },
+}
+
+/// Why a claim on a still-queued row was lost: a carrier is opening the session under a live lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimLostReason {
+    Opening,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

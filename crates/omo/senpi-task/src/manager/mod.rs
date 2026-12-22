@@ -31,6 +31,7 @@ pub mod spawn_failure;
 pub mod start_admission;
 pub mod start_credentials_refusal;
 pub mod start_failure_cause;
+pub mod task_route;
 pub mod transcript_log;
 pub mod types;
 pub mod workpool_admission;
@@ -38,6 +39,9 @@ pub mod workpool_admission;
 pub(crate) mod workpool_admission_tests;
 #[cfg(test)]
 pub(crate) mod workpool_respawn_tests;
+
+#[cfg(test)]
+mod allowed_providers_gates_tests;
 
 #[cfg(test)]
 mod contract_tests;

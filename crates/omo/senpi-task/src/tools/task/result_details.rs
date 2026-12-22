@@ -110,6 +110,7 @@ pub fn started_details(
         execution_mode: Some(execution_mode.as_str().to_string()),
         model: params.model.clone(),
         resolved_model: started.resolved_model().cloned(),
+        route: started.route().cloned(),
         run_in_background: Some(params.run_in_background == Some(true)),
         queue_position: started.queue_position(),
         skills,

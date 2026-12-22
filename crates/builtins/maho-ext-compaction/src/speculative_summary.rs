@@ -173,6 +173,9 @@ pub async fn generate_summary_message(
     options: SummaryRequestOptions<'_>,
     on_progress: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<maho_ai::types::AssistantMessage>, SummaryStreamError> {
+    let _summary = maho_core::delivery_timing::begin_delivery_operation(
+        maho_core::delivery_timing::DeliveryOperation::SummaryExtension,
+    );
     let mut messages = options.messages.to_vec();
     messages.push(json!({"role":"user","content":[{"type":"text","text":options.prompt.user}],"timestamp":chrono::Utc::now().timestamp_millis()}));
     let mut typed = maho_core::messages::convert_to_llm(messages)
