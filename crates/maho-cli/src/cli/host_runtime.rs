@@ -734,6 +734,7 @@ pub async fn mount_agent_session_runtime(
     model_runtime: Option<ModelRuntime>,
     settings_manager: Option<SettingsManager>,
 ) -> Result<MountedRuntime, String> {
+    super::default_extensions::register_history_load_folds();
     let CliRuntimeRequest {
         cwd,
         session_manager,

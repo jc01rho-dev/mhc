@@ -150,6 +150,7 @@ pub fn register_launch_engine_only_env() {
 
 pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    super::default_extensions::register_history_load_folds();
     maho_core::engine_build_identity::set_engine_version(
         crate::native_update::release::current_version(),
     );
