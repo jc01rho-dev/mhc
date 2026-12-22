@@ -5,6 +5,8 @@
 mod assets;
 #[path = "assets_byte_identity.rs"]
 mod assets_byte_identity;
+#[path = "functions.rs"]
+mod functions;
 #[path = "js_facade.rs"]
 mod js_facade;
 #[path = "method_allowlist.rs"]

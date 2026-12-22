@@ -1,4 +1,5 @@
 use crate::abort::AbortSignal;
+use crate::lsp::client::LspDiagnosticsResult;
 use crate::lsp::client_wrapper::format_server_lookup_error;
 use crate::lsp::constants::DEFAULT_MAX_DIAGNOSTICS;
 use crate::lsp::constants::DEFAULT_MAX_DIRECTORY_FILES;
@@ -35,15 +36,23 @@ pub struct DirectoryDiagnosticsFileFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryDiagnosticsUnconfirmedFile {
+    pub file: String,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryDiagnosticsResult {
     pub output: String,
     pub total_diagnostics: usize,
     pub file_failures: Vec<DirectoryDiagnosticsFileFailure>,
+    pub unconfirmed_files: Vec<DirectoryDiagnosticsUnconfirmedFile>,
 }
 
 pub type ListFiles = Arc<dyn Fn(&str, &str, usize) -> Vec<String> + Send + Sync>;
 
-type FileOutcome = (String, Result<Vec<Diagnostic>, String>);
+type FileOutcome = (String, Result<LspDiagnosticsResult, String>);
 
 /// TS `DirectoryDiagnosticsOptions`.
 #[derive(Clone, Default)]
@@ -150,6 +159,7 @@ pub async fn aggregate_diagnostics_for_directory(
             output,
             total_diagnostics: 0,
             file_failures: Vec::new(),
+            unconfirmed_files: Vec::new(),
         });
     }
 
@@ -212,7 +222,7 @@ pub async fn aggregate_diagnostics_for_directory(
         let check_signal = check_signal.clone();
         Box::pin(async move {
             let outcome = match client.diagnostics(&file, check_signal.as_ref()).await {
-                Ok(result) => Ok(result.items),
+                Ok(result) => Ok(result),
                 Err(error) => Err(error.to_string()),
             };
             collected
@@ -251,6 +261,7 @@ pub async fn aggregate_diagnostics_for_directory(
     .await?;
 
     let mut diagnostics: Vec<(String, Diagnostic)> = Vec::new();
+    let mut unconfirmed_files: Vec<DirectoryDiagnosticsUnconfirmedFile> = Vec::new();
     let mut errors = file_errors;
     errors.extend(std::mem::take(
         &mut *unavailable_errors
@@ -260,8 +271,15 @@ pub async fn aggregate_diagnostics_for_directory(
     let checked = std::mem::take(&mut *outcomes.lock().unwrap_or_else(PoisonError::into_inner));
     for (file, outcome) in checked {
         match outcome {
-            Ok(items) => {
-                let filtered = filter_diagnostics_by_severity(items, severity);
+            Ok(result) => {
+                if let Some(unconfirmed) = result.unconfirmed {
+                    unconfirmed_files.push(DirectoryDiagnosticsUnconfirmedFile {
+                        file: file.clone(),
+                        kind: unconfirmed.kind,
+                        message: unconfirmed.message,
+                    });
+                }
+                let filtered = filter_diagnostics_by_severity(result.items, severity);
                 diagnostics.extend(
                     filtered
                         .into_iter()
@@ -284,6 +302,15 @@ pub async fn aggregate_diagnostics_for_directory(
         format!("Files with errors: {}", errors.len()),
         format!("Total diagnostics: {}", diagnostics.len()),
     ];
+    if !unconfirmed_files.is_empty() {
+        lines.push(String::new());
+        lines.push("Unconfirmed diagnostics:".to_string());
+        lines.extend(
+            unconfirmed_files
+                .iter()
+                .map(|entry| format!("  {}", entry.message)),
+        );
+    }
     if !errors.is_empty() {
         lines.push(String::new());
         lines.push("File processing errors:".to_string());
@@ -313,6 +340,7 @@ pub async fn aggregate_diagnostics_for_directory(
         output: lines.join("\n"),
         total_diagnostics: diagnostics.len(),
         file_failures: errors,
+        unconfirmed_files,
     })
 }
 
