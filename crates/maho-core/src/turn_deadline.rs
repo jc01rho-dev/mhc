@@ -165,12 +165,17 @@ pub const DEADLINE_ABANDONED_RUN_MESSAGE: &str =
 /// The narrow AgentSession surface the tracker needs.
 pub trait DeadlineSessionOwner: Send + Sync {
     fn record_deadline_stop(&self, deadline: &TurnDeadline) -> Result<(), String>;
-    /// End the turn through the normal system abort; resolves once the session is idle.
-    fn abort_turn_for_deadline(&self) -> DeadlineAbort;
+    /// The handler scope token of the turn being admitted right now. Fixed when the tracker arms so a stop
+    /// still waiting out its graces can tell the turn it stopped from one admitted since.
+    fn handler_turn_scope(&self) -> u64;
+    /// End the turn whose handler scope is `turn` through the normal system abort; resolves once the
+    /// session is idle.
+    fn abort_turn_for_deadline(&self, turn: u64) -> DeadlineAbort;
     /// Force-settle a stopped run no abort could end (senpi `abandonTurnForDeadline`).
     fn abandon_turn_for_deadline(&self) -> DeadlineAbandon;
-    /// Stop waiting on extension handlers that still hold the turn; returns how many were released.
-    fn release_held_extension_handlers(&self) -> usize;
+    /// Stop waiting on extension handlers that still hold the turn whose scope is `turn`; returns how
+    /// many were released.
+    fn release_held_extension_handlers(&self, turn: u64) -> usize;
     /// True while a provider retry is in flight; the engine is actively recovering the turn.
     fn is_retry_in_flight(&self) -> bool;
     fn is_idle(&self) -> bool;
@@ -187,6 +192,8 @@ struct TrackerState {
     unsettled: bool,
     /// Bumped by `arm`: a stop that still waits out its graces when the next turn is admitted must not end that turn.
     turn: u64,
+    /// The handler scope token of the turn this tracker armed for (None before the first arm).
+    handler_scope: Option<u64>,
     started_at_ms: u64,
     inactivity_generation: u64,
     max_runtime_generation: u64,
@@ -274,16 +281,18 @@ impl AgentDeadlineTracker {
         }
     }
 
-    pub fn arm(&self) {
+    pub fn arm(&self) -> Option<u64> {
         let settings = (self.settings)();
         let Ok(mut state) = self.state.lock() else {
-            return;
+            return None;
         };
         state.clear_timers();
         state.deadline = None;
         state.unsettled = false;
         state.turn += 1;
         state.started_at_ms = (self.now)().max(1);
+        let scope = self.session.handler_turn_scope();
+        state.handler_scope = Some(scope);
         if settings.inactivity_ms > 0 {
             self.schedule(
                 &mut state,
@@ -298,6 +307,7 @@ impl AgentDeadlineTracker {
                 settings.max_runtime_ms,
             );
         }
+        Some(scope)
     }
 
     pub fn renew(&self) {
@@ -406,12 +416,16 @@ impl AgentDeadlineTracker {
             return Ok(());
         }
         let abort_started_at = (self.now)();
-        let mut aborting = tokio::spawn(self.session.abort_turn_for_deadline());
+        // The scope token fixed when this tracker armed: the turn this stop belongs to, not whatever
+        // turn is current by the time the abort or the handler release runs.
+        let scope = self.state.lock().ok().and_then(|state| state.handler_scope);
+        let abort_turn = scope.unwrap_or(turn);
+        let mut aborting = tokio::spawn(self.session.abort_turn_for_deadline(abort_turn));
         let grace = Duration::from_millis(TURN_DEADLINE_GRACE_MS);
         let mut outcome = tokio::time::timeout(grace, &mut aborting).await.ok();
         if outcome.is_none() && !self.superseded(turn) {
             // A turn held by something no abort can end: stop waiting on held handlers, one more grace.
-            self.session.release_held_extension_handlers();
+            self.session.release_held_extension_handlers(abort_turn);
             outcome = tokio::time::timeout(grace, &mut aborting).await.ok();
         }
         let outcome = outcome.map(|joined| {
@@ -596,15 +610,25 @@ mod tests {
         abandoned: tokio::sync::Notify,
         abandons: AtomicUsize,
         aborts: AtomicUsize,
+        /// Runs inside `record_deadline_stop`, before it returns (a turn admitted while the stop records).
+        on_record: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl DeadlineSessionOwner for FakeSession {
         fn record_deadline_stop(&self, _deadline: &TurnDeadline) -> Result<(), String> {
             self.records.fetch_add(1, Ordering::SeqCst);
+            if let Ok(hook) = self.on_record.lock() {
+                if let Some(hook) = hook.as_ref() {
+                    hook();
+                }
+            }
             self.recorded.notify_one();
             Ok(())
         }
-        fn abort_turn_for_deadline(&self) -> DeadlineAbort {
+        fn handler_turn_scope(&self) -> u64 {
+            0
+        }
+        fn abort_turn_for_deadline(&self, _turn: u64) -> DeadlineAbort {
             self.aborts.fetch_add(1, Ordering::SeqCst);
             if self.held.load(Ordering::SeqCst) {
                 return Box::pin(std::future::pending());
@@ -616,7 +640,7 @@ mod tests {
             self.abandoned.notify_one();
             Box::pin(async {})
         }
-        fn release_held_extension_handlers(&self) -> usize {
+        fn release_held_extension_handlers(&self, _turn: u64) -> usize {
             0
         }
         fn is_retry_in_flight(&self) -> bool {
@@ -642,6 +666,7 @@ mod tests {
             abandoned: tokio::sync::Notify::new(),
             abandons: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
+            on_record: Mutex::new(None),
         })
     }
 
@@ -704,14 +729,52 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), recorded)
             .await
             .expect("the max-runtime stop is recorded");
+        // The first turn is the one the stop belongs to, so its abort is still issued; the turn
+        // admitted while the stop waits out its graces is the one left alone.
         max_runtime_ms.store(0, Ordering::SeqCst);
         tracker.arm();
         // The graces are the behavior under test; the paused clock runs them out without waiting.
         tokio::time::sleep(Duration::from_millis(3 * TURN_DEADLINE_GRACE_MS)).await;
         assert_eq!(session.abandons.load(Ordering::SeqCst), 0);
-        assert_eq!(session.aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(session.aborts.load(Ordering::SeqCst), 1);
         assert!(!tracker.unsettled());
         assert_eq!(tracker.current(), None);
+    }
+
+    // senpi#8804: a turn admitted while the stop is still being recorded is not this stop's to end
+    // either: the stop skips its abort altogether.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_skips_the_abort_when_a_new_turn_is_admitted_while_it_records() {
+        let session = fake();
+        session.held.store(true, Ordering::SeqCst);
+        let max_runtime_ms = Arc::new(std::sync::atomic::AtomicU64::new(50));
+        let limit = max_runtime_ms.clone();
+        let tracker = AgentDeadlineTracker::new(
+            session.clone(),
+            Arc::new(move || TurnDeadlineSettings {
+                inactivity_ms: 0,
+                max_runtime_ms: limit.load(Ordering::SeqCst),
+            }),
+            None,
+        );
+        let arm_tracker = tracker.clone();
+        let arm_limit = max_runtime_ms.clone();
+        if let Ok(mut hook) = session.on_record.lock() {
+            *hook = Some(Box::new(move || {
+                // The next turn is admitted while this stop is being recorded.
+                arm_limit.store(0, Ordering::SeqCst);
+                arm_tracker.arm();
+            }));
+        }
+        let recorded = session.recorded.notified();
+        tracker.arm();
+        tokio::time::timeout(Duration::from_secs(60), recorded)
+            .await
+            .expect("the max-runtime stop is recorded");
+        tokio::time::sleep(Duration::from_millis(3 * TURN_DEADLINE_GRACE_MS)).await;
+        assert_eq!(session.aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(session.abandons.load(Ordering::SeqCst), 0);
+        assert!(!tracker.unsettled());
     }
 
     #[tokio::test]

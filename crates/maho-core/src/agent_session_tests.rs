@@ -10840,7 +10840,10 @@ async fn the_deadline_release_also_releases_a_held_raw_agent_subscriber() {
 
     let release = async {
         entered.await.expect("the raw subscriber holds agent_start");
-        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(&session)
+        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(
+            &session,
+            crate::turn_deadline::DeadlineSessionOwner::handler_turn_scope(&session),
+        )
     };
     // Without the agent release the held subscriber keeps the run until the 60 s listener budget.
     let (prompted, released) = tokio::time::timeout(std::time::Duration::from_secs(30), async {

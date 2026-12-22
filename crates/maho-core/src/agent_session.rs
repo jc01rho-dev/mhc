@@ -5135,9 +5135,14 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
             .map_or(Ok(()), |session| session.record_deadline_stop(deadline))
     }
 
-    fn abort_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbort {
+    fn handler_turn_scope(&self) -> u64 {
+        self.session()
+            .map_or(0, |session| session.handler_turn_scope())
+    }
+
+    fn abort_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbort {
         match self.session() {
-            Some(session) => session.abort_turn_for_deadline(),
+            Some(session) => session.abort_turn_for_deadline(turn),
             None => Box::pin(async { Ok(()) }),
         }
     }
@@ -5149,9 +5154,10 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
         }
     }
 
-    fn release_held_extension_handlers(&self) -> usize {
-        self.session()
-            .map_or(0, |session| session.release_held_extension_handlers_now())
+    fn release_held_extension_handlers(&self, turn: u64) -> usize {
+        self.session().map_or(0, |session| {
+            session.release_held_extension_handlers_for(turn)
+        })
     }
 
     fn is_retry_in_flight(&self) -> bool {
@@ -5277,9 +5283,12 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         Ok(())
     }
 
-    fn abort_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbort {
+    fn handler_turn_scope(&self) -> u64 {
+        self.handler_turn_scope.load(Ordering::SeqCst)
+    }
+
+    fn abort_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbort {
         let session = self.clone();
-        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         Box::pin(async move {
             session.abort_for_deadline_turn(turn).await;
             Ok(())
@@ -5299,8 +5308,8 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         })
     }
 
-    fn release_held_extension_handlers(&self) -> usize {
-        self.release_held_extension_handlers_now()
+    fn release_held_extension_handlers(&self, turn: u64) -> usize {
+        self.release_held_extension_handlers_for(turn)
     }
 
     fn is_retry_in_flight(&self) -> bool {
@@ -11682,9 +11691,18 @@ impl AgentSession {
     /// shares its held-wait registry with the installed runner.
     fn release_held_extension_handlers_now(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
+        self.release_held_extension_handlers_for(scope)
+    }
+
+    /// Release the held extension handlers of the turn whose scope is `turn` only. A turn admitted
+    /// since then keeps its handlers: they are not what held the stopped one.
+    fn release_held_extension_handlers_for(&self, turn: u64) -> usize {
+        if self.handler_turn_scope.load(Ordering::SeqCst) != turn {
+            return 0;
+        }
         let handlers = self
             .extension_runner_snapshot()
-            .map_or(0, |runner| runner.release_held_handlers(scope));
+            .map_or(0, |runner| runner.release_held_handlers(turn));
         handlers + self.agent.release_held_listeners()
     }
 
@@ -12231,7 +12249,9 @@ impl AgentSession {
     /// a required compaction reruns against the new state. Only marks it; the caller cancels it through
     /// `abort_compaction()`.
     fn note_compaction_invalidated(&self) {
-        if self.is_compacting() {
+        // A stop the user (or the host) asked for ends any rerun an internal state change would ask
+        // for, so an invalidation after it never sets the mark again.
+        if self.is_compacting() && !self.state().user_aborted {
             self.state().compaction_invalidated = true;
         }
     }
@@ -12428,6 +12448,7 @@ impl AgentSession {
             if result.is_ok()
                 || !required
                 || !invalidated
+                || self.state().user_aborted
                 || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
             {
                 return result;
@@ -14371,8 +14392,10 @@ impl AgentSession {
             // The queued input is a new turn with its own deadline and handler waits: the stop it waited behind must
             // neither end it, release its handlers, nor be reported on its agent_end.
             if deadline_stop_releases_queue && let Some(tracker) = self.deadline_tracker.get() {
+                // The new turn's scope is fixed before the tracker arms, so a stop still waiting out
+                // its graces reads this scope and leaves the new turn alone.
                 self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
-                tracker.arm();
+                let _ = tracker.arm();
             }
             self.flush_model_switch_markers();
             if let Err(error) =
@@ -25969,11 +25992,12 @@ impl AgentSession {
             self.record_engine_turn_start(&message.custom_type);
         }
         // senpi `_promptAgent`: a new turn admitted arms the inactivity lease and the hard max-runtime cap,
-        // and owns the held handler waits it starts.
-        if let Some(tracker) = self.deadline_tracker.get() {
-            tracker.arm();
-        }
+        // and owns the held handler waits it starts. The turn's handler scope is fixed first so the armed
+        // stop reads the scope of this turn, not the previous one.
         self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
+        if let Some(tracker) = self.deadline_tracker.get() {
+            let _ = tracker.arm();
+        }
         self.agent_run_active.store(true, Ordering::SeqCst);
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
