@@ -13,13 +13,13 @@ use super::{
     },
 };
 use crate::{
-    stream_utils::{FixedRing, ScalarEntry, ScalarScanner},
+    stream_utils::{ScalarRing, ScalarScanner},
     types::{DetectorContext, DetectorMatch, StreamDetector, TtsrStreamSource},
 };
 pub const TAIL_RING_CAPACITY: usize = 512;
 pub struct CollapseState {
     pub scanner: ScalarScanner,
-    pub tail_ring: FixedRing<ScalarEntry>,
+    pub tail_ring: ScalarRing,
     pub run: DominantRunState,
     pub whitespace: WhitespaceFloodState,
     pub periods: ShortPeriodState,
@@ -33,7 +33,7 @@ pub struct CollapseState {
 pub fn create_collapse_state() -> CollapseState {
     CollapseState {
         scanner: ScalarScanner::default(),
-        tail_ring: FixedRing::new(TAIL_RING_CAPACITY),
+        tail_ring: ScalarRing::new(TAIL_RING_CAPACITY),
         run: create_dominant_run_state(),
         whitespace: create_whitespace_flood_state(),
         periods: create_short_period_state(),
@@ -64,7 +64,7 @@ impl StreamDetector<CollapseState> for CollapseDetector {
             state.tail_ring.push(entry.clone());
             let matched = update_dominant_run(&mut state.run, &entry)
                 .or_else(|| update_whitespace_flood(&mut state.whitespace, &entry))
-                .or_else(|| update_short_periods(&mut state.periods, &entry, &state.tail_ring))
+                .or_else(|| update_short_periods(&mut state.periods, &state.tail_ring))
                 .or_else(|| update_line_cycles(&mut state.lines, &entry))
                 .or_else(|| {
                     watch_paragraphs
