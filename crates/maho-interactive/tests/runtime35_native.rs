@@ -1000,11 +1000,21 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     fn assistant(text: &str) -> maho_agent::types::AgentMessage {
         serde_json::from_value(json!({"role":"assistant", "content":[{"type":"text", "text":text}], "api":"faux", "provider":"faux", "model":"faux-1", "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0})).expect("message")
     }
-    // The first row counts the others, so every update changes a row above the viewport.
-    fn answer(rows: usize) -> maho_agent::types::AgentMessage {
-        let mut paragraphs = vec![format!("patch: {rows} lines")];
-        paragraphs.extend((0..rows).map(|row| format!("row {row}")));
-        assistant(&paragraphs.join("\n\n"))
+    // A patch preview like upstream's: a count in the first row, above the viewport, and a window of
+    // the last lines whose wraps vary. Rows leave the window as others enter it, so no update is a
+    // plain append, which would scroll in place and leave nothing stale.
+    fn answer(streamed: usize) -> maho_agent::types::AgentMessage {
+        let mut rows = vec![
+            format!("patch: {streamed} lines"),
+            String::new(),
+            "```".to_owned(),
+        ];
+        for line in streamed - 26..streamed {
+            rows.push(format!("+ line {line}"));
+            rows.extend((0..line % 3).map(|part| format!("  wrap {line}.{part}")));
+        }
+        rows.push("```".to_owned());
+        assistant(&rows.join("\n"))
     }
     let (mut mode, _directory) = native_mode();
     mode.handle_ui_request(
@@ -1017,12 +1027,12 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
         mode.add_history_message(&assistant(&format!("history {index}")));
     }
     mode.handle_event(&AgentEvent::MessageStart {
-        message: answer(0),
+        message: answer(30),
         streaming: None,
     });
     let mode = Rc::new(RefCell::new(mode));
-    let stream = |rows: usize| {
-        let message = answer(rows);
+    let stream = |streamed: usize| {
+        let message = answer(streamed);
         let partial = message.as_assistant().expect("assistant").clone();
         mode.borrow_mut().handle_event(&AgentEvent::MessageUpdate {
             message,
@@ -1044,13 +1054,13 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     base.add_child(mode.clone() as Rc<RefCell<dyn Component>>);
     base.prepare_start();
     base.after_terminal_start(&mut terminal);
-    stream(20);
+    stream(30);
     base.do_render(&mut terminal);
     base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
 
     terminal.writes.clear();
-    for rows in 21..=23 {
-        stream(rows);
+    for streamed in 31..=33 {
+        stream(streamed);
         base.do_render(&mut terminal);
         base.handle_terminal_input("x", false);
         base.do_render(&mut terminal);
@@ -1061,7 +1071,7 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     );
 
     mode.borrow_mut().handle_event(&AgentEvent::MessageEnd {
-        message: answer(23),
+        message: answer(33),
     });
     base.set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     base.handle_terminal_input("x", false);
