@@ -9769,10 +9769,10 @@ mod handoff_tests {
         std::fs::write(root.join(".git"), "gitdir: worktrees/linked\n").unwrap();
         let head = admin.join("HEAD");
         std::fs::write(&head, "ref: refs/heads/feat/x\n").unwrap();
-        let canonical_root = std::fs::canonicalize(&root)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let canonical_root =
+            maho_core::paths::strip_verbatim_prefix(std::fs::canonicalize(&root).unwrap())
+                .to_string_lossy()
+                .to_string();
 
         let (core, _gate, _calls, _disposed) = gated_core(temp.path());
         let mut observer = peer(&core, "observer");
@@ -9910,8 +9910,13 @@ mod handoff_tests {
         worktree: &str,
         branch: &str,
     ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let record = next(reader).await;
+            let record = tokio::time::timeout_at(deadline, next(reader))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no session_status for {session_id} with worktree {worktree} and branch {branch}")
+                });
             if record["type"] == "session_status"
                 && record["subscriptionId"] == subscription_id
                 && record["sessionId"] == session_id

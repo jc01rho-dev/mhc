@@ -21,8 +21,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn read_internal_names(root: &Path) -> io::Result<Vec<String>> {
     let mut internal = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
+    for entry in std::fs::read_dir(root)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(crate::host_lifecycle::INTERNAL_HOST_DIR_PREFIX) {
             internal.push(name);
         }

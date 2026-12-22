@@ -535,11 +535,16 @@ fn defer_tracked_model(
         "set_model",
         Some(effect_answer(&status, req.session_id.as_deref(), false)),
     );
-    let cancel_ledger = Arc::clone(ledger);
+    // The waiting-model closures live inside the ledger, so they hold it weakly: a strong capture
+    // would keep the ledger and its session alive forever if the entry is never taken.
+    let cancel_ledger = Arc::downgrade(ledger);
     let cancel_session = Arc::clone(session);
     let cancel_effect_id = req.effect_id.clone();
     let cancel_expected = req.expected_durable.clone();
     let on_cancel: Arc<dyn Fn(EffectOutcome) + Send + Sync> = Arc::new(move |outcome| {
+        let Some(cancel_ledger) = cancel_ledger.upgrade() else {
+            return;
+        };
         if is_tracked_current(
             &cancel_ledger,
             cancel_session.as_ref(),
@@ -556,7 +561,7 @@ fn defer_tracked_model(
             );
         }
     });
-    let resume_ledger = Arc::clone(ledger);
+    let resume_ledger = Arc::downgrade(ledger);
     let resume_session = Arc::clone(session);
     let on_idle: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |waiting_id| {
         let Some(handle) = runtime
@@ -565,7 +570,9 @@ fn defer_tracked_model(
         else {
             return;
         };
-        let ledger = Arc::clone(&resume_ledger);
+        let Some(ledger) = resume_ledger.upgrade() else {
+            return;
+        };
         let session = Arc::clone(&resume_session);
         let resume_req = TrackedModelRequest {
             id: req.id.clone(),

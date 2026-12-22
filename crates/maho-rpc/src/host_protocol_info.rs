@@ -307,4 +307,23 @@ mod tests {
         .unwrap();
         assert_eq!(malformed.connection_id, None);
     }
+    /// senpi ef5aed6b07: only `restoring: true` is carried; `false`, a non-boolean and an absent key all read as
+    /// `None`.
+    #[test]
+    fn restoring_is_carried_only_when_the_reply_says_true() {
+        for (value, expected) in [
+            (json!(true), Some(true)),
+            (json!(false), None),
+            (json!("true"), None),
+        ] {
+            let host = parse_host_protocol_info(
+                &json!({"serverVersion":"v","capabilities":[],"restoring":value}),
+            )
+            .unwrap();
+            assert_eq!(host.restoring, expected, "restoring {value}");
+        }
+        let absent =
+            parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[]})).unwrap();
+        assert_eq!(absent.restoring, None);
+    }
 }

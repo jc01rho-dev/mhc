@@ -119,6 +119,11 @@ fn bootstrap(
         .ok_or_else(|| {
             InternalBootstrapError("internal_key_unavailable: invalid key descriptor".into())
         })?;
+    if !descriptor_is_open(fd) {
+        return Err(InternalBootstrapError(
+            "internal_key_unavailable: invalid key descriptor".into(),
+        ));
+    }
     let key_fd = adopt_key_descriptor(fd);
     let read_finished = arm_key_deadline();
     let mut lifetime_fd = None;
@@ -149,6 +154,15 @@ fn bootstrap(
         return Err(failure);
     }
     Ok(Some(InternalHostBootstrap { key, lifetime_fd }))
+}
+
+/// Whether `fd` is an open descriptor: `fcntl(F_GETFD)` answers `-1`/EBADF for a closed number, so a stale
+/// `SENPI_RPC_INTERNAL_KEY_FD` is refused before anything adopts or closes a descriptor it does not own.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn descriptor_is_open(fd: i32) -> bool {
+    // SAFETY: `fcntl(F_GETFD)` takes no pointers and only reports whether `fd` is open (`-1`/EBADF otherwise).
+    (unsafe { libc::fcntl(fd, libc::F_GETFD) }) != -1
 }
 
 /// Takes ownership of the key descriptor the supervisor named, so dropping it closes it exactly once.
@@ -197,6 +211,19 @@ mod tests {
         assert_eq!(bootstrap(&HashMap::new()), Ok(None));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_key_descriptor_above_the_minimum_is_rejected() {
+        // A number past any open-descriptor table: `fcntl(F_GETFD)` answers EBADF, so the bootstrap
+        // refuses before adopting (and closing) a descriptor it does not own.
+        let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), "2000000000".to_owned())]);
+        assert_eq!(
+            bootstrap(&env),
+            Err(InternalBootstrapError(
+                "internal_key_unavailable: invalid key descriptor".into()
+            ))
+        );
+    }
     #[cfg(unix)]
     #[test]
     fn an_invalid_key_descriptor_is_rejected() {

@@ -1040,8 +1040,10 @@ async fn dispatch_session_command(
         command.body,
         RpcCommandBody::Steer { .. } | RpcCommandBody::FollowUp { .. }
     ) {
-        return maho_agent::heap_future::heap_future(|| run_queued_input_command(session, command))
-            .await;
+        return maho_agent::heap_future::heap_future(|| {
+            run_queued_input_command(session, command, sink)
+        })
+        .await;
     }
     maho_agent::heap_future::heap_future(|| {
         handle_session_command_with_sink(
@@ -1512,6 +1514,7 @@ async fn run_prompt_command(
 async fn run_queued_input_command(
     session: &AgentSession,
     command: &RpcCommand,
+    sink: Option<RpcRecordSink>,
 ) -> Option<RpcResponse> {
     let (kind, message, images, enqueue_order, client_message_id, when_idle) = match &command.body {
         RpcCommandBody::Steer {
@@ -1593,18 +1596,52 @@ async fn run_queued_input_command(
                     person_started,
                     ..Default::default()
                 };
+                // A live connection's sink answers as soon as the session admits the input, like
+                // run_prompt_command, instead of holding the reply until the whole turn finishes.
+                let admitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                if let Some(sink) = sink {
+                    let admitted = admitted.clone();
+                    let id = command.id.clone();
+                    let session_id = command.session_id.clone();
+                    let kind_owned = kind.to_owned();
+                    options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
+                        if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        let disposition = match disposition {
+                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Queued => "queued",
+                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                        };
+                        let mut record = serde_json::json!({"type":"response","command":kind_owned,"success":true,"data":{"disposition":disposition}});
+                        if let Some(id) = &id {
+                            record["id"] = id.clone().into();
+                        }
+                        if let Some(session_id) = &session_id {
+                            record["sessionId"] = session_id.clone().into();
+                        }
+                        sink(record);
+                    }));
+                }
                 // Heap-allocated: the prompt future is large and would otherwise be materialized in this frame.
-                maho_agent::heap_future::heap_future(|| session.prompt(message, options))
-                    .await
-                    .map(|disposition| {
-                        Some(serde_json::json!({
-                            "disposition": match disposition {
-                                maho_core::agent_session::PromptDisposition::Started => "started",
-                                maho_core::agent_session::PromptDisposition::Queued => "queued",
-                                maho_core::agent_session::PromptDisposition::Handled => "handled",
-                            }
-                        }))
-                    })
+                let prompt = maho_agent::heap_future::heap_future(|| {
+                    session.prompt(message, options)
+                })
+                .await
+                .map(|disposition| {
+                    Some(serde_json::json!({
+                        "disposition": match disposition {
+                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Queued => "queued",
+                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                        }
+                    }))
+                });
+                // The admitted callback already answered this command; its own result is not a second reply.
+                if admitted.load(std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                prompt
             } else {
                 let options = QueuedInputOptions {
                     enqueue_order: enqueue_order.map(|order| order as u64),
@@ -7113,7 +7150,7 @@ mod connection_events_tests {
                         .await
                         .expect("native session");
                         let session = native.agent_session();
-                        let (rpc, _) = handler(session, &[]).await;
+                        let (rpc, records) = handler(session, &[]).await;
                         let invalid = answer(
                             &rpc,
                             serde_json::json!({"id":"w1","type":"steer","message":"hi","whenIdle":"bogus"}),
@@ -7133,13 +7170,26 @@ mod connection_events_tests {
                         assert_eq!(queued["success"], true);
                         assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
 
-                        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing) and returns a disposition.
-                        let started = answer(
-                            &rpc,
-                            serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"}),
-                        )
-                        .await;
+                        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing); the
+                        // connection's sink answers with the disposition as soon as the session admits the
+                        // input, so the dispatch itself carries no second response.
+                        let started_dispatch = rpc
+                            .handle_input_line(
+                                &serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"})
+                                    .to_string(),
+                            )
+                            .await
+                            .expect("dispatch");
+                        assert!(
+                            started_dispatch.is_none(),
+                            "the admitted callback already answered: {started_dispatch:?}"
+                        );
+                        let started = of_type(&records, "response")
+                            .into_iter()
+                            .find(|record| record["id"] == "w3")
+                            .expect("response record for w3");
                         assert_eq!(started["success"], true, "{started}");
+                        assert_eq!(started["command"], "steer", "{started}");
                         assert_eq!(started["data"]["disposition"], "started");
                         rpc.release().await;
                     });
@@ -7541,6 +7591,100 @@ mod connection_events_tests {
             .expect("server within bound")
             .expect("server task");
         assert_eq!(streams, 2);
+    }
+    /// `steer`/`follow_up` with `whenIdle: "start"` on a live connection answers as soon as the session
+    /// admits the input: the response arrives while the admitted turn is still at the provider, not when
+    /// the turn ends.
+    // Drives full native turns through RpcConnectionHandler::handle_input_line; in unoptimized
+    // debug builds that can exceed the default 2 MiB test thread stack (shipped binary uses 16 MiB).
+    #[test]
+    fn when_idle_start_answers_before_the_admitted_turn_ends() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+        let native = maho_test_support::faux_session::FauxSession::new(
+            maho_test_support::faux::FauxScript {
+                name: "when-idle-start-answers-early".into(),
+                prompt: String::new(),
+                responses: vec![
+                    maho_test_support::faux::FauxResponse {
+                        content: "steered ok".into(),
+                        stop_reason: "stop".into(),
+                    },
+                    maho_test_support::faux::FauxResponse {
+                        content: "followed up ok".into(),
+                        stop_reason: "stop".into(),
+                    },
+                ],
+            },
+        )
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (records_tx, mut records_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = RpcConnectionHandler::create(
+            session.clone(),
+            Arc::new(move |record| {
+                let _ = records_tx.send(record);
+            }),
+            Vec::new(),
+        )
+        .await;
+        for (id, kind, message) in [("s1", "steer", "go"), ("f1", "follow_up", "next")] {
+            let gate = native.hold_next_response();
+            let line =
+                serde_json::json!({"id":id,"type":kind,"message":message,"whenIdle":"start"})
+                    .to_string();
+            let dispatch = rpc.handle_input_line(&line);
+            tokio::pin!(dispatch);
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        record = records_rx.recv() => {
+                            let record = record.expect("record channel stays open");
+                            if record["type"] == "response" && record["id"] == id {
+                                break record;
+                            }
+                        }
+                        outcome = &mut dispatch => panic!(
+                            "{kind} dispatch ended ({outcome:?}) before its response record arrived"
+                        ),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{kind} answered within the bound"));
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["command"], kind, "{response}");
+            assert_eq!(response["data"]["disposition"], "started", "{response}");
+            // The admitted turn has reached the held provider response: it has not ended yet.
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
+                .await
+                .expect("provider entered the held response");
+            assert!(
+                session.is_streaming(),
+                "{kind} answered after the turn ended"
+            );
+            gate.release();
+            assert_eq!(
+                dispatch.await.expect("dispatch"),
+                None,
+                "the admitted callback already answered {kind}"
+            );
+        }
+        rpc.release().await;
+        native.close().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 }
 #[cfg(test)]

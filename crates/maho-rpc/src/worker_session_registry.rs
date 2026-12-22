@@ -432,9 +432,16 @@ impl WorkerSessionRegistry {
         let (handle, worker) = {
             let mut state = lock(&self.state);
             // Both checks run before the first await, so a concurrent open naming the same durable id
-            // finds this one recorded; re-opening the SAME path is an attach, not a collision.
-            if let Some(id) = &profile.durable_session_id {
-                if !valid_session_id(id) {
+            // finds this one recorded; re-opening the SAME path is an attach, not a collision. The
+            // profile id wins over the admitted header, as the in-process registry decides.
+            let opening_durable_id = profile
+                .durable_session_id
+                .clone()
+                .or_else(|| admitted_session_id.clone());
+            if let Some(id) = &opening_durable_id {
+                if let Some(requested_id) = &profile.durable_session_id
+                    && !valid_session_id(requested_id)
+                {
                     return Err(RpcSessionRegistryError::new(
                         "invalid_session_id",
                         None,
@@ -534,7 +541,7 @@ impl WorkerSessionRegistry {
                     },
                     identity: crate::session_registry::session_identity(&stored),
                     cwd: profile.runtime.cwd.clone(),
-                    durable_session_id: profile.durable_session_id.clone(),
+                    durable_session_id: opening_durable_id.clone(),
                     session_path: None,
                     profile: stored,
                     worker: Arc::clone(&worker),
@@ -624,18 +631,23 @@ impl WorkerSessionRegistry {
                 worker.quarantine();
                 return attached;
             }
-            // The worker resolved any alias and did not attach. Check and publish the admitted
-            // durable id atomically under the same lock before reserving or committing (senpi#3107).
-            if let Some(admitted) = &admitted_session_id {
-                assert_durable_id_available_in(&state.entries, admitted, Some(handle))?;
+            // The worker resolved any alias and did not attach. Check and publish the durable id
+            // (profile first, then the admitted header) atomically under the same lock before
+            // reserving or committing (senpi#3107), as the in-process registry does.
+            let opening_durable_id = profile
+                .durable_session_id
+                .clone()
+                .or_else(|| admitted_session_id.clone());
+            if let Some(opening) = &opening_durable_id {
+                assert_durable_id_available_in(&state.entries, opening, Some(handle))?;
             }
             let grant = state.reserve(handle, &path);
             if let Some(code) = grant.denial_code() {
                 return Err(RpcSessionRegistryError::new(code, None, None));
             }
             if let Some(entry) = state.entries.get_mut(handle) {
-                if let Some(admitted) = &admitted_session_id {
-                    entry.durable_session_id = Some(admitted.clone());
+                if let Some(opening) = &opening_durable_id {
+                    entry.durable_session_id = Some(opening.clone());
                 }
                 entry.close.reservation_key = Some(path.clone());
                 entry.requested_path_key = profile.session_path.as_ref().map(|_| path.clone());
@@ -1129,6 +1141,28 @@ mod tests {
         registry.states.insert("one".into(), RpcSessionState::Open);
         registry.reconcile("one", &live);
         assert_eq!(registry.reservations.count("one"), 0);
+    }
+    #[tokio::test]
+    async fn an_open_by_an_admitted_id_colliding_with_a_live_session_is_refused_before_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry_with_entry(RpcSessionState::Open, 1);
+        lock(&registry.state)
+            .entries
+            .get_mut("rpc-1")
+            .expect("rpc-1")
+            .durable_session_id = Some("dup-id".into());
+        let mut profile = RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = root.path().to_string_lossy().into_owned();
+        let error = registry
+            .open_session(profile, false, 0., false, Some("dup-id".into()), |_| {
+                panic!("a colliding admitted id must not allocate routes")
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "session_id_in_use");
+        assert_eq!(registry.size(), 1);
+        assert_eq!(lock(&registry.state).serial, 0);
     }
     #[test]
     fn assert_durable_id_available_rejects_live_collision_and_ignores_self_or_closed() {
