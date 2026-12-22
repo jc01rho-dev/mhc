@@ -200,7 +200,7 @@ mod tests {
         );
         assert_eq!(max_output_tokens_for_model("unknown", 200000), 65536);
         let m = thinking_level_map("deepseek/deepseek-v4-pro");
-        assert_eq!(m.len(), 6);
+        assert_eq!(m.len(), 7);
         for (level, value) in m {
             assert_eq!(
                 value,

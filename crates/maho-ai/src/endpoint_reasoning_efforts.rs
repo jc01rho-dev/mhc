@@ -75,7 +75,15 @@ pub fn parse_endpoint_reasoning_efforts(value: &Value) -> Option<EndpointReasoni
         });
     }
     let mut thinking_level_map = ThinkingLevelMap::new();
-    for level in ModelThinkingLevel::ALL {
+    for level in [
+        ModelThinkingLevel::Off,
+        ModelThinkingLevel::Minimal,
+        ModelThinkingLevel::Low,
+        ModelThinkingLevel::Medium,
+        ModelThinkingLevel::High,
+        ModelThinkingLevel::Xhigh,
+        ModelThinkingLevel::Max,
+    ] {
         let spelling = advertised
             .iter()
             .find(|(known, _)| *known == level)

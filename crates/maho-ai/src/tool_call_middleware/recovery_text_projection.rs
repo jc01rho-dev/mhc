@@ -14,7 +14,7 @@ use crate::tool_call_middleware::stream_wrapper_shared::StreamMessageProjection;
 use crate::tool_call_middleware::types::{
     ParserOptions, RecoveryProtocol, StreamParserEvent, ToolCallFormat,
 };
-use crate::types::{AssistantMessage, Tool};
+use crate::types::{AssistantMessage, ContentBlock, Tool};
 
 type CreateParserFn = Arc<dyn Fn(Vec<Tool>) -> Box<dyn RecoveryStreamParser + Send> + Send + Sync>;
 
@@ -39,6 +39,7 @@ pub struct RecoveryTextProjection {
     mask: RecoveryCodeMask,
     active_invoke: bool,
     text_buffer: String,
+    received: String,
     saw_tool_call: bool,
     finished: bool,
 }
@@ -60,6 +61,7 @@ impl RecoveryTextProjection {
             mask: create_recovery_code_mask(),
             active_invoke: false,
             text_buffer: String::new(),
+            received: String::new(),
             saw_tool_call: false,
             finished: false,
         }
@@ -82,6 +84,7 @@ impl RecoveryTextProjection {
         native_projection: &mut RecoveryNativeProjection,
         text: &str,
     ) -> bool {
+        self.received.push_str(text);
         for character in text.chars() {
             let options = (self.active_invoke || self.parser.in_arguments()).then_some(
                 RecoveryCodeMaskFeedOptions {
@@ -98,6 +101,43 @@ impl RecoveryTextProjection {
         self.saw_tool_call
     }
 
+    /// Responses may supply the entire answer, or just its missing tail, at output_item.done.
+    pub fn complete(
+        &mut self,
+        projection: &mut StreamMessageProjection,
+        native_projection: &mut RecoveryNativeProjection,
+        content: &str,
+        source: &AssistantMessage,
+    ) -> bool {
+        if let Some(tail) = content.strip_prefix(self.received.as_str()) {
+            let tail = tail.to_owned();
+            self.feed(projection, native_projection, &tail);
+        } else if self.pending_replay() {
+            // A terminal correction invalidates a held candidate.
+            let events = self.parser.interrupt();
+            self.project_parser_events(projection, native_projection, events, self.protocol);
+        }
+        let original = match source.content.get(self.inner_index) {
+            Some(ContentBlock::Text(text)) => Some(text),
+            _ => None,
+        };
+        if let (Some(original), Some(ContentBlock::Text(projected))) =
+            (original, projection.message.content.last_mut())
+            && projected.text == content
+            && original
+                .text_signature
+                .as_deref()
+                .is_some_and(|signature| !signature.is_empty())
+        {
+            projected.text_signature = original.text_signature.clone();
+        }
+        self.saw_tool_call
+    }
+
+    pub fn pending_replay(&self) -> bool {
+        self.parser.in_arguments()
+    }
+
     pub fn finish(
         &mut self,
         projection: &mut StreamMessageProjection,
@@ -110,12 +150,18 @@ impl RecoveryTextProjection {
         for segment in self.mask.finish() {
             self.process_segment(projection, native_projection, segment);
         }
-        if self.protocol == RecoveryProtocol::GoogleReplay && !normal_stop {
+        let replay = self.pending_replay();
+        if replay && !normal_stop {
             let events = self.parser.interrupt();
-            self.project_parser_events(projection, native_projection, events);
+            self.project_parser_events(projection, native_projection, events, self.protocol);
         }
         let events = self.parser.finish();
-        self.project_parser_events(projection, native_projection, events);
+        let protocol = if replay {
+            RecoveryProtocol::Replay
+        } else {
+            self.protocol
+        };
+        self.project_parser_events(projection, native_projection, events, protocol);
         self.flush_text(projection);
         projection.finish_text();
         native_projection.extend_text(&projection.message, self.inner_index);
@@ -131,11 +177,11 @@ impl RecoveryTextProjection {
     ) {
         if segment.recovery_boundary {
             let events = self.parser.interrupt();
-            self.project_parser_events(projection, native_projection, events);
+            self.project_parser_events(projection, native_projection, events, self.protocol);
         }
         if segment.scan {
             let events = self.parser.feed(&segment.text);
-            self.project_parser_events(projection, native_projection, events);
+            self.project_parser_events(projection, native_projection, events, self.protocol);
         } else {
             self.text_buffer.push_str(&segment.text);
         }
@@ -146,8 +192,9 @@ impl RecoveryTextProjection {
         projection: &mut StreamMessageProjection,
         native_projection: &mut RecoveryNativeProjection,
         events: Vec<StreamParserEvent>,
+        protocol: RecoveryProtocol,
     ) {
-        for event in native_projection.assign_recovered_ids(events) {
+        for event in native_projection.assign_recovered_ids(events, protocol) {
             if let StreamParserEvent::Text { text } = event {
                 self.text_buffer.push_str(&text);
                 continue;
@@ -163,7 +210,7 @@ impl RecoveryTextProjection {
             if is_end {
                 self.active_invoke = false;
                 for tool_call in &result.completed_tool_calls {
-                    append_recovery_diagnostic(projection, tool_call, self.protocol);
+                    append_recovery_diagnostic(projection, tool_call, protocol);
                 }
             }
         }

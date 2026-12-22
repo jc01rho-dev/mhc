@@ -1175,7 +1175,8 @@ impl McpClient {
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_owned);
                     if let Some(owner) = weak.upgrade() {
-                        end.fail(owner.http_status_error(status, www.as_deref()));
+                        let oauth = owner.auth.read().await.is_some();
+                        end.fail(owner.http_status_error(status, www.as_deref(), oauth));
                     }
                     return;
                 }
@@ -1247,15 +1248,12 @@ impl McpClient {
             result.retriable = !terminal;
             result
         })?;
-        let tokens = tokens.ok_or_else(|| {
-            failure(
-                &self.server,
-                McpErrorKind::Auth,
-                format!("MCP server {} requires authorization", self.server),
-                "request",
-            )
-        })?;
-        Ok(request.bearer_auth(tokens.access_token))
+        // Upstream SDK `_commonHeaders`: a stored token is sent when there is one; without one the request goes
+        // out unauthenticated and only a 401/403 challenge starts authorization.
+        match tokens {
+            Some(tokens) => Ok(request.bearer_auth(tokens.access_token)),
+            None => Ok(request),
+        }
     }
     /// Legacy SSE: POST one JSON-RPC message to the announced endpoint; its reply, if any, arrives
     /// on the stream. The wait for the endpoint is bounded by the caller's request timeout.
@@ -1320,7 +1318,8 @@ impl McpClient {
             .get("www-authenticate")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        Err(self.http_status_error(status, www.as_deref()))
+        let oauth = self.auth.read().await.is_some();
+        Err(self.http_status_error(status, www.as_deref(), oauth))
     }
     fn with_protocol_version(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self
@@ -1380,16 +1379,12 @@ impl McpClient {
                 result.retriable = !terminal;
                 result
             })?;
-            let tokens = tokens.ok_or_else(|| {
-                failure(
-                    &self.server,
-                    McpErrorKind::Auth,
-                    format!("MCP server {} requires authorization", self.server),
-                    "request",
-                )
-            })?;
-            sent_access_token = Some(tokens.access_token.clone());
-            request = request.bearer_auth(tokens.access_token);
+            // Upstream SDK `_commonHeaders`: a stored token is sent when there is one; without one the request
+            // goes out unauthenticated and only a 401/403 challenge starts authorization.
+            if let Some(tokens) = tokens {
+                sent_access_token = Some(tokens.access_token.clone());
+                request = request.bearer_auth(tokens.access_token);
+            }
         }
         if let Some(id) = session.read().await.as_ref() {
             request = request.header("mcp-session-id", id);
@@ -1402,10 +1397,21 @@ impl McpClient {
             .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))?;
         Ok((response, sent_access_token))
     }
-    fn http_status_error(&self, status: u16, www_authenticate: Option<&str>) -> McpError {
+    /// `oauth`: an OAuth manager is attached. Upstream `send` answers its 403 `insufficient_scope` with
+    /// `auth()`, and an authorization that does not complete throws `UnauthorizedError`, so it is an auth failure.
+    fn http_status_error(
+        &self,
+        status: u16,
+        www_authenticate: Option<&str>,
+        oauth: bool,
+    ) -> McpError {
+        let challenge = www_authenticate.and_then(crate::auth::challenge::parse_www_authenticate);
+        let insufficient_scope = challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.error.as_deref() == Some("insufficient_scope"));
         let mut error = failure(
             &self.server,
-            if status == 401 {
+            if status == 401 || (status == 403 && oauth && insufficient_scope) {
                 McpErrorKind::Auth
             } else {
                 McpErrorKind::Protocol
@@ -1422,7 +1428,7 @@ impl McpClient {
                 crate::auth::oauth::record_challenge(url.as_str(), Some(raw));
             }
             cause["wwwAuthenticate"] = Value::String(raw.into());
-            if let Some(challenge) = crate::auth::challenge::parse_www_authenticate(raw)
+            if let Some(challenge) = challenge
                 && !challenge.scopes.is_empty()
             {
                 cause["requiredScopes"] = json!(challenge.scopes);
@@ -1509,7 +1515,7 @@ impl McpClient {
                         continue;
                     }
                 }
-                return Err(self.http_status_error(status, www.as_deref()));
+                return Err(self.http_status_error(status, www.as_deref(), auth.is_some()));
             };
             if let Some(id) = response
                 .headers()
@@ -1937,16 +1943,20 @@ impl McpClient {
                     request = request.header("last-event-id", id);
                 }
                 if let Some(refresh) = owner.auth.read().await.as_ref() {
+                    // Upstream `_startOrAuthSse` opens the stream with `_commonHeaders`: no stored token, no header.
                     match refresh.ensure_fresh().await {
                         Ok(Some(tokens)) => request = request.bearer_auth(tokens.access_token),
-                        _ => return,
+                        Ok(None) => {}
+                        Err(_) => return,
                     }
                 }
                 let notifications = owner.notifications.clone();
                 drop(owner);
                 match request.send().await {
+                    // A 401 here asks for authorization, which only `/mcp auth-start` begins: retrying cannot help.
                     Ok(response)
-                        if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
+                        if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                            || response.status() == reqwest::StatusCode::UNAUTHORIZED =>
                     {
                         return;
                     }

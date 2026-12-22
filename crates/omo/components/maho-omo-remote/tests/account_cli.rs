@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use device_service_core::hand_device_keys::device_service_endpoint_path;
 use device_service_core::local_api::LocalApiError;
 use maho_omo_remote::account_cli::{
-    AccountCommandDependencies, RefreshOutcome, logout_account_session, run_account_verb,
+    AccountCommandDependencies, RefreshOutcome, account_store_failure, logout_account_session,
+    run_account_verb,
 };
 use maho_omo_remote::account_devices::{AccountRequest, DEVICES_USAGE};
 use maho_omo_remote::account_store::{
@@ -454,6 +455,45 @@ async fn storage_failures_report_exact_exit_codes_without_second_read_including_
         vec!["get"],
         "#14711: logout makes one store call and clears nothing on store-unavailable"
     );
+}
+
+#[tokio::test]
+async fn a_refused_keychain_delete_projects_to_exit_eleven_with_the_osstatus() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    *lock(&store.read_err) = Some(AccountStoreError::DeleteRefused(
+        "refused".into(),
+        Some(-25293),
+    ));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+
+    let (code, out, err) = h.run(&["show"], None).await;
+    assert_eq!(code, AccountExit::DeleteRefused.code(), "exit 11");
+    assert_eq!(
+        out,
+        vec![json!({ "keychain": "delete-refused", "osStatus": -25293 })]
+    );
+    assert!(err.join("\n").contains("refused"));
+
+    // A refusal with no OSStatus still projects to exit 11, without the osStatus key.
+    let code = account_store_failure(
+        &h.deps,
+        &AccountStoreError::DeleteRefused("refused".into(), None),
+    );
+    assert_eq!(code, AccountExit::DeleteRefused.code());
+
+    // Logout keeps the store-unavailable exit (9), never 11, for a read-path refusal.
+    *lock(&store.read_err) = Some(AccountStoreError::DeleteRefused(
+        "refused".into(),
+        Some(-25293),
+    ));
+    lock(&store.calls).clear();
+    let logout_code = logout_account_session(&h.deps).await;
+    assert_eq!(logout_code, AccountExit::StoreUnavailable.code());
 }
 
 #[tokio::test]
@@ -1067,4 +1107,289 @@ async fn session_failure_with_a_journal_deadline_reports_uncertain_with_the_dead
         vec![json!({ "uncertain": { "deadline": iso_at(42_000) } })],
         "the journal deadline is formatted into the uncertain payload"
     );
+}
+
+// --- upstream account-cli-help.test.ts port (#17043, upstream 1e730e7287) ---
+
+/// Credential material the seeded store holds; no help or invalid-flag answer may echo it.
+const HELP_SECRETS: &[&str] = &[
+    "at-dev_seeded_17043",
+    "rt-seeded",
+    "c2lnbmluZw==",
+    "c2VhbGluZw==",
+];
+
+/// The default `Harness` stdout sink parses each line as JSON and silently drops plain-text help
+/// lines. This installs a raw sink that keeps every output line so help answers are asserted.
+fn capture_raw_output(h: &mut Harness) -> Arc<Mutex<Vec<String>>> {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    h.deps.output = Arc::new(move |line: &str| {
+        lock(&sink).push(line.to_owned());
+    });
+    lines
+}
+
+#[tokio::test]
+async fn account_help_prints_before_any_store_stdin_or_network_side_effect() {
+    // Upstream `helpMatrix` (33 cases) minus the four `sign-in` cases: the fork has no sign-in
+    // verb, so `mhc account sign-in --help` stays on the unknown-verb invalid arm (see the module
+    // docs in account_usage.rs). Every supported verb answers help with exit 0, no stderr, one
+    // stdout call, and zero store/request side effects.
+    let matrix: &[(&[&str], &str)] = &[
+        (&["--help"][..], "usage: omo account"),
+        (&["-h"][..], "usage: omo account"),
+        (&["show", "--help"][..], "show"),
+        (&["show", "-h"][..], "show"),
+        (&["show", "--account", "acct-1", "--help"][..], "show"),
+        (&["adopt", "--help"][..], "adopt"),
+        (&["adopt", "-h"][..], "adopt"),
+        (&["adopt", "--replace", "--help"][..], "adopt"),
+        (&["token", "--help"][..], "token"),
+        (&["token", "-h"][..], "token"),
+        (&["export", "--help"][..], "export"),
+        (&["export", "-h"][..], "export"),
+        (&["forget", "--help"][..], "forget"),
+        (&["forget", "-h"][..], "forget"),
+        (
+            &["forget", "--device", "dev_seeded_17043", "--help"][..],
+            "forget",
+        ),
+        (&["devices", "--help"][..], "devices"),
+        (&["devices", "-h"][..], "devices"),
+        (&["devices", "revoke", "--help"][..], "devices revoke"),
+        (&["devices", "revoke", "-h"][..], "devices revoke"),
+        (
+            &["devices", "revoke", "dev_other", "--help"][..],
+            "devices revoke",
+        ),
+        (&["retire-sync", "--help"][..], "retire-sync"),
+        (&["retire-sync", "-h"][..], "retire-sync"),
+        (
+            &["retire-sync", "--account", "acct-1", "--help"][..],
+            "retire-sync",
+        ),
+        (&["store", "--help"][..], "store"),
+        (&["store", "-h"][..], "store"),
+        (&["store", "status", "--help"][..], "store"),
+        (&["store", "enable", "-h"][..], "store"),
+        (&["store", "disable", "--help"][..], "store"),
+        (&["store", "disable", "--discard", "-h"][..], "store"),
+    ];
+
+    for &(args, token) in matrix {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryStore::new(Some(credential("dev_seeded_17043", 3_600_000, "rt-seeded")));
+        let mut h = Harness::new(
+            Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+            dir.path(),
+            &dir.path().join("pins"),
+        );
+        let raw = capture_raw_output(&mut h);
+        let (code, out, err) = h.run(args, None).await;
+
+        assert_eq!(code, AccountExit::Ok.code(), "help exit 0 for {args:?}");
+        let lines = lock(&raw).clone();
+        assert_eq!(
+            lines.len(),
+            1,
+            "help makes exactly one output call for {args:?}: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("usage: omo account"),
+            "{args:?}: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(token),
+            "{args:?} expected token {token:?}: {}",
+            lines[0]
+        );
+        assert!(
+            err.is_empty(),
+            "help writes no stderr for {args:?}: {err:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "help is plain text, not a JSON line, for {args:?}: {out:?}"
+        );
+        assert!(
+            store.calls().is_empty(),
+            "help touches no store for {args:?}: {:?}",
+            store.calls()
+        );
+        assert!(
+            h.requests().is_empty(),
+            "help sends no request for {args:?}"
+        );
+        let current = store.current().expect("the seeded credential stays stored");
+        assert_eq!(current.device.id, "dev_seeded_17043");
+        assert_eq!(current.refresh_token, "rt-seeded");
+        let combined = format!("{}\n{}", lines.join("\n"), err.join("\n"));
+        for &secret in HELP_SECRETS {
+            assert!(
+                !combined.contains(secret),
+                "help output leaks {secret} for {args:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_unknown_flags_fail_closed_without_store_or_network_side_effects() {
+    // Upstream `unknownFlagsMatrix` (42 cases) minus the three `sign-in` cases (the fork has no
+    // sign-in verb). Every case exits 2, writes no stdout JSON, reports a stderr error, and leaves
+    // the seeded store and the request log untouched.
+    let matrix: &[&[&str]] = &[
+        &["export", "--dry-run"][..],
+        &["export", "--check"][..],
+        &["export", "--json"][..],
+        &["export", "--no-print"][..],
+        &["export", "-v"][..],
+        &["export", "unexpected-arg"][..],
+        &["export", "--", "--help"][..],
+        &["token", "--dry-run"][..],
+        &["token", "--check"][..],
+        &["token", "--json"][..],
+        &["token", "--bogus"][..],
+        &["token", "-v"][..],
+        &["token", "unexpected-arg"][..],
+        &["show", "--bogus"][..],
+        &["show", "--json"][..],
+        &["show", "--account"][..],
+        &["show", "--account", ""][..],
+        &["show", "--account", "--other"][..],
+        &["show", "--account", "acct-1", "--extra"][..],
+        &["adopt", "--bogus"][..],
+        &["adopt", "--dry-run"][..],
+        &["adopt", "--replace", "--bogus"][..],
+        &["forget", "--bogus"][..],
+        &["forget", "--device"][..],
+        &["forget", "--device", "--other"][..],
+        &["forget", "--device", "dev-1", "--extra"][..],
+        &["devices", "--bogus"][..],
+        &["devices", "revoke"][..],
+        &["devices", "revoke", "--bogus"][..],
+        &["devices", "revoke", "dev-1", "--extra"][..],
+        &["retire-sync", "--bogus"][..],
+        &["retire-sync", "--account"][..],
+        &["retire-sync", "--account", "--other"][..],
+        &["store", "--bogus"][..],
+        &["store", "status", "--extra"][..],
+        &["store", "enable", "--extra"][..],
+        &["store", "disable", "--bogus"][..],
+        &["unknown-verb", "--help"][..],
+        &["unknown-verb", "-h"][..],
+    ];
+
+    for &args in matrix {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryStore::new(Some(credential("dev_seeded_17043", 3_600_000, "rt-seeded")));
+        let mut h = Harness::new(
+            Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+            dir.path(),
+            &dir.path().join("pins"),
+        );
+        let (code, out, err) = h.run(args, None).await;
+
+        assert_eq!(
+            code,
+            AccountExit::Invalid.code(),
+            "unknown flags exit 2 for {args:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "invalid flags write no stdout JSON for {args:?}: {out:?}"
+        );
+        assert!(
+            !err.is_empty(),
+            "invalid flags report a stderr error for {args:?}"
+        );
+        assert!(
+            store.calls().is_empty(),
+            "invalid flags touch no store for {args:?}: {:?}",
+            store.calls()
+        );
+        assert!(
+            h.requests().is_empty(),
+            "invalid flags send no request for {args:?}"
+        );
+        let current = store.current().expect("the store is left intact");
+        assert_eq!(current.device.id, "dev_seeded_17043");
+        assert_eq!(current.refresh_token, "rt-seeded");
+        let stdout = out
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!("{stdout}\n{}", err.join("\n"));
+        for &secret in HELP_SECRETS {
+            assert!(
+                !combined.contains(secret),
+                "error output leaks {secret} for {args:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn token_answers_terms_not_accepted_and_restores_credential() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 1_000, "rt-stale")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Refused {
+                status: 403,
+                code: "terms_not_accepted".into(),
+            }
+        })
+    });
+    let (code, out, err) = h.run(&["token"], None).await;
+    assert_eq!(code, AccountExit::TermsNotAccepted.code(), "exit 12");
+    assert_eq!(code, 12);
+    assert_eq!(out, vec![json!({ "terms": "not_accepted" })]);
+    assert!(!err.is_empty(), "message reported: {err:?}");
+    assert!(h.requests().is_empty(), "no request on refusal");
+    assert_eq!(
+        store.current().and_then(|c| c.refresh_state),
+        None,
+        "pre-send credential is restored"
+    );
+    assert!(store.current().is_some(), "credential not cleared");
+}
+
+#[tokio::test]
+async fn devices_answers_terms_not_accepted_and_restores_credential() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 1_000, "rt-stale")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Refused {
+                status: 403,
+                code: "terms_not_accepted".into(),
+            }
+        })
+    });
+    let (code, out, err) = h.run(&["devices"], None).await;
+    assert_eq!(code, AccountExit::TermsNotAccepted.code(), "exit 12");
+    assert_eq!(code, 12);
+    assert_eq!(out, vec![json!({ "terms": "not_accepted" })]);
+    assert!(!err.is_empty(), "message reported: {err:?}");
+    assert!(h.requests().is_empty(), "no request on refusal");
+    assert_eq!(
+        store.current().and_then(|c| c.refresh_state),
+        None,
+        "pre-send credential is restored"
+    );
+    assert!(store.current().is_some(), "credential not cleared");
 }

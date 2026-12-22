@@ -161,6 +161,7 @@ fn legacy_cache(config_hash: &str, credential_identity: &str) -> McpCatalogCache
                 resource_templates: Vec::new(),
                 prompts: vec![],
                 instructions: None,
+                list_cache_hints: None,
             },
         )]),
     }

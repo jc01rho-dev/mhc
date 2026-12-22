@@ -242,7 +242,10 @@ impl StreamEventContext {
                     partial: self.output.clone(),
                 })
             }
-            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => None,
+            ContentBlock::Image(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
+            | ContentBlock::ProviderNative(_) => None,
         };
         self.indices[position] = None;
         event

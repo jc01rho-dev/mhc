@@ -178,7 +178,7 @@ fn parse_model_selector(
         colon > slash
             && matches!(
                 &selector[colon + 1..],
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
             )
     });
     let display = colon.map_or(selector, |colon| &selector[..colon]);

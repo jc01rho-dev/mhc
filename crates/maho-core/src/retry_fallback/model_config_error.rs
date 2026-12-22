@@ -72,7 +72,10 @@ mod tests {
         message.model = "m".into();
         message.error_message = Some("x".repeat(600));
         assert!(!is_model_config_failure(&message));
-        message.error_cause = Some(AssistantErrorCause::ModelConfig { model: "m".into() });
+        message.error_cause = Some(AssistantErrorCause::ModelConfig {
+            model: "m".into(),
+            pool_empty: None,
+        });
         assert!(is_model_config_failure(&message));
         let mut reporter = ModelConfigErrorReporter::default();
         let event = reporter.report(&message, "s").expect("first");

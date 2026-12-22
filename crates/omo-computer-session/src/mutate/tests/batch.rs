@@ -129,6 +129,65 @@ fn a_reply_whose_effect_did_not_hold_stops_the_cell() {
 }
 
 #[test]
+fn batch_halts_on_non_holding_effect_and_skips_later_steps() {
+    for (non_holding, expected) in [
+        (
+            report("partial", json!({ "delivered": { "count": 1, "of": 2 } })),
+            Effect::Partial,
+        ),
+        (report("suspected_noop", json!({})), Effect::SuspectedNoop),
+        (
+            ExecReply(Some(
+                serde_json::from_value(json!({
+                    "disposition": { "delivery": "not_delivered", "retry": "safe" },
+                    "effect": "refused",
+                    "route": "background_window",
+                    "evidence": [],
+                    "observation": { "untrustedText": true },
+                }))
+                .expect("a valid refused report"),
+            )),
+            Effect::Refused,
+        ),
+    ] {
+        let steps = vec![
+            BatchStep::Click(Box::new(click("nh-1"))),
+            BatchStep::Click(Box::new(click("nh-2"))),
+            BatchStep::TypeText(params(json!({ "target": "101", "text": "never" }))),
+            BatchStep::Click(Box::new(click("nh-4"))),
+        ];
+        let mut executed = 0usize;
+        let (outcomes, stop) = batch::run_steps(steps, SKIP, |_step| {
+            executed += 1;
+            match executed {
+                1 => Ok(report("unverifiable", json!({}))),
+                2 => Ok(non_holding.clone()),
+                other => panic!("later step {other} must not execute after non-holding effect"),
+            }
+        });
+        assert_eq!(executed, 2);
+        assert_eq!(outcomes.len(), 4);
+        assert!(matches!(outcomes[0], StepOutcome::Done(_)));
+        assert!(matches!(outcomes[1], StepOutcome::Done(_)));
+        for skipped in &outcomes[2..] {
+            assert_eq!(
+                skipped,
+                &StepOutcome::Skipped {
+                    text: SKIP.to_owned()
+                }
+            );
+        }
+        assert_eq!(
+            stop,
+            Some(CellStop {
+                step: 2,
+                effect: expected,
+            })
+        );
+    }
+}
+
+#[test]
 fn session_open_and_idle_exit_sweep_the_artifact_dir() {
     let run = Run::new();
     let mut session = run.session(Box::new(run.fake()));

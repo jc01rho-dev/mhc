@@ -636,8 +636,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_by_device_service_is_registered_for_account_and_decided_on_every_surface() {
-        // #13858: the code belongs to the account namespace and is registered, not held.
+    fn held_by_device_service_is_registered_for_account() {
+        // #13858: the code belongs to the account namespace and is registered, not held (mhc has no separate exit/surfaces table).
         let entry = code_entry("held_by_device_service").expect("held_by_device_service");
         assert!(entry.namespaces.contains(&"account"));
         assert!(held_code("held_by_device_service").is_none());

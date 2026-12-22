@@ -355,10 +355,14 @@ function isOptionalMention(content, index) {
   return (CONDITIONAL_WORD.test(sentence) && AVAILABILITY_WORD.test(sentence)) || /\bif available\b/i.test(sentence);
 }
 
+function parsedSkillName(reference) {
+  return reference.includes("/") ? reference.split("/")[0] : reference;
+}
+
 function isProjectLocalSkill(sentence, name) {
   for (const pattern of [BACKTICK_THEN_SKILL, SKILL_THEN_BACKTICK]) {
     for (const match of sentence.matchAll(pattern)) {
-      if (match[1] !== name) continue;
+      if (parsedSkillName(match[1] ?? "") !== name) continue;
       if (
         PROJECT_LOCAL_PREFIX.test(sentence.slice(0, match.index)) ||
         PROJECT_LOCAL_SUFFIX.test(sentence.slice(match.index + match[0].length))
@@ -440,7 +444,7 @@ export function auditFileContent({ filePath, content, skillRoot, repoRoot, catal
       continue;
     }
 
-    const name = raw.reference.includes("/") ? raw.reference.split("/")[0] : raw.reference;
+    const name = parsedSkillName(raw.reference);
     if (PLACEHOLDER_NAMES.has(name) || isTemplated(name) || !SKILL_NAME_SHAPE.test(name)) continue;
 
     if (raw.referenceClass === "agent-name") {

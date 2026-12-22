@@ -77,7 +77,7 @@ class Computer(_Target[Result]):
     """The computer global for a single eval bridge."""
 
     def window(self, window_id: str) -> _Target[Result]:
-        if not window_id or not window_id.strip():
+        if not isinstance(window_id, str) or not window_id.strip():
             raise TypeError("Expected window ID")
         return _Target(self._tool, window_id)
 

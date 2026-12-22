@@ -86,6 +86,7 @@ pub fn thinking_level_name(level: maho_ext_api::ThinkingLevel) -> &'static str {
         maho_ext_api::ThinkingLevel::High => "high",
         maho_ext_api::ThinkingLevel::Xhigh => "xhigh",
         maho_ext_api::ThinkingLevel::Max => "max",
+        maho_ext_api::ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -209,9 +210,18 @@ mod tests {
                 maho_ext_api::ThinkingLevel::High,
                 maho_ext_api::ThinkingLevel::Xhigh,
                 maho_ext_api::ThinkingLevel::Max,
+                maho_ext_api::ThinkingLevel::Persistent,
             ]
             .map(thinking_level_name),
-            ["minimal", "low", "medium", "high", "xhigh", "max"]
+            [
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "persistent",
+            ]
         );
     }
 }

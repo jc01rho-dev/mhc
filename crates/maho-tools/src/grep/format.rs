@@ -223,7 +223,7 @@ mod tests {
     fn text(blocks: &[ToolContent]) -> &str {
         match &blocks[0] {
             ToolContent::Text { text, .. } => text,
-            ToolContent::Image { .. } => "",
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => "",
         }
     }
 
@@ -255,7 +255,9 @@ mod tests {
                 footer,
                 "[grep: matches=0 files=0 searched=398 elapsedMs=5 engine=native nextSkip=none complete=false total=1533 resume=\"logs/0398.jsonl\"]"
             ),
-            ToolContent::Image { .. } => panic!("footer is model text"),
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                panic!("footer is model text")
+            }
         }
     }
 
@@ -292,7 +294,9 @@ mod tests {
                     "[grep: matches=0 files=0 searched=4 elapsedMs=5 engine=native nextSkip=none]"
                 );
             }
-            ToolContent::Image { .. } => panic!("footer is model text"),
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                panic!("footer is model text")
+            }
         }
     }
 

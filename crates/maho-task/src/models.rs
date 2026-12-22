@@ -7,7 +7,16 @@ use maho_model_select::{
 use serde_json::Value;
 
 /// Thinking levels the child CLI accepts (`--thinking`).
-pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: &[&str] = &[
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// What the caller asked for.
 #[derive(Clone, Debug, Default)]

@@ -96,7 +96,9 @@ fn output(result: &ToolResult) -> String {
         .iter()
         .filter_map(|c| match c {
             ToolContent::Text { text, .. } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")

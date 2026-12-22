@@ -496,15 +496,18 @@ impl JavaScriptLauncher {
     /// The session-start environment with the selected model's keys in place of the original ones.
     fn kernel_session_env(&self) -> Option<SessionEnvironment> {
         let model_env = self.model_env.lock().expect("model environment").clone();
-        self.session_env.clone().map(|mut env| {
-            if let Some(model_env) = model_env {
+        match (self.session_env.clone(), model_env) {
+            (Some(mut env), Some(model_env)) => {
                 for key in crate::kernels::session_env::MODEL_ENVIRONMENT_KEYS {
                     env.remove(key);
                 }
                 env.extend(model_env);
+                Some(env)
             }
-            env
-        })
+            (Some(env), None) => Some(env),
+            (None, Some(model_env)) => Some(model_env),
+            (None, None) => None,
+        }
     }
 
     async fn start(

@@ -133,7 +133,7 @@ pub fn spawned_by_ignored_warning(args: &Args) -> Option<&'static str> {
 pub fn is_valid_thinking_level(value: &str) -> bool {
     matches!(
         value,
-        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
     )
 }
 impl Args {
@@ -469,7 +469,7 @@ pub fn parse_args_with_options(
                             if is_valid_thinking_level(value) {
                                 result.thinking = Some(value.to_owned());
                             } else {
-                                result.diagnostic(false, format!("Invalid thinking level \"{value}\". Valid values: off, minimal, low, medium, high, xhigh, max"));
+                                result.diagnostic(false, format!("Invalid thinking level \"{value}\". Valid values: off, minimal, low, medium, high, xhigh, max, persistent"));
                             }
                         }
                         "--export" => result.export = Some(value.to_owned()),

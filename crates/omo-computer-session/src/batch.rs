@@ -54,9 +54,11 @@ pub(crate) fn stop_at(index: usize, reply: &ExecReply) -> Option<CellStop> {
     })
 }
 
-/// Runs `steps` in order, halting at the first failure or at the first step whose effect did
-/// not hold.
-pub fn run(session: &mut Session, steps: Vec<BatchStep>, skip_text: &str) -> BatchOutcome {
+pub(crate) fn run_steps(
+    steps: Vec<BatchStep>,
+    skip_text: &str,
+    mut execute: impl FnMut(BatchStep) -> Result<ExecReply, Refused>,
+) -> (Vec<StepOutcome>, Option<CellStop>) {
     let mut outcomes = Vec::with_capacity(steps.len());
     let mut halted = false;
     let mut stop: Option<CellStop> = None;
@@ -67,11 +69,7 @@ pub fn run(session: &mut Session, steps: Vec<BatchStep>, skip_text: &str) -> Bat
             });
             continue;
         }
-        let result = match step {
-            BatchStep::Click(params) => session.click(*params),
-            BatchStep::TypeText(params) => session.type_text(params),
-        };
-        outcomes.push(match result {
+        outcomes.push(match execute(step) {
             Ok(reply) => {
                 if let Some(cell_stop) = stop_at(index, &reply) {
                     stop = Some(cell_stop);
@@ -85,8 +83,18 @@ pub fn run(session: &mut Session, steps: Vec<BatchStep>, skip_text: &str) -> Bat
             }
         });
     }
+    (outcomes, stop)
+}
+
+/// Runs `steps` in order, halting at the first failure or at the first step whose effect did
+/// not hold.
+pub fn run(session: &mut Session, steps: Vec<BatchStep>, skip_text: &str) -> BatchOutcome {
+    let (steps, stop) = run_steps(steps, skip_text, |step| match step {
+        BatchStep::Click(params) => session.click(*params),
+        BatchStep::TypeText(params) => session.type_text(params),
+    });
     BatchOutcome {
-        steps: outcomes,
+        steps,
         stop,
         final_frame: session.final_frame(),
     }

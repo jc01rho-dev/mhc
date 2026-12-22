@@ -58,15 +58,21 @@ pub struct EvidenceRetentionFailure {
     pub message: String,
 }
 
-/// Upstream `defaultHomeDirs` from the process environment: `HOME` and `USERPROFILE`. The
-/// component's loader adds the operating-system account home (`os.homedir()`) for the same env.
+/// Upstream `defaultHomeDirs`: `HOME` and `USERPROFILE` from the process environment plus the
+/// operating-system account home (`std::env::home_dir()`).
 pub fn default_home_dirs() -> Vec<PathBuf> {
-    ["HOME", "USERPROFILE"]
+    let mut dirs: Vec<PathBuf> = ["HOME", "USERPROFILE"]
         .into_iter()
         .filter_map(std::env::var_os)
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .collect()
+        .collect();
+    if let Some(home) = std::env::home_dir().filter(|dir| !dir.as_os_str().is_empty())
+        && !dirs.contains(&home)
+    {
+        dirs.push(home);
+    }
+    dirs
 }
 
 /// Upstream `sweepExpiredEvidence`: deletes the evidence folders under `repo_root` whose newest

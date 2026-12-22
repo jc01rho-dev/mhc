@@ -109,6 +109,84 @@ async fn start_session_with_sizes_only(
 }
 
 #[tokio::test]
+async fn deferred_macrotask_waits_for_callback_and_offloads_sweep() {
+    struct SignalingLogger {
+        tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl ComponentLogger for SignalingLogger {
+        fn info(&self, _message: &str, _details: Option<&serde_json::Value>) {
+            if let Some(tx) = self.tx.lock().expect("tx").take() {
+                let _ = tx.send(());
+            }
+        }
+        fn warn(&self, _message: &str, _details: Option<&serde_json::Value>) {}
+        fn error(&self, _message: &str, _details: Option<&serde_json::Value>) {}
+    }
+
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.project, "20250101-expired", 400);
+    let recent = evidence_folder(&workspace.project, "recent", 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let component_logger: Arc<dyn ComponentLogger> = Arc::new(SignalingLogger {
+        tx: std::sync::Mutex::new(Some(tx)),
+    });
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("loop", workspace.project.clone(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: Some(env(&workspace.home)),
+        read_status: Some(Arc::new(|_| {
+            Box::pin(async {
+                maho_omo_ulw_loop::omo_command::CommandResult {
+                    code: 0,
+                    stdout: r#"{"ok":true,"plan":{"goals":[]}}"#.into(),
+                }
+            })
+        })),
+        logger: Some(component_logger.clone()),
+    }
+    .register(&mut api);
+    let deferred: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&deferred);
+    let mut ctx = support::context();
+    ctx.cwd = workspace.project.clone();
+    ctx.logger = Some(component_logger);
+    ctx.defer_macrotask = Some(Arc::new(move |task| {
+        capture.lock().expect("deferred").push(task);
+    }));
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    api.registered.handlers[&EventKind::SessionStart][0](&mut event, &ctx)
+        .await
+        .expect("session start");
+
+    assert!(
+        expired.exists(),
+        "sweep must stay deferred until the macrotask fires"
+    );
+    let tasks: Vec<_> = deferred.lock().expect("deferred").drain(..).collect();
+    assert_eq!(tasks.len(), 1);
+    for task in tasks {
+        task();
+    }
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .expect("wait join")
+        .expect("deferred sweep finishes within bound");
+    assert!(!expired.exists());
+    assert!(recent.exists());
+}
+
+#[tokio::test]
 async fn sizes_only_session_start_keeps_expired_evidence() {
     let workspace = workspace();
     let expired = evidence_folder(&workspace.project, "expired", 400);

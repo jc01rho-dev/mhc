@@ -121,7 +121,9 @@ pub const DEFAULT_THINKING_BUDGETS: ThinkingBudgets = ThinkingBudgets {
 
 fn clamp_reasoning(effort: ModelThinkingLevel) -> ModelThinkingLevel {
     match effort {
-        ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => ModelThinkingLevel::High,
+        ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max | ModelThinkingLevel::Persistent => {
+            ModelThinkingLevel::High
+        }
         other => other,
     }
 }
@@ -131,7 +133,7 @@ pub fn clamp_max_for_openai(
     xhigh_supported: bool,
 ) -> ModelThinkingLevel {
     match effort {
-        ModelThinkingLevel::Max => {
+        ModelThinkingLevel::Max | ModelThinkingLevel::Persistent => {
             if xhigh_supported {
                 ModelThinkingLevel::Xhigh
             } else {
@@ -160,7 +162,9 @@ pub fn thinking_budget_for_level(
         ModelThinkingLevel::Low => budgets.low,
         ModelThinkingLevel::Medium => budgets.medium,
         ModelThinkingLevel::High => budgets.high,
-        ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => budgets.max,
+        ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max | ModelThinkingLevel::Persistent => {
+            budgets.max
+        }
         ModelThinkingLevel::Off => None,
     }
     .unwrap_or_default()

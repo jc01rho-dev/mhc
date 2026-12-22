@@ -5,6 +5,7 @@ use memory_core::agreements::{
 };
 
 pub const FACTS_AGREEMENTS_FILENAME: &str = "agreements.jsonl";
+pub const OMO_MEMORY_AGREEMENTS_DISABLED_ENV: &str = "OMO_MEMORY_AGREEMENTS_DISABLED";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactsAgreementsSettings {
@@ -12,20 +13,40 @@ pub struct FactsAgreementsSettings {
     pub policy: AgreementsPolicy,
 }
 
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
 /// Agent override, then the global `memory.agreements`, then the defaults. `config` is the full omo config.
 pub fn resolve_facts_agreements(
     config: &serde_json::Value,
     identity: &str,
 ) -> FactsAgreementsSettings {
+    let disabled_env = std::env::var(OMO_MEMORY_AGREEMENTS_DISABLED_ENV).ok();
+    resolve_facts_agreements_with_env(config, identity, disabled_env.as_deref())
+}
+
+/// Pure variant of [`resolve_facts_agreements`] accepting the disable env value explicitly.
+pub fn resolve_facts_agreements_with_env(
+    config: &serde_json::Value,
+    identity: &str,
+    disabled_env: Option<&str>,
+) -> FactsAgreementsSettings {
     let memory = &config["memory"];
     let over = &memory["agents"][identity]["agreements"];
     let base = &memory["agreements"];
     let pick = |key: &str| over[key].as_u64().or_else(|| base[key].as_u64());
+    let configured_enabled = over["enabled"]
+        .as_bool()
+        .or_else(|| base["enabled"].as_bool())
+        .unwrap_or(true);
     FactsAgreementsSettings {
-        enabled: over["enabled"]
-            .as_bool()
-            .or_else(|| base["enabled"].as_bool())
-            .unwrap_or(true),
+        enabled: !env_flag_enabled(disabled_env) && configured_enabled,
         policy: AgreementsPolicy {
             needs_human_threshold: pick("needs_human_threshold")
                 .unwrap_or(DEFAULT_AGREEMENTS_POLICY.needs_human_threshold),
@@ -87,6 +108,17 @@ mod tests {
                 policy: DEFAULT_AGREEMENTS_POLICY
             }
         );
+    }
+
+    #[test]
+    fn disabled_env_overrides_enabled_config() {
+        let config = serde_json::json!({"memory": {"agreements": {"enabled": true}}});
+        for val in ["1", "true", "TRUE", "yes", " 1 "] {
+            assert!(!resolve_facts_agreements_with_env(&config, "a", Some(val)).enabled);
+        }
+        for val in [None, Some(""), Some("0"), Some("false")] {
+            assert!(resolve_facts_agreements_with_env(&config, "a", val).enabled);
+        }
     }
 
     #[test]

@@ -125,7 +125,9 @@ impl Uia {
         let children: Vec<UIElement> = cached.get_cached_children().unwrap_or_default();
         let ids: Vec<Element> = children.into_iter().map(|c| self.keep(c)).collect();
         let props = cached::props(&cached, u32::try_from(ids.len()).unwrap_or(u32::MAX));
-        self.children.insert(id, ids);
+        if self.elements.contains_key(&id) {
+            self.children.insert(id, ids);
+        }
         Some(props)
     }
 }

@@ -191,8 +191,8 @@ impl Extension for UlwLoopComponent {
                         let retention_cwd = ctx.cwd.clone();
                         let retention_logger = resolved_logger.clone();
                         let retention_env = evidence_env;
-                        // Upstream `deferUntilAfterFirstPaint`: the sweep runs once the host's deferred
-                        // tick fires, inline on a host without one (isolated component tests).
+                        // Upstream `deferUntilAfterFirstPaint`: once the host's deferred tick fires, offload the
+                        // synchronous walk/delete to Tokio's blocking pool so it never stalls the UI or async workers.
                         let run_retention = move || {
                             let env = retention_env.unwrap_or_else(omo_config_core::process_env);
                             crate::evidence_retention::sweep_session_evidence(
@@ -202,9 +202,24 @@ impl Extension for UlwLoopComponent {
                                 retention_logger.as_deref(),
                             );
                         };
+                        let runtime = tokio::runtime::Handle::try_current().ok();
                         match ctx.defer_macrotask.clone() {
-                            Some(defer) => defer(Box::new(run_retention)),
-                            None => run_retention(),
+                            Some(defer) => defer(Box::new(move || {
+                                if let Some(handle) =
+                                    runtime.or_else(|| tokio::runtime::Handle::try_current().ok())
+                                {
+                                    drop(handle.spawn_blocking(run_retention));
+                                } else {
+                                    run_retention();
+                                }
+                            })),
+                            None => {
+                                if let Some(handle) = runtime {
+                                    let _ = handle.spawn_blocking(run_retention).await;
+                                } else {
+                                    run_retention();
+                                }
+                            }
                         }
                     }
                     let active = status(

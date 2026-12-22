@@ -11,4 +11,5 @@ pub mod oauth_refresh;
 pub mod pool;
 pub mod refresh_credential;
 pub mod resolve;
+pub mod secret_store;
 pub mod types;
