@@ -11911,7 +11911,6 @@ impl AgentSession {
     /// senpi `abortTurnForDeadline`: end the turn through the normal system abort, then wait out the
     /// grace, releasing the turn's held extension handlers when the run does not settle in it.
     async fn abort_for_deadline(&self) {
-        use maho_ext_api::AbortSource;
         let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         self.abort_for_deadline_turn(turn).await;
     }
