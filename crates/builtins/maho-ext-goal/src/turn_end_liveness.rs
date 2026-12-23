@@ -34,6 +34,8 @@ pub struct TurnEndLivenessInput {
     pub ledger_hold: Option<String>,
     pub will_retry: bool,
     pub deadline_stop: bool,
+    /// The run settled with a queued input blocked by a required compaction (senpi#3900).
+    pub required_compaction: bool,
     pub goal_stopped: bool,
     pub open_work: OpenWork,
     pub continuation_queued: Option<String>,
@@ -105,6 +107,10 @@ fn held_reason(input: &TurnEndLivenessInput) -> Option<String> {
         Some("deadline-stop".into())
     } else if input.ended_by == "user-abort" {
         Some("user-abort".into())
+    } else if input.required_compaction {
+        // Upstream order (senpi 7ea000a670 `heldReason`): before the ledger hold. A ledger hold with no queued
+        // person input never gets here; its own rule decides first.
+        Some("required-compaction".into())
     } else if input.ledger_hold.is_some() {
         input.ledger_hold.clone()
     } else if input.is_child_session {
@@ -275,6 +281,7 @@ mod tests {
             ledger_hold: None,
             will_retry: false,
             deadline_stop: false,
+            required_compaction: false,
             goal_stopped: false,
             open_work: OpenWork::None,
             continuation_queued: None,
@@ -357,6 +364,43 @@ mod tests {
             matches!(evaluate_turn_end_liveness(&i),TurnEndLivenessVerdict::Stalled {reason,..} if reason=="budget")
         );
     }
+    /// senpi 7ea000a670: a run settled with a queued input blocked by a required compaction is held by that
+    /// check after the turn's own stop reasons. A ledger hold decides first through its own rule, until a
+    /// person's queued input releases it; the compaction then names what holds the wake.
+    #[test]
+    fn required_compaction_holds_a_clean_end() {
+        let mut i = input();
+        i.required_compaction = true;
+        assert_eq!(
+            evaluate_turn_end_liveness(&i),
+            TurnEndLivenessVerdict::Held {
+                reason: "required-compaction".into()
+            }
+        );
+        i.ended_by = "user-abort".into();
+        assert_eq!(
+            evaluate_turn_end_liveness(&i),
+            TurnEndLivenessVerdict::Held {
+                reason: "user-abort".into()
+            }
+        );
+        i.ended_by = "clean".into();
+        i.ledger_hold = Some("unattended".into());
+        assert_eq!(
+            evaluate_turn_end_liveness(&i),
+            TurnEndLivenessVerdict::Held {
+                reason: "unattended".into()
+            }
+        );
+        i.expectations = vec![WakeExpectation::UserInputQueued];
+        assert_eq!(
+            evaluate_turn_end_liveness(&i),
+            TurnEndLivenessVerdict::Waiting {
+                on: vec![WakeExpectation::UserInputQueued],
+                held_by: Some("required-compaction".into())
+            }
+        );
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +449,7 @@ mod upstream_invariants {
                                 ledger_hold: (hold == 6).then(|| "unattended".into()),
                                 will_retry: start == 1,
                                 deadline_stop: hold == 1,
+                                required_compaction: false,
                                 goal_stopped: hold == 2,
                                 open_work: work.clone(),
                                 continuation_queued: (start == 2).then(|| "goal".into()),

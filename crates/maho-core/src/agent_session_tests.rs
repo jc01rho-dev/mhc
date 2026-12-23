@@ -31632,6 +31632,1248 @@ async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_
     session.dispose().await;
 }
 
+// senpi#3302: the fallback chain returns to its original head at an idle custom wake and once the chain
+// is exhausted. Port of packages/coding-agent/test/suite/retry-fallback-custom-wake.test.ts.
+mod fallback_recovery_on_wakes {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxCore, FauxModelDefinition, FauxResponseStep, RegisterFauxProviderOptions,
+        faux_provider, faux_streams,
+    };
+
+    type RecordedCalls = Arc<Mutex<Vec<String>>>;
+    type RecordedReverts = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn temporary_error() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("provider rejected the request permanently".to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn spent_error() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(
+                    r#"429 {"type":"usage_limit_reached","message":"The usage limit has been reached"}"#
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    fn wake() -> maho_ext_api::CustomMessage {
+        maho_ext_api::CustomMessage {
+            custom_type: "monitor".into(),
+            content: vec![maho_ext_api::ToolContent::text("continue")],
+            display: false,
+            details: None,
+        }
+    }
+
+    /// Two faux providers, `faux` (primary) and `other-faux` (the chain's target), with the chain settings
+    /// and an injected fallback clock. Each provider keeps its own response queue, so an account limit on
+    /// the fallback's provider says nothing about the primary.
+    fn chain_session(
+        policy: &str,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (AgentSession, RecordedCalls, Arc<FauxCore>, Arc<FauxCore>) {
+        let primary = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-1".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let fallback = faux_provider(RegisterFauxProviderOptions {
+            provider: Some("other-faux".into()),
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-2".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid fallback faux provider");
+        let primary_streams = faux_streams(primary.core.clone());
+        let fallback_streams = faux_streams(fallback.core.clone());
+        let calls: RecordedCalls = Arc::default();
+        let recorded = calls.clone();
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![primary.provider.clone(), fallback.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored primary auth");
+        runtime
+            .credentials
+            .set(
+                "other-faux",
+                Some(json!({"type":"api_key","key":"faux-test"})),
+            )
+            .expect("stored fallback auth");
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": {
+                    "enabled": true,
+                    "maxRetries": 0,
+                    "baseDelayMs": 1,
+                    "modelFallback": true,
+                    "fallbackChains": { "faux/faux-1": ["other-faux/faux-2"] },
+                    "fallbackRevertPolicy": policy,
+                }}))
+                .expect("settings"),
+            )
+            .expect("save settings");
+        let now = clock.clone();
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)),
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(primary.get_model(Some("faux-1")).expect("primary model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push(model.id.clone());
+                let simple = options.map(|options| options.simple);
+                if model.provider == "other-faux" {
+                    fallback_streams.stream_simple(model, context, simple)
+                } else {
+                    primary_streams.stream_simple(model, context, simple)
+                }
+            }));
+        let primary_core = primary.core.clone();
+        let fallback_core = fallback.core.clone();
+        (session, calls, primary_core, fallback_core)
+    }
+
+    async fn prompt(session: &AgentSession, text: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt(text, PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+    }
+
+    async fn send_wake(session: &AgentSession) {
+        session
+            .send_custom_message(
+                wake(),
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: None,
+                },
+            )
+            .await
+            .expect("wake accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("wake turn settles");
+    }
+
+    fn reverted(session: &AgentSession) -> (RecordedReverts, AgentSessionSubscription) {
+        let reverts = RecordedReverts::default();
+        let captured = reverts.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackReverted { from, to, .. } = event {
+                lock(&captured).push((from.clone(), to.clone()));
+            }
+        }));
+        (reverts, subscription)
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_restores_a_recovered_primary_at_the_continuation_boundary() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![temporary_error().into(), answered("wake").into()]);
+        fallback.set_responses(vec![answered("fallback").into()]);
+        let (reverts, _subscription) = reverted(&session);
+        prompt(&session, "first").await;
+        assert_eq!(session.model().id, "faux-2");
+        clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-1"]);
+        assert_eq!(
+            *lock(&reverts),
+            [("other-faux/faux-2".to_owned(), "faux/faux-1".to_owned())]
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_keeps_the_fallback_while_the_primary_cooldown_holds() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![temporary_error().into()]);
+        fallback.set_responses(vec![answered("fallback").into(), answered("wake").into()]);
+        let (reverts, _subscription) = reverted(&session);
+        prompt(&session, "first").await;
+        assert_eq!(session.model().id, "faux-2");
+        clock.fetch_add(1, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-2"]);
+        assert_eq!(session.model().id, "faux-2");
+        assert!(lock(&reverts).is_empty());
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_chain_wraps_to_the_primary_recovered_within_the_turn() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![
+            temporary_error().into(),
+            answered("primary recovered").into(),
+        ]);
+        let advanced = clock.clone();
+        fallback.set_responses(vec![FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                advanced.fetch_add(6 * 60_000, Ordering::SeqCst);
+                Box::pin(std::future::ready(spent_error()))
+            },
+        ))]);
+        let exhausted = Arc::new(Mutex::new(0_usize));
+        let captured = exhausted.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackExhausted { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "first").await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-1"]);
+        assert_eq!(session.model().id, "faux-1");
+        assert_eq!(*lock(&exhausted), 0);
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_spent_accounts_retain_a_refused_wake_without_ping_pong() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("cooldown-expiry", clock.clone());
+        primary.set_responses(vec![spent_error().into()]);
+        fallback.set_responses(vec![spent_error().into()]);
+        prompt(&session, "first").await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
+        assert!(
+            session
+                .messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .is_some_and(|message| message.stop_reason == StopReason::Error)
+        );
+        let refusals = Arc::new(Mutex::new(0_usize));
+        let captured = refusals.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::ContinuationError { error_message } = event
+                && error_message.contains("account usage limit")
+            {
+                *lock(&captured) += 1;
+            }
+        }));
+        send_wake(&session).await;
+        // The wake cannot start on an account the session knows is spent with no candidate left: it is
+        // refused with the typed usage-limit error and retained in the queue for the next turn.
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2"]);
+        assert_eq!(*lock(&refusals), 1);
+        assert!(session.last_usage_limit_refusal().is_some());
+        assert!(session.agent.has_queued_messages());
+        clock.fetch_add(31 * 60_000, Ordering::SeqCst);
+        primary.set_responses(vec![answered("retained wake").into()]);
+        prompt(&session, "after reset").await;
+        let monitor_messages = session
+            .messages()
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                        if custom.custom_type == "monitor"
+                )
+            })
+            .count();
+        assert_eq!(monitor_messages, 1, "the retained wake is delivered once");
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_never_policy_wake_keeps_the_fallback_after_the_primary_cooldown_expired() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (session, calls, primary, fallback) = chain_session("never", clock.clone());
+        primary.set_responses(vec![temporary_error().into()]);
+        fallback.set_responses(vec![answered("fallback").into(), answered("wake").into()]);
+        let (reverts, _subscription) = reverted(&session);
+        prompt(&session, "first").await;
+        assert_eq!(session.model().id, "faux-2");
+        // The cooldown has expired, but a `never` policy keeps the fallback across the next wake.
+        clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+        send_wake(&session).await;
+        assert_eq!(*lock(&calls), ["faux-1", "faux-2", "faux-2"]);
+        assert_eq!(session.model().id, "faux-2");
+        assert!(lock(&reverts).is_empty());
+        session.dispose().await;
+    }
+}
+
+// senpi#8783: the synchronous boundary continuation check reads only the roles of the session's context.
+mod boundary_context_roles {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_turn_end_continuation_without_runnable_context_is_refused_and_reported() {
+        let session = retry_session(
+            vec![
+                maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+                maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+            ],
+            0,
+        );
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:turn-end-continue>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        extension.handlers.insert(
+            maho_ext_api::EventKind::TurnEnd,
+            vec![Arc::new(|_, _| {
+                Box::pin(async {
+                    Ok(maho_ext_api::EventResult::Boundary(
+                        maho_ext_api::BoundaryResult {
+                            entries: None,
+                            should_continue: Some(true),
+                        },
+                    ))
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let errors: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let observed = errors.clone();
+        session.state().extension_error_listener = Some(Arc::new(move |error| {
+            lock(&observed).push((error.extension_path.clone(), error.event.clone()));
+        }));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        // The context ends on the assistant response with nothing queued: the handler's continue is refused
+        // and reported, and the run settles without a second request.
+        assert_eq!(
+            *lock(&errors),
+            [("<boundary>".to_owned(), "turn_end".to_owned())]
+        );
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .filter(|message| message.as_assistant().is_some())
+                .count(),
+            1
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_settle_continuation_is_judged_after_the_handlers_drafts_are_committed() {
+        let session = retry_session(
+            vec![
+                maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+                maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+            ],
+            0,
+        );
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:settle-continue>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentBeforeSettle,
+            vec![Arc::new(move |_, _| {
+                let first = !asked.swap(true, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(maho_ext_api::EventResult::Boundary(
+                        maho_ext_api::BoundaryResult {
+                            entries: first.then(|| {
+                                vec![maho_ext_api::SessionBoundaryDraft::CustomMessage {
+                                    custom_type: "receipt".to_owned(),
+                                    content: json!("Go on."),
+                                    display: false,
+                                    details: None,
+                                }]
+                            }),
+                            should_continue: Some(first),
+                        },
+                    ))
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+        let observed = errors.clone();
+        session.state().extension_error_listener = Some(Arc::new(move |error| {
+            lock(&observed).push(error.error.clone());
+        }));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        // The run ended on an assistant response; the committed draft is what makes the context runnable.
+        assert_eq!(*lock(&errors), Vec::<String>::new());
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .map(AgentMessage::role)
+                .collect::<Vec<_>>(),
+            ["user", "assistant", "custom", "assistant"]
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn the_boundary_check_reads_roles_and_queued_input_of_the_session_context() {
+        let session = test_session();
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"system","content":"sys","timestamp":0}));
+        });
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"question","timestamp":0}));
+        });
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({
+                "role":"assistant","content":[{"type":"text","text":"answer"}],
+                "api":"faux","provider":"faux","model":"faux-1",
+                "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                    "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+                "stopReason":"stop","timestamp":0
+            }));
+        });
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session
+            .follow_up("next", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        // Only a system message plus queued input: the turn boundary continues on the queue, the settle
+        // boundary does not (it needs the context to end on an assistant).
+        session.with_session_manager_mut(|manager| manager.reset_leaf());
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"system","content":"sys","timestamp":0}));
+        });
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.dispose().await;
+    }
+}
+
+// senpi#3900: an agent_end whose continuation the host decided (a kept queue, a person's Stop keeping a
+// queued input) reports how it continues to the next start and settle.
+mod decided_end_continuation {
+    use super::*;
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+
+    type RecordedContinuations = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    /// A faux session whose first request is held at the provider until the test releases it; every later
+    /// request answers at once. `started` fires when the first request reaches the provider.
+    fn held_session(
+        answers: Vec<&str>,
+        hold: bool,
+    ) -> (
+        AgentSession,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let (release, released) = tokio::sync::watch::channel(false);
+        let hook: Option<Arc<dyn Fn() -> maho_ai::types::BoxFuture<'static, ()> + Send + Sync>> =
+            hold.then(|| {
+                Arc::new(move || {
+                    let started = started.clone();
+                    let mut released = released.clone();
+                    Box::pin(async move {
+                        let first = lock(&started).take();
+                        if let Some(started) = first {
+                            started.send(()).expect("observer");
+                            released
+                                .wait_for(|released| *released)
+                                .await
+                                .expect("release");
+                        }
+                    }) as maho_ai::types::BoxFuture<'static, ()>
+                })
+                    as Arc<dyn Fn() -> maho_ai::types::BoxFuture<'static, ()> + Send + Sync>
+            });
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            scheduler_hook: hook,
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        provider.set_responses(
+            answers
+                .into_iter()
+                .map(|text| answered(text).into())
+                .collect(),
+        );
+        let streams = faux_streams(provider.core.clone());
+        let session = test_session_with_stream_function(false);
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .register_provider(
+                "faux",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api_key: Some("faux-test".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("auth");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        (session, entered, release)
+    }
+
+    /// Records `last_agent_end_continuation()` from every AgentStart/AgentSettled the session runs.
+    async fn observe_continuations(session: &AgentSession) -> RecordedContinuations {
+        let observed = RecordedContinuations::default();
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:continuation>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        for (kind, name) in [
+            (maho_ext_api::EventKind::AgentStart, "agent_start"),
+            (maho_ext_api::EventKind::AgentSettled, "agent_settled"),
+        ] {
+            let recorded = observed.clone();
+            extension.handlers.insert(
+                kind,
+                vec![Arc::new(move |_, ctx| {
+                    let recorded = recorded.clone();
+                    Box::pin(async move {
+                        lock(&recorded).push((
+                            name.to_owned(),
+                            ctx.last_agent_end_continuation()
+                                .ok()
+                                .flatten()
+                                .map(str::to_owned),
+                        ));
+                        Ok(maho_ext_api::EventResult::None)
+                    })
+                })],
+            );
+        }
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(session),
+            ))
+            .await;
+        observed
+    }
+
+    fn continuations(observed: &RecordedContinuations, event: &str) -> Vec<Option<String>> {
+        lock(observed)
+            .iter()
+            .filter(|(name, _)| name == event)
+            .map(|(_, continuation)| continuation.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_keep_queued_stop_reports_the_kept_continuation_as_queued() {
+        let (session, entered, release) =
+            held_session(vec!["never answered", "kept input answered"], true);
+        let observed = observe_continuations(&session).await;
+        let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentIdle) {
+                let _sent = idle_tx.send(());
+            }
+        }));
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up("run me next", None, QueuedInputOptions::default())
+                .await
+                .expect("queued behind the run");
+            tokio::join!(session.abort_keep_queued(), async {
+                tokio::task::yield_now().await;
+                release.send_replace(true);
+            });
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the abort ends the hung run");
+        let bound = std::time::Duration::from_secs(30);
+        while assistant_texts(&session).len() < 2 || session.is_streaming() {
+            tokio::time::timeout(bound, idle.recv())
+                .await
+                .expect("the kept input's turn settles")
+                .expect("idle channel");
+        }
+        assert_eq!(
+            assistant_texts(&session),
+            ["", "kept input answered"],
+            "the aborted run's message carries no text; the kept input answers"
+        );
+        assert!(
+            continuations(&observed, "agent_start").contains(&Some("queued".to_owned())),
+            "the kept queue starts its own turn: {:?}",
+            lock(&observed)
+        );
+        assert!(
+            continuations(&observed, "agent_settled").contains(&Some("queued".to_owned())),
+            "the kept run's end settles as queued: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_drops_the_queue_settles_the_ended_run() {
+        let (session, entered, release) = held_session(vec!["never answered"], true);
+        let observed = observe_continuations(&session).await;
+        let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentIdle) {
+                let _sent = idle_tx.send(());
+            }
+        }));
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up("run me next", None, QueuedInputOptions::default())
+                .await
+                .expect("queued behind the run");
+            tokio::join!(session.abort(), async {
+                tokio::task::yield_now().await;
+                release.send_replace(true);
+            });
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the abort ends the hung run");
+        let bound = std::time::Duration::from_secs(30);
+        while !lock(&observed)
+            .iter()
+            .any(|(name, continuation)| name == "agent_settled" && continuation.is_some())
+        {
+            tokio::time::timeout(bound, idle.recv())
+                .await
+                .expect("the stopped run settles")
+                .expect("idle channel");
+        }
+        assert_eq!(
+            assistant_texts(&session),
+            [""],
+            "the aborted run's message carries no text"
+        );
+        assert_eq!(session.pending_message_count(), 1);
+        assert_eq!(
+            continuations(&observed, "agent_settled"),
+            [Some("settled".to_owned())],
+            "a stop without keepQueued settles the run: {:?}",
+            lock(&observed)
+        );
+        assert!(
+            continuations(&observed, "agent_start")
+                .iter()
+                .all(|continuation| continuation.as_deref() != Some("queued")),
+            "no kept queue starts: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_person_stop_joining_an_open_end_reports_its_kept_input_as_queued() {
+        let (session, entered, release) = held_session(vec!["never answered"], true);
+        let observed = observe_continuations(&session).await;
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up(
+                    "kept through stop",
+                    None,
+                    QueuedInputOptions {
+                        source: Some(InputSource::Interactive),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("person input queued behind the run");
+            let kept = session.keep_person_queued_through_stop();
+            // The run's agent_end is awaiting settlement: the Stop joins that boundary and ends no run
+            // of its own, yet the ended run still reports the kept input as its continuation.
+            session
+                .state()
+                .abort_provenance
+                .begin_agent_end(Vec::new(), false, false);
+            session.stop().await;
+            (kept.release)();
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the stop ends the hung run");
+        release.send_replace(true);
+        let bound = std::time::Duration::from_secs(30);
+        let reported = async {
+            while session.state().agent_end_continuation != Some("queued") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(bound, reported)
+            .await
+            .expect("the ended run reports its kept continuation");
+        assert!(
+            continuations(&observed, "agent_settled").contains(&Some("queued".to_owned())),
+            "the settle reports queued: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_persons_stop_keeping_a_queued_input_reports_it_as_queued() {
+        let (session, entered, release) =
+            held_session(vec!["never answered", "kept input answered"], true);
+        let observed = observe_continuations(&session).await;
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up(
+                    "kept through stop",
+                    None,
+                    QueuedInputOptions {
+                        source: Some(InputSource::Interactive),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("person input queued behind the run");
+            let kept = session.keep_person_queued_through_stop();
+            session.stop().await;
+            tokio::task::yield_now().await;
+            release.send_replace(true);
+            (kept.release)();
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the stop ends the hung run");
+        let bound = std::time::Duration::from_secs(30);
+        let settled = async {
+            while !lock(&observed)
+                .iter()
+                .any(|(name, continuation)| name == "agent_settled" && continuation.is_some())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(bound, settled)
+            .await
+            .expect("the stopped run settles");
+        assert_eq!(
+            continuations(&observed, "agent_settled"),
+            [Some("queued".to_owned())],
+            "a person's Stop keeps the queued input for the next run: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+}
+
+// senpi#3900: a cancelled retry still honors queue admission, and the core reports how the agent_end
+// continues to extensions before the next agent_start or agent_settled.
+mod retry_cancellation_queue {
+    use super::*;
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+
+    /// Each observed event with the continuation the context reported at that moment.
+    type RecordedContinuations = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn overloaded() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("overloaded_error".to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    fn last_user_text(context: &maho_ai::types::Context) -> String {
+        context
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                maho_ai::types::Message::User(user) => match &user.content {
+                    maho_ai::types::UserContent::Text(text) => Some(text.clone()),
+                    maho_ai::types::UserContent::Blocks(blocks) => {
+                        blocks.iter().find_map(|block| match block {
+                            maho_ai::types::ContentBlock::Text(text) => Some(text.text.clone()),
+                            _ => None,
+                        })
+                    }
+                },
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn retry_session_with(
+        responses: Vec<maho_ai::types::AssistantMessage>,
+        max_retries: u32,
+        base_delay_ms: u64,
+    ) -> (AgentSession, Arc<Mutex<Vec<String>>>) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        provider.set_responses(responses.into_iter().map(Into::into).collect());
+        let streams = faux_streams(provider.core.clone());
+        let session = test_session_with_stream_function(false);
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = requests.clone();
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push(format!("{}:{}", model.id, last_user_text(context)));
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        session.with_settings_manager_mut(|manager| {
+            manager
+                .set(
+                    crate::settings_manager::SettingsScope::Global,
+                    &serde_json::from_value(json!({"retry": {
+                        "enabled": true,
+                        "maxRetries": max_retries,
+                        "baseDelayMs": base_delay_ms,
+                        "modelFallback": false
+                    }}))
+                    .expect("settings"),
+                )
+                .expect("save settings");
+        });
+        (session, requests)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_retry_runs_the_queued_follow_up_instead_of_replaying() {
+        let (session, requests) =
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);
+        let (retry_started_tx, mut retry_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                let _ = retry_started_tx.send(());
+            }
+        }));
+        let (prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let interrupted = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                session
+                    .follow_up("Next request", None, QueuedInputOptions::default())
+                    .await
+                    .expect("follow up");
+                session.abort_retry();
+            };
+            tokio::join!(
+                session.prompt("First request", PromptOptions::default()),
+                interrupted
+            )
+        })
+        .await
+        .expect("bounded prompt");
+        prompted.expect("prompt");
+        assert_eq!(
+            *lock(&requests),
+            ["faux-1:First request", "faux-1:Next request"]
+        );
+        assert!(session.get_follow_up_messages().is_empty());
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_required_compaction_refusal_is_the_settled_ends_continuation() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:refused>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        // The refusal is recorded while the run ends, as the turn's admission check does.
+        let weak = Arc::downgrade(&session.inner);
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentEnd,
+            vec![Arc::new(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    let ending = AgentSession { inner };
+                    ending.state().required_compaction_admission_error =
+                        Some(RequiredCompactionError.to_string());
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hello", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect_err("required compaction");
+        assert_eq!(refused, RequiredCompactionError.to_string());
+        assert_eq!(
+            session.state().agent_end_continuation,
+            Some("required-compaction")
+        );
+        assert!(
+            session
+                .state()
+                .required_compaction_admission_error
+                .is_none()
+        );
+        session.dispose().await;
+    }
+
+    /// Records `last_agent_end_continuation()` from every AgentStart/AgentSettled the session runs.
+    async fn observe_continuations(session: &AgentSession) -> RecordedContinuations {
+        let observed = RecordedContinuations::default();
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:continuation>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let start_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentStart,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = start_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_start".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        let settle_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentSettled,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = settle_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_settled".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(session),
+            ))
+            .await;
+        observed
+    }
+
+    // senpi#3900: a retry continuation reads `retry`, any other queued start `queued`.
+    #[tokio::test]
+    async fn a_retry_continuation_reports_retry_and_a_queued_start_reports_queued() {
+        let (session, _requests) =
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 1);
+        let observed = observe_continuations(&session).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("First request", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        assert!(
+            lock(&observed)
+                .iter()
+                .any(|(event, continuation)| event == "agent_start"
+                    && continuation.as_deref() == Some("retry")),
+            "the retried run reads retry: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_retry_continuation_does_not_leave_the_next_start_reading_retry() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        session.state().pending_agent_end = Some(PendingAgentEnd { retry: true });
+        session.settle_refused_continuation(maho_agent::AgentContinueError::NoMessages);
+        assert!(
+            session
+                .state()
+                .pending_agent_end
+                .as_ref()
+                .is_some_and(|pending| !pending.retry),
+            "a continuation that never started is not a retry"
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_start_after_a_cancelled_retry_reports_queued() {
+        let (session, _requests) =
+            retry_session_with(vec![overloaded(), answered("Answered.")], 1, 60_000);
+        let observed = observe_continuations(&session).await;
+        let (retry_started_tx, mut retry_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                let _ = retry_started_tx.send(());
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let interrupted = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                session
+                    .follow_up("Next request", None, QueuedInputOptions::default())
+                    .await
+                    .expect("follow up");
+                session.abort_retry();
+            };
+            tokio::join!(
+                session.prompt("First request", PromptOptions::default()),
+                interrupted
+            )
+        })
+        .await
+        .expect("bounded prompt")
+        .0
+        .expect("prompt");
+        assert!(
+            lock(&observed)
+                .iter()
+                .any(|(event, continuation)| event == "agent_start"
+                    && continuation.as_deref() == Some("queued")),
+            "the queued follow-up start reads queued: {:?}",
+            lock(&observed)
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_settled_run_reports_its_continuation_to_extensions() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        let observed = RecordedContinuations::default();
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:continuation>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let start_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentStart,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = start_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_start".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        let settle_record = observed.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentSettled,
+            vec![Arc::new(move |_, ctx| {
+                let recorded = settle_record.clone();
+                Box::pin(async move {
+                    lock(&recorded).push((
+                        "agent_settled".to_owned(),
+                        ctx.last_agent_end_continuation()
+                            .ok()
+                            .flatten()
+                            .map(str::to_owned),
+                    ));
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hello", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        // The first start has no prior end; the settle reports the decided end.
+        assert_eq!(
+            *lock(&observed),
+            [
+                ("agent_start".to_owned(), None),
+                ("agent_settled".to_owned(), Some("settled".to_owned())),
+            ]
+        );
+        session.dispose().await;
+    }
+}
+
 // senpi#8792 / agent-session.ts:4847: a quota failure marks the run limited and records its reset.
 #[tokio::test]
 async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
