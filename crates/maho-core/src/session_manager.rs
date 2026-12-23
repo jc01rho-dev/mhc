@@ -950,6 +950,14 @@ fn probe_session_header(file_path: &str) -> HeaderProbe {
     }
 }
 
+/// The refusal of a non-empty file that holds no session, whether a load or a switch meets it.
+fn invalid_session_file(path: &str) -> String {
+    format!(
+        "Session file is not a valid {} session: {path}. Missing or invalid header; restore a backup or fork the remaining entries.",
+        app_name()
+    )
+}
+
 pub fn read_session_header(file_path: &str) -> Option<Value> {
     match probe_session_header(file_path) {
         HeaderProbe::Found(header) => return Some(header),
@@ -1826,10 +1834,7 @@ impl SessionManager {
         {
             return Ok(());
         }
-        Err(format!(
-            "Session file is not a valid {} session: {session_file}",
-            app_name()
-        ))
+        Err(invalid_session_file(session_file))
     }
 
     fn set_session_file_inner(
@@ -1955,10 +1960,7 @@ impl SessionManager {
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
                 if size > 0 {
-                    return Err(format!(
-                        "Session file is not a valid {} session: {current}. Missing or invalid header; restore a backup or fork the remaining entries.",
-                        app_name()
-                    ));
+                    return Err(invalid_session_file(&current));
                 }
                 // An empty file carries no identity yet, so a caller-supplied id (or the file name's) still applies.
                 self.reset_to_new_session(with_file_name_id(&current, options));
