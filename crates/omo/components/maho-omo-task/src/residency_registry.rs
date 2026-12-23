@@ -116,10 +116,12 @@ mod tests {
     use super::*;
     use senpi_task::{
         manager::child_handle::{ManagedChildListener, Unsubscribe},
-        runners::RunnerOutcome,
+        runners::{RunnerOutcome, types::TerminateOptions},
     };
+    use std::sync::Mutex;
 
     struct FakeHandle {
+        terminations: Arc<Mutex<Vec<TerminateOptions>>>,
         pid: Option<i64>,
         has_terminate: bool,
         host_session: bool,
@@ -160,10 +162,39 @@ mod tests {
             self.host_session
         }
         fn terminate(&self) -> Result<(), HostError> {
+            self.terminate_with_options(TerminateOptions::default())
+        }
+        fn terminate_with_options(&self, options: TerminateOptions) -> Result<(), HostError> {
+            self.terminations
+                .lock()
+                .expect("terminations")
+                .push(options);
             Ok(())
         }
         fn dispose(&self) -> Result<(), HostError> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_parked_termination_asks_only_an_rpc_child_to_park() {
+        for (pid, expected) in [(Some(123), vec![false, true]), (None, Vec::new())] {
+            let terminations = Arc::new(Mutex::new(Vec::new()));
+            let handle = ManagedResident(Arc::new(FakeHandle {
+                terminations: Arc::clone(&terminations),
+                pid,
+                has_terminate: pid.is_some(),
+                host_session: false,
+            }));
+            handle.terminate().expect("terminate");
+            handle.terminate_parked().expect("terminate parked");
+            let parks: Vec<bool> = terminations
+                .lock()
+                .expect("terminations")
+                .iter()
+                .map(|options| options.park)
+                .collect();
+            assert_eq!(parks, expected, "{pid:?}");
         }
     }
 
@@ -176,6 +207,7 @@ mod tests {
             (Some(123), true, false, ResidentKind::Rpc),
         ] {
             let handle = ManagedResident(Arc::new(FakeHandle {
+                terminations: Arc::default(),
                 pid,
                 has_terminate,
                 host_session,

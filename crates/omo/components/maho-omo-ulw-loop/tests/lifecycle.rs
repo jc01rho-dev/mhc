@@ -533,9 +533,15 @@ async fn relevant_tool_results_refresh_status_at_session_cwd() {
         .write(true)
         .open(root.path().join(".omo/ulw-loop/session/goals.json"))
         .expect("goals file");
-    for (index, name) in ["create_goal", "update_goal", "bash", "interactive_bash"]
-        .into_iter()
-        .enumerate()
+    for (index, name) in [
+        "create_goal",
+        "update_goal",
+        "bash",
+        "interactive_bash",
+        "eval",
+    ]
+    .into_iter()
+    .enumerate()
     {
         // A changed plan mtime is what makes the status stale; set it explicitly instead of sleeping.
         goals
@@ -555,7 +561,68 @@ async fn relevant_tool_results_refresh_status_at_session_cwd() {
             .await
             .expect("dispatch");
     }
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+}
+
+/// Leaving a session drops its cached status and the continuation still waiting for the settle.
+#[tokio::test]
+async fn leaving_a_session_forgets_its_cached_status_and_pending_continuation() {
+    let leave = [
+        ExtensionEvent::SessionBeforeSwitch {
+            reason: SessionReason::Resume,
+            target_session_file: None,
+        },
+        ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+            closed: false,
+        }),
+    ];
+    for mut leave in leave {
+        let root = loop_dir_root();
+        let (api, actions, calls) = register_status_in(root.path());
+        let mut ctx = support::context();
+        ctx.cwd = root.path().into();
+        let dispatch = async |event: &mut ExtensionEvent| {
+            let kind = event.kind();
+            api.registered.handlers[&kind][0](event, &ctx)
+                .await
+                .expect("dispatch");
+        };
+        let mut tool = ExtensionEvent::ToolResult(ToolResultEvent {
+            tool_name: "bash".into(),
+            tool_call_id: "id".into(),
+            parent_tool_call_id: None,
+            input: serde_json::json!({}),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            usage: None,
+        });
+        dispatch(&mut tool).await;
+        dispatch(&mut tool).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        dispatch(&mut ExtensionEvent::AgentEnd {
+            messages: support::finished_turn(),
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(false),
+        })
+        .await;
+
+        dispatch(&mut leave).await;
+
+        dispatch(&mut ExtensionEvent::AgentSettled).await;
+        assert!(actions.0.lock().expect("messages").is_empty(), "{leave:?}");
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        dispatch(&mut tool).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1,
+            "{leave:?}"
+        );
+    }
 }
 
 #[tokio::test]

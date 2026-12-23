@@ -814,17 +814,23 @@ pub fn status_has_active_incomplete_run(value: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
+    const STEER: &str = "Please adjust.\nOMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Docs\",\"objective\":\"Do Docs\",\"evidence\":\"the user asked\",\"rationale\":\"more scope\",\"source\":\"agent\"}";
+
     #[test]
     fn directives_of_a_session_without_a_usable_id_are_reported_as_not_applied() {
         let dir = std::path::Path::new("/nonexistent/ulw-loop");
         assert_eq!(apply_directives(dir, "  ", "Please adjust."), (None, None));
-        let (note, warning) = apply_directives(
-            dir,
-            "  ",
-            "Please adjust.\nOMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Docs\",\"objective\":\"Do Docs\",\"evidence\":\"the user asked\",\"rationale\":\"more scope\",\"source\":\"agent\"}",
-        );
+        let (note, warning) = apply_directives(dir, "  ", STEER);
         assert!(note.is_some_and(|note| note.contains("The plan is unchanged.")));
         assert!(warning.is_some_and(|warning| warning.contains("were not applied")));
+    }
+
+    #[test]
+    fn directives_that_cannot_reach_a_plan_are_reported_as_not_applied() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (note, warning) = apply_directives(dir.path(), "session", STEER);
+        assert!(note.is_some_and(|note| note.contains("The plan is unchanged.")));
+        assert!(warning.is_some_and(|warning| warning.contains("for session session")));
     }
 
     #[test]

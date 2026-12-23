@@ -2069,9 +2069,22 @@ fn given_only_pool_assignments_queued_when_notify_started_runs_then_they_stay_qu
     );
 }
 
+/// A port that leaves the fenced destruction at its default.
+#[derive(Default)]
+struct UnfencedDestruction {
+    calls: Mutex<Vec<(String, DestroyCause)>>,
+}
+
+impl DestructionPort for UnfencedDestruction {
+    fn destroy_resident_task(&self, task_id: &str, cause: DestroyCause) -> Result<(), HostError> {
+        lock(&self.calls).push((task_id.to_string(), cause));
+        Ok(())
+    }
+}
+
 #[test]
 fn given_a_destruction_port_without_fencing_when_recovery_detach_runs_then_nothing_is_destroyed() {
-    let destruction = FakeDestruction::default();
+    let destruction = UnfencedDestruction::default();
     let handle = FakeHandle::new("st_00000001", Flavor::InProcess);
 
     destruction

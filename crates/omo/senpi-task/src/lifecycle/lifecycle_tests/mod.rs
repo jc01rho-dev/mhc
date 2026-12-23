@@ -220,6 +220,13 @@ impl ResidentHandle for FakeHandle {
         self.step("terminate");
         Ok(())
     }
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("terminate_parked");
+        self.terminate()
+    }
 }
 
 #[derive(Default)]

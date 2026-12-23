@@ -126,7 +126,7 @@ fn rpc_running_resident_suspends_rpc_detached_keeping_pid() {
     );
     let order = call_log();
     let registry = Arc::new(FakeRegistry::with_order(&order));
-    registry.add(fake_handle(
+    let handle = fake_handle(
         "st_000000f1",
         ResidentKind::Rpc,
         &order,
@@ -134,7 +134,8 @@ fn rpc_running_resident_suspends_rpc_detached_keeping_pid() {
             pid: Some(55),
             ..HandleOptions::default()
         },
-    ));
+    );
+    registry.add(handle.clone());
     let result = lifecycle(&temp.store, &registry, default_settings())
         .suspend_on_session_shutdown(&SuspendInput {
             own_task_id: None,
@@ -142,6 +143,7 @@ fn rpc_running_resident_suspends_rpc_detached_keeping_pid() {
             reason: "reload".to_string(),
         })
         .expect("suspend");
+    assert!(handle.did("terminate_parked"));
     let record = load(&temp.store, "st_000000f1");
     assert_eq!(record.status, Running);
     assert_eq!(record.residency_state, RpcDetached);
