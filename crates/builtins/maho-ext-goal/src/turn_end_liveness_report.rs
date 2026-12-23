@@ -92,8 +92,9 @@ pub fn collect_turn_end_liveness_input(
         .filter_map(|hold| hold["kind"].as_str())
         .next()
         .map(str::to_owned);
-    // A decided continuation owns the retry flag: a decided retry stays one, any other decided
-    // continuation classifies the end as settled (senpi#3900).
+    // A decided continuation owns the retry flag: only a decided retry is one. The retry verdict reads this
+    // flag; `ended_by` below names how the run ended and never depends on it (senpi 7ea000a670,
+    // turn-end-liveness-report.ts `willRetry`).
     let will_retry = match continuation {
         None => event.will_retry,
         Some("retry") => true,
@@ -105,8 +106,8 @@ pub fn collect_turn_end_liveness_input(
         ended_by: match continuation {
             None => classify_turn_end(event),
             Some(_) => {
-                // Classify as a settled end even for a decided retry: a retry flag would hide
-                // the provider error the run ended on (senpi#3900).
+                // Upstream: `classifyTurnEnd(continuation === undefined ? event : { ...event, willRetry: false })`,
+                // for a decided retry too: a retry flag would hide the provider error the run ended on.
                 let mut classified = event.clone();
                 classified.will_retry = false;
                 classify_turn_end(&classified)

@@ -107,11 +107,12 @@ fn held_reason(input: &TurnEndLivenessInput) -> Option<String> {
         Some("deadline-stop".into())
     } else if input.ended_by == "user-abort" {
         Some("user-abort".into())
-    } else if input.ledger_hold.is_some() {
-        // A session-wide hold-ledger kind still names it first (senpi#3900).
-        input.ledger_hold.clone()
     } else if input.required_compaction {
+        // Upstream order (senpi 7ea000a670 `heldReason`): before the ledger hold. A ledger hold with no queued
+        // person input never gets here; its own rule decides first.
         Some("required-compaction".into())
+    } else if input.ledger_hold.is_some() {
+        input.ledger_hold.clone()
     } else if input.is_child_session {
         Some("child-session".into())
     } else if input.goal_stopped {
@@ -363,8 +364,9 @@ mod tests {
             matches!(evaluate_turn_end_liveness(&i),TurnEndLivenessVerdict::Stalled {reason,..} if reason=="budget")
         );
     }
-    /// senpi#3900: a run settled with a queued input blocked by a required compaction is held by that
-    /// check after the turn's own stop reasons; a session-wide hold-ledger kind still names it first.
+    /// senpi 7ea000a670: a run settled with a queued input blocked by a required compaction is held by that
+    /// check after the turn's own stop reasons. A ledger hold decides first through its own rule, until a
+    /// person's queued input releases it; the compaction then names what holds the wake.
     #[test]
     fn required_compaction_holds_a_clean_end() {
         let mut i = input();
@@ -388,6 +390,14 @@ mod tests {
             evaluate_turn_end_liveness(&i),
             TurnEndLivenessVerdict::Held {
                 reason: "unattended".into()
+            }
+        );
+        i.expectations = vec![WakeExpectation::UserInputQueued];
+        assert_eq!(
+            evaluate_turn_end_liveness(&i),
+            TurnEndLivenessVerdict::Waiting {
+                on: vec![WakeExpectation::UserInputQueued],
+                held_by: Some("required-compaction".into())
             }
         );
     }
