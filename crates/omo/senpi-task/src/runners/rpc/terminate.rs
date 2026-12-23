@@ -173,7 +173,7 @@ mod platform {
         } else {
             Ok(())
         };
-        let mut observer = tree.as_mut().map(|tree| tree.take_observer()).flatten();
+        let mut observer = tree.as_mut().and_then(|tree| tree.take_observer());
         if let Some(mut lookup) = taskkill {
             if lookup.try_wait()?.is_some() {
                 if let Some(observer) = observer.take() {

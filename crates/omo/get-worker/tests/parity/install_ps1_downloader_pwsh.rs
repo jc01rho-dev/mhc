@@ -120,126 +120,123 @@ fn progress_notes(output: &str) -> Vec<(f64, f64)> {
 #[test]
 fn the_streaming_fallback_aborts_a_stalled_transfer_on_inactivity_with_the_stall_message() {
     let fixture = FixtureServer::start();
-    for shell in [pwsh()] {
-        let harness_root = Harness::new();
-        let harness = write_downloader_harness(harness_root.path());
-        let out_file = harness_root
-            .file("stalled.out")
-            .to_string_lossy()
-            .into_owned();
-        let url = format!("{}/stall", fixture.origin());
+    let shell = pwsh();
+    let harness_root = Harness::new();
+    let harness = write_downloader_harness(harness_root.path());
+    let out_file = harness_root
+        .file("stalled.out")
+        .to_string_lossy()
+        .into_owned();
+    let url = format!("{}/stall", fixture.origin());
 
-        let result = run_harness(
-            shell,
-            &harness,
-            &["-Mode", "fetch", "-Url", &url, "-OutFile", &out_file],
-            &harness_root.empty_path_dir(),
-        );
+    let result = run_harness(
+        shell,
+        &harness,
+        &["-Mode", "fetch", "-Url", &url, "-OutFile", &out_file],
+        &harness_root.empty_path_dir(),
+    );
 
-        assert!(
-            !result.timed_out,
-            "{shell}: the fallback downloader outlived {RUN_BOUND:?} against a stalled transfer:\n{}",
-            result.output
-        );
-        assert!(
-            result.elapsed < CIRCUIT_BREAKER,
-            "{shell}: the stalled transfer must abort on the idle window, not hang ({} ms):\n{}",
-            result.elapsed.as_millis(),
-            result.output
-        );
-        assert_eq!(result.code, Some(1), "{shell}:\n{}", result.output);
-        let failure = result
-            .output
-            .lines()
-            .find(|line| line.contains("FETCH-FAIL"))
-            .unwrap_or_else(|| panic!("{shell}: no FETCH-FAIL line:\n{}", result.output));
-        assert!(
-            failure.to_ascii_lowercase().contains("stalled"),
-            "{shell}: the abort must name the stall: {failure}"
-        );
-        assert!(
-            result.elapsed >= Duration::from_millis(500),
-            "{shell}: the idle window must actually elapse before the abort ({} ms)",
-            result.elapsed.as_millis()
-        );
-    }
+    assert!(
+        !result.timed_out,
+        "{shell}: the fallback downloader outlived {RUN_BOUND:?} against a stalled transfer:\n{}",
+        result.output
+    );
+    assert!(
+        result.elapsed < CIRCUIT_BREAKER,
+        "{shell}: the stalled transfer must abort on the idle window, not hang ({} ms):\n{}",
+        result.elapsed.as_millis(),
+        result.output
+    );
+    assert_eq!(result.code, Some(1), "{shell}:\n{}", result.output);
+    let failure = result
+        .output
+        .lines()
+        .find(|line| line.contains("FETCH-FAIL"))
+        .unwrap_or_else(|| panic!("{shell}: no FETCH-FAIL line:\n{}", result.output));
+    assert!(
+        failure.to_ascii_lowercase().contains("stalled"),
+        "{shell}: the abort must name the stall: {failure}"
+    );
+    assert!(
+        result.elapsed >= Duration::from_millis(500),
+        "{shell}: the idle window must actually elapse before the abort ({} ms)",
+        result.elapsed.as_millis()
+    );
 }
 
 #[test]
 fn the_streaming_fallback_completes_a_progressing_transfer_and_emits_byte_progress_notes() {
     let fixture = FixtureServer::start();
-    for shell in [pwsh()] {
-        let harness_root = Harness::new();
-        let harness = write_downloader_harness(harness_root.path());
-        let out_file = harness_root.file("slow.out").to_string_lossy().into_owned();
-        let url = format!("{}/slow", fixture.origin());
+    let shell = pwsh();
+    let harness_root = Harness::new();
+    let harness = write_downloader_harness(harness_root.path());
+    let out_file = harness_root.file("slow.out").to_string_lossy().into_owned();
+    let url = format!("{}/slow", fixture.origin());
 
-        let result = run_harness(
-            shell,
-            &harness,
-            &["-Mode", "fetch", "-Url", &url, "-OutFile", &out_file],
-            &harness_root.empty_path_dir(),
-        );
+    let result = run_harness(
+        shell,
+        &harness,
+        &["-Mode", "fetch", "-Url", &url, "-OutFile", &out_file],
+        &harness_root.empty_path_dir(),
+    );
 
-        assert!(!result.timed_out, "{shell}:\n{}", result.output);
-        assert!(
-            result.output.contains("FETCH-OK"),
-            "{shell}: a slow but progressing transfer must finish:\n{}",
-            result.output
-        );
-        assert_eq!(result.code, Some(0), "{shell}:\n{}", result.output);
+    assert!(!result.timed_out, "{shell}:\n{}", result.output);
+    assert!(
+        result.output.contains("FETCH-OK"),
+        "{shell}: a slow but progressing transfer must finish:\n{}",
+        result.output
+    );
+    assert_eq!(result.code, Some(0), "{shell}:\n{}", result.output);
 
-        let notes = progress_notes(&result.output);
-        assert!(
-            !notes.is_empty(),
-            "{shell}: progress must be visible during the body transfer:\n{}",
-            result.output
-        );
-        let (received, total) = *notes.last().expect("a progress note");
-        assert!(
-            received >= 1.0,
-            "{shell}: a note is due once 1 MB has arrived, got {received}"
-        );
-        assert!(
-            (total - 1.5).abs() < 0.05,
-            "{shell}: the note must carry the server's total, got {total}"
-        );
+    let notes = progress_notes(&result.output);
+    assert!(
+        !notes.is_empty(),
+        "{shell}: progress must be visible during the body transfer:\n{}",
+        result.output
+    );
+    let (received, total) = *notes.last().expect("a progress note");
+    assert!(
+        received >= 1.0,
+        "{shell}: a note is due once 1 MB has arrived, got {received}"
+    );
+    assert!(
+        (total - 1.5).abs() < 0.05,
+        "{shell}: the note must carry the server's total, got {total}"
+    );
 
-        let written = std::fs::metadata(&out_file)
-            .expect("the downloaded file")
-            .len();
-        assert_eq!(
-            written as usize, SLOW_BYTES,
-            "{shell}: the whole body must reach disk"
-        );
-    }
+    let written = std::fs::metadata(&out_file)
+        .expect("the downloaded file")
+        .len();
+    assert_eq!(
+        written as usize, SLOW_BYTES,
+        "{shell}: the whole body must reach disk"
+    );
 }
 
 #[test]
 fn the_size_lookup_follows_the_redirect_to_the_final_assets_length() {
     let fixture = FixtureServer::start();
-    for shell in [pwsh()] {
-        let harness_root = Harness::new();
-        let harness = write_downloader_harness(harness_root.path());
-        let out_file = harness_root
-            .file("unused.out")
-            .to_string_lossy()
-            .into_owned();
-        let url = format!("{}/r", fixture.origin());
+    let shell = pwsh();
+    let harness_root = Harness::new();
+    let harness = write_downloader_harness(harness_root.path());
+    let out_file = harness_root
+        .file("unused.out")
+        .to_string_lossy()
+        .into_owned();
+    let url = format!("{}/r", fixture.origin());
 
-        let result = run_harness(
-            shell,
-            &harness,
-            &["-Mode", "size", "-Url", &url, "-OutFile", &out_file],
-            &harness_root.empty_path_dir(),
-        );
+    let result = run_harness(
+        shell,
+        &harness,
+        &["-Mode", "size", "-Url", &url, "-OutFile", &out_file],
+        &harness_root.empty_path_dir(),
+    );
 
-        assert!(!result.timed_out, "{shell}:\n{}", result.output);
-        assert_eq!(result.code, Some(0), "{shell}:\n{}", result.output);
-        assert!(
-            result.output.contains("SIZE 123456"),
-            "{shell}: the size lookup must report the final asset behind the redirects:\n{}",
-            result.output
-        );
-    }
+    assert!(!result.timed_out, "{shell}:\n{}", result.output);
+    assert_eq!(result.code, Some(0), "{shell}:\n{}", result.output);
+    assert!(
+        result.output.contains("SIZE 123456"),
+        "{shell}: the size lookup must report the final asset behind the redirects:\n{}",
+        result.output
+    );
 }

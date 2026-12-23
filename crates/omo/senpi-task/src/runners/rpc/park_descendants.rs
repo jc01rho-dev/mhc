@@ -117,7 +117,7 @@ impl ParkTree {
                         self.born,
                         &after,
                         read_process_start_time,
-                        || read_parent_pids(),
+                        read_parent_pids,
                         Some(bound),
                     );
                     for (pid, stamp) in late {
