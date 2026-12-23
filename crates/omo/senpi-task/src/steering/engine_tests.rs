@@ -62,6 +62,8 @@ struct FakeHandle {
     stop_after_first_send: Shared<bool>,
     /// Runs inside `follow_up`, before the refusal: a step that lands while the prompt is in flight.
     on_follow_up: Shared<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Refuse a steer as a session without a connection, after this step lands mid-flight.
+    detach_on_steer: Shared<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeHandle {
@@ -106,6 +108,13 @@ impl ManagedChildHandle for FakeHandle {
         self.pid
     }
     fn steer(&self, text: &str) -> Result<(), HostError> {
+        let detach = lock(&self.detach_on_steer).clone();
+        if let Some(mid_flight) = detach {
+            mid_flight();
+            return Err(
+                crate::runners::rpc_host::session_wire::host_session_detached_error("steer"),
+            );
+        }
         lock(&self.order).push(format!("steer:{text}"));
         lock(&self.steer_calls).push(text.to_string());
         Ok(())
@@ -191,12 +200,23 @@ impl ManagedChildHandle for FakeHandle {
 #[derive(Default)]
 struct FakeDestruction {
     calls: Mutex<Vec<(String, DestroyCause)>>,
+    /// Destructions fenced to the handle that was live when they were asked for.
+    fenced: Mutex<Vec<(String, DestroyCause)>>,
     host_cancel: Mutex<Option<Arc<dyn HostSessionCancelPort>>>,
 }
 
 impl DestructionPort for FakeDestruction {
     fn destroy_resident_task(&self, task_id: &str, cause: DestroyCause) -> Result<(), HostError> {
         lock(&self.calls).push((task_id.to_string(), cause));
+        Ok(())
+    }
+    fn destroy_resident_task_if_current(
+        &self,
+        task_id: &str,
+        cause: DestroyCause,
+        _handle: &Arc<dyn ManagedChildHandle>,
+    ) -> Result<(), HostError> {
+        lock(&self.fenced).push((task_id.to_string(), cause));
         Ok(())
     }
     fn host_session_cancel(&self) -> Option<Arc<dyn HostSessionCancelPort>> {
@@ -1005,6 +1025,68 @@ fn send_from_an_earlier_epoch_is_stale_and_not_delivered() {
     );
     assert!(matches!(outcome, SendOutcome::Stale { run_epoch: 1, .. }));
     assert_eq!(fake.follow_ups(), vec!["advance epoch"]);
+}
+
+#[test]
+fn a_steer_refused_by_a_detached_session_is_queued_and_the_handle_dropped() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.detach_on_steer) = Some(Arc::new(|| {}));
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = send(&h, steer_input(&record.task_id, "keep going"));
+
+    assert!(
+        matches!(
+            outcome,
+            SendOutcome::Queued {
+                queue_position: 1,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let parked = h.load(&record.task_id);
+    assert_eq!(pending_len(&parked), 1);
+    assert_eq!(
+        parked.residency_state,
+        crate::state::ResidencyState::RpcDetached
+    );
+    assert_eq!(
+        *lock(&h.destruction.fenced),
+        vec![(record.task_id.clone(), DestroyCause::RecoveryDetach)]
+    );
+    assert!(h.destroy_calls().is_empty());
+}
+
+#[test]
+fn a_refused_steer_is_not_parked_on_the_run_that_replaced_its_own() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    let (store, task_id) = (h.store.clone(), record.task_id.clone());
+    *lock(&fake.detach_on_steer) = Some(Arc::new(move || {
+        store
+            .mutate(&task_id, |fresh| {
+                let mut next = fresh.clone();
+                next.notification.run_epoch += 1;
+                next
+            })
+            .expect("the next run starts");
+    }));
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = send(&h, steer_input(&record.task_id, "for the old run"));
+
+    assert!(
+        matches!(outcome, SendOutcome::Stale { run_epoch: 1, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(pending_len(&h.load(&record.task_id)), 0);
+    assert!(lock(&h.destruction.fenced).is_empty());
 }
 
 #[test]

@@ -809,3 +809,37 @@ pub fn status_has_active_incomplete_run(value: &serde_json::Value) -> bool {
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directives_of_a_session_without_a_usable_id_are_reported_as_not_applied() {
+        let dir = std::path::Path::new("/nonexistent/ulw-loop");
+        assert_eq!(apply_directives(dir, "  ", "Please adjust."), (None, None));
+        let (note, warning) = apply_directives(
+            dir,
+            "  ",
+            "Please adjust.\nOMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Docs\",\"objective\":\"Do Docs\",\"evidence\":\"the user asked\",\"rationale\":\"more scope\",\"source\":\"agent\"}",
+        );
+        assert!(note.is_some_and(|note| note.contains("The plan is unchanged.")));
+        assert!(warning.is_some_and(|warning| warning.contains("were not applied")));
+    }
+
+    #[test]
+    fn each_continuation_flag_alone_turns_plan_continuation_off() {
+        assert!(!plan_continuation_disabled(&ExtensionRuntime::default()));
+        for flag in [
+            "ulw-execute-continuation-disabled",
+            "omo-senpi-ulw-execute-continuation-disabled",
+            "omo-senpi-start-work-continuation-disabled",
+        ] {
+            let runtime = ExtensionRuntime::default();
+            runtime.set_flag(flag, FlagValue::Boolean(false));
+            assert!(!plan_continuation_disabled(&runtime), "{flag}");
+            runtime.set_flag(flag, FlagValue::Boolean(true));
+            assert!(plan_continuation_disabled(&runtime), "{flag}");
+        }
+    }
+}
