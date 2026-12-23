@@ -1510,14 +1510,14 @@ struct SettledActions {
 impl ExtensionContextActions for SettledActions {
     /// The end of the settled delivery, held until the test releases it.
     fn agent_settled_delivery_done(&self) -> ExtensionFuture<'static, ()> {
-        self.seen.send("awaiting").unwrap();
+        self.seen.send("awaiting").expect("observer");
         let seen = self.seen.clone();
-        let release = self.release.lock().unwrap().take();
+        let release = self.release.lock().expect("release").take();
         Box::pin(async move {
             if let Some(release) = release {
-                release.await.unwrap();
+                release.await.expect("released");
             }
-            seen.send("completed").unwrap();
+            seen.send("completed").expect("observer");
             Ok(())
         })
     }
@@ -1534,7 +1534,7 @@ impl ExtensionContextActions for SettledActions {
         "/fixture/agent".into()
     }
     fn is_idle(&self) -> bool {
-        self.seen.send("idle check").unwrap();
+        self.seen.send("idle check").expect("observer");
         false
     }
     fn is_project_trusted(&self) -> bool {
@@ -1640,7 +1640,7 @@ struct SettledFixture {
 impl SettledFixture {
     /// A started config-reload session that watches its directory.
     async fn start() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("root");
         let mut api = ExtensionApi::new(
             LoadedExtension::new("config-reload", root.path().into(), SourceInfo::default()),
             ExtensionSessionProfile::default(),
@@ -1683,7 +1683,7 @@ impl SettledFixture {
         };
         (self.api.registered.handlers[&kind][0])(&mut event, &self.ctx)
             .await
-            .unwrap();
+            .expect("handler");
     }
 
     async fn quit(&self) {
@@ -1699,8 +1699,8 @@ impl SettledFixture {
     async fn next(&mut self) -> &'static str {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.seen.recv())
             .await
-            .unwrap()
-            .unwrap()
+            .expect("bounded wait")
+            .expect("observer open")
     }
 }
 
