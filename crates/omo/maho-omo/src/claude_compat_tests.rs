@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::Notify;
@@ -89,8 +89,10 @@ impl ExtensionUi for TestUi {
     }
 }
 
-/// Message actions: records nothing, accepts everything (the routed path only reads them).
-struct RecordingActions;
+/// Message actions: records nothing and accepts everything, or refuses user messages when told to.
+struct RecordingActions {
+    refuse_user_messages: Arc<AtomicBool>,
+}
 impl ExtensionActions for RecordingActions {
     fn send_message(
         &self,
@@ -104,6 +106,9 @@ impl ExtensionActions for RecordingActions {
         _: UserMessageContent,
         _: SendUserMessageOptions,
     ) -> Result<(), ExtensionFailure> {
+        if self.refuse_user_messages.load(Ordering::SeqCst) {
+            return Err(ExtensionFailure::new("send refused"));
+        }
         Ok(())
     }
     fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
@@ -449,6 +454,7 @@ struct Harness {
     task_entered: Arc<Notify>,
     task_cancelled: Arc<Notify>,
     task_runs: Arc<AtomicUsize>,
+    refuse_user_messages: Arc<AtomicBool>,
 }
 
 impl Harness {
@@ -475,7 +481,10 @@ impl Harness {
             Default::default(),
             runtime,
         );
-        api.runtime.bind(Arc::new(RecordingActions));
+        let refuse_user_messages = Arc::new(AtomicBool::new(false));
+        api.runtime.bind(Arc::new(RecordingActions {
+            refuse_user_messages: Arc::clone(&refuse_user_messages),
+        }));
         NativeClaudeResources {
             commands,
             mcp_servers: BTreeMap::new(),
@@ -494,6 +503,7 @@ impl Harness {
             task_entered,
             task_cancelled,
             task_runs,
+            refuse_user_messages,
         }
     }
 
@@ -556,6 +566,7 @@ impl Harness {
             model_registry: Arc::new(Registry(vec![
                 model("first", "faux"),
                 model("second", "faux"),
+                model("third", "faux"),
             ])),
             model: None,
             thinking_level: None,
@@ -797,6 +808,63 @@ async fn a_model_override_keeps_a_model_the_user_picked_meanwhile() {
         *harness.switches.session.lock().expect("switches"),
         vec!["second".to_owned(), "first".to_owned()]
     );
+    assert_eq!(harness.current_model_id().as_deref(), Some("first"));
+}
+
+#[tokio::test]
+async fn a_refused_send_reverts_the_override_its_command_installed() {
+    let harness = Harness::new(BTreeMap::from([(
+        "big".into(),
+        command(Some("faux/second"), None, false),
+    )]));
+    harness.refuse_user_messages.store(true, Ordering::SeqCst);
+
+    let result = (harness.command("big").handler)("x", &harness.context(None)).await;
+
+    assert!(result.is_err());
+    assert_eq!(harness.current_model_id().as_deref(), Some("first"));
+}
+
+#[tokio::test]
+async fn a_refused_command_without_a_model_keeps_another_turns_override() {
+    // Given a running turn on its command's model
+    let harness = Harness::new(BTreeMap::from([
+        ("big".into(), command(Some("faux/second"), None, false)),
+        ("plain".into(), command(None, None, false)),
+    ]));
+    let context = harness.context(None);
+    (harness.command("big").handler)("x", &context)
+        .await
+        .expect("command");
+
+    // When a command that names no model cannot send its message
+    harness.refuse_user_messages.store(true, Ordering::SeqCst);
+    let result = (harness.command("plain").handler)("x", &context).await;
+
+    // Then the running turn keeps its model, and its own settlement still reverts it
+    assert!(result.is_err());
+    assert_eq!(harness.current_model_id().as_deref(), Some("second"));
+    harness.settle(&context).await;
+    assert_eq!(harness.current_model_id().as_deref(), Some("first"));
+}
+
+#[tokio::test]
+async fn overrides_in_a_row_return_to_the_original_model() {
+    let harness = Harness::new(BTreeMap::from([
+        ("big".into(), command(Some("faux/second"), None, false)),
+        ("other".into(), command(Some("faux/third"), None, false)),
+    ]));
+    let context = harness.context(None);
+
+    // The second command starts before the first one's settlement is handled
+    for name in ["big", "other"] {
+        (harness.command(name).handler)("x", &context)
+            .await
+            .expect("command");
+    }
+    assert_eq!(harness.current_model_id().as_deref(), Some("third"));
+
+    harness.settle(&context).await;
     assert_eq!(harness.current_model_id().as_deref(), Some("first"));
 }
 

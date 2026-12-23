@@ -111,11 +111,21 @@ pub fn write_auth_store(
     current: &AuthStore,
     additions: &[KeyAddition],
 ) -> std::io::Result<()> {
-    let env = maho_core::config::current_env();
+    write_auth_store_with_env(path, current, additions, &maho_core::config::current_env())
+}
+
+/// [`write_auth_store`] judging the real-agent-dir test guard against `env` instead of the process
+/// environment.
+fn write_auth_store_with_env(
+    path: &Path,
+    current: &AuthStore,
+    additions: &[KeyAddition],
+    env: &std::collections::HashMap<String, String>,
+) -> std::io::Result<()> {
     if let Err(error) = maho_core::config::assert_agent_dir_allowed_in_tests(
         &path.to_string_lossy(),
         &maho_core::config::config_dir_name(),
-        &env,
+        env,
     ) {
         return Err(std::io::Error::other(error));
     }
@@ -238,5 +248,51 @@ mod tests {
         assert_eq!(backups, 1);
         std::fs::write(&path, "[1]").expect("write");
         assert!(read_auth_store(&path).malformed);
+    }
+
+    /// A guarded test run refuses the real account's `auth.json` before touching it: the existing
+    /// bytes and directory stay as they were. The guard runs first, so a broken guard would be
+    /// caught here before any write could reach the real directory.
+    #[test]
+    fn a_guarded_test_run_refuses_to_write_the_real_agent_auth_json() {
+        let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|home| !home.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let agent_dir = home
+            .join(maho_core::config::config_dir_name())
+            .join("agent");
+        let path = agent_dir.join("auth.json");
+        let guarded = [("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned())]
+            .into_iter()
+            .collect();
+        // The guard itself refuses the file path handed to it (not only the directory).
+        let refused = maho_core::config::assert_agent_dir_allowed_in_tests(
+            &path.to_string_lossy(),
+            &maho_core::config::config_dir_name(),
+            &guarded,
+        )
+        .expect_err("the real agent dir auth.json is refused");
+        assert_eq!(refused.what, "agent directory");
+        let before = std::fs::read(&path).ok();
+        let error = write_auth_store_with_env(
+            &path,
+            &AuthStore::default(),
+            &[KeyAddition {
+                provider: "openai".into(),
+                key: "sk-0123456789abcdef".into(),
+            }],
+            &guarded,
+        )
+        .expect_err("refuse the real agent dir");
+        assert!(
+            error
+                .to_string()
+                .contains("Refusing to use the real agent directory")
+        );
+        assert_eq!(std::fs::read(&path).ok(), before);
     }
 }

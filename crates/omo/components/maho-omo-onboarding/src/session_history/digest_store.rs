@@ -170,17 +170,41 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// `create_dir_all` with `mode` from the start on Unix, so a new directory is never wider than `mode`
+/// before `set_mode` runs on it.
+fn create_dir_all_with_mode(directory: &Path, mode: u32) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    builder.create(directory)
+}
+
+/// Opens `path` through `options` with `mode` from the start on Unix, so a newly created file is
+/// never wider than `mode` before `set_mode` runs on it.
+fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path)
+}
+
 impl SessionDigestStore for FileSessionDigestStore {
     fn put(&self, scan_id: &str, digest: &SessionDigest) -> io::Result<()> {
         let directory = scan_directory(&self.state_dir, scan_id)?;
         // Before the directory exists: a sweep that runs between these two lines must already see
         // this scan as running, or it would delete a directory that is about to be written.
         self.lock_scan(scan_id)?;
-        fs::create_dir_all(&directory)?;
+        create_dir_all_with_mode(&directory, 0o700)?;
         set_mode(&directory, 0o700)?;
         (self.seams.after_directory_created)(&directory);
         let file = directory.join("digests.jsonl");
-        let mut handle = OpenOptions::new().create(true).append(true).open(&file)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        let mut handle = open_with_mode(&mut options, &file, 0o600)?;
         handle.write_all(format!("{}\n", digest.to_json_string()).as_bytes())?;
         set_mode(&file, 0o600)?;
         if let Some(scans) = directory.parent() {
@@ -290,15 +314,12 @@ impl FileSessionDigestStore {
 /// Opens the stable lock file at `path`, creating it and its directory when absent.
 fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     if let Some(locks) = path.parent() {
-        fs::create_dir_all(locks)?;
+        create_dir_all_with_mode(locks, 0o700)?;
         set_mode(locks, 0o700)?;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let file = open_with_mode(&mut options, path, 0o600)?;
     set_mode(path, 0o600)?;
     Ok(file)
 }

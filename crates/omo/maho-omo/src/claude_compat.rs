@@ -9,7 +9,10 @@ use maho_ext_api::{
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub struct NativeClaudeResources {
@@ -140,13 +143,13 @@ impl NativeClaudeResources {
                             let signal = context.signal.clone();
                             let watcher_controller = controller.clone();
                             let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
-                            let watcher = signal.map(|signal| {
+                            let watcher = AbortWatcher(signal.map(|signal| {
                                 tokio::spawn(async move {
                                     signal.cancelled().await;
                                     watcher_controller.abort(None);
                                     let _ = abort_tx.send(());
                                 })
-                            });
+                            }));
                             let result = sender
                                 .execute_tool(
                                     "task",
@@ -157,9 +160,9 @@ impl NativeClaudeResources {
                                     },
                                 )
                                 .await;
-                            if let Some(watcher) = watcher {
-                                watcher.abort();
-                            }
+                            // Dropping the guard aborts the watcher, so a command future dropped
+                            // mid-flight cannot leak the task until the context signal fires.
+                            drop(watcher);
                             // A signal that aborted while the execution was finishing still counts as an abort.
                             if abort_rx.try_recv().is_ok()
                                 || context
@@ -177,6 +180,9 @@ impl NativeClaudeResources {
                             result.map_err(|error| ExtensionFailure::new(error.to_string()))?;
                             return Ok(());
                         }
+                        // The token of the override this command installs, if any: a failed send
+                        // may only revert what this call installed.
+                        let mut override_token = None;
                         if let Some(selector) = model {
                             let (provider, id) = selector.split_once('/').ok_or_else(|| {
                                 ExtensionFailure::new(format!(
@@ -192,7 +198,11 @@ impl NativeClaudeResources {
                             // The override must cover exactly the turn this command starts, so wait
                             // for the previous turn to end before switching.
                             context.wait_for_idle().await;
-                            let previous = context.current_model().ok().flatten();
+                            let current = context
+                                .current_model()
+                                .ok()
+                                .flatten()
+                                .map(|model| model_ref(&model));
                             // A session-only switch: the override and its revert never touch the
                             // saved default model in settings.json.
                             if !sender.set_session_model(model).await? {
@@ -201,20 +211,28 @@ impl NativeClaudeResources {
                                 )));
                             }
                             let applied = format!("{provider}/{id}");
-                            overrides.set(
-                                previous
-                                    .as_ref()
-                                    .map(model_ref)
-                                    .filter(|previous| *previous != applied)
-                                    .map(|previous| PendingRevert { previous, applied }),
-                            );
+                            let token = overrides.fresh_token();
+                            let pending = current
+                                .as_ref()
+                                .filter(|previous| **previous != applied)
+                                .map(|previous| PendingRevert {
+                                    previous: previous.clone(),
+                                    applied: applied.clone(),
+                                    token,
+                                });
+                            overrides.set(pending, current.as_deref());
+                            override_token = Some(token);
                         }
                         if let Err(error) = sender.send_user_message(
                             UserMessageContent::Text(prompt),
                             SendUserMessageOptions::default(),
                         ) {
-                            // No turn starts, so nothing would settle to revert on: revert now.
-                            overrides.settle(&sender, context).await;
+                            // No turn starts, so nothing would settle to revert on: revert the
+                            // override this command installed, and only that one - a pending entry
+                            // another turn owns must stay for its own settlement.
+                            if let Some(token) = override_token {
+                                overrides.settle_owned(&sender, context, token).await;
+                            }
                             return Err(error);
                         }
                         Ok(())
@@ -318,10 +336,14 @@ fn model_ref(model: &maho_ai::model::Model) -> String {
 }
 
 /// A one-turn model override that has been applied and still owes a revert.
+///
+/// `token` identifies the call that installed the entry: only that call may revert it out of
+/// band, when its own message send fails before a turn starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingRevert {
     previous: String,
     applied: String,
+    token: u64,
 }
 
 /// The model to restore when the turn a command started settles.
@@ -331,11 +353,47 @@ struct PendingRevert {
 #[derive(Debug, Default)]
 pub struct ModelOverrides {
     pending: Mutex<Option<PendingRevert>>,
+    next_token: AtomicU64,
 }
 
 impl ModelOverrides {
-    fn set(&self, pending: Option<PendingRevert>) {
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = pending;
+    /// A fresh token that identifies one installed override.
+    fn fresh_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Installs the override this command applied.
+    ///
+    /// A command that starts where a pending override left off (the current model is that
+    /// entry's applied model) continues its chain: the entry keeps the oldest `previous`, so
+    /// the session returns to the model it had before either override, and selecting that
+    /// original model clears the entry instead. An entry another command owns is never
+    /// consumed here.
+    fn set(&self, new: Option<PendingRevert>, current: Option<&str>) {
+        let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = slot.take();
+        let follows_pending = pending
+            .as_ref()
+            .is_some_and(|pending| current == Some(pending.applied.as_str()));
+        let entry = match (new, pending) {
+            // This command switched to no other model: an entry whose applied model is still
+            // the current one belongs to another turn and stays as it is.
+            (None, pending) if follows_pending => pending,
+            (None, _) => None,
+            (Some(new), Some(pending)) if follows_pending => {
+                if new.applied == pending.previous {
+                    None // the session is already back where the chain started
+                } else {
+                    Some(PendingRevert {
+                        previous: pending.previous,
+                        applied: new.applied,
+                        token: new.token,
+                    })
+                }
+            }
+            (Some(new), _) => Some(new),
+        };
+        *slot = entry;
     }
 
     fn take(&self) -> Option<PendingRevert> {
@@ -348,7 +406,27 @@ impl ModelOverrides {
     /// The turn settled (done, aborted or failed): switch back unless the user picked another
     /// model meanwhile, which the override must not undo.
     async fn settle(&self, api: &ExtensionApi, context: &ExtensionContext) {
-        let Some(pending) = self.take() else {
+        Self::revert(self.take(), api, context).await;
+    }
+
+    /// This command's own send failed: revert only the override this call installed.
+    async fn settle_owned(&self, api: &ExtensionApi, context: &ExtensionContext, token: u64) {
+        let pending = {
+            let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().map(|pending| pending.token).as_ref() != Some(&token) {
+                return;
+            }
+            slot.take()
+        };
+        Self::revert(pending, api, context).await;
+    }
+
+    async fn revert(
+        pending: Option<PendingRevert>,
+        api: &ExtensionApi,
+        context: &ExtensionContext,
+    ) {
+        let Some(pending) = pending else {
             return;
         };
         if context
@@ -386,6 +464,18 @@ impl ModelOverrides {
                 ),
                 NotificationType::Warning,
             ),
+        }
+    }
+}
+
+/// Aborts the watcher task when dropped, so a command future dropped mid-flight does not
+/// leak it until the context signal fires.
+struct AbortWatcher(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortWatcher {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
         }
     }
 }

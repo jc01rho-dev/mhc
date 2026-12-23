@@ -302,7 +302,8 @@ pub fn omo_components(
     ));
     components.push(component(
         "init-deep-advisor",
-        maho_omo_init_deep_advisor::index::InitDeepAdvisorComponent::new(skills_root.clone()),
+        maho_omo_init_deep_advisor::index::InitDeepAdvisorComponent::new(skills_root.clone())
+            .with_env(options.env.clone()),
     ));
     components.push(component(
         "onboarding-scan",
@@ -352,7 +353,8 @@ pub fn omo_components(
     ));
     components.push(component(
         "skill-pointers",
-        maho_omo_skill_pointers::SkillPointersComponent::new(options.skills_root_string()),
+        maho_omo_skill_pointers::SkillPointersComponent::new(options.skills_root_string())
+            .with_env(options.env.clone()),
     ));
     components.push(component(
         "ulw-execute-continuation",

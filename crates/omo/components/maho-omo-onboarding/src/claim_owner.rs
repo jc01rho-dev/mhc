@@ -17,7 +17,7 @@ use memory_core::support::sha256::sha256_hex;
 use serde_json::{Value, json};
 
 use crate::state::{
-    ONBOARDING_MARKER, create_exclusive, is_onboarding_completion_recorded, publish_exclusive,
+    ONBOARDING_MARKER, is_onboarding_completion_recorded, publish_exclusive,
     read_onboarding_completed_at,
 };
 
@@ -111,7 +111,7 @@ pub fn claim_onboarding_owned(state_dir: &Path, seams: &ClaimOwnerSeams) -> bool
 }
 
 fn write_exclusive(path: &Path, content: &str) -> bool {
-    create_exclusive(path, content.as_bytes()).is_ok()
+    publish_exclusive(path, content.as_bytes()).is_ok()
 }
 
 fn sibling(marker: &Path, suffix: &str) -> PathBuf {

@@ -83,9 +83,58 @@ impl Extension for ClaudeCodeComponent {
 
 type Outcome = Result<PathBuf, String>;
 
+struct SlotInner {
+    sinks: Vec<Arc<ProgressSink>>,
+    latest_status: Option<String>,
+}
+
 struct DownloadSlot {
     generation: u64,
     outcome: tokio::sync::watch::Receiver<Option<Outcome>>,
+    inner: Arc<Mutex<SlotInner>>,
+}
+
+struct SinkGuard {
+    inner: Arc<Mutex<SlotInner>>,
+    sink: Arc<ProgressSink>,
+}
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = guard
+            .sinks
+            .iter()
+            .position(|sink| Arc::ptr_eq(sink, &self.sink))
+        {
+            guard.sinks.remove(position);
+        }
+    }
+}
+
+struct ClearSlotGuard {
+    state: Arc<AcquireState>,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for ClearSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut slot = self
+            .state
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.generation == self.generation)
+        {
+            *slot = None;
+        }
+    }
 }
 
 struct AcquireState {
@@ -162,17 +211,32 @@ impl AcquireState {
     fn spawned_download(
         self: &Arc<Self>,
         generation: u64,
-        sink: ProgressSink,
+        inner: Arc<Mutex<SlotInner>>,
         sender: tokio::sync::watch::Sender<Option<Outcome>>,
     ) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            let mut clear_guard = ClearSlotGuard {
+                state: Arc::clone(&state),
+                generation,
+                armed: true,
+            };
             let shown_step = Arc::new(Mutex::new(None::<u64>));
-            let notice_sink = sink.clone();
-            let progress_sink = sink.clone();
+            let progress_inner = Arc::clone(&inner);
+            let status_inner = Arc::clone(&inner);
+            let notify_inner = Arc::clone(&inner);
             let progress_pin = state.pin.clone();
             let hooks = AcquireHooks {
-                on_download_start: Some(Arc::new(move |message| notice_sink.notify_info(message))),
+                on_download_start: Some(Arc::new(move |message| {
+                    let sinks = notify_inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .sinks
+                        .clone();
+                    for sink in sinks {
+                        sink.notify_info(message);
+                    }
+                })),
                 on_progress: Some(Arc::new(move |progress| {
                     let step = progress_step(progress);
                     let mut shown = shown_step.lock().unwrap_or_else(PoisonError::into_inner);
@@ -180,51 +244,91 @@ impl AcquireState {
                         return;
                     }
                     *shown = Some(step);
-                    progress_sink
-                        .set_status(Some(&claude_code_progress_line(&progress_pin, progress)));
+                    let line = claude_code_progress_line(&progress_pin, progress);
+                    let sinks = {
+                        let mut guard = progress_inner
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard.latest_status = Some(line.clone());
+                        guard.sinks.clone()
+                    };
+                    for sink in sinks {
+                        sink.set_status(Some(&line));
+                    }
                 })),
                 fetch: state.fetch.clone(),
             };
             let outcome =
                 acquire_claude_code_with(&state.root, &state.pin, &hooks, REGISTRY_URL).await;
-            sink.set_status(None);
-            if let Err(error) = &outcome {
-                let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot
-                    .as_ref()
-                    .is_some_and(|current| current.generation == generation)
-                {
-                    *slot = None;
+            {
+                let sinks = {
+                    let mut guard = status_inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.latest_status = None;
+                    guard.sinks.clone()
+                };
+                for sink in sinks {
+                    sink.set_status(None);
                 }
-                sink.notify_error(error);
+            }
+            if let Err(error) = &outcome {
+                // Freed before anyone hears of the failure, so a retry starts a new download.
+                drop(clear_guard);
+                let sinks = inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .sinks
+                    .clone();
+                for sink in sinks {
+                    sink.notify_error(error);
+                }
                 maho_ext_api::diagnostic(error);
             } else if let Ok(path) = &outcome {
                 (state.env.set)(CLAUDE_CODE_EXECUTABLE_ENV, &path.to_string_lossy());
+                clear_guard.armed = false;
             }
             let _ = sender.send_replace(Some(outcome));
         });
     }
 
-    fn ensure_download(self: &Arc<Self>, sink: ProgressSink) {
+    fn ensure_download(self: &Arc<Self>, sink: ProgressSink) -> Option<SinkGuard> {
         if self.installed() {
-            return;
+            return None;
         }
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_some() {
-            return;
+        let sink = Arc::new(sink);
+        let mut slot_lock = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let (inner, generation, sender) = if let Some(current) = slot_lock.as_ref() {
+            (Arc::clone(&current.inner), current.generation, None)
+        } else {
+            let generation = self.generation.fetch_add(1, Ordering::SeqCst);
+            let inner = Arc::new(Mutex::new(SlotInner {
+                sinks: Vec::new(),
+                latest_status: None,
+            }));
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            *slot_lock = Some(DownloadSlot {
+                generation,
+                outcome: receiver,
+                inner: Arc::clone(&inner),
+            });
+            (inner, generation, Some(sender))
+        };
+        let latest_status = {
+            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.sinks.push(Arc::clone(&sink));
+            guard.latest_status.clone()
+        };
+        drop(slot_lock);
+        if let Some(sender) = sender {
+            self.spawned_download(generation, Arc::clone(&inner), sender);
         }
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst);
-        let (sender, receiver) = tokio::sync::watch::channel(None);
-        *slot = Some(DownloadSlot {
-            generation,
-            outcome: receiver,
-        });
-        drop(slot);
-        self.spawned_download(generation, sink, sender);
+        if let Some(status) = latest_status {
+            sink.set_status(Some(&status));
+        }
+        Some(SinkGuard { inner, sink })
     }
 
     async fn acquire_for(self: &Arc<Self>, sink: ProgressSink) {
-        self.ensure_download(sink);
+        let guard = self.ensure_download(sink);
         if self.installed() {
             return;
         }
@@ -235,6 +339,7 @@ impl AcquireState {
                 None => return,
             }
         };
+        let _guard = guard;
         let _ = await_outcome(&mut receiver).await;
     }
 }

@@ -70,15 +70,18 @@ pub async fn run_advisor_after_preflight(
         api,
         preflight,
         (&repo, &eligibility),
-        skills_root,
+        (&context.cwd, skills_root),
         env,
         now,
     )
 }
 /// Upstream `bundledSkillReference(pi)("init-deep")`: name the built-in skill unless a disabled or
 /// shadowing name cannot resolve it, in which case the bundled file path is the escape hatch.
+/// `cwd` is the active session's directory, the same one the sibling skill pointers read
+/// `disabled_skills` from; `api.cwd` stays at the registration directory.
 fn init_deep_reference(
     api: &ExtensionApi,
+    cwd: &Path,
     skills_root: &Path,
     env: Option<&BTreeMap<String, String>>,
 ) -> String {
@@ -86,13 +89,8 @@ fn init_deep_reference(
         .ok()
         .flatten();
     let env = env.cloned().unwrap_or_else(|| std::env::vars().collect());
-    maho_omo_bundled_skills::bundled_skill_reference(
-        skills_root,
-        &api.cwd,
-        &env,
-        commands.as_deref(),
-    )
-    .reference("init-deep")
+    maho_omo_bundled_skills::bundled_skill_reference(skills_root, cwd, &env, commands.as_deref())
+        .reference("init-deep")
 }
 pub fn prepare_proposal(
     preflight: &AdvisorPreflight,
@@ -127,14 +125,14 @@ pub fn handle_choice(
     api: &ExtensionApi,
     preflight: &AdvisorPreflight,
     (repo, eligibility): (&str, &EligibilityResult),
-    skills_root: &Path,
+    (cwd, skills_root): (&Path, &Path),
     env: Option<&BTreeMap<String, String>>,
     now: f64,
 ) -> Result<(), ExtensionFailure> {
     let AdvisorPreflight { root, state_dir } = preflight;
     let write = match choice {
         Some("Run now") => {
-            let reference = init_deep_reference(api, skills_root, env);
+            let reference = init_deep_reference(api, cwd, skills_root, env);
             api.send_message(
                 CustomMessage {
                     custom_type: "omo-init-deep-advisor:run".into(),
@@ -332,7 +330,7 @@ mod tests {
             &api(),
             &p,
             (&repo, &eligibility()),
-            Path::new("/skills"),
+            (Path::new("/workspace"), Path::new("/skills")),
             Some(&env),
             100.0,
         )
@@ -349,7 +347,7 @@ mod tests {
             &api(),
             &p,
             (&repo, &eligibility()),
-            Path::new("/skills"),
+            (Path::new("/workspace"), Path::new("/skills")),
             Some(&env),
             100.0,
         )
@@ -366,7 +364,7 @@ mod tests {
             &api(),
             &p,
             (&repo, &eligibility()),
-            Path::new("/skills"),
+            (Path::new("/workspace"), Path::new("/skills")),
             Some(&env),
             100.0,
         )
@@ -384,7 +382,7 @@ mod tests {
             &api(),
             &p,
             (&repo, &eligibility()),
-            Path::new("/skills"),
+            (Path::new("/workspace"), Path::new("/skills")),
             Some(&env),
             100.0,
         )
@@ -437,7 +435,7 @@ mod tests {
             &a,
             &p,
             ("repo", &eligibility()),
-            Path::new("/skills"),
+            (home.path(), Path::new("/skills")),
             Some(&env),
             100.0,
         )
@@ -475,7 +473,46 @@ mod tests {
             &a,
             &p,
             ("repo", &eligibility()),
-            &skills,
+            (home.path(), &skills),
+            Some(&env),
+            100.0,
+        )
+        .unwrap();
+        let messages = actions.messages.lock().unwrap();
+        let text = match messages[0].0.content.first() {
+            Some(ToolContent::Text { text, .. }) => text.clone(),
+            _ => panic!("expected text content"),
+        };
+        let bundled = skills
+            .join("init-deep")
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned();
+        assert!(text.contains(&bundled), "{text}");
+        assert!(!text.contains("the built-in `init-deep` skill"), "{text}");
+    }
+    #[test]
+    fn run_now_reads_disabled_skills_from_the_session_cwd_not_the_registration_cwd() {
+        let (_r, _s, p) = preflight();
+        let (home, env) = isolated_home();
+        let project = home.path().join("project");
+        fs::create_dir_all(project.join(".omo")).unwrap();
+        fs::write(
+            project.join(".omo/omo.jsonc"),
+            "{\"disabled_skills\":[\"init-deep\"]}",
+        )
+        .unwrap();
+        let mut a = api();
+        a.cwd = home.path().to_path_buf();
+        let actions = std::sync::Arc::new(Actions::default());
+        a.runtime.bind(actions.clone());
+        let skills = project.join("skills");
+        handle_choice(
+            Some("Run now"),
+            &a,
+            &p,
+            ("repo", &eligibility()),
+            (&project, &skills),
             Some(&env),
             100.0,
         )
@@ -508,7 +545,7 @@ mod tests {
             &a,
             &p,
             ("repo", &eligibility()),
-            Path::new("/skills"),
+            (home.path(), Path::new("/skills")),
             Some(&env),
             100.0,
         )

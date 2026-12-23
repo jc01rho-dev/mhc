@@ -518,6 +518,12 @@ fn login_context(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if let Some(actions) = actions {
+        // `base_context` is stored before `bind_context_actions` binds these on the runner's own context.
+        let prompt_actions = Arc::clone(&actions);
+        context.get_system_prompt_fn = Arc::new(move || prompt_actions.get_system_prompt());
+        let option_actions = Arc::clone(&actions);
+        context.get_system_prompt_options_fn =
+            Arc::new(move || option_actions.get_system_prompt_options());
         context.session_manager = Arc::new(ContextSessionManager {
             session: Arc::clone(&context.session_manager),
             actions: Arc::clone(&actions),

@@ -164,9 +164,13 @@ async fn cancelling_login_leaves_shared_download_available_to_the_next_login() {
             .get(CLAUDE_CODE_EXECUTABLE_ENV)
             .is_none()
     );
-    let next = fixture
-        .runtime
-        .login(CLAUDE_CODE_PROVIDER, AuthType::OAuth, Interaction::new());
+    let next_interaction = Interaction::new();
+    let next_interaction_for_join = Arc::clone(&next_interaction);
+    let next = fixture.runtime.login(
+        CLAUDE_CODE_PROVIDER,
+        AuthType::OAuth,
+        next_interaction_for_join,
+    );
     tokio::pin!(next);
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(next.as_mut(), cx).is_pending());
@@ -181,6 +185,60 @@ async fn cancelling_login_leaves_shared_download_available_to_the_next_login() {
         .expect("next login succeeds");
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.login_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !next_interaction
+            .progress
+            .lock()
+            .expect("progress")
+            .is_empty(),
+        "joining login receives progress"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_login_joiner_receives_shared_download_failure() {
+    let mut fixture = Fixture::new();
+    fixture.fail_next_download.store(true, Ordering::SeqCst);
+    let cancelled = Interaction::new();
+    let storage = Arc::clone(&fixture.runtime.credentials);
+    let first_interaction = Arc::clone(&cancelled);
+    let first =
+        tokio::spawn(async move { storage.login(CLAUDE_CODE_PROVIDER, first_interaction).await });
+    tokio::time::timeout(WAIT, fixture.started.recv())
+        .await
+        .expect("download start timeout")
+        .expect("download started");
+    cancelled.controller.abort(None);
+    assert!(
+        tokio::time::timeout(WAIT, first)
+            .await
+            .expect("cancel timeout")
+            .expect("login task")
+            .is_err()
+    );
+    let joining = Interaction::new();
+    let joining_for_login = Arc::clone(&joining);
+    let next = fixture
+        .runtime
+        .login(CLAUDE_CODE_PROVIDER, AuthType::OAuth, joining_for_login);
+    tokio::pin!(next);
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(next.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    fixture.release.notify_one();
+    assert!(
+        tokio::time::timeout(WAIT, next)
+            .await
+            .expect("joiner login timeout")
+            .is_err()
+    );
+    assert!(
+        !joining.progress.lock().expect("progress").is_empty(),
+        "joining login receives shared download failure"
+    );
 }
 
 #[tokio::test]
