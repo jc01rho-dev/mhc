@@ -476,26 +476,31 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
     let retained = Arc::clone(&subscriptions);
     let factory_clock = Arc::clone(&retry_clock);
     let factory_checks = Arc::clone(&checks);
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory_builds = Arc::clone(&builds);
     let factory: maho_ext_host::runner::RuntimeFactory = Arc::new(move |ctx| {
         let sender = sender.clone();
         let retained = Arc::clone(&retained);
         let checks = Arc::clone(&factory_checks);
+        let checks_at_report = Arc::clone(&factory_checks);
+        factory_builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let start_sender = start_sender.clone();
         let retry_clock = Arc::clone(&factory_clock);
         Box::pin(async move {
             let loaded = load_extensions(
                 vec![
+                    // Before config-reload, so a full reload's `session_start` is seen before its report.
+                    NativeExtensionFactory {
+                        path: "start-probe".into(),
+                        source_info: Default::default(),
+                        extension: Box::new(StartProbe(start_sender)),
+                    },
                     NativeExtensionFactory {
                         path: "config-reload".into(),
                         source_info: Default::default(),
                         extension: Box::new(maho_ext_config_reload::ConfigReload::with_clock(
                             retry_clock,
                         )),
-                    },
-                    NativeExtensionFactory {
-                        path: "start-probe".into(),
-                        source_info: Default::default(),
-                        extension: Box::new(StartProbe(start_sender)),
                     },
                     NativeExtensionFactory {
                         path: "late-veto".into(),
@@ -510,8 +515,9 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
             let subscription = loaded.events.on(
                 CONFIG_WATCH_RELOADED,
                 Arc::new(move |value| {
+                    let checks = checks_at_report.load(std::sync::atomic::Ordering::SeqCst);
                     sender
-                        .send(value.clone())
+                        .send((checks, value.clone()))
                         .expect("reload fixture operation must succeed");
                 }),
             );
@@ -539,6 +545,7 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
         })
         .await;
     let before_id = session.session_id();
+    let before_builds = builds.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         session
             .model_runtime()
@@ -570,16 +577,18 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
         .expect("the vetoed catalog reload is asked again")
         .expect("reload fixture operation must succeed");
     // Further file events also move this clock, so the recheck may already have run by now: judge the
-    // report by the checks before it, not by when it arrives.
+    // report by the checks made when it was sent, not by when it arrives.
     retry_clock.advance_to(recheck_at);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reloaded.recv())
-        .await
-        .expect("models-only reload completed")
-        .expect("reload fixture operation must succeed");
-    assert!(
-        checks.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+    let (checks_at_report, result) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), reloaded.recv())
+            .await
+            .expect("models-only reload completed")
+            .expect("reload fixture operation must succeed");
+    assert_eq!(
+        checks_at_report, 4,
         "the vetoed catalog reload (checks 1 and 2) must not report the change as reloaded"
     );
+    assert!(reloaded.try_recv().is_err(), "one change, one report");
     assert_eq!(
         result,
         serde_json::json!({"registrationId":"builtin","paths":[path]})
@@ -590,6 +599,11 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
             .get_model("faux", "faux-2")
             .is_some(),
         "the narrow path must re-read models.json into the live catalog"
+    );
+    assert_eq!(
+        builds.load(std::sync::atomic::Ordering::SeqCst),
+        before_builds,
+        "a models-only reload must not rebuild the runtime"
     );
     assert_eq!(
         session.session_id(),
