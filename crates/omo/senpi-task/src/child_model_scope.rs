@@ -506,6 +506,31 @@ mod tests {
     }
 
     #[test]
+    fn the_stricter_list_never_widens_either_side() {
+        let list = |providers: &[&str]| {
+            Some(
+                providers
+                    .iter()
+                    .map(|provider| (*provider).to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (kept, live, expected) in [
+            (list(&["a", "b"]), list(&["b", "c"]), list(&["b"])),
+            (list(&["a"]), list(&["b"]), list(&[])),
+            (list(&["a"]), None, list(&["a"])),
+            (None, list(&["b"]), list(&["b"])),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                stricter_allowed_providers(kept.clone(), live.clone()),
+                expected,
+                "{kept:?} with {live:?}"
+            );
+        }
+    }
+
+    #[test]
     fn config_with_any_malformed_entry_allows_nothing() {
         for (config, expected) in [
             (json!({}), None),

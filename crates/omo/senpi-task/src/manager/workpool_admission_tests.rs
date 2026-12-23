@@ -432,6 +432,25 @@ fn fresh_prepared_workpool_launch_carries_epoch_zero_to_manager_runner_spec() {
 
 #[test]
 fn burnt_worker_epoch_is_not_reused() {
+    assert_worker_is_not_reused(2, None);
+}
+
+/// The binding below is the one a valid reuse carries: only the unsettled revive delivery refuses it.
+#[test]
+fn a_worker_whose_revive_delivery_is_uncertain_is_not_reused() {
+    assert_worker_is_not_reused(
+        1,
+        Some(crate::state::ReviveDeliveryUncertainty {
+            run_epoch: 0.0,
+            message_sha256: "hash".into(),
+        }),
+    );
+}
+
+fn assert_worker_is_not_reused(
+    binding_epoch: u32,
+    uncertain: Option<crate::state::ReviveDeliveryUncertainty>,
+) {
     let h = harness(2);
     let start = ManagerStartSpec {
         parent_session_id: "parent".into(),
@@ -459,6 +478,7 @@ fn burnt_worker_epoch_is_not_reused() {
                 ..current.notification.clone()
             },
             final_response: Some("done".into()),
+            revive_delivery_uncertain: uncertain,
             ..current
         })
         .expect("terminal task");
@@ -473,7 +493,7 @@ fn burnt_worker_epoch_is_not_reused() {
     pool.items[0].status = WorkpoolItemStatus::Assigned;
     pool.items[0].binding = Some(crate::workpool::types::WorkpoolBinding {
         task_id: started.task_id.clone(),
-        run_epoch: 2,
+        run_epoch: binding_epoch,
         generation: 1,
     });
     pool.items[0].delivery = Some(WorkpoolDelivery {
@@ -485,7 +505,7 @@ fn burnt_worker_epoch_is_not_reused() {
     let item = pool.items[0].clone();
     let (request, _current, events, binds, _finished) = request(&h, pool, item, Some(worker));
     let _handle = h.admission.request(request);
-    wait_until("burnt epoch denial", || {
+    wait_until("reuse denial", || {
         events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

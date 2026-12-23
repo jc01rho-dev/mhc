@@ -545,8 +545,8 @@ mod tests {
             crate::workpool::ports::WorkpoolRequestHandle::dispatched(Box::new(|| {}))
         }
         fn drain(&self) {}
-        fn get(&self, _task_id: &str) -> Option<TaskRecord> {
-            None
+        fn get(&self, task_id: &str) -> Option<TaskRecord> {
+            self.tasks.load(task_id).expect("task load")
         }
         fn task_run_epoch(&self, _task_id: &str) -> Option<u32> {
             None
@@ -874,7 +874,13 @@ mod tests {
         use crate::state::TaskStatus;
 
         let root = tempfile::tempdir().expect("state");
-        let admission = std::sync::Arc::new(admission(false));
+        let admission = std::sync::Arc::new(Admission {
+            tasks: TaskRecordStore::new(&StateDirConfig {
+                project_dir: root.path().into(),
+                ..Default::default()
+            }),
+            ..admission(false)
+        });
         let mut engine = WorkpoolEngine::new(root.path(), admission.clone());
         let deliveries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = deliveries.clone();
