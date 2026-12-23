@@ -11378,13 +11378,24 @@ impl AgentSession {
                 // off the interactive thread.
                 let session = self.clone();
                 let snapshot = extra.clone();
+                // The blocking task reads the transcript without hydrating it in place: during a
+                // run that would race the run's own appends and its abort.
                 match tokio::task::spawn_blocking(move || {
-                    session.final_admission_estimate(&snapshot, compacted)
+                    session.final_admission_estimate_over(
+                        &session.runtime_messages_read_only(),
+                        &snapshot,
+                        compacted,
+                    )
                 })
                 .await
                 {
                     Ok(measure) => measure?,
-                    Err(_) => self.final_admission_estimate(&extra, compacted)?,
+                    // The inline measure would have panicked on this thread; keep that. A cancelled
+                    // task only happens while the runtime shuts down: measure inline as before.
+                    Err(error) => match error.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(_) => self.final_admission_estimate(&extra, compacted)?,
+                    },
                 }
             }
         };
@@ -11402,8 +11413,17 @@ impl AgentSession {
         extra: &[AgentMessage],
         compacted: bool,
     ) -> Result<ContextEstimate, String> {
-        let messages = self
-            .messages()
+        self.final_admission_estimate_over(&self.messages(), extra, compacted)
+    }
+
+    /// The final admission measure over `messages` followed by `extra`.
+    fn final_admission_estimate_over(
+        &self,
+        messages: &[AgentMessage],
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        let messages = messages
             .iter()
             .chain(extra)
             .map(session_message_to_value)
