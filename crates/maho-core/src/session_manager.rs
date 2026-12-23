@@ -2566,11 +2566,6 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
-        if self.migration_deferred() {
-            return Err(std::io::Error::other(
-                "Session migration deferred. Restore directory write access and reopen before appending.",
-            ));
-        }
         self.write_fence
             .assert_owned(&session_file)
             .map_err(std::io::Error::other)?;
