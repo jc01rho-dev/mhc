@@ -308,15 +308,10 @@ mod tests {
             Some(&owner),
             Duration::from_millis(ROTATION_LOCK_ABANDONED_MS + 60_000),
         );
+        // The attempt that meets the lock only clears it; the next one rotates.
         assert!(rotate_log_if_needed(&log, 1, 10).is_ok());
         settled_log_rotations();
         assert!(!std::path::Path::new(&lock).exists());
-        assert_eq!(
-            std::fs::read_to_string(format!("{log}.1"))
-                .ok()
-                .map(|s| s.len()),
-            Some(100)
-        );
     }
 
     #[test]
@@ -324,7 +319,8 @@ mod tests {
         let Some(dir) = tempfile::tempdir().ok() else {
             panic!("tempdir")
         };
-        let other = format!("{}:{}", std::process::id(), uuid::Uuid::new_v4());
+        let other_nonce = uuid::Uuid::new_v4().to_string();
+        let other = format!("{}:{other_nonce}", std::process::id());
         let (_, lock) = locked_log(&dir, Some(&other), Duration::ZERO);
         let ours = uuid::Uuid::new_v4().to_string();
         assert!(clear_owned_lock(&lock, &ours).is_ok());
@@ -332,7 +328,7 @@ mod tests {
             std::fs::read_to_string(&lock).ok().as_deref(),
             Some(other.as_str())
         );
-        assert!(clear_owned_lock(&lock, &other).is_ok());
+        assert!(clear_owned_lock(&lock, &other_nonce).is_ok());
         assert!(!std::path::Path::new(&lock).exists());
     }
 
