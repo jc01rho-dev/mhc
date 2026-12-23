@@ -174,6 +174,32 @@ impl IdentityWalk {
     pub fn hidden(&self, path: &Path) -> bool {
         self.dirs.iter().any(|dir| inside(dir, path))
     }
+
+    /// Rooted, glob-escaped paths relative to `start` for every protected directory below `start`
+    /// (senpi `identityWalk().globs`).
+    pub fn globs(&self) -> Vec<String> {
+        self.dirs
+            .iter()
+            .filter(|dir| inside(&self.start, dir))
+            .map(|dir| (dir, rest_after(&self.start, dir)))
+            .filter(|(_, rest)| !rest.as_os_str().is_empty())
+            .map(|(_, rest)| {
+                let mut escaped = String::from("/");
+                for (index, component) in rest.components().enumerate() {
+                    if index > 0 {
+                        escaped.push('/');
+                    }
+                    for ch in component.as_os_str().to_string_lossy().chars() {
+                        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+                            escaped.push('\\');
+                        }
+                        escaped.push(ch);
+                    }
+                }
+                escaped
+            })
+            .collect()
+    }
 }
 
 /// The walker's coordinate for `full`, reached from `root`: `path.resolve(walk.start, path.relative(root, full))`
@@ -273,6 +299,18 @@ mod tests {
         );
         let aliases = mounted_directory_aliases(Path::new("/home/alice/.omo"), mountinfo);
         assert_eq!(aliases, vec![PathBuf::from("/mnt/home/.omo")]);
+    }
+
+    #[test]
+    fn globs_returns_escaped_rooted_paths_for_protected_subdirectories() {
+        let walk = IdentityWalk {
+            start: PathBuf::from("/tmp/tree"),
+            dirs: vec![
+                PathBuf::from("/tmp/tree/private[1]/device-service"),
+                PathBuf::from("/tmp/outside/.omo"),
+            ],
+        };
+        assert_eq!(walk.globs(), vec!["/private\\[1\\]/device-service"]);
     }
 
     #[test]

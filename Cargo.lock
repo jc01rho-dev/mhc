@@ -3894,6 +3894,7 @@ dependencies = [
  "maho-ext-host",
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
+ "maho-machine-ops",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",

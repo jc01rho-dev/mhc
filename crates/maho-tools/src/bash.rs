@@ -606,6 +606,10 @@ pub fn create_shell_tool_definition(
             let accepting_output = Arc::new(AtomicBool::new(true));
             let accepting_data = Arc::clone(&accepting_output);
             let redact = options.redact_secrets_in_output;
+            let identity_streams: Arc<
+                Mutex<Vec<(BashStream, maho_machine_ops::IdentityOutputStream)>>,
+            > = Arc::new(Mutex::new(Vec::new()));
+            let data_identity_streams = Arc::clone(&identity_streams);
             let streams: Arc<
                 Mutex<Vec<(BashStream, crate::secret_output_redactor::RedactedStream)>>,
             > = Arc::new(Mutex::new(Vec::new()));
@@ -618,6 +622,23 @@ pub fn create_shell_tool_definition(
                     .lock()
                     .map_err(|_| ToolError::Message("Output accumulator lock poisoned".into()))?;
                 if !accepting_data.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let clean = {
+                    let mut id_streams = data_identity_streams.lock().map_err(|_| {
+                        ToolError::Message("Identity redactor lock poisoned".into())
+                    })?;
+                    let index = match id_streams.iter().position(|(kind, _)| *kind == stream) {
+                        Some(index) => index,
+                        None => {
+                            id_streams
+                                .push((stream, maho_machine_ops::IdentityOutputStream::new()));
+                            id_streams.len() - 1
+                        }
+                    };
+                    id_streams[index].1.push_bytes(data)
+                };
+                if clean.is_empty() {
                     return Ok(());
                 }
                 if redact {
@@ -634,10 +655,10 @@ pub fn create_shell_tool_definition(
                             streams.len() - 1
                         }
                     };
-                    let redacted = streams[index].1.push_bytes(data);
+                    let redacted = streams[index].1.push_bytes(&clean);
                     accumulator.append_text(&redacted)?;
                 } else {
-                    accumulator.append(data)?;
+                    accumulator.append(&clean)?;
                 }
                 data_changed.notify_one();
                 Ok(())
@@ -695,6 +716,38 @@ pub fn create_shell_tool_definition(
             let mut output = output
                 .lock()
                 .map_err(|_| ToolError::Message("Output accumulator lock poisoned".into()))?;
+            {
+                let mut id_streams = identity_streams
+                    .lock()
+                    .map_err(|_| ToolError::Message("Identity redactor lock poisoned".into()))?;
+                for (stream, id_state) in id_streams.iter_mut() {
+                    let tail = id_state.finish_bytes();
+                    if tail.is_empty() {
+                        continue;
+                    }
+                    if redact {
+                        let mut streams = streams
+                            .lock()
+                            .map_err(|_| ToolError::Message("Redactor lock poisoned".into()))?;
+                        let index = match streams.iter().position(|(kind, _)| *kind == *stream) {
+                            Some(index) => index,
+                            None => {
+                                streams.push((
+                                    *stream,
+                                    crate::secret_output_redactor::RedactedStream::default(),
+                                ));
+                                streams.len() - 1
+                            }
+                        };
+                        let redacted = streams[index].1.push_bytes(&tail);
+                        if let Err(error) = output.append_text(&redacted) {
+                            return Err(output.cleanup_error(error));
+                        }
+                    } else if let Err(error) = output.append(&tail) {
+                        return Err(output.cleanup_error(error));
+                    }
+                }
+            }
             if redact {
                 // Flush tokens still pending in each stream's redactor before truncation and spill.
                 let mut streams = streams
@@ -1265,6 +1318,53 @@ mod redaction_tests {
         assert!(!text.contains("abcdef"), "{text}");
         assert!(text.contains("err line"), "{text}");
         assert!(text.contains("ok"), "{text}");
+    }
+
+    struct SplitIdentityChunks(String);
+    impl BashOperations for SplitIdentityChunks {
+        fn exec<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Path,
+            options: BashExecOptions,
+        ) -> ToolFuture<'a, BashExit> {
+            Box::pin(async move {
+                assert!(!options.redact_secrets_in_output);
+                (options.on_data)(&self.0.as_bytes()[..15], BashStream::Stdout)?;
+                (options.on_data)(&self.0.as_bytes()[15..], BashStream::Stdout)?;
+                Ok(BashExit { exit_code: Some(0) })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn redacts_identity_credentials_even_when_secret_redaction_is_off() {
+        let secret = "a".repeat(43);
+        let payload = format!("signing = {secret}\n");
+        let ops = Arc::new(SplitIdentityChunks(payload));
+        let tool = create_bash_tool_definition(
+            PathBuf::from("."),
+            BashToolOptions {
+                operations: Some(ops),
+                redact_secrets_in_output: false,
+                ..Default::default()
+            },
+        );
+        let result = (tool.execute)(ToolCall {
+            id: "identity-redact",
+            params: json!({"command": "x"}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect("execute");
+        let text = match &result.content[0] {
+            ToolContent::Text { text, .. } => text.clone(),
+            _ => panic!("text"),
+        };
+        assert!(text.contains("signing = [REDACTED]"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
     }
 
     #[cfg(unix)]

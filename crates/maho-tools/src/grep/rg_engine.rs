@@ -92,7 +92,6 @@ pub async fn search_with_options(
             std::path::Path::new(&request.cwd),
             &walk,
             &mut result,
-            options.batch_budget,
             deadline,
             signal,
             &guard.dirs,

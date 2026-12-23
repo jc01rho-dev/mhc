@@ -27,7 +27,8 @@ impl std::fmt::Display for SummarizationOverflowExhaustedError {
 impl std::error::Error for SummarizationOverflowExhaustedError {}
 fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
-    let serialized = message.to_string();
+    // senpi#9012: only the provider-visible fields are charged, not local UI details metadata.
+    let serialized = maho_core::compaction::compaction::provider_visible_payload_text(message);
     let extra:usize=serialized.chars().filter(|ch|matches!(u32::from(*ch),0x1100..=0x11ff|0x2e80..=0x9fff|0xac00..=0xd7af|0xf900..=0xfaff|0xff00..=0xffef|0x20000..=0x2fa1f)).map(|ch|ch.len_utf16()*2).sum();
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
 }

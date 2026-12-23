@@ -297,6 +297,9 @@ pub trait HistorySource {
     fn appended_since(&self, count: usize) -> Option<Vec<Value>>;
     /// Visits the whole history in order, each entry materialized only for its own visit.
     fn visit_all(&self, visit: &mut dyn FnMut(Value));
+    /// Visits the path from the root to `tip` in root-first order over the whole history; an
+    /// unknown id visits nothing.
+    fn visit_branch(&self, tip: &str, visit: &mut dyn FnMut(Value));
 }
 
 struct Reduction {
@@ -351,6 +354,19 @@ impl HistoryReductions {
             reducer.add,
             source,
         )
+    }
+
+    /// Folds the path from the root to `tip` without reading or writing the append-order memo.
+    /// An unknown id visits nothing and yields the initial state.
+    pub fn reduce_branch<S: Clone + Send + 'static>(
+        &self,
+        reducer: &'static HistoryReducer<S>,
+        tip: &str,
+        source: &dyn HistorySource,
+    ) -> S {
+        let mut state = (reducer.initial)();
+        source.visit_branch(tip, &mut |entry| (reducer.add)(&mut state, &entry));
+        state
     }
 
     /// Takes the state a load fold computed for this history (senpi `LoadFolds.seed`).
@@ -577,6 +593,8 @@ mod tests {
         entries: std::cell::RefCell<Vec<Value>>,
         appended_available: Cell<bool>,
         read_all_calls: Cell<usize>,
+        branch: std::cell::RefCell<Vec<Value>>,
+        branch_calls: Cell<usize>,
     }
 
     impl HistorySource for Fake {
@@ -595,6 +613,13 @@ mod tests {
             self.read_all_calls.set(self.read_all_calls.get() + 1);
             self.entries.borrow().iter().cloned().for_each(visit);
         }
+        fn visit_branch(&self, tip: &str, visit: &mut dyn FnMut(Value)) {
+            self.branch_calls.set(self.branch_calls.get() + 1);
+            if tip == "absent" {
+                return;
+            }
+            self.branch.borrow().iter().cloned().for_each(visit);
+        }
     }
 
     static SUM: HistoryReducer<i64> = HistoryReducer {
@@ -608,6 +633,8 @@ mod tests {
             entries: std::cell::RefCell::new(values.iter().map(|n| json!({ "n": n })).collect()),
             appended_available: Cell::new(true),
             read_all_calls: Cell::new(0),
+            branch: std::cell::RefCell::new(Vec::new()),
+            branch_calls: Cell::new(0),
         }
     }
 
@@ -828,5 +855,43 @@ mod tests {
         source.appended_available.set(false);
         assert_eq!(reductions.reduce(&SUM, &source), 8);
         assert_eq!(source.read_all_calls.get(), 3);
+    }
+
+    #[test]
+    fn a_branch_fold_reads_its_path_without_touching_the_append_memo() {
+        let source = fake(&[1, 2]);
+        *source.branch.borrow_mut() = vec![json!({ "n": 10 }), json!({ "n": 20 })];
+        let reductions = HistoryReductions::new();
+        assert_eq!(reductions.reduce_branch(&SUM, "tip", &source), 30);
+        assert!(
+            reductions
+                .reductions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert_eq!(reductions.reduce_branch(&SUM, "tip", &source), 30);
+        assert_eq!(source.branch_calls.get(), 2);
+        assert_eq!(reductions.reduce_branch(&SUM, "absent", &source), 0);
+        assert_eq!(reductions.reduce(&SUM, &source), 3);
+        assert_eq!(
+            reductions
+                .reductions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        assert_eq!(reductions.reduce_branch(&SUM, "tip", &source), 30);
+        assert_eq!(
+            reductions
+                .reductions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        assert_eq!(reductions.reduce(&SUM, &source), 3);
+        assert_eq!(source.read_all_calls.get(), 1);
     }
 }

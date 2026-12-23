@@ -254,6 +254,14 @@ impl EffectSession for AgentEffectSession {
         })
     }
 
+    fn queued_input_restored(&self) {
+        self.session.queued_input_restored();
+    }
+
+    fn drain_held(&self) -> bool {
+        self.session.drain_held()
+    }
+
     fn clear_queue(&self, abort_will_follow: bool) -> usize {
         let cleared = self.session.clear_queue(abort_will_follow);
         cleared.steering.len() + cleared.follow_up.len()
