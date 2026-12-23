@@ -262,7 +262,12 @@ fn runs_geeky_normal_as_the_latest_astra_then_gpt_6_2_astra_then_the_sol_tiers_m
                 Some("medium")
             ),
             (
-                vec!["chatgpt-subscription", "openai"],
+                vec![
+                    "chatgpt-subscription",
+                    "openai",
+                    "github-copilot",
+                    "opencode"
+                ],
                 "gpt-6.1-sol",
                 Some("medium")
             ),

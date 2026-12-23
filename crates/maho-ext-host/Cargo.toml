@@ -23,6 +23,7 @@ nix = { version = "=0.28.0", features = ["signal"] }
 tokio = { version = "=1.52.3", features = ["test-util", "net"] }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 maho-core = { path = "../maho-core" }
+maho-omo-claude-code = { path = "../omo/components/maho-omo-claude-code" }
 serde_json = "=1.0.157"
 tempfile = "=3.27.0"
 

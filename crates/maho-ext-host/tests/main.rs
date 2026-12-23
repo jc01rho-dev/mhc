@@ -9,5 +9,7 @@ mod account_storage;
 mod exec;
 #[path = "notice.rs"]
 mod notice;
+#[path = "provider_login.rs"]
+mod provider_login;
 #[path = "runner.rs"]
 mod runner;

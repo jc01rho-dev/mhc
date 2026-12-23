@@ -7307,11 +7307,8 @@ impl AgentSession {
             self.emit_entry_appended(&id);
         }
         if changed {
-            let messages = self
-                .with_session_manager(|manager| manager.current_context().messages)
-                .into_iter()
-                .map(session_message_from_value)
-                .collect::<Result<Vec<_>, _>>()
+            let messages = self.with_session_manager(|manager| manager.current_context().messages);
+            let messages = runtime_session_messages_from_values(messages)
                 .map_err(|error| error.to_string())?;
             self.agent.set_messages(messages);
             self.state().context_usage_cache = None;
@@ -13543,11 +13540,7 @@ impl AgentSession {
             self.with_session_manager_mut(|manager| manager.append_configuration_update(&effort));
         }
         let context = self.with_session_manager(|manager| manager.current_context());
-        let mut messages = context
-            .messages
-            .into_iter()
-            .map(session_message_from_value)
-            .collect::<Result<Vec<_>, _>>()
+        let mut messages = runtime_session_messages_from_values(context.messages)
             .map_err(|error| error.to_string())?;
         messages.extend(
             self.state()
@@ -17221,11 +17214,7 @@ impl AgentSession {
 
     fn rebuild_session_context(&self) -> Result<(), String> {
         let context = self.with_session_manager(|manager| manager.current_context());
-        let messages = context
-            .messages
-            .into_iter()
-            .map(session_message_from_value)
-            .collect::<Result<_, _>>()
+        let messages = runtime_session_messages_from_values(context.messages)
             .map_err(|error| error.to_string())?;
         if let Some((provider, id)) = context.model
             && let Some(model) = self.model_registry.find(&provider, &id)
@@ -20180,11 +20169,7 @@ impl AgentSession {
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         use crate::compaction::compaction as library;
         let to_agent_messages = |messages: &[Value]| {
-            messages
-                .iter()
-                .cloned()
-                .map(session_message_from_value)
-                .collect::<Result<Vec<_>, _>>()
+            runtime_session_messages_from_values(messages.iter().cloned())
                 .map_err(|error| error.to_string())
         };
         let mut cache_friendly = None;
@@ -20269,7 +20254,7 @@ impl AgentSession {
             {
                 let transform = transform.clone();
                 Box::pin(async move {
-                    let messages = messages.into_iter().map(session_message_from_value).collect::<Result<Vec<_>, _>>()
+                    let messages = runtime_session_messages_from_values(messages)
                         .map_err(|error| error.to_string())?;
                     let transformed = transform(messages, signal).await;
                     transformed.iter().map(session_message_to_value).collect::<Result<Vec<_>, _>>()
@@ -20399,13 +20384,18 @@ impl AgentSession {
     /// rebuilt session context. Messages not projected from session history stay unstamped.
     fn session_context_entry_ids(&self, messages: &[AgentMessage]) -> Vec<Option<String>> {
         let context = self.with_session_manager(|manager| manager.current_context());
-        let projected = context
-            .messages
-            .into_iter()
-            .map(|message| session_message_from_value(message).ok());
+        let mut projected = Vec::with_capacity(context.messages.len());
+        let mut projected_entry_ids = Vec::with_capacity(context.entry_ids.len());
+        for (message, entry_id) in context.messages.into_iter().zip(context.entry_ids) {
+            let Some(message) = project_assistant_replay_message(message) else {
+                continue;
+            };
+            projected.push(session_message_from_value(message).ok());
+            projected_entry_ids.push(entry_id);
+        }
         let mut entry_ids: Vec<Option<String>> = messages
             .iter()
-            .zip(projected.zip(context.entry_ids))
+            .zip(projected.into_iter().zip(projected_entry_ids))
             .map(|(message, (projected, entry_id))| {
                 (projected.as_ref() == Some(message)).then_some(entry_id)
             })
@@ -20796,6 +20786,7 @@ impl AgentSession {
             if !values.is_empty() {
                 return values
                     .into_iter()
+                    .filter_map(project_assistant_replay_message)
                     .filter_map(|value| session_message_from_value(value).ok())
                     .collect();
             }
@@ -25902,8 +25893,9 @@ impl AgentSession {
         self.with_session_manager_mut(|manager| manager.append_entry_raw(entry));
         let messages = self.with_session_manager(|manager| manager.current_context().messages);
         let agent_messages: Vec<AgentMessage> = messages
-            .iter()
-            .filter_map(|message| serde_json::from_value(message.clone()).ok())
+            .into_iter()
+            .filter_map(project_assistant_replay_message)
+            .filter_map(|message| serde_json::from_value(message).ok())
             .collect();
         self.agent.set_messages(agent_messages);
         self.state().context_usage_cache = None;
@@ -29425,12 +29417,7 @@ impl AgentSession {
                     manager.append_configuration_update(effective.as_str());
                 });
                 let context = self.with_session_manager(|manager| manager.current_context());
-                match context
-                    .messages
-                    .into_iter()
-                    .map(session_message_from_value)
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                match runtime_session_messages_from_values(context.messages) {
                     Ok(messages) => {
                         self.agent.set_messages(messages);
                         self.state().message_revision += 1;
@@ -30094,6 +30081,55 @@ pub fn session_message_to_value(message: &AgentMessage) -> Result<Value, serde_j
 fn is_reasoning_configuration_model(model: &Model) -> bool {
     model.id == "gpt-6-astra"
         && matches!(model.provider.as_str(), "openai" | "chatgpt-subscription")
+}
+
+/// Drops incomplete assistant replay blocks before raw session values become runtime messages.
+///
+/// This is the runtime/provider conversion boundary, not the session manager's context
+/// projection: stored entries and `current_context()` stay as written. Null entries and `text`
+/// blocks without a string body are removed from assistant content; valid blocks and metadata
+/// survive, and an assistant message is dropped only when no block survives.
+fn project_assistant_replay_message(mut message: Value) -> Option<Value> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Some(message);
+    }
+    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+        return Some(message);
+    };
+    let is_incomplete = |block: &Value| {
+        block.is_null()
+            || (block.get("type").and_then(Value::as_str) == Some("text")
+                && !block.get("text").is_some_and(Value::is_string))
+    };
+    if !blocks.iter().any(is_incomplete) {
+        return Some(message);
+    }
+    let content: Vec<Value> = blocks
+        .iter()
+        .filter(|block| !is_incomplete(block))
+        .cloned()
+        .collect();
+    if content.is_empty() {
+        return None;
+    }
+    message["content"] = Value::Array(content);
+    Some(message)
+}
+
+/// Converts raw session context messages into the runtime/provider transcript.
+///
+/// Assistant replay projection happens at this typed conversion boundary so session manager
+/// context and stored history remain unchanged.
+pub(crate) fn runtime_session_messages_from_values(
+    values: impl IntoIterator<Item = Value>,
+) -> Result<Vec<AgentMessage>, serde_json::Error> {
+    let mut messages = Vec::new();
+    for value in values {
+        if let Some(value) = project_assistant_replay_message(value) {
+            messages.push(session_message_from_value(value)?);
+        }
+    }
+    Ok(messages)
 }
 
 pub(crate) fn session_message_from_value(

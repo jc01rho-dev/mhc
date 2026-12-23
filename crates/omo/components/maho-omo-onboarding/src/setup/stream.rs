@@ -655,14 +655,23 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
-    const SECRET_A: &str = "SK-SENTINEL-STREAM-A";
-    const SECRET_B: &str = "SK-SENTINEL-STREAM-B";
+    // Imported as a real key: the product refuses fixed fixture markers (#16885), so each run draws
+    // its own.
+    fn secret_a() -> String {
+        format!("sk-a-{}", uuid::Uuid::new_v4())
+    }
+
+    fn secret_b() -> String {
+        format!("sk-b-{}", uuid::Uuid::new_v4())
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
         runtime: SetupRuntime,
         agent_dir: PathBuf,
         catalog_calls: Arc<Mutex<Vec<&'static str>>>,
+        secret_a: String,
+        secret_b: String,
     }
 
     fn write(path: &Path, text: &str) {
@@ -673,12 +682,14 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
+        let secret_a = secret_a();
+        let secret_b = secret_b();
         write(
             &home.join(".local/share/opencode/auth.json"),
             &json!({
-                "openai": {"type": "api", "key": SECRET_A},
+                "openai": {"type": "api", "key": &secret_a},
                 "anthropic": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1},
-                "myco": {"type": "api", "key": SECRET_B},
+                "myco": {"type": "api", "key": &secret_b},
             })
             .to_string(),
         );
@@ -714,6 +725,8 @@ mod tests {
             agent_dir: super::super::agent_dir::default_agent_dir(&home),
             runtime,
             catalog_calls: calls,
+            secret_a,
+            secret_b,
             _dir: dir,
         }
     }
@@ -793,7 +806,7 @@ mod tests {
         let serialized =
             serde_json::to_string(&results.iter().map(|r| &r.items).collect::<Vec<_>>())
                 .expect("json");
-        assert!(!serialized.contains(SECRET_A) && !serialized.contains(SECRET_B));
+        assert!(!serialized.contains(&f.secret_a) && !serialized.contains(&f.secret_b));
     }
 
     #[test]
@@ -941,7 +954,106 @@ mod tests {
         assert_eq!(applied, vec![OnboardingApplyStage::Credentials]);
         assert_eq!(calls, vec!["openai"]);
         let auth = read(&target);
-        assert_eq!(auth["openai"], json!({"type": "api_key", "key": SECRET_A}));
+        assert_eq!(
+            auth["openai"],
+            json!({"type": "api_key", "key": &f.secret_a})
+        );
         assert!(auth.get("anthropic").is_none());
+    }
+
+    /// Upstream "a database whose only key is a fixture marker": the stage plans nothing, so
+    /// auth.json is neither backed up nor rewritten.
+    #[test]
+    fn a_database_holding_only_a_fixture_marker_leaves_auth_json_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let agent_dir = super::super::agent_dir::default_agent_dir(&home);
+        let original =
+            json!({"openai": {"type": "api_key", "key": "sk-existing-not-a-marker"}}).to_string();
+        write(&agent_dir.join("auth.json"), &original);
+        crate::setup::detect::tests::create_database(
+            &home.join(".omp/agent/agent.db"),
+            7,
+            &[(
+                "google",
+                "api_key",
+                r#"{"key":"SK-SENTINEL-DO-NOT-LOG-16885"}"#,
+                None,
+            )],
+        );
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        let runtime = SetupRuntime::new(home.to_string_lossy(), env);
+
+        let (_, mut plans) = scan_setup(&runtime, &agent_dir, true, &mut |_| {});
+
+        assert!(!plans.auth_writes_pending(&[OnboardingApplyStage::Credentials]));
+        let applied = plans
+            .apply_stages(
+                &|s| {
+                    matches!(
+                        s,
+                        OnboardingApplyStage::Credentials | OnboardingApplyStage::Providers
+                    )
+                },
+                &mut |_| {},
+                None,
+                false,
+            )
+            .expect("apply");
+        assert!(applied.is_empty(), "{applied:?}");
+        assert_eq!(
+            std::fs::read_to_string(agent_dir.join("auth.json")).expect("read"),
+            original
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&agent_dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["auth.json".to_owned()]);
+    }
+
+    /// Upstream "an opencode custom provider whose apiKey is a fixture marker": the provider carries
+    /// no key, so accepting it writes models.json and never creates auth.json.
+    #[test]
+    fn a_custom_provider_with_a_fixture_marker_api_key_carries_no_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            &json!({
+                "provider": {
+                    "fixture-gateway": {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "options": {
+                            "baseURL": "https://gateway.invalid/v1",
+                            "apiKey": "SK-SENTINEL-DO-NOT-LOG-16885"
+                        },
+                        "models": {"fixture-model": {}}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let agent_dir = super::super::agent_dir::default_agent_dir(&home);
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        let runtime = SetupRuntime::new(home.to_string_lossy(), env);
+
+        let (_, mut plans) = scan_setup(&runtime, &agent_dir, true, &mut |_| {});
+        assert!(!plans.auth_writes_pending(&[OnboardingApplyStage::Providers]));
+        let applied = plans
+            .apply_stages(
+                &|s| matches!(s, OnboardingApplyStage::Providers),
+                &mut |_| {},
+                None,
+                false,
+            )
+            .expect("apply");
+        assert_eq!(applied, vec![OnboardingApplyStage::Providers]);
+        assert!(agent_dir.join("models.json").exists());
+        assert!(!agent_dir.join("auth.json").exists());
     }
 }

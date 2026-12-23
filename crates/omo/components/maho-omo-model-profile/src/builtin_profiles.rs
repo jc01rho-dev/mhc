@@ -113,7 +113,8 @@ const GPT_PROVIDERS: &[&str] = &[
 // Copilot does not serve GPT-6.2 or GPT-6.3, so the Astra rungs list the other GPT providers. A
 // latest-family rung is served by a newer family member but never an older one (#16242), so each
 // Obsessive lane keeps a literal GPT-6.2 Astra rung right behind its GPT-6.3 rung for a registry
-// without 6.3. GPT-6.x Sol and its Fast tier are served only on the two OpenAI lanes here, and
+// without 6.3. GPT-6.2 Sol and the Fast tiers stay on the two OpenAI lanes; gpt-6.1-sol is served on
+// all four GPT lanes (the engine catalogs carry the Copilot and OpenCode Zen rows, #9225), and
 // Obsessive · Normal ends on GPT-5.6 Sol, which keeps the profile on every GPT provider.
 const GPT_ASTRA_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
 const GPT_SOL_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai"];
@@ -177,7 +178,7 @@ const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
         variant: Some("medium"),
     },
     BuiltinRung {
-        providers: GPT_SOL_PROVIDERS,
+        providers: GPT_PROVIDERS,
         model: "gpt-6.1-sol",
         variant: Some("medium"),
     },

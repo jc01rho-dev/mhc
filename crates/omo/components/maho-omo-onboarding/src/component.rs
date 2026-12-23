@@ -31,6 +31,63 @@ pub struct OnboardingComponent {
 
 pub type ClaimOnboarding = Arc<dyn Fn(&Path, &ClaimOwnerSeams) -> bool + Send + Sync>;
 
+/// Session-log event name of the onboarding failure records.
+pub const LOG_EVENT: &str = "onboarding";
+
+/// Writes one record to the session log (upstream `TourLog`). `agent_dir` is the agent dir of the
+/// session that reported the failure when an event supplied one; `None` reports through the
+/// component's injected agent dir, because a registration failure has no session context yet.
+pub type OnboardingLog =
+    Arc<dyn Fn(Option<&Path>, &str, &serde_json::Map<String, serde_json::Value>) + Send + Sync>;
+
+/// The session-log sink at `<agent_dir>/logs/session.log`: one `warn` record per failure, never
+/// mirrored to stderr, so print and json modes stay clean. A record goes to the reporting
+/// session's own agent dir when one is supplied, else the injected `agent_dir`; with neither,
+/// nothing is written.
+pub fn session_log_sink(agent_dir: Option<PathBuf>) -> OnboardingLog {
+    Arc::new(
+        move |session_agent_dir: Option<&Path>,
+              event: &str,
+              record: &serde_json::Map<String, serde_json::Value>| {
+            let Some(agent_dir) = session_agent_dir
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .or_else(|| agent_dir.clone())
+            else {
+                return;
+            };
+            let agent_dir = agent_dir.to_string_lossy().into_owned();
+            maho_core::session_log::SessionLogger::create(
+                Some(agent_dir.as_str()),
+                maho_core::session_log::SessionLoggerOptions {
+                    mirror_to_stderr: Some(false),
+                    ..Default::default()
+                },
+            )
+            .warn(event, Some(record));
+        },
+    )
+}
+
+/// Reports a failure to the session log; `agent_dir` is the reporting session's own agent dir when
+/// an event supplied one. A host without a log gets stderr.
+pub fn report_failure(
+    log: Option<&OnboardingLog>,
+    agent_dir: Option<&Path>,
+    action: &str,
+    error: &str,
+) {
+    match log {
+        Some(log) => {
+            let mut record = serde_json::Map::new();
+            record.insert("action".to_owned(), serde_json::Value::from(action));
+            record.insert("error".to_owned(), serde_json::Value::from(error));
+            log(agent_dir, LOG_EVENT, &record);
+        }
+        None => maho_ext_api::diagnostic(&format!("onboarding {action}: {error}")),
+    }
+}
+
 /// Seams of the onboarding component; every field defaults to the real thing.
 #[derive(Clone)]
 pub struct OnboardingDependencies {
@@ -55,6 +112,8 @@ pub struct OnboardingDependencies {
     pub claim_owner_seams: ClaimOwnerSeams,
     /// The bounded background summary of this machine's agent sessions; defaults to the scan runtime's.
     pub session_history: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Where failures are reported (the session log); `None` falls back to stderr.
+    pub log: Option<OnboardingLog>,
 }
 
 impl Default for OnboardingDependencies {
@@ -74,6 +133,7 @@ impl Default for OnboardingDependencies {
             applier: None,
             claim_owner_seams: ClaimOwnerSeams::default(),
             session_history: None,
+            log: None,
         }
     }
 }
@@ -223,11 +283,12 @@ fn register_onboarding(
             Arc::clone(&pending),
             Arc::clone(&history_started),
         );
-        let (summary, environment) = (
+        let (summary, environment, log) = (
             deps.session_history.clone(),
             Arc::clone(&deps.scan_environment),
+            deps.log.clone(),
         );
-        move || {
+        move |agent_dir: &Path| {
             if started.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -235,12 +296,14 @@ fn register_onboarding(
                 started.store(false, Ordering::SeqCst);
                 return;
             };
-            let (pending, started, summary, environment) = (
+            let (pending, started, summary, environment, log) = (
                 Arc::clone(&pending),
                 Arc::clone(&started),
                 summary.clone(),
                 Arc::clone(&environment),
+                log.clone(),
             );
+            let agent_dir = agent_dir.to_path_buf();
             std::thread::spawn(move || {
                 let run =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &summary {
@@ -271,23 +334,22 @@ fn register_onboarding(
                             deliver_as: Some(DeliverAs::NextTurn),
                         },
                     ) {
-                        maho_ext_api::diagnostic(&format!(
-                            "onboarding history delivery failed: {}",
-                            error.message
-                        ));
+                        report_failure(
+                            log.as_ref(),
+                            Some(agent_dir.as_path()),
+                            "history-delivery",
+                            &error.message,
+                        );
                     }
                 }
             });
         }
     };
-    type WithInventory = Arc<
-        dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
-            + Send
-            + Sync,
-    >;
+    type WithInventoryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>;
+    type WithInventory = Arc<dyn Fn(String, PathBuf) -> WithInventoryFuture + Send + Sync>;
     let with_inventory: WithInventory = {
         let (inventory_scan, injected) = (Arc::clone(&inventory_scan), injected.clone());
-        Arc::new(move |base: String| {
+        Arc::new(move |base: String, _agent_dir: PathBuf| {
             let (inventory_scan, injected) = (Arc::clone(&inventory_scan), injected.clone());
             Box::pin(async move {
                 let result = if injected_facts && !scan_injected {
@@ -316,15 +378,15 @@ fn register_onboarding(
                     content.push_str(&format!("\n\n{}", result.context));
                 }
                 content
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
+            }) as WithInventoryFuture
         })
     };
 
     let preview_inventory = Arc::clone(&with_inventory);
     let inventory_text = Arc::clone(&with_inventory);
-    let with_inventory: WithInventory = Arc::new(move |base| {
-        start_history();
-        inventory_text(base)
+    let with_inventory: WithInventory = Arc::new(move |base: String, agent_dir: PathBuf| {
+        start_history(&agent_dir);
+        inventory_text(base, agent_dir)
     });
 
     let claim = {
@@ -370,10 +432,12 @@ fn register_onboarding(
             applier: deps.applier.clone(),
         },
     ) {
-        maho_ext_api::diagnostic(&format!(
-            "onboarding memory tools registration failed: {}",
-            error.message
-        ));
+        report_failure(
+            deps.log.as_ref(),
+            None,
+            "register",
+            &format!("memory tools: {}", error.message),
+        );
     }
     api.register_tool(create_onboarding_session_history_tool(
         CreateOnboardingSessionHistoryToolOptions {
@@ -395,16 +459,20 @@ fn register_onboarding(
             claim_owner_seams: deps.claim_owner_seams.clone(),
         },
     ) {
-        maho_ext_api::diagnostic(&format!(
-            "onboarding state rpc registration failed: {}",
-            error.message
-        ));
+        report_failure(
+            deps.log.as_ref(),
+            None,
+            "register",
+            &format!("state rpc: {}", error.message),
+        );
     }
     if let Err(error) = register_session_history_rpc(api, SessionHistoryRpcOptions::default()) {
-        maho_ext_api::diagnostic(&format!(
-            "onboarding session history rpc registration failed: {}",
-            error.message
-        ));
+        report_failure(
+            deps.log.as_ref(),
+            None,
+            "register",
+            &format!("session history rpc: {}", error.message),
+        );
     }
 
     let startup_runtime = runtime.clone();
@@ -463,10 +531,13 @@ fn register_onboarding(
                     .unwrap_or_else(PoisonError::into_inner) = true;
                 ctx.ui
                     .set_widget("omo-onboarding", None, ExtensionWidgetOptions::default());
-                let content = with_inventory(format!(
-                    "{} Greet first.",
-                    session_tour_pointer(&runtime, &skills_root, &ctx.cwd)
-                ))
+                let content = with_inventory(
+                    format!(
+                        "{} Greet first.",
+                        session_tour_pointer(&runtime, &skills_root, &ctx.cwd)
+                    ),
+                    ctx.agent_dir.clone(),
+                )
                 .await;
                 let message = CustomMessage {
                     custom_type: "omo-onboarding:bootstrap".into(),
@@ -529,7 +600,7 @@ fn register_onboarding(
             let tour=session_tour_pointer(&runtime,&skills_root,&ctx.cwd);
             let base=if forced {format!("{tour} Tour using their message.")}
                 else {format!("Answer fully; greet in their language; offer a one-line tour. On request/acceptance: {tour}")};
-            let content=if event.preview {inventory_text(base).await} else {with_inventory(base).await};
+            let content=if event.preview {inventory_text(base, ctx.agent_dir.clone()).await} else {with_inventory(base, ctx.agent_dir.clone()).await};
             Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt_parts: None,message:Some(CustomMessage {custom_type:"omo-onboarding:context".into(),content:vec![ToolContent::text(content)],display:false,details:None}),system_prompt:None}))
         })
     }), ExtensionHandlerOptions { preview_safe: true, ..Default::default() });
@@ -547,9 +618,10 @@ fn register_onboarding(
         let pending = Arc::clone(&pending);
         let session_kind = api.profile.session_kind;
         let complete = Arc::clone(&deps.complete_onboarding);
+        let log = deps.log.clone();
         api.on(kind,Arc::new(move |event,ctx| {
             let runtime=runtime.clone();let state_dir=state_dir.clone();let pending=Arc::clone(&pending);let session_kind=session_kind;
-            let complete=Arc::clone(&complete);
+            let complete=Arc::clone(&complete);let log=log.clone();
             Box::pin(async move {
                 let mut current=pending.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(run)=current.as_mut().and_then(Option::as_mut) else {return Ok(EventResult::None);};
@@ -581,7 +653,7 @@ fn register_onboarding(
                 drop(current);
                 if settled_success {
                     // Fail-open like the claim: the held claim still keeps this install from re-onboarding.
-                    if let Err(error)=complete(&state_dir) {maho_ext_api::diagnostic(&format!("onboarding completion not recorded: {error}"));}
+                    if let Err(error)=complete(&state_dir) {report_failure(log.as_ref(),Some(ctx.agent_dir.as_path()),"complete",&error.to_string());}
                 }
                 if release {
                     if owned {release_onboarding(&state_dir).map_err(|error|ExtensionFailure::new(error.to_string()))?;}
@@ -723,6 +795,136 @@ mod tests {
             session_history: Some(Arc::new(|| None)),
             ..Default::default()
         }
+    }
+
+    type RecordedOnboardingEvents = Arc<Mutex<Vec<(String, JsonValue)>>>;
+
+    fn recording_log() -> (OnboardingLog, RecordedOnboardingEvents) {
+        let records: RecordedOnboardingEvents = Arc::default();
+        let sink = Arc::clone(&records);
+        let log: OnboardingLog = Arc::new(
+            move |_agent_dir: Option<&std::path::Path>,
+                  event: &str,
+                  record: &serde_json::Map<String, serde_json::Value>| {
+                sink.lock()
+                    .expect("records")
+                    .push((event.to_owned(), JsonValue::Object(record.clone())));
+            },
+        );
+        (log, records)
+    }
+
+    fn register_with(api: &mut ExtensionApi, path: &std::path::Path, log: OnboardingLog) {
+        OnboardingComponent {
+            state_dir: path.into(),
+            skills_root: "/skills".into(),
+        }
+        .with_dependencies(OnboardingDependencies {
+            session_history: Some(Arc::new(|| None)),
+            log: Some(log),
+            ..Default::default()
+        })
+        .register(api);
+    }
+
+    #[test]
+    fn registration_failures_go_to_the_session_log() {
+        let root = tempfile::tempdir().expect("isolated onboarding directory");
+        let (log, records) = recording_log();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("onboarding", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        // given the extension already registered on this api
+        register_with(&mut api, root.path(), Arc::clone(&log));
+        assert!(records.lock().expect("records").is_empty());
+        // when it registers again, its RPC handlers are refused as duplicates
+        register_with(&mut api, root.path(), Arc::clone(&log));
+        // then each refusal is a session-log record, not a stderr line
+        let records = records.lock().expect("records");
+        assert!(!records.is_empty());
+        for (event, record) in records.iter() {
+            assert_eq!(event, LOG_EVENT);
+            assert_eq!(record["action"], "register");
+            assert!(
+                record["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_log_sink_writes_the_failure_record_without_mirroring_to_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        report_failure(
+            Some(&session_log_sink(Some(dir.path().to_path_buf()))),
+            None,
+            "register",
+            "duplicate handler",
+        );
+        let text = std::fs::read_to_string(dir.path().join("logs").join("session.log"))
+            .expect("session log written");
+        let record: JsonValue = serde_json::from_str(text.lines().next().expect("one line"))
+            .expect("session log record is json");
+        assert_eq!(record["level"], "warn");
+        assert_eq!(record["event"], LOG_EVENT);
+        assert_eq!(record["action"], "register");
+        assert_eq!(record["error"], "duplicate handler");
+    }
+
+    #[tokio::test]
+    async fn an_event_failure_goes_to_the_session_agent_dir_not_the_injected_one() {
+        let injected = tempfile::tempdir().expect("injected agent dir");
+        let session = tempfile::tempdir().expect("session agent dir");
+        let root = tempfile::tempdir().expect("isolated onboarding directory");
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("onboarding", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        OnboardingComponent {
+            state_dir: root.path().into(),
+            skills_root: "/skills".into(),
+        }
+        .with_dependencies(OnboardingDependencies {
+            session_history: Some(Arc::new(|| None)),
+            migration_facts: Some(Arc::new(|| Some("inventory".into()))),
+            complete_onboarding: Arc::new(|_| {
+                Err(std::io::Error::other("completion write refused"))
+            }),
+            log: Some(session_log_sink(Some(injected.path().to_path_buf()))),
+            ..Default::default()
+        })
+        .register(&mut api);
+        let mut ctx = test_support::context();
+        ctx.agent_dir = session.path().to_path_buf();
+        // claim, finish a clean turn and settle: the completion write fails
+        dispatch(&api, &mut prompt("prompt", false), &ctx).await;
+        dispatch(&api, &mut ExtensionEvent::AgentStart, &ctx).await;
+        dispatch(
+            &api,
+            &mut end(serde_json::json!({"messages":[{"role":"assistant","stopReason":"stop"}]})),
+            &ctx,
+        )
+        .await;
+        dispatch(&api, &mut ExtensionEvent::AgentSettled, &ctx).await;
+        let text = std::fs::read_to_string(session.path().join("logs").join("session.log"))
+            .expect("the session's own agent dir receives the record");
+        let record: JsonValue = serde_json::from_str(text.lines().next().expect("one line"))
+            .expect("session log record is json");
+        assert_eq!(record["level"], "warn");
+        assert_eq!(record["event"], LOG_EVENT);
+        assert_eq!(record["action"], "complete");
+        assert!(
+            record["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("completion write refused"))
+        );
+        assert!(!injected.path().join("logs").join("session.log").exists());
     }
 
     #[test]

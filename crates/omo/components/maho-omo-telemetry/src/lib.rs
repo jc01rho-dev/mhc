@@ -38,6 +38,7 @@ pub mod otlp;
 pub mod otlp_events;
 pub mod otlp_projection;
 mod otlp_runtime;
+pub mod otlp_value_list;
 pub mod parallelism_schema;
 pub mod pinned_model_ids;
 #[allow(dead_code)]
@@ -68,6 +69,9 @@ mod session_summary_window;
 pub mod telemetry_test_support;
 pub mod wave_assembler;
 pub use index::SenpiTelemetryComponent;
+#[cfg(test)]
+#[path = "omo_native_account_home_tests.rs"]
+mod omo_native_account_home_tests;
 #[cfg(test)]
 mod telemetry_parity_tests;
 #[cfg(test)]

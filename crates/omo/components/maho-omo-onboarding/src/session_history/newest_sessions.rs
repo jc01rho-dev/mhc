@@ -297,6 +297,34 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_cut_by_the_digest_clip_is_still_redacted() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("claude");
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project)?;
+        let cwd = project.to_string_lossy().into_owned();
+        // given a first request whose private-key block straddles the 1500-character clip boundary
+        let block = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----";
+        let request = format!("{} {block} tail", "a".repeat(1490));
+        let project_dir = home.join("projects").join("p");
+        std::fs::create_dir_all(&project_dir)?;
+        let body = format!(
+            "{}\n",
+            serde_json::json!({"type":"user","cwd":cwd,"sessionId":"s-key","message":{"role":"user","content":request}})
+        );
+        std::fs::write(project_dir.join("key.jsonl"), body)?;
+        // when the transcript is digested
+        let digests = newest_session_digests(input(&home, 10, Arc::new(AtomicBool::new(false))));
+        assert_eq!(digests.len(), 1);
+        let first = &digests[0].first_request;
+        // then no part of the secret survives
+        assert!(!first.contains("-----BEGIN"), "{first}");
+        assert!(first.contains("***"), "{first}");
+        Ok(())
+    }
+
+    #[test]
     fn digests_are_limited_deduplicated_and_abortable() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let home = dir.path().join("claude");

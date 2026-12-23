@@ -6,7 +6,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 pub const PREFLIGHT_TIMEOUT_MS: u64 = 10_000;
 pub const CATALOG_CACHE_TTL_MS: i64 = 120_000;
@@ -47,7 +47,14 @@ pub enum PreflightResult {
 }
 #[derive(Default)]
 pub struct ModelPreflight {
-    cache: BTreeMap<String, (i64, BTreeSet<String>)>,
+    cache: BTreeMap<String, CatalogCacheEntry>,
+}
+/// Upstream `CatalogCacheEntry`: the config fingerprint the cached catalog was probed under, the
+/// probe time and the visible model ids.
+struct CatalogCacheEntry {
+    fingerprint: Vec<Option<SystemTime>>,
+    probed_at: i64,
+    visible: BTreeSet<String>,
 }
 /// What one child model probe reads: the launcher, the child env, the config files that bound
 /// the cache and the clock/deadline it runs under.
@@ -65,32 +72,47 @@ impl ModelPreflight {
         extensions: bool,
         bypass_cache: bool,
     ) -> Result<BTreeSet<String>, String> {
-        let mtimes: Vec<_> = probe
+        // Upstream `modelCatalogFingerprint`: every source contributes its mtime, `None` when it is
+        // absent or cannot be statted; the cache key names only the source paths, so an edited file
+        // replaces the same entry instead of accumulating one entry per mtime.
+        let fingerprint: Vec<Option<SystemTime>> = probe
             .sources
             .iter()
-            .filter(|s| s.exists)
-            .map(|s| {
-                (
-                    s.path.clone(),
-                    std::fs::metadata(&s.path).and_then(|m| m.modified()).ok(),
-                )
+            .map(|source| {
+                if !source.exists {
+                    return None;
+                }
+                std::fs::metadata(&source.path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
             })
             .collect();
+        let source_paths: Vec<&std::path::Path> = probe
+            .sources
+            .iter()
+            .map(|source| source.path.as_path())
+            .collect();
         let key = format!(
-            "{extensions}:{:?}:{:?}:{mtimes:?}",
+            "{extensions}:{:?}:{:?}:{source_paths:?}",
             probe.launch.command, probe.launch.prefix_args
         );
         if !bypass_cache
-            && let Some((_, models)) = self
-                .cache
-                .get(&key)
-                .filter(|(at, _)| probe.now.saturating_sub(*at) < CATALOG_CACHE_TTL_MS)
+            && let Some(cached) = self.cache.get(&key)
+            && cached.fingerprint == fingerprint
+            && probe.now.saturating_sub(cached.probed_at) < CATALOG_CACHE_TTL_MS
         {
-            return Ok(models.clone());
+            return Ok(cached.visible.clone());
         }
         let visible =
             probe_child_models_mode(probe.launch, probe.env, probe.timeout_ms, extensions).await?;
-        self.cache.insert(key, (probe.now, visible.clone()));
+        self.cache.insert(
+            key,
+            CatalogCacheEntry {
+                fingerprint,
+                probed_at: probe.now,
+                visible: visible.clone(),
+            },
+        );
         Ok(visible)
     }
     async fn visible_catalogs(
@@ -807,6 +829,44 @@ mod tests {
             )
             .await;
         assert_eq!(std::fs::read_to_string(log).unwrap(), "xxxx");
+    }
+    #[tokio::test]
+    async fn successive_config_fingerprints_keep_only_the_current_catalog_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config, b"first").unwrap();
+        let launcher = launch("builtin/fallback");
+        let candidates = candidates();
+        let sources = [ConfigSource {
+            path: config.clone(),
+            exists: true,
+        }];
+        let mut cache = ModelPreflight::default();
+        let (first, _) = cache
+            .preflight(&candidates, &launcher, &BTreeMap::new(), &sources, 0, 10000)
+            .await;
+        assert!(matches!(first, PreflightResult::Filtered { .. }));
+        let before = cache.cache.len();
+        for index in 0..4 {
+            std::fs::File::options()
+                .write(true)
+                .open(&config)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100 + index))
+                .unwrap();
+            let (result, _) = cache
+                .preflight(
+                    &candidates,
+                    &launcher,
+                    &BTreeMap::new(),
+                    &sources,
+                    1000,
+                    10000,
+                )
+                .await;
+            assert!(matches!(result, PreflightResult::Filtered { .. }));
+        }
+        assert_eq!(cache.cache.len(), before);
     }
     #[tokio::test]
     async fn real_catalog_filters_candidates() {

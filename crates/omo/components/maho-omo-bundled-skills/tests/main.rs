@@ -27,6 +27,8 @@ pub mod omo_relay_sdk_threads;
 pub mod override_dir;
 #[path = "resources_discover.rs"]
 pub mod resources_discover;
+#[path = "skill_reference.rs"]
+pub mod skill_reference;
 #[path = "ultimate_browsing_engine.rs"]
 pub mod ultimate_browsing_engine;
 

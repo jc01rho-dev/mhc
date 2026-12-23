@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use maho_omo_model_profile::models_json::read_models_json;
+use maho_omo_model_profile::models_json::{
+    models_json_cache_contains_for_tests, read_models_json, release_models_json,
+};
 use serde_json::json;
 
 #[test]
@@ -63,5 +65,29 @@ fn jsonc_comments_parse_exactly_as_the_shared_reader_parses_them() {
     assert_eq!(
         *read_models_json(dir.path()).expect("a parse"),
         json!({"providers": {"proxy": {"models": []}}})
+    );
+}
+
+#[test]
+fn release_drops_only_the_named_agent_directories_parse() {
+    let first = tempfile::tempdir().expect("temp dir");
+    let second = tempfile::tempdir().expect("temp dir");
+    for dir in [first.path(), second.path()] {
+        std::fs::write(dir.join("models.json"), r#"{ "providers": {} }"#).expect("models.json");
+        read_models_json(dir).expect("a parse");
+    }
+    assert!(models_json_cache_contains_for_tests(first.path()));
+    assert!(models_json_cache_contains_for_tests(second.path()));
+
+    release_models_json(first.path());
+    assert!(!models_json_cache_contains_for_tests(first.path()));
+    assert!(models_json_cache_contains_for_tests(second.path()));
+
+    release_models_json(second.path());
+    assert!(!models_json_cache_contains_for_tests(second.path()));
+    assert_eq!(
+        *read_models_json(first.path()).expect("a parse"),
+        json!({"providers": {}}),
+        "a released parse is read again on the next call"
     );
 }

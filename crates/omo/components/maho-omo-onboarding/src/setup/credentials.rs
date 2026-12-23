@@ -3,7 +3,8 @@
 //! engine's `<agentDir>/auth.json`. `plan*` only reads; [`apply_credentials`] is the one writer.
 
 use super::auth_store::{
-    AuthStore, KeyAddition, literal_config_value, read_auth_store, write_auth_store,
+    AuthStore, KeyAddition, is_fixture_credential, literal_config_value, read_auth_store,
+    write_auth_store,
 };
 use super::guidance::{CredentialGuidance, credential_guidance};
 use super::provider_map::{ProviderMap, provider_map};
@@ -47,6 +48,17 @@ fn target_provider(provider: &str, map: &ProviderMap) -> Option<String> {
     map.providers.get(provider).cloned()
 }
 
+// A test fixture's placeholder is never carried, whatever store it was found in (#16885).
+fn add_candidate(plan: &mut Sources, provider: &str, key: String, source: &str, map: &ProviderMap) {
+    if is_fixture_credential(&key) {
+        plan.notices.push(format!(
+            "NOTICE {source}: ignored a test fixture placeholder stored as the {provider} key"
+        ));
+        return;
+    }
+    plan.candidates.push(candidate(provider, key, source, map));
+}
+
 fn candidate(provider: &str, key: String, source: &str, map: &ProviderMap) -> Candidate {
     match target_provider(provider, map) {
         Some(target) => Candidate {
@@ -78,12 +90,13 @@ fn read_opencode(path: &Path, map: &ProviderMap, plan: &mut Sources) {
                     Some("oauth") => plan.oauth.push(provider),
                     Some("api") => {
                         if let Some(key) = entry.get("key").and_then(Value::as_str) {
-                            plan.candidates.push(candidate(
+                            add_candidate(
+                                plan,
                                 &provider,
                                 literal_config_value(key),
                                 "opencode",
                                 map,
-                            ));
+                            );
                         }
                     }
                     _ => {}
@@ -134,8 +147,7 @@ fn read_sqlite_store(id: &str, path: &Path, expected: i64, map: &ProviderMap, pl
             match serde_json::from_str::<Value>(field("data")) {
                 Ok(data) => {
                     if let Some(key) = data.get("key").and_then(Value::as_str) {
-                        plan.candidates
-                            .push(candidate(provider, key.to_owned(), id, map));
+                        add_candidate(plan, provider, key.to_owned(), id, map);
                     }
                 }
                 Err(_) => plan.notices.push(format!(
@@ -498,6 +510,75 @@ mod tests {
         assert!(blocked.notices.contains(
             &"WARN senpi: malformed auth.json; credentials were not imported".to_owned()
         ));
+    }
+
+    /// Upstream "a store mixing fixture markers with a real key": only the real key is written.
+    #[test]
+    fn fixture_markers_are_dropped_and_only_the_real_key_is_imported() {
+        let f = fixture();
+        let control = format!("sk-{}", uuid::Uuid::new_v4());
+        write(
+            &f.xdg.join("opencode/auth.json"),
+            &json!({
+                "google": {"type": "api", "key": "SK-SENTINEL-DO-NOT-LOG-16885"},
+                "openai": {"type": "api", "key": &control},
+                "anthropic": {"type": "api", "key": "sk-test-SYNTHETIC-16885"},
+            }),
+        );
+        let plan = plan_credentials(&f.runtime, &f.target, &HashSet::new());
+        apply_credentials(&plan, None).expect("apply");
+        assert_eq!(
+            read(&f.target),
+            json!({"openai": {"type": "api_key", "key": &control}})
+        );
+        let counts = credential_counts(&plan);
+        assert!(counts.contains(&"imported: 1".to_owned()), "{counts:?}");
+        assert!(
+            plan.notices.contains(
+                &"NOTICE opencode: ignored a test fixture placeholder stored as the google key"
+                    .to_owned()
+            ),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            plan.notices.contains(
+                &"NOTICE opencode: ignored a test fixture placeholder stored as the anthropic key"
+                    .to_owned()
+            ),
+            "{:?}",
+            plan.notices
+        );
+    }
+
+    /// Upstream "a database whose only key is a fixture marker": nothing is planned, so the stage
+    /// neither backs up nor rewrites auth.json.
+    #[test]
+    fn a_database_holding_only_a_fixture_marker_plans_no_write() {
+        let f = fixture();
+        let home = PathBuf::from(&f.runtime.home);
+        create_database(
+            &home.join(".omp/agent/agent.db"),
+            7,
+            &[(
+                "google",
+                "api_key",
+                r#"{"key":"SK-SENTINEL-DO-NOT-LOG-16885"}"#,
+                None,
+            )],
+        );
+        let plan = plan_credentials(&f.runtime, &f.target, &HashSet::new());
+        assert_eq!(plan.pending, 0);
+        assert_eq!(plan.found, 0);
+        assert!(plan.result.additions.is_empty());
+        assert!(
+            plan.notices.contains(
+                &"NOTICE oh-my-pi: ignored a test fixture placeholder stored as the google key"
+                    .to_owned()
+            ),
+            "{:?}",
+            plan.notices
+        );
     }
 
     #[test]

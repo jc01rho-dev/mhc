@@ -2,7 +2,8 @@
 use maho_ext_api::*;
 use maho_omo_skill_pointers::*;
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -129,13 +130,89 @@ impl ExtensionActions for TestActions {
     }
 }
 
-pub fn make_context(session_id: &str) -> ExtensionContext {
+pub struct TestSessionActions {
+    pub commands: Vec<SlashCommandInfo>,
+}
+
+impl ExtensionSessionActions for TestSessionActions {
+    fn set_session_name(&self, _: &str) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_session_name(&self) -> Result<Option<String>, ExtensionFailure> {
+        Ok(None)
+    }
+    fn set_label(&self, _: &str, _: Option<&str>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn execute_tool<'a>(
+        &'a self,
+        _: &'a str,
+        _: JsonValue,
+        _: ExecuteToolOptions,
+    ) -> ExecuteToolFuture<'a> {
+        Box::pin(async {
+            Err(ExecuteToolError {
+                code: ExecuteToolErrorCode::UnknownTool,
+                tool_name: String::new(),
+                message: "unexpected execute_tool".to_owned(),
+                active_tools: Vec::new(),
+            })
+        })
+    }
+    fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
+    fn set_active_tools(&self, _: Vec<String>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn refresh_tools(&self) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn register_removed_tool_hint(&self, _: &str, _: &str) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn register_lazy_tool_activator(&self, _: LazyToolActivator) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_commands(&self) -> Result<Vec<SlashCommandInfo>, ExtensionFailure> {
+        Ok(self.commands.clone())
+    }
+    fn set_model(&self, _: Model) -> ExtensionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn get_thinking_level(&self) -> Result<ThinkingLevel, ExtensionFailure> {
+        Err(ExtensionFailure::new("unexpected get_thinking_level"))
+    }
+    fn set_thinking_level(&self, _: ThinkingLevel) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn set_session_model(&self, _: Model) -> ExtensionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn set_session_thinking_level(&self, _: ThinkingLevel) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn set_session_fast_mode(&self, _: bool) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn exec<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: &'a Path,
+        _: ExecOptions,
+    ) -> ExtensionFuture<'a, ExecResult> {
+        Box::pin(async { Err(ExtensionFailure::new("unexpected exec")) })
+    }
+}
+
+pub fn make_context(session_id: &str, cwd: &Path) -> ExtensionContext {
     ExtensionContext {
         ui: Arc::new(TestUi),
         mode: ExtensionMode::Print,
         has_ui: false,
-        cwd: "/tmp".into(),
-        agent_dir: "/tmp/agent".into(),
+        cwd: cwd.to_path_buf(),
+        agent_dir: cwd.join("agent"),
         session_manager: Arc::new(TestSession {
             session_id: session_id.to_string(),
         }),
@@ -170,6 +247,19 @@ pub fn make_context(session_id: &str) -> ExtensionContext {
 pub struct TestHarness {
     pub api: ExtensionApi,
     pub actions: Arc<TestActions>,
+    /// The isolated session cwd every dispatch runs with.
+    pub cwd: PathBuf,
+    /// Owns the fixture HOME when the harness created it itself.
+    _owned_home: Option<tempfile::TempDir>,
+}
+
+/// The environment a harness resolves `disabled_skills` from: only this HOME, never the host's.
+pub fn env_for_home(home: &Path) -> BTreeMap<String, String> {
+    let path = home.to_string_lossy().into_owned();
+    BTreeMap::from([
+        ("HOME".to_owned(), path.clone()),
+        ("USERPROFILE".to_owned(), path),
+    ])
 }
 
 pub fn setup_harness(skills_root: &str) -> TestHarness {
@@ -177,6 +267,36 @@ pub fn setup_harness(skills_root: &str) -> TestHarness {
 }
 
 pub fn setup_harness_with_role(skills_root: &str, role: Option<&str>) -> TestHarness {
+    let home = tempfile::tempdir().expect("temp home");
+    let env = env_for_home(home.path());
+    setup_harness_in(
+        skills_root,
+        role,
+        env,
+        home.path().to_path_buf(),
+        Some(home),
+    )
+}
+
+/// A harness whose HOME (and session cwd) is the caller's `home` directory, so a test can write
+/// its own `disabled_skills` config without touching the host environment.
+pub fn setup_harness_with_home(skills_root: &str, home: &Path) -> TestHarness {
+    setup_harness_in(
+        skills_root,
+        None,
+        env_for_home(home),
+        home.to_path_buf(),
+        None,
+    )
+}
+
+fn setup_harness_in(
+    skills_root: &str,
+    role: Option<&str>,
+    env: BTreeMap<String, String>,
+    cwd: PathBuf,
+    owned_home: Option<tempfile::TempDir>,
+) -> TestHarness {
     let actions = Arc::new(TestActions::default());
     let runtime = ExtensionRuntime::default();
     runtime.bind(actions.clone());
@@ -190,8 +310,15 @@ pub fn setup_harness_with_role(skills_root: &str, role: Option<&str>) -> TestHar
         EventBus::default(),
         runtime,
     );
-    SkillPointersComponent::new(skills_root).register(&mut api);
-    TestHarness { api, actions }
+    SkillPointersComponent::new(skills_root)
+        .with_env(env)
+        .register(&mut api);
+    TestHarness {
+        api,
+        actions,
+        cwd,
+        _owned_home: owned_home,
+    }
 }
 
 pub async fn dispatch_input(
@@ -208,7 +335,7 @@ pub async fn dispatch_input(
         source,
         streaming_behavior,
     });
-    let ctx = make_context(session_id);
+    let ctx = make_context(session_id, &harness.cwd);
     let handler = harness
         .api
         .registered
@@ -252,10 +379,10 @@ pub fn expect_pointer_injections(
             text.contains(&tag),
             "content should contain {tag}, got {text}"
         );
-        let skill_file = format!("{}/SKILL.md", entry.skill_name);
+        let reference = format!("the built-in `{}` skill", entry.skill_name);
         assert!(
-            text.contains(&skill_file),
-            "content should contain {skill_file}, got {text}"
+            text.contains(&reference),
+            "content should contain {reference}, got {text}"
         );
     }
 }

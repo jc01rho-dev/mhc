@@ -322,10 +322,12 @@ pub fn assembled_factories_with_mcp_registry(
     {
         let env = std::env::vars().collect();
         let process_cwd = std::env::current_dir().unwrap_or_default();
+        // The mount belongs to the session whose agent dir the caller injected, not to the
+        // process-global default: on reload `agent_dir` is the live session's `context.agent_dir`.
         match super::omo_mount::OmoMount::for_parent(
             parent,
             &process_cwd,
-            std::path::Path::new(&maho_core::config::get_agent_dir()),
+            std::path::Path::new(agent_dir),
             env,
         ) {
             Ok(mount) => assembled.extend(async_factories(vec![mount.factory()])),

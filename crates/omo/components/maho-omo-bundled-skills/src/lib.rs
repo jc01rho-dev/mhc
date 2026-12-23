@@ -7,6 +7,7 @@
 pub mod contributed_skill;
 pub mod index;
 pub mod override_dir;
+pub mod skill_reference;
 
 pub use contributed_skill::{
     BundledSkillProvenance, ContributedSkill, DEFAULT_OPT_IN_SKILLS, ENABLE_EVAL_INTEGRITY_ENV,
@@ -21,3 +22,4 @@ pub use index::{
     resolve_bundled_skills_dir_logged,
 };
 pub use override_dir::{BUNDLED_SKILLS_OVERRIDE_ENV, resolve_bundled_skills_override};
+pub use skill_reference::{BundledSkillReference, bundled_skill_reference};

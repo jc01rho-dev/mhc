@@ -379,6 +379,18 @@ fn resolves_geeky_normal_to_gpt_61_sol_medium_when_the_subscription_serves_it_ne
 }
 
 #[test]
+fn resolves_geeky_normals_gpt_61_sol_rung_on_a_copilot_only_or_opencode_zen_only_registry() {
+    for available in ["github-copilot/gpt-6.1-sol", "opencode/gpt-6.1-sol"] {
+        let result = resolve("geeky-normal", &[available], None);
+        let resolved = resolved(&result);
+        let (provider, _) = available.split_once('/').expect("provider/model selector");
+        assert_eq!(resolved.provider, provider);
+        assert_eq!(resolved.model_id, "gpt-6.1-sol");
+        assert_eq!(resolved.reasoning, Some("medium"));
+    }
+}
+
+#[test]
 fn resolves_geeky_normal_to_gpt_56_sol_medium_when_only_copilot_serves_it() {
     let result = resolve("geeky-normal", &[SOL_56_COPILOT], None);
     let resolved = resolved(&result);
