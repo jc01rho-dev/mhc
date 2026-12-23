@@ -208,6 +208,27 @@ impl EffectSession for AgentEffectSession {
                     })
                     .collect()
             });
+            let media = prepared
+                .content
+                .map(|parts| {
+                    parts
+                        .into_iter()
+                        .map(|part| {
+                            if part.r#type == "audio" {
+                                maho_ai::types::ContentBlock::Audio(maho_ai::types::AudioContent {
+                                    data: part.data,
+                                    mime_type: part.mime_type,
+                                })
+                            } else {
+                                maho_ai::types::ContentBlock::Video(maho_ai::types::VideoContent {
+                                    data: part.data,
+                                    mime_type: part.mime_type,
+                                })
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             self.session.restore_prepared_input(
                 maho_core::client_message_identity::PreparedClientInput {
                     identity: maho_core::client_message_identity::ClientMessageIdentity {
@@ -216,6 +237,7 @@ impl EffectSession for AgentEffectSession {
                     },
                     text: prepared.text,
                     images,
+                    media,
                     mode: match prepared.mode {
                         PreparedInputMode::Steer => {
                             maho_core::client_message_identity::QueueMode::Steer
@@ -230,6 +252,14 @@ impl EffectSession for AgentEffectSession {
             );
             Ok(())
         })
+    }
+
+    fn queued_input_restored(&self) {
+        self.session.queued_input_restored();
+    }
+
+    fn drain_held(&self) -> bool {
+        self.session.drain_held()
     }
 
     fn clear_queue(&self, abort_will_follow: bool) -> usize {

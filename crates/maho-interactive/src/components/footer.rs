@@ -71,6 +71,8 @@ pub struct FooterSnapshot {
     pub subagent_cost: Option<f64>,
     pub latest_cache_hit_rate: Option<f64>,
     pub context_window: f64,
+    #[serde(default)]
+    pub context_window_estimated: bool,
     pub context_percent: Option<f64>,
     pub context_tokens: Option<f64>,
     pub model_id: Option<String>,
@@ -448,9 +450,10 @@ impl FooterComponent {
             Some(p) => group.with(format!("{}%", p.round() as i64), usage_color),
             None => group.with("?", ThemeColor::Muted),
         };
+        let estimate = if s.context_window_estimated { "~" } else { "" };
         group
             .with(
-                format!(" {tokens}/{}", format_tokens(s.context_window)),
+                format!(" {tokens}/{estimate}{}", format_tokens(s.context_window)),
                 usage_color,
             )
             .with(
@@ -1130,6 +1133,21 @@ mod tests {
                 assert_eq!(plain(&snapshot, width), empty, "{key} at {width}");
             }
         }
+    }
+
+    #[test]
+    fn footer_marks_inferred_custom_context_window_with_tilde() {
+        let mut snapshot = FooterSnapshot {
+            context_window: 272_000.0,
+            context_tokens: Some(0.0),
+            context_percent: Some(0.0),
+            context_window_estimated: true,
+            ..Default::default()
+        };
+        assert!(plain(&snapshot, 160)[0].contains("/~272K"));
+        snapshot.context_window_estimated = false;
+        let line = &plain(&snapshot, 160)[0];
+        assert!(line.contains("/272K") && !line.contains("/~272K"));
     }
 
     #[test]

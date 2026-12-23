@@ -6,7 +6,7 @@ use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionFailure, ExtensionMode, ExtensionWidgetAction, ExtensionWidgetOptions,
     InputEventResult, InputSource, Model, NewSessionOptions, NotificationType, SendMessageOptions,
-    SessionEntry, SessionKind, SessionManager, ToolContent, WidgetContent, WidgetPlacement,
+    SessionKind, SessionManager, ToolContent, WidgetContent, WidgetPlacement,
 };
 use maho_ext_goal::types::{Goal, GoalStatus};
 use serde_json::{Value, json};
@@ -76,26 +76,127 @@ impl Default for HandoffHint {
     }
 }
 
-pub fn prompt_tokens_of_first_reply(entries: &[SessionEntry]) -> Option<u64> {
-    entries.iter().find_map(|entry| {
-        if entry.data.get("type").and_then(Value::as_str) != Some("message") {
-            return None;
-        }
-        let message = entry.data.get("message")?;
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            return None;
-        }
-        let usage = message.get("usage")?;
-        let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-        let tokens = match usage.get("contextUsage") {
-            Some(context) => context.get("input").and_then(Value::as_u64).unwrap_or(0),
-            None => field("input") + field("cacheRead") + field("cacheWrite"),
-        };
-        (tokens > 0).then_some(tokens)
-    })
+/// The fold's `'static` address keys its state in the session's history memo (upstream: the exported
+/// reducer object). Nothing is read from it; it exists to be stable, and it is not a zero-sized type so
+/// the linker cannot fold its address onto another static's.
+pub struct HintHistoryFold {
+    pub identity: u8,
+}
+pub static HINT_HISTORY_FOLD: HintHistoryFold = HintHistoryFold { identity: 0 };
+
+pub fn hint_history_key() -> usize {
+    std::ptr::from_ref(&HINT_HISTORY_FOLD) as usize
 }
 
-/// `prompt_tokens_of_first_reply` of the branch ending at `leaf`, whose newest compaction was
+pub fn hint_history_initial() -> Value {
+    json!({"dismissed": false})
+}
+
+fn prompt_tokens_of_reply(message: &Value) -> Option<u64> {
+    let usage = message.get("usage")?;
+    let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let tokens = match usage.get("contextUsage") {
+        Some(context) => context.get("input").and_then(Value::as_u64).unwrap_or(0),
+        None => field("input") + field("cacheRead") + field("cacheWrite"),
+    };
+    (tokens > 0).then_some(tokens)
+}
+
+/// `hintHistory`'s per-entry fact: a dismissal record or an assistant reply.
+pub fn hint_history_projection(entry: &Value) -> Option<Value> {
+    if entry.get("type").and_then(Value::as_str) == Some("custom")
+        && entry.get("customType").and_then(Value::as_str) == Some(HANDOFF_HINT_ENTRY_TYPE)
+        && entry
+            .get("data")
+            .and_then(|data| data.get("phase"))
+            .and_then(Value::as_str)
+            == Some("dismissed")
+    {
+        return Some(json!({"dismissed": true}));
+    }
+    if entry.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let message = entry.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let mut fact = serde_json::Map::new();
+    if let Some(timestamp) = message.get("timestamp").and_then(Value::as_i64) {
+        fact.insert("timestamp".into(), json!(timestamp));
+    }
+    if let Some(tokens) = prompt_tokens_of_reply(message) {
+        fact.insert("promptTokens".into(), json!(tokens));
+    }
+    Some(Value::Object(fact))
+}
+
+pub fn hint_history_apply(state: &mut Value, fact: Value) {
+    let Some(target) = state.as_object_mut() else {
+        return;
+    };
+    if fact.get("dismissed").and_then(Value::as_bool) == Some(true) {
+        target.insert("dismissed".into(), Value::Bool(true));
+        return;
+    }
+    // A reply without a timestamp keeps the last known one, so a resumed session still arms its hint.
+    if let Some(timestamp) = fact.get("timestamp").cloned() {
+        target.insert("lastReplyAtMs".into(), timestamp);
+    }
+    let first = target
+        .get("firstPromptTokens")
+        .filter(|value| !value.is_null());
+    if first.is_none()
+        && let Some(tokens) = fact.get("promptTokens").cloned()
+    {
+        target.insert("firstPromptTokens".into(), tokens);
+    }
+}
+
+pub fn hint_history_add(state: &mut Value, entry: &Value) {
+    if let Some(fact) = hint_history_projection(entry) {
+        hint_history_apply(state, fact);
+    }
+}
+
+/// Registers the branch fold so the session's initial load restores the hint history.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_branch_at_load_json(
+        hint_history_key(),
+        hint_history_initial,
+        hint_history_add,
+        hint_history_projection,
+        hint_history_apply,
+    );
+}
+
+struct HintHistory {
+    dismissed: bool,
+    last_reply_at_ms: Option<i64>,
+    first_prompt_tokens: Option<u64>,
+}
+
+fn read_hint_history(session: &dyn SessionManager) -> HintHistory {
+    let state = match session.get_leaf_id() {
+        None => hint_history_initial(),
+        Some(branch) => session.reduce_branch_history_memoized(
+            hint_history_key(),
+            &branch,
+            hint_history_initial,
+            hint_history_add,
+        ),
+    };
+    HintHistory {
+        dismissed: state
+            .get("dismissed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        last_reply_at_ms: state.get("lastReplyAtMs").and_then(Value::as_i64),
+        first_prompt_tokens: state.get("firstPromptTokens").and_then(Value::as_u64),
+    }
+}
+
+/// The first reply's prompt tokens on the branch ending at `leaf`, whose newest compaction was
 /// `compaction`.
 #[derive(Clone, Debug, PartialEq)]
 struct FirstReply {
@@ -104,8 +205,8 @@ struct FirstReply {
     tokens: Option<u64>,
 }
 
-// PERF-DIVERGENCE(handoff-hint/index.ts): upstream reads the whole branch on every idle-TTL check
-// to find the first reply; this port remembers the answer. A found first reply stays first while
+// PERF-DIVERGENCE(handoff-hint/index.ts): upstream asks the hint history on every idle-TTL check to
+// find the first reply; this port remembers the answer. A found first reply stays first while
 // the session only appends, so it is kept until a new compaction (its mirror trim drops the start
 // of the resident branch) or an event that moves the branch (`forget_first_reply_on`); a branch
 // without one is read again once its leaf moves.
@@ -119,39 +220,13 @@ fn first_reply_tokens(memo: &mut Option<FirstReply>, session: &dyn SessionManage
     }) {
         return known.tokens;
     }
-    let tokens = prompt_tokens_of_first_reply(&session.get_branch());
+    let tokens = read_hint_history(session).first_prompt_tokens;
     *memo = Some(FirstReply {
         leaf,
         compaction,
         tokens,
     });
     tokens
-}
-
-pub fn last_reply_at_ms(entries: &[SessionEntry]) -> Option<i64> {
-    entries.iter().rev().find_map(|entry| {
-        if entry.data.get("type").and_then(Value::as_str) != Some("message") {
-            return None;
-        }
-        let message = entry.data.get("message")?;
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            return None;
-        }
-        message.get("timestamp").and_then(Value::as_i64)
-    })
-}
-
-pub fn was_dismissed(entries: &[SessionEntry]) -> bool {
-    entries.iter().any(|entry| {
-        entry.data.get("type").and_then(Value::as_str) == Some("custom")
-            && entry.data.get("customType").and_then(Value::as_str) == Some(HANDOFF_HINT_ENTRY_TYPE)
-            && entry
-                .data
-                .get("data")
-                .and_then(|data| data.get("phase"))
-                .and_then(Value::as_str)
-                == Some("dismissed")
-    })
 }
 
 #[derive(Default)]
@@ -530,46 +605,16 @@ impl Extension for HandoffHint {
                     match event {
                         ExtensionEvent::SessionStart(_) => {
                             shared.disarm();
-                            let mut dismissed = false;
-                            let mut last_reply_ms: Option<i64> = None;
-                            ctx.session_manager
-                                .visit_branch_unmaterialized(&mut |data| match data
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                {
-                                    Some("custom")
-                                        if !dismissed
-                                            && data.get("customType").and_then(Value::as_str)
-                                                == Some(HANDOFF_HINT_ENTRY_TYPE)
-                                            && data
-                                                .get("data")
-                                                .and_then(|inner| inner.get("phase"))
-                                                .and_then(Value::as_str)
-                                                == Some("dismissed") =>
-                                    {
-                                        dismissed = true;
-                                    }
-                                    Some("message") => {
-                                        if let Some(message) = data.get("message")
-                                            && message.get("role").and_then(Value::as_str)
-                                                == Some("assistant")
-                                            && let Some(ts) =
-                                                message.get("timestamp").and_then(Value::as_i64)
-                                        {
-                                            last_reply_ms = Some(ts);
-                                        }
-                                    }
-                                    _ => {}
-                                });
+                            let history = read_hint_history(ctx.session_manager.as_ref());
                             {
                                 let mut state = lock(&shared.state);
                                 state.ctx = Some(ctx.clone());
                                 state.visible = None;
                                 state.shown_this_crossing = false;
-                                state.dismissed = dismissed;
+                                state.dismissed = history.dismissed;
                                 // A session opened with history belongs to whoever opened it, and its
                                 // cache aged from the last reply: arm from there.
-                                state.last_request_at_ms = last_reply_ms;
+                                state.last_request_at_ms = history.last_reply_at_ms;
                                 state.human_started_turn = state.last_request_at_ms.is_some();
                             }
                             arm(&shared);
@@ -644,6 +689,7 @@ impl Extension for HandoffHint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_ext_api::SessionEntry;
 
     fn entry(data: Value) -> SessionEntry {
         SessionEntry {
@@ -664,30 +710,39 @@ mod tests {
 
     #[test]
     fn first_reply_prompt_tokens_skip_empty_usage() {
+        let fold = |entries: &[SessionEntry]| {
+            let mut state = hint_history_initial();
+            for entry in entries {
+                hint_history_add(&mut state, &entry.data);
+            }
+            state
+        };
         let entries = [
             assistant(1, 0, 0, 0),
             assistant(2, 10, 20, 30),
             assistant(3, 99, 0, 0),
         ];
-        assert_eq!(prompt_tokens_of_first_reply(&entries), Some(60));
-        assert_eq!(prompt_tokens_of_first_reply(&[]), None);
+        assert_eq!(fold(&entries)["firstPromptTokens"], 60);
+        assert!(fold(&[]).get("firstPromptTokens").is_none());
     }
 
     #[test]
     fn first_reply_prompt_tokens_prefer_context_usage_over_billed_tokens() {
         let mut reply = assistant(1, 10, 20, 30);
         reply.data["message"]["usage"]["contextUsage"] = json!({"input": 90});
-        assert_eq!(prompt_tokens_of_first_reply(&[reply]), Some(90));
+        let mut state = hint_history_initial();
+        hint_history_add(&mut state, &reply.data);
+        assert_eq!(state["firstPromptTokens"], 90);
     }
 
     #[test]
     fn first_reply_prompt_tokens_skip_explicitly_unknown_context_usage() {
         let mut reply = assistant(1, 10, 20, 30);
         reply.data["message"]["usage"]["contextUsage"] = Value::Null;
-        assert_eq!(
-            prompt_tokens_of_first_reply(&[reply, assistant(2, 40, 0, 0)]),
-            Some(40)
-        );
+        let mut state = hint_history_initial();
+        hint_history_add(&mut state, &reply.data);
+        hint_history_add(&mut state, &assistant(2, 40, 0, 0).data);
+        assert_eq!(state["firstPromptTokens"], 40);
     }
 
     /// A branch whose leaf is the id of its newest entry, counting `get_branch` reads.
@@ -708,7 +763,11 @@ mod tests {
         }
 
         fn uncached(&self) -> Option<u64> {
-            prompt_tokens_of_first_reply(&self.entries.lock().expect("entries"))
+            let mut state = hint_history_initial();
+            for entry in self.entries.lock().expect("entries").iter() {
+                hint_history_add(&mut state, &entry.data);
+            }
+            state["firstPromptTokens"].as_u64()
         }
     }
 
@@ -845,7 +904,19 @@ mod tests {
             assistant(7, 1, 0, 0),
             entry(json!({"type": "message", "message": {"role": "user", "timestamp": 11}})),
         ];
-        assert_eq!(last_reply_at_ms(&entries), Some(7));
+        let mut state = hint_history_initial();
+        for entry in &entries {
+            hint_history_add(&mut state, &entry.data);
+        }
+        assert_eq!(state["lastReplyAtMs"], 7);
+        hint_history_add(
+            &mut state,
+            &json!({"type": "message", "message": {"role": "assistant", "content": []}}),
+        );
+        assert_eq!(
+            state["lastReplyAtMs"], 7,
+            "a reply without a timestamp is skipped"
+        );
     }
 
     #[test]
@@ -855,8 +926,11 @@ mod tests {
         }));
         let other =
             entry(json!({"type": "custom", "customType": "x", "data": {"phase": "dismissed"}}));
-        assert!(was_dismissed(&[other.clone(), dismissed]));
-        assert!(!was_dismissed(&[other]));
+        let mut state = hint_history_initial();
+        hint_history_add(&mut state, &other.data);
+        assert_eq!(state["dismissed"], false);
+        hint_history_add(&mut state, &dismissed.data);
+        assert_eq!(state["dismissed"], true);
     }
 
     #[test]

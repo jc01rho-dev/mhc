@@ -711,6 +711,17 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.reduce_history_memoized(key, initial, add)
     }
+    fn reduce_branch_history_memoized(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.active();
+        self.session
+            .reduce_branch_history_memoized(key, tip, initial, add)
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         self.active();
         self.session.get_usage_totals()

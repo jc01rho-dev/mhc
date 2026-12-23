@@ -1385,3 +1385,160 @@ async fn a_corrupted_dropped_record_is_refused() {
         .unwrap_err();
     assert_eq!(err.code, dropped_input_record::DROPPED_INPUT_RECORD_CODE);
 }
+
+#[tokio::test]
+async fn restore_skips_unrelated_neighbor_incoming_state_and_delivers_late_arrival() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let mut writer = crate::session_manager::SessionManager::create(&dir, Some(&dir), None);
+    writer.persist_header_now().expect("persist");
+    let kept = writer.append_message(json!({"role":"user","content":"kept","timestamp":1}));
+    let kept_id = kept["id"].as_str().expect("id").to_owned();
+    writer.append_compaction("summary", &kept_id, 10, None, None, None);
+    let file = PathBuf::from(writer.session_file().expect("file"));
+    drop(writer);
+
+    let neighbor = tmp.path().join(".move-state/in/other.move-1");
+    std::fs::create_dir_all(&neighbor).expect("neighbor");
+    let session = crate::session_manager::SessionManager::open(
+        &file.to_string_lossy(),
+        Some(&dir),
+        None,
+        None,
+    )
+    .expect("open");
+    assert!(!session.malformed_move_id_at_load());
+
+    let mut delivered = Vec::new();
+    extension_state::restore_moved_state_with_mark(
+        &file,
+        Some(session.malformed_move_id_at_load()),
+        |event| {
+            delivered.push(event.move_id);
+            async move { Ok(true) }
+        },
+        |_| Ok(()),
+    )
+    .await
+    .expect("skip");
+    assert!(delivered.is_empty());
+    assert!(neighbor.exists());
+
+    append_custom(
+        &file,
+        ownership::SESSION_MOVED_IN,
+        json!({"move_id":"late"}),
+    )
+    .await
+    .expect("move in");
+    let late_dir = extension_state::moved_state_dir(&file, "late").expect("dir");
+    std::fs::create_dir_all(late_dir.join("probe")).expect("probe dir");
+    std::fs::write(late_dir.join("probe/state.json"), "{}").expect("state");
+    extension_state::restore_moved_state_with_mark(
+        &file,
+        Some(session.malformed_move_id_at_load()),
+        |event| {
+            delivered.push(event.move_id);
+            async move { Ok(false) }
+        },
+        |_| Ok(()),
+    )
+    .await
+    .expect("late arrival");
+    assert_eq!(delivered, ["late"]);
+}
+
+#[tokio::test]
+async fn restore_checks_late_receipt_and_rejects_malformed_move_id_without_payload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let mut writer = crate::session_manager::SessionManager::create(&dir, Some(&dir), None);
+    writer.persist_header_now().expect("persist");
+    let file = PathBuf::from(writer.session_file().expect("file"));
+    drop(writer);
+
+    append_custom(
+        &file,
+        ownership::SESSION_MOVED_IN,
+        json!({"move_id":"received"}),
+    )
+    .await
+    .expect("move in");
+    let received_dir = extension_state::moved_state_dir(&file, "received").expect("dir");
+    std::fs::create_dir_all(received_dir.join("probe")).expect("probe");
+    std::fs::write(received_dir.join("probe/state.json"), "{}").expect("state");
+
+    let mut session = crate::session_manager::SessionManager::open(
+        &file.to_string_lossy(),
+        Some(&dir),
+        None,
+        None,
+    )
+    .expect("open");
+    assert!(!session.malformed_move_id_at_load());
+    append_custom(
+        &file,
+        extension_state::MOVED_STATE_RESTORED,
+        json!({"move_id":"received"}),
+    )
+    .await
+    .expect("late receipt");
+    let mut called = false;
+    extension_state::restore_moved_state_with_mark(
+        &file,
+        Some(session.malformed_move_id_at_load()),
+        |_| {
+            called = true;
+            async move { Ok(true) }
+        },
+        |_| Ok(()),
+    )
+    .await
+    .expect("receipt suppresses delivery");
+    assert!(!called);
+
+    session.append_custom(
+        ownership::SESSION_MOVED_IN,
+        Some(json!({"move_id":"../bad"})),
+    );
+    assert!(session.malformed_move_id_at_load());
+    let rejected = extension_state::restore_moved_state_with_mark(
+        &file,
+        Some(session.malformed_move_id_at_load()),
+        |_| {
+            called = true;
+            async move { Ok(true) }
+        },
+        |_| Ok(()),
+    )
+    .await;
+    assert!(rejected.is_err());
+    assert!(!called);
+
+    session.append_custom(
+        extension_state::MOVED_STATE_RESTORED,
+        Some(json!({"move_id":"../bad"})),
+    );
+    session.append_custom(
+        ownership::SESSION_MOVED_IN,
+        Some(json!({"move_id":"../bad"})),
+    );
+    extension_state::restore_moved_state_with_mark(
+        &file,
+        Some(session.malformed_move_id_at_load()),
+        |_| {
+            called = true;
+            async move { Ok(true) }
+        },
+        |_| Ok(()),
+    )
+    .await
+    .expect("earlier receipt suppresses malformed move");
+    assert!(!called);
+
+    session.append_custom(
+        ownership::SESSION_MOVED_IN,
+        Some(json!({"move_id":"clean-1"})),
+    );
+    assert!(!session.malformed_move_id_at_load());
+}

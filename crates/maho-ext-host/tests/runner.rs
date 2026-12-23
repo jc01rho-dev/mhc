@@ -8097,6 +8097,16 @@ impl SessionManager for ForwardProbe {
         self.hit("reduce_history_memoized");
         initial()
     }
+    fn reduce_branch_history_memoized(
+        &self,
+        _: usize,
+        _: &str,
+        initial: fn() -> JsonValue,
+        _: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.hit("reduce_branch_history_memoized");
+        initial()
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         self.hit("get_usage_totals");
         Some(JsonValue::Null)
@@ -8184,6 +8194,10 @@ fn context_session_manager_forwards_every_overridable_read() {
         session.reduce_history_memoized(1, || JsonValue::Bool(true), |_, _| {}),
         JsonValue::Bool(true)
     );
+    assert_eq!(
+        session.reduce_branch_history_memoized(1, "tip", || JsonValue::Bool(true), |_, _| {}),
+        JsonValue::Bool(true)
+    );
     assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
     assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
     assert!(
@@ -8216,6 +8230,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "has_entry",
             "reduce_history",
             "reduce_history_memoized",
+            "reduce_branch_history_memoized",
             "get_usage_totals",
             "get_branch_tail",
             "get_latest_branch_entry_of_kind",

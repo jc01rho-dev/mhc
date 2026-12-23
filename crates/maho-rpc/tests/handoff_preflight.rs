@@ -697,3 +697,133 @@ fn an_abandoned_preflight_answers_once_with_its_error_code() {
     assert_eq!(answers[0]["id"], "prompt");
     assert_eq!(answers[0]["sessionId"], "rpc-1");
 }
+
+/// senpi#8514: `abandon_overdue` stamps each unanswered preflight with the first pass that saw it
+/// and abandons only entries whose own age (or retirement deadline) is overdue.
+#[test]
+fn abandon_overdue_stamps_each_preflight_independently() {
+    use maho_rpc::prompt_preflights::PromptPreflights;
+    let preflights = Arc::new(PromptPreflights::default());
+    let abandoned = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+    let log1 = Arc::clone(&abandoned);
+    let _t1 = preflights.track(move || log1.lock().unwrap().push("first"));
+    // First pass at 1_000 stamps t1 at 1_000; grace 1_000 is not overdue yet.
+    preflights.abandon_overdue(1_000., |since| 1_000. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 1);
+
+    let log2 = Arc::clone(&abandoned);
+    let _t2 = preflights.track(move || log2.lock().unwrap().push("second"));
+    // Pass at 1_500 stamps t2 at 1_500; neither is overdue.
+    preflights.abandon_overdue(1_500., |since| 1_500. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 2);
+
+    // Pass at 2_000: t1 (age 1_000) is abandoned; t2 (age 500) survives.
+    preflights.abandon_overdue(2_000., |since| 2_000. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 1);
+    assert_eq!(*abandoned.lock().unwrap(), vec!["first"]);
+
+    // Pass at 2_500: t2 (age 1_000) is abandoned.
+    preflights.abandon_overdue(2_500., |since| 2_500. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 0);
+    assert_eq!(*abandoned.lock().unwrap(), vec!["first", "second"]);
+}
+
+/// senpi#8514 (4a883c8089 + 9ed804e7b4): past the handoff grace, a draining generation refuses
+/// new turn input to an idle session before recording it and schedules its park via drain_sweep.
+#[tokio::test]
+async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (core, gate, mut calls) = gated_core(dir.path());
+    let mut client = peer(&core, "c");
+    let session_path = dir.path().join("late-refusal.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+
+    let session = {
+        let registry = core.registry.lock().await;
+        registry
+            .get(&session_id)
+            .and_then(|entry| entry.runtime.as_ref())
+            .expect("open runtime")
+            .session()
+            .clone()
+    };
+    let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _settled_sub = session.subscribe(Arc::new(move |event| {
+        if matches!(event, maho_ext_api::AgentSessionEvent::AgentSettled) {
+            let _ = settled_tx.send(());
+        }
+    }));
+
+    let run_core = Arc::clone(&core);
+    let run_sid = session_id.clone();
+    let first = tokio::spawn(async move {
+        run_core
+            .handle(
+                Some("c"),
+                &json!({"id": "p1", "type": "prompt", "sessionId": run_sid, "message": "first"})
+                    .to_string(),
+            )
+            .await
+    });
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .expect("first turn reached provider")
+        .expect("call signal");
+
+    // Begin drain with 0ms grace while the session is busy so it stays open past grace.
+    core.begin_drain_with_grace(0.).await;
+    assert!(loaded(&core, &session_id).await, "busy session stays open");
+
+    let _ = gate.send(true);
+    let first_reply = reply_to(&mut client, "p1").await;
+    assert_eq!(first_reply["success"], true, "{first_reply}");
+    tokio::time::timeout(BOUND, first)
+        .await
+        .expect("first settled")
+        .expect("join")
+        .expect("handle");
+    tokio::time::timeout(BOUND, settled_rx.recv())
+        .await
+        .expect("first turn settled")
+        .expect("settled event");
+    tokio::time::timeout(BOUND, session.wait_for_idle())
+        .await
+        .expect("first turn idle");
+    assert!(
+        !maho_rpc::handoff_activity::is_handoff_busy(session.activity_snapshot()),
+        "session must be handoff-idle after AgentSettled"
+    );
+
+    core.handle(
+        Some("c"),
+        &json!({"id": "p2", "type": "prompt", "sessionId": session_id, "message": "late"})
+            .to_string(),
+    )
+    .await
+    .expect("late handle");
+    let mut late_reply = None;
+    let mut saw_closed = false;
+    tokio::time::timeout(BOUND, async {
+        while late_reply.is_none() || !saw_closed {
+            let record = next(&mut client).await;
+            if record["id"] == "p2" {
+                late_reply = Some(record);
+            } else if record["type"] == "session_closed" && record["sessionId"] == session_id {
+                saw_closed = true;
+            }
+        }
+    })
+    .await
+    .expect("late prompt refused and idle session parked");
+    let late_reply = late_reply.expect("late reply");
+    assert_eq!(late_reply["success"], false, "{late_reply}");
+    assert_eq!(late_reply["errorCode"], "handoff_preflight_expired");
+    let texts = user_texts(&session_path);
+    assert!(texts.iter().any(|text| text == "first"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "late"), "{texts:?}");
+    assert!(
+        !loaded(&core, &session_id).await,
+        "refused idle session must park via drain_sweep"
+    );
+}

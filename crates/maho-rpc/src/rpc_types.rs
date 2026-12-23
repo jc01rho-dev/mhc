@@ -174,6 +174,8 @@ pub enum RpcCommandBody {
     Prompt {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         images: Option<Vec<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
@@ -253,6 +255,11 @@ pub enum RpcCommandBody {
         input_id: String,
     },
     PauseForRun {
+        parent_session_id: String,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    },
+    CancelForRun {
         parent_session_id: String,
         parent_pause_seq: u64,
         run_ref: maho_core::run_holds::RunRef,
