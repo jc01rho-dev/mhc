@@ -19,6 +19,7 @@ pub enum ProviderAccountEvent {
         from: String,
         to: String,
         reason: SdkErrorKind,
+        background: bool,
     },
 }
 type Listener = Arc<dyn Fn(&ProviderAccountEvent) + Send + Sync>;
@@ -80,18 +81,26 @@ pub fn emit_accounts_changed(provider: &str, remedy: Option<AccountsChangedRemed
     });
     maho_core::provider_account_events::emit_provider_accounts_changed(provider);
 }
-pub fn emit_provider_account_failover(provider: &str, from: &str, to: &str, reason: SdkErrorKind) {
+pub fn emit_provider_account_failover(
+    provider: &str,
+    from: &str,
+    to: &str,
+    reason: SdkErrorKind,
+    background: bool,
+) {
     provider_account_events().emit(ProviderAccountEvent::Failover {
         provider: provider.into(),
         from: from.into(),
         to: to.into(),
         reason,
+        background,
     });
     maho_core::provider_account_events::emit_provider_account_failover(
         provider,
         from,
         to,
         sdk_error_kind_name(reason),
+        background,
     );
 }
 fn sdk_error_kind_name(kind: SdkErrorKind) -> &'static str {
@@ -162,6 +171,7 @@ mod tests {
             from: "a".into(),
             to: "b".into(),
             reason: SdkErrorKind::RateLimit,
+            background: false,
         });
         assert_eq!(*calls.lock().expect("calls"), [1]);
         remove_first();
@@ -181,7 +191,7 @@ mod tests {
             }),
         );
         emit_provider_accounts_changed("forward-fixture");
-        emit_provider_account_failover("forward-fixture", "a", "b", SdkErrorKind::RateLimit);
+        emit_provider_account_failover("forward-fixture", "a", "b", SdkErrorKind::RateLimit, false);
         unsubscribe();
         assert_eq!(
             observed.lock().expect("observed").as_slice(),
@@ -193,7 +203,8 @@ mod tests {
                     provider: "forward-fixture".into(),
                     from: "a".into(),
                     to: "b".into(),
-                    reason: "rate_limit".into()
+                    reason: "rate_limit".into(),
+                    background: false
                 },
             ]
         );

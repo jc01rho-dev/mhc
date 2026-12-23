@@ -31,6 +31,31 @@ pub fn to_canonical(
     request_id: String,
     timeout_ms: Option<u64>,
 ) -> Result<QuestionRequest, String> {
+    canonical(variant, args, request_id, timeout_ms, true)
+}
+/// [`to_canonical`] for a call an earlier session stored: a Claude question could omit its options
+/// then, and one still waiting for an answer is restored as it was asked.
+pub fn restore_canonical(
+    variant: AskUserVariant,
+    args: &Value,
+    request_id: String,
+    timeout_ms: Option<u64>,
+) -> Result<QuestionRequest, String> {
+    canonical(
+        variant,
+        args,
+        request_id,
+        timeout_ms,
+        variant == AskUserVariant::Codex,
+    )
+}
+fn canonical(
+    variant: AskUserVariant,
+    args: &Value,
+    request_id: String,
+    timeout_ms: Option<u64>,
+    options_required: bool,
+) -> Result<QuestionRequest, String> {
     if args
         .get("required")
         .is_some_and(|required| !required.is_boolean())
@@ -73,37 +98,36 @@ pub fn to_canonical(
             return Err("question must be non-empty".into());
         }
         let mut options = Vec::new();
-        if let Some(raw_options) = raw.get("options") {
-            let raw_options = raw_options.as_array().ok_or("options must be an array")?;
-            if raw_options.len() < 2 || raw_options.len() > max {
-                return Err(format!(
-                    "options must contain 2 to {max} items{}",
-                    if variant == AskUserVariant::Claude {
-                        " when present"
-                    } else {
-                        ""
-                    }
-                ));
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/ask-user/schema.ts): upstream LIMITS.claude.optionsRequired is false and omitted options yield a question with no choices; mhc requires 2-4 options for both variants (UX-11).
+        let raw_options = match raw.get("options") {
+            Some(raw_options) => {
+                let raw_options = raw_options.as_array().ok_or("options must be an array")?;
+                if raw_options.len() < 2 || raw_options.len() > max {
+                    return Err(format!("options must contain 2 to {max} items"));
+                }
+                raw_options.as_slice()
             }
-            for option in raw_options {
-                if !option.is_object() {
-                    return Err("each option must be an object".into());
-                }
-                let label = text(option, "label");
-                if label.is_empty() {
-                    return Err("option label must be non-empty".into());
-                }
-                let description = text(option, "description");
-                if variant == AskUserVariant::Codex && description.is_empty() {
-                    return Err("option description is required".into());
-                }
-                options.push(QuestionOption {
-                    label,
-                    description: (!description.is_empty()).then_some(description),
-                });
+            None if options_required => {
+                return Err(format!("options must contain 2 to {max} items"));
             }
-        } else if variant == AskUserVariant::Codex {
-            return Err("options must contain 2 to 3 items".into());
+            None => &[],
+        };
+        for option in raw_options {
+            if !option.is_object() {
+                return Err("each option must be an object".into());
+            }
+            let label = text(option, "label");
+            if label.is_empty() {
+                return Err("option label must be non-empty".into());
+            }
+            let description = text(option, "description");
+            if variant == AskUserVariant::Codex && description.is_empty() {
+                return Err("option description is required".into());
+            }
+            options.push(QuestionOption {
+                label,
+                description: (!description.is_empty()).then_some(description),
+            });
         }
         let id = if variant == AskUserVariant::Claude {
             format!("q{}", index + 1)

@@ -102,7 +102,7 @@ impl LogEvent<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConfigReloadLogStatus {
     pub written: bool,
-    pub disabled: bool,
+    pub paused: bool,
 }
 // Compiled once; loggers are rebuilt on every deferred-reload recheck.
 static SENSITIVE_PATH: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
@@ -183,7 +183,7 @@ impl ConfigReloadLogger {
         if (self.now_ms)() < self.retry_at {
             return ConfigReloadLogStatus {
                 written: false,
-                disabled: true,
+                paused: true,
             };
         }
         let mut entry = Map::new();
@@ -258,13 +258,13 @@ impl ConfigReloadLogger {
         match self.write_line(&text) {
             Ok(()) => ConfigReloadLogStatus {
                 written: true,
-                disabled: false,
+                paused: false,
             },
             Err(_) => {
                 self.retry_at = (self.now_ms)().saturating_add(LOG_SINK_RETRY_MS);
                 ConfigReloadLogStatus {
                     written: false,
-                    disabled: true,
+                    paused: true,
                 }
             }
         }
@@ -398,7 +398,7 @@ mod tests {
         let (mut logger, now) = clocked(root.path());
         let failed = ConfigReloadLogStatus {
             written: false,
-            disabled: true,
+            paused: true,
         };
         assert_eq!(
             logger.log(
@@ -423,7 +423,7 @@ mod tests {
             ),
             ConfigReloadLogStatus {
                 written: true,
-                disabled: false
+                paused: false
             }
         );
         let text = fs::read_to_string(root.path().join("logs/config-reload.log")).unwrap();

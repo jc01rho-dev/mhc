@@ -28,6 +28,7 @@ pub mod claude_cli_login_outcome;
 mod claude_cli_login_slots;
 pub mod claude_cli_owner_refresh;
 pub mod claude_cli_process;
+pub mod claude_cli_relogin_pending;
 pub mod claude_cli_token_source;
 pub mod claude_settings_env;
 pub mod cold_seat_budget;

@@ -153,14 +153,17 @@ struct HookRun {
     event: ToolHookLifecycleEvent,
     state: Arc<std::sync::Mutex<(bool, String)>>,
 }
-struct ReloadRequest {
-    result: std::sync::Mutex<Option<Result<(), ExtensionFailure>>>,
+struct ReloadRequest<T> {
+    result: std::sync::Mutex<Option<Result<T, ExtensionFailure>>>,
     ready: tokio::sync::Notify,
 }
-type ReloadState = Arc<std::sync::Mutex<Option<Arc<ReloadRequest>>>>;
+type ReloadState<T = ()> = Arc<std::sync::Mutex<Option<Arc<ReloadRequest<T>>>>>;
 struct CommandActions {
     inner: Arc<dyn ExtensionCommandContextActions>,
     reload: ReloadState,
+    /// The models-only slot: separate from `reload` so a catalog refresh never waits on (or is
+    /// answered by) a full reload that rebuilds the runtime.
+    models_reload: ReloadState<bool>,
     runtime: ExtensionRuntime,
     replaced: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -274,11 +277,26 @@ impl ExtensionCommandContextActions for CommandActions {
             Ok(())
         })
     }
+    fn reload_models(&self) -> ExtensionFuture<'_, bool> {
+        let actions = self.inner.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            // The runtime survives a catalog reload, so `replaced` stays clear: the command's own
+            // runtime is still the live one and the caller keeps using it.
+            let reread = coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.reload_models().await }),
+            )
+            .await?;
+            self.runtime.assert_active()?;
+            Ok(reread)
+        })
+    }
 }
-async fn coalesced_reload(
-    state: ReloadState,
-    mut operation: ExtensionFuture<'static, ()>,
-) -> Result<(), ExtensionFailure> {
+async fn coalesced_reload<T: Clone + Send + 'static>(
+    state: ReloadState<T>,
+    mut operation: ExtensionFuture<'static, T>,
+) -> Result<T, ExtensionFailure> {
     let scope = maho_ai::node::provider_scope::active_provider_scope();
     if scope
         .as_ref()
@@ -413,6 +431,7 @@ fn provider_login_start_hook(
     bindings: Arc<SharedLoginBindings>,
     live_bindings: Arc<std::sync::Mutex<LiveBindings>>,
     reload: ReloadState,
+    models_reload: ReloadState<bool>,
     handle_ledgers: crate::extension_handle_ledger::RunnerHandleLedgers,
 ) -> ProviderLoginStartHook {
     Arc::new(move |event| {
@@ -421,6 +440,7 @@ fn provider_login_start_hook(
         let bindings = Arc::clone(&bindings);
         let live_bindings = Arc::clone(&live_bindings);
         let reload = Arc::clone(&reload);
+        let models_reload = Arc::clone(&models_reload);
         let handle_ledgers = handle_ledgers.clone();
         Box::pin(async move {
             let mut event = ExtensionEvent::ProviderLoginStart(event);
@@ -438,6 +458,7 @@ fn provider_login_start_hook(
                     &bindings,
                     &live_bindings,
                     &reload,
+                    &models_reload,
                 ) {
                     Ok(context) => context,
                     Err(error) => {
@@ -493,6 +514,7 @@ fn login_context(
     bindings: &SharedLoginBindings,
     live_bindings: &std::sync::Mutex<LiveBindings>,
     reload: &ReloadState,
+    models_reload: &ReloadState<bool>,
 ) -> Result<ExtensionContext, ExtensionFailure> {
     runtime.assert_active()?;
     let mut context = bindings
@@ -529,6 +551,7 @@ fn login_context(
             actions: Arc::clone(&actions),
             runtime: runtime.clone(),
             reload: Arc::clone(reload),
+            models_reload: Arc::clone(models_reload),
             provider_runner: None,
             errors: error_sink_from(&bindings.errors),
         });
@@ -578,6 +601,7 @@ struct ContextSessionManager {
     actions: Arc<dyn ExtensionContextActions>,
     runtime: ExtensionRuntime,
     reload: ReloadState,
+    models_reload: ReloadState<bool>,
     provider_runner: Option<ExtensionRunner>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
@@ -979,6 +1003,19 @@ impl ExtensionContextActions for ContextSessionManager {
             self.runtime.assert_active()
         })
     }
+    fn request_models_reload(&self) -> ExtensionFuture<'_, bool> {
+        let actions = self.actions.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            let reread = coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.request_models_reload().await }),
+            )
+            .await?;
+            self.runtime.assert_active()?;
+            Ok(reread)
+        })
+    }
     fn is_compacting(&self) -> bool {
         self.active();
         self.actions.is_compacting()
@@ -1346,6 +1383,9 @@ pub struct ExtensionRunner {
     next_hook_index: u64,
     context_actions: Option<Arc<dyn ExtensionContextActions>>,
     reload: ReloadState,
+    /// Shared by every clone, like `reload`; a recreated runner starts fresh (a models-only
+    /// reload never recreates one).
+    models_reload: ReloadState<bool>,
     shutdown_budget: Option<Arc<dyn Fn() -> (u64, u64) + Send + Sync>>,
     /// Total wait across every `session_shutdown` handler of a quit that exits the process (senpi#3711); 0 disables.
     shutdown_quit_budget: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -1454,6 +1494,7 @@ impl ExtensionRunner {
             );
         let extensions = Arc::new(extensions);
         let reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
+        let models_reload: ReloadState<bool> = Arc::new(std::sync::Mutex::new(None));
         let live_bindings: Arc<std::sync::Mutex<LiveBindings>> = Arc::default();
         let shared_login = Arc::new(SharedLoginBindings {
             base_context: std::sync::Mutex::new(context.clone()),
@@ -1466,6 +1507,7 @@ impl ExtensionRunner {
             Arc::clone(&shared_login),
             Arc::clone(&live_bindings),
             Arc::clone(&reload),
+            Arc::clone(&models_reload),
             handle_ledgers.clone(),
         );
         runtime.set_provider_login_start(Some(Arc::downgrade(&login_hook)));
@@ -1509,6 +1551,7 @@ impl ExtensionRunner {
             next_hook_index: 0,
             context_actions: None,
             reload,
+            models_reload,
             shutdown_budget: None,
             shutdown_quit_budget: None,
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
@@ -1707,6 +1750,7 @@ impl ExtensionRunner {
             actions,
             runtime: self.runtime.clone(),
             reload: Arc::clone(&self.reload),
+            models_reload: Arc::clone(&self.models_reload),
             provider_runner: None,
             errors: self.error_sink(),
         });
@@ -1811,6 +1855,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: actions,
                 reload: self.reload.clone(),
+                models_reload: self.models_reload.clone(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::default(),
             }),
@@ -1891,6 +1936,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: context.actions.clone(),
                 reload: Arc::default(),
+                models_reload: Arc::default(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::clone(&replaced),
             }),
@@ -2122,6 +2168,7 @@ impl ExtensionRunner {
                         actions: Arc::clone(actions),
                         runtime: self.runtime.clone(),
                         reload: Arc::clone(&self.reload),
+                        models_reload: Arc::clone(&self.models_reload),
                         provider_runner: Some(provider_runner),
                         errors: self.error_sink(),
                     }) as Arc<dyn SessionManager>
@@ -2410,7 +2457,21 @@ impl ExtensionRunner {
         }
         self.errors.push(error);
     }
+    /// senpi `reportHandlerFailure`: reports a failure an event handler raised. Once this runner is retired
+    /// (session replaced, reloaded or disposed), a handler that failed only because it touched its stale context
+    /// leaves a leftover, not an extension failure, so that report is dropped (senpi#3149). Every other failure is
+    /// still reported, including a genuine error from a handler dispatched on the retired runner. Direct reports,
+    /// such as a session move's failures, go through `emit_error`.
     fn report(&mut self, path: &str, kind: EventKind, error: ExtensionFailure) {
+        // The stale guard fails with the runtime's own retire failure, so equality with it stands in for upstream's
+        // `instanceof StaleExtensionContextError`: a genuine error that only names the retire reason still reports.
+        if self
+            .runtime
+            .assert_active()
+            .is_err_and(|stale| stale == error)
+        {
+            return;
+        }
         self.emit_error(ExtensionError::from_failure(path, kind.as_str(), &error));
     }
     pub fn has_handlers(&self, kind: EventKind) -> bool {
@@ -3321,12 +3382,11 @@ impl ExtensionRunner {
                 .run_shutdown(&path, &mut event, &context, &handler, false)
                 .await
             {
-                failures.push(ExtensionError::from_failure(
-                    path.clone(),
-                    kind.as_str(),
-                    &error,
-                ));
-                self.report(&path, kind, error);
+                // senpi `emitSessionMove` reports every failure directly: move handlers carry state that exists
+                // nowhere else, so a retired runner's failure is reported and returned too.
+                let failure = ExtensionError::from_failure(path, kind.as_str(), &error);
+                failures.push(failure.clone());
+                self.emit_error(failure);
             }
         }
         Ok(failures)
@@ -4753,6 +4813,7 @@ mod stop_session_tests {
             actions: Arc::new(NoopActions),
             runtime: ExtensionRuntime::default(),
             reload: ReloadState::default(),
+            models_reload: ReloadState::<bool>::default(),
             provider_runner: None,
             errors: Arc::new(|_| {}),
         };

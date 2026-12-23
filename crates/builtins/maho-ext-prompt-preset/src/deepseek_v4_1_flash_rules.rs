@@ -1,6 +1,7 @@
 //! Port of `prompt-preset/deepseek-v4-1-flash-rules.ts` (senpi#7100 / senpi#7109).
 
 use crate::gpt_surface::{GPT_APP_UNRUN_CHECK_RULE, GPT_APP_UNVERIFIED_SLOT};
+use crate::rule_table::PromptRule;
 use maho_core::dynamic_prompt::{PromptSurface, handoff::CHAT_REPLY_RULE};
 
 /// `DEEPSEEK_V41_FLASH_SECTIONS`.
@@ -17,16 +18,7 @@ pub const DEEPSEEK_V41_FLASH_SECTIONS: [&str; 9] = [
 ];
 
 /// `DeepseekV41FlashRule`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeepseekV41FlashRule {
-    pub id: &'static str,
-    pub section: &'static str,
-    pub directive: String,
-    /// Rendered only when the session has one of these tools; empty means always.
-    pub requires_tool: &'static [&'static str],
-    /// Rendered only on these surfaces; empty means every surface.
-    pub surfaces: &'static [PromptSurface],
-}
+pub type DeepseekV41FlashRule = PromptRule;
 
 fn final_answer(unverified: &str) -> String {
     format!(

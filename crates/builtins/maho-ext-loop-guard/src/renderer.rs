@@ -14,6 +14,11 @@ pub fn render_loop_guard_notice() -> maho_ext_api::MessageRenderer {
                 count,
                 fingerprint,
             },
+            "discovery" => LoopGuardDetection::Discovery {
+                tool_name: details["toolName"].as_str()?.into(),
+                count,
+                fingerprint,
+            },
             "similar" => LoopGuardDetection::Similar {
                 tool_name: details["toolName"].as_str()?.into(),
                 count,
@@ -62,6 +67,9 @@ pub fn title_line(detection: &LoopGuardDetection) -> String {
         LoopGuardDetection::Identical {
             tool_name, count, ..
         } => format!("⚠ Loop guard · identical calls ×{count} ({tool_name})"),
+        LoopGuardDetection::Discovery { tool_name, .. } => {
+            format!("⚠ Loop guard · repeated resource discovery ({tool_name})")
+        }
         LoopGuardDetection::Similar {
             tool_name, count, ..
         } => format!("⚠ Loop guard · near-identical calls ×{count} ({tool_name})"),
@@ -76,6 +84,7 @@ fn percent(similarity: f64) -> String {
 pub fn why_line(detection: &LoopGuardDetection) -> String {
     match detection {
         LoopGuardDetection::Identical { .. }=>"Same tool, same arguments, again. The agent was told to reuse the result or change the call.".into(),
+        LoopGuardDetection::Discovery { .. }=>"The agent was told to reuse the scoped and unfiltered listings instead of reissuing them.".into(),
         LoopGuardDetection::Similar { similarity,.. }=>format!("Argument similarity ~{}%. The agent was told to verify this is distinct work, not a lazy loop.",percent(*similarity)),
         LoopGuardDetection::Cycle { cycle_tools,.. }=>format!("Tool-call cycle [{}]. The agent was told to break the rotation or justify the progress.",cycle_tools.join(" -> ")),
     }
@@ -87,6 +96,9 @@ pub fn expanded_line(detection: &LoopGuardDetection) -> String {
         } => format!(
             "tool {tool_name} · {count} consecutive identical calls when the reminder fired"
         ),
+        LoopGuardDetection::Discovery {
+            tool_name, count, ..
+        } => format!("tool {tool_name} · at least {count} calls per scope in the tracked window"),
         LoopGuardDetection::Similar {
             tool_name,
             count,

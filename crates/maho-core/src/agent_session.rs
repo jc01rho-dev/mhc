@@ -1827,6 +1827,9 @@ pub struct AgentSessionInner {
         Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
     provider_wait_timing: Mutex<crate::delivery_timing::ProviderWait>,
+    /// The retry waits on their way to extensions, delivered one at a time so an end never overtakes its start.
+    retry_wait_events:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<maho_ext_api::ExtensionEvent>>>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
     /// senpi `RunStopFacts` of the run whose agent_end was bound, and the run restored from disk, which keeps exactly
@@ -3361,6 +3364,14 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .reload()
                 .await
                 .map(|_| ())
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
+    fn request_models_reload(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
+                .await
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
@@ -4977,6 +4988,14 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
+    fn reload_models(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
+                .await
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -6146,6 +6165,7 @@ impl AgentSession {
                 last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
                 provider_wait_timing: Default::default(),
+                retry_wait_events: Mutex::new(None),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
                 lifecycle_stop_facts: Mutex::new((None, restored_run_id)),
@@ -19807,6 +19827,32 @@ impl AgentSession {
         self.rebuild_runtime_for_reload().await
     }
 
+    /// Reloads only the model catalog (`models.json`): re-reads the provider config, then
+    /// re-applies the scoped and favorite selections to the live session. Extensions, resources,
+    /// the system prompt and the extension runtime are left alone, and no reload `session_start`
+    /// is dispatched. A config watcher uses this for a models-only edit so the reload no longer
+    /// rebuilds the whole session (and blocks the runtime) while a slash command is typed.
+    ///
+    /// Like [`Self::reload`] it probes `session_before_reload` and holds the reload admission, so a
+    /// veto and a concurrent full reload still serialize. Answers whether the catalog was re-read.
+    pub async fn reload_models(&self) -> Result<bool, String> {
+        let _reload = self.reload_admission.lock().await;
+        // Like `reload`: a catalog reload that waited for the admission on a session disposed
+        // meanwhile has nothing left to veto or refresh.
+        if self.state().disposed {
+            return Ok(false);
+        }
+        if self.check_reload_veto().await?.cancelled {
+            return Ok(false);
+        }
+        // `modelRuntime.reloadConfig()` on a clone: the registry's runtime shares its config and
+        // provider state, so the session's live catalog re-reads models.json.
+        self.model_runtime().clone().reload_config().await;
+        self.refresh_model_scope_from_settings().await?;
+        self.refresh_current_model_from_registry();
+        Ok(true)
+    }
+
     /// senpi `applyProjectTrustChange` (senpi#3420): loads or unloads the project's code after the
     /// session's project trust changed (Full access left or re-entered). It rebuilds the runtime exactly
     /// like [`Self::reload`], but nothing can cancel it: no `session_before_reload` handler runs, so a
@@ -19890,6 +19936,40 @@ impl AgentSession {
             }
         }
         // Scopes resolve after the runner renewal re-registered extension-native providers.
+        self.refresh_model_scope_from_settings().await?;
+        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
+        // error handlers).
+        let has_bindings = {
+            let state = self.state();
+            state.extension_lifecycle_started
+                || state.extension_ui_context.is_some()
+                || state.extension_abort_handler.is_some()
+                || state.extension_error_listener.is_some()
+        };
+        // A headless reload without bindings starts its extensions too; only resource extension needs a host
+        // that bound them (senpi#8095, senpi#7546).
+        self.emit_reload_session_start().await;
+        if has_bindings {
+            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
+                .await;
+        }
+        // senpi refreshes the live model when the rebuilt runner replays provider registration.
+        // A models.json edit has no provider payload, so reload itself also copies the catalog
+        // model back onto the session. Otherwise the footer and the next turn keep the old window.
+        self.refresh_current_model_from_registry();
+        self.event_bus.emit(
+            SESSION_REBIND_CHANNEL,
+            &serde_json::json!({"reason": "reload"}),
+        );
+        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
+        // session sitting on a resume that the old runtime refused to admit.
+        self.resume_parked_engine_wakes();
+        Ok(maho_ext_api::ReloadVetoDecision::default())
+    }
+
+    /// Resolves `enabledModels`/`favoriteModels` against the live catalog and applies both to the
+    /// session. Shared by [`Self::rebuild_runtime_for_reload`] and [`Self::reload_models`].
+    async fn refresh_model_scope_from_settings(&self) -> Result<(), String> {
         let available = self
             .model_runtime()
             .get_available(None)
@@ -19938,34 +20018,7 @@ impl AgentSession {
                 .to_vec(),
         ));
         self.set_favorite_models(resolve_scope(favorite_patterns));
-        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
-        // error handlers).
-        let has_bindings = {
-            let state = self.state();
-            state.extension_lifecycle_started
-                || state.extension_ui_context.is_some()
-                || state.extension_abort_handler.is_some()
-                || state.extension_error_listener.is_some()
-        };
-        // A headless reload without bindings starts its extensions too; only resource extension needs a host
-        // that bound them (senpi#8095, senpi#7546).
-        self.emit_reload_session_start().await;
-        if has_bindings {
-            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
-                .await;
-        }
-        // senpi refreshes the live model when the rebuilt runner replays provider registration.
-        // A models.json edit has no provider payload, so reload itself also copies the catalog
-        // model back onto the session. Otherwise the footer and the next turn keep the old window.
-        self.refresh_current_model_from_registry();
-        self.event_bus.emit(
-            SESSION_REBIND_CHANNEL,
-            &serde_json::json!({"reason": "reload"}),
-        );
-        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
-        // session sitting on a resume that the old runtime refused to admit.
-        self.resume_parked_engine_wakes();
-        Ok(maho_ext_api::ReloadVetoDecision::default())
+        Ok(())
     }
 
     /// The reload `session_start`, settled like any session start so a prompt waits for it.
@@ -23395,6 +23448,14 @@ impl AgentSession {
             };
         if options.stream.session_id.is_none() {
             options.stream.session_id = Some(self.session_id());
+        }
+        // senpi#8850 sdk.ts streamFn: a session that keeps no transcript asks subprocess-backed
+        // providers to keep none either.
+        if !self.with_session_manager(|manager| manager.is_persisted()) {
+            options
+                .stream
+                .extra
+                .insert("ephemeralSession".into(), serde_json::json!(true));
         }
         // senpi sdk.ts streamFn: every model request runs in the session cwd, overriding the
         // caller's, so subprocess-backed lanes start there.
@@ -27011,20 +27072,103 @@ impl AgentSession {
 
     /// Emit an event to all listeners.
     pub fn emit(&self, event: AgentSessionEvent) {
-        {
+        let retry_wait = {
             let mut wait = lock(&self.inner.retry_wait);
             *wait = crate::retry_wait::next_retry_wait(
                 wait.clone(),
                 &event,
                 maho_ai::utils::diagnostics::now_ms(),
             );
-        }
+            wait.clone()
+        };
+        self.retry_wait_to_extensions(&event, retry_wait.as_ref());
         lock(&self.inner.provider_wait_timing).observe(&event);
         let carrier = match &event {
             AgentSessionEvent::Agent(event) => self.observe_recovery(event),
             _ => None,
         };
         self.emit_carried(event, carrier);
+    }
+
+    /// The retry wait as extensions see it (senpi#8791): the same wait `session_status` publishes, without the
+    /// provider's words. Fire-and-forget: a slow or failing handler never holds the retry.
+    fn retry_wait_to_extensions(
+        &self,
+        event: &AgentSessionEvent,
+        retry_wait: Option<&crate::retry_wait::RetryWait>,
+    ) {
+        let seen = match event {
+            AgentSessionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => retry_wait.map(|wait| maho_ext_api::ExtensionEvent::AutoRetryStart {
+                attempt: *attempt,
+                max_attempts: *max_attempts,
+                delay_ms: *delay_ms,
+                kind: match wait.kind {
+                    crate::retry_wait::RetryWaitKind::RateLimit => {
+                        maho_ext_api::AutoRetryWaitKind::RateLimit
+                    }
+                    crate::retry_wait::RetryWaitKind::Retry => {
+                        maho_ext_api::AutoRetryWaitKind::Retry
+                    }
+                },
+            }),
+            AgentSessionEvent::AutoRetryEnd {
+                success, attempt, ..
+            } => Some(maho_ext_api::ExtensionEvent::AutoRetryEnd {
+                success: *success,
+                attempt: *attempt,
+            }),
+            _ => None,
+        };
+        let Some(seen) = seen else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut queue = lock(&self.inner.retry_wait_events);
+        // A queue whose reader went away with its runtime hands the event back for a new one.
+        let seen = match queue.as_ref() {
+            Some(sender) => match sender.send(seen) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            None => seen,
+        };
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        *queue = Some(sender);
+        let accessor = self.weak_accessor();
+        runtime.spawn(async move {
+            let mut next = Some(seen);
+            while let Some(seen) = next {
+                let Some(session) = accessor() else {
+                    return;
+                };
+                let kind = seen.kind();
+                if let Some(mut runner) = session.extension_runner_for(kind).await
+                    && let Err(error) = Box::pin(runner.emit(seen)).await
+                {
+                    let mut data = serde_json::Map::new();
+                    data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
+                    data.insert(
+                        "error".to_owned(),
+                        serde_json::Value::from(
+                            error.class.clone().unwrap_or_else(|| "unknown".to_owned()),
+                        ),
+                    );
+                    session
+                        .session_logger
+                        .warn("retry_wait_extension_emit_failed", Some(&data));
+                }
+                // The queue ends with the session: hold no session while waiting for the next event.
+                drop(session);
+                next = events.recv().await;
+            }
+        });
     }
 
     /// senpi `setSessionRecoveryEpoch`: the host lane's nonce; a same-epoch rebind keeps open messages, a new epoch

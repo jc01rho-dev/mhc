@@ -17,6 +17,7 @@ pub enum ProviderAccountEvent {
         from: String,
         to: String,
         reason: String,
+        background: bool,
     },
 }
 
@@ -94,13 +95,20 @@ pub fn emit_provider_accounts_changed(provider: &str) {
     });
 }
 
-/// `emitProviderAccountFailover(provider, from, to, reason)`.
-pub fn emit_provider_account_failover(provider: &str, from: &str, to: &str, reason: &str) {
+/// `emitProviderAccountFailover(provider, from, to, reason, background = false)`.
+pub fn emit_provider_account_failover(
+    provider: &str,
+    from: &str,
+    to: &str,
+    reason: &str,
+    background: bool,
+) {
     provider_account_events().emit(ProviderAccountEvent::Failover {
         provider: provider.to_owned(),
         from: from.to_owned(),
         to: to.to_owned(),
         reason: reason.to_owned(),
+        background,
     });
 }
 
@@ -164,6 +172,7 @@ mod tests {
             from: "a".to_owned(),
             to: "b".to_owned(),
             reason: "rate-limit".to_owned(),
+            background: false,
         });
         assert_eq!(*calls.lock().expect("calls"), [1]);
         remove_first();

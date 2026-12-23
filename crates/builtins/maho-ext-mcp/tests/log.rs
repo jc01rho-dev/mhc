@@ -84,7 +84,7 @@ fn failed_rotation_disables_sink_and_warns_once() {
         logger
             .get_ring_buffer()
             .iter()
-            .filter(|line| line.contains("file sink disabled"))
+            .filter(|line| line.contains("file sink paused after write failure; retrying"))
             .count(),
         1
     );

@@ -1,5 +1,6 @@
 //! Pinned senpi interactive foundation.
 pub mod aborted_error_label;
+pub mod account_failover_notice;
 pub mod chat_viewport;
 pub mod compaction_queue_transfer;
 pub mod components;

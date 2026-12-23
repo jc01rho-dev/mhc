@@ -5414,6 +5414,15 @@ async fn invocation_disposes_when_pending_execution_is_dropped() {
 }
 
 type PrivateMonitorFixture = (String, JsonValue, Option<std::path::PathBuf>);
+/// Bound context actions whose system prompt is `live prompt`, unlike [`context`]'s initial `base`.
+pub(super) fn bound_context_actions() -> Arc<dyn ExtensionContextActions> {
+    Arc::new(ContextActions {
+        revision: std::sync::atomic::AtomicU64::new(0),
+        aborted: Mutex::new(None),
+        monitor: Mutex::new(None),
+        activity: Default::default(),
+    })
+}
 struct ContextActions {
     revision: std::sync::atomic::AtomicU64,
     aborted: Mutex<Option<AbortSource>>,
@@ -8280,6 +8289,323 @@ fn context_session_manager_forwards_every_overridable_read() {
             "is_child_session",
             "fork_provenance",
         ]
+    );
+}
+
+// senpi#3149 (issue-3149-retired-runner-non-boundary-errors.test.ts): a retired runner drops only its handlers'
+// stale-context leftovers and keeps reporting genuine failures. The fork refuses to dispatch on a runner that is
+// already retired (every emit asserts its runtime first), so these handlers retire their own runner while they run.
+const RETIRED: &str = "Retired by the next session";
+
+/// A runner over `extensions` on `runtime`, with context actions bound so a handler's ctx hits the stale guard.
+fn retirable_runner(
+    extensions: Vec<LoadedExtension>,
+    runtime: ExtensionRuntime,
+) -> ExtensionRunner {
+    let mut runner = ExtensionRunner::new(extensions, runtime, EventBus::default(), context());
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .expect("bind context actions");
+    runner
+}
+
+/// A handler that records `name`, retires its runner, then touches its now-stale ctx.
+fn retire_then_touch(
+    name: &'static str,
+    runtime: ExtensionRuntime,
+    dispatched: Arc<Mutex<Vec<&'static str>>>,
+) -> ExtensionHandler {
+    Arc::new(move |_, ctx| {
+        let runtime = runtime.clone();
+        let dispatched = Arc::clone(&dispatched);
+        Box::pin(async move {
+            dispatched.lock().expect("dispatched events").push(name);
+            runtime.invalidate(RETIRED);
+            ctx.session_manager.session_id();
+            Ok(EventResult::None)
+        })
+    })
+}
+
+/// A handler that retires its runner, then fails with `failure`.
+fn retire_then_fail(runtime: ExtensionRuntime, failure: String) -> ExtensionHandler {
+    Arc::new(move |_, _| {
+        let runtime = runtime.clone();
+        let failure = failure.clone();
+        Box::pin(async move {
+            runtime.invalidate(RETIRED);
+            Err(ExtensionFailure::new(failure))
+        })
+    })
+}
+
+fn agent_end() -> ExtensionEvent {
+    ExtensionEvent::AgentEnd {
+        messages: Vec::new(),
+        aborted: None,
+        will_retry: None,
+        abort_source: None,
+    }
+}
+
+#[tokio::test]
+async fn does_not_report_a_later_agent_end_handler_that_fails_on_the_runner_retired_mid_turn() {
+    let runtime = ExtensionRuntime::default();
+    let retire = runtime.clone();
+    let turn_end: ExtensionHandler = Arc::new(move |_, _| {
+        let retire = retire.clone();
+        Box::pin(async move {
+            retire.invalidate(RETIRED);
+            Ok(EventResult::None)
+        })
+    });
+    let agent_end_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&agent_end_calls);
+    let touch_after_turn: ExtensionHandler = Arc::new(move |_, ctx| {
+        let calls = Arc::clone(&calls);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ctx.session_manager.session_id();
+            Ok(EventResult::None)
+        })
+    });
+    let mut retiring = extension("/ext/retiring", EventKind::TurnEnd, turn_end);
+    retiring
+        .handlers
+        .insert(EventKind::AgentEnd, vec![touch_after_turn]);
+    let mut runner = retirable_runner(vec![retiring], runtime);
+
+    let turn = runner
+        .emit(ExtensionEvent::TurnEnd {
+            turn_index: 0,
+            message: user("finish one turn"),
+            tool_results: Vec::new(),
+        })
+        .await;
+    let ended = runner.emit(agent_end()).await;
+
+    assert!(runner.runtime.assert_active().is_err());
+    // Adapted (upstream: one call): the fork's emit stops at the retirement and refuses a retired runner, so the
+    // later agent_end handler never runs.
+    assert_eq!(agent_end_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        turn.err().map(|failure| failure.message).as_deref(),
+        Some(RETIRED)
+    );
+    assert_eq!(
+        ended.err().map(|failure| failure.message).as_deref(),
+        Some(RETIRED)
+    );
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+}
+
+#[tokio::test]
+async fn does_not_report_request_time_handlers_that_fail_on_a_retired_runner() {
+    // Adapted: each handler retires its own runner and then touches its stale ctx; context_with_system has no fork
+    // event.
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let retiring = |kind: EventKind, name: &'static str| {
+        let runtime = ExtensionRuntime::default();
+        let handler = retire_then_touch(name, runtime.clone(), Arc::clone(&dispatched));
+        retirable_runner(vec![extension("/ext/retiring", kind, handler)], runtime)
+    };
+    let mut stopped = Vec::new();
+    let mut errors = Vec::new();
+
+    let mut runner = retiring(EventKind::Input, "input");
+    stopped.push(
+        runner
+            .emit_input(input())
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::BeforeAgentStart, "before_agent_start");
+    stopped.push(
+        runner
+            .emit_before_agent_start(before())
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::MessageEnd, "message_end");
+    stopped.push(
+        runner
+            .emit_message_end(user("dispatch after retirement"))
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::AgentEnd, "agent_end");
+    stopped.push(
+        runner
+            .emit(agent_end())
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::Context, "context");
+    stopped.push(
+        runner
+            .emit_context(&[], ContextEntryIds::default(), None)
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::BeforeProviderRequest, "before_provider_request");
+    stopped.push(
+        runner
+            .emit_before_provider_request(serde_json::json!({}), None)
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+    let mut runner = retiring(EventKind::BeforeProviderHeaders, "before_provider_headers");
+    stopped.push(
+        runner
+            .emit_before_provider_headers(BTreeMap::new())
+            .await
+            .err()
+            .map(|failure| failure.message),
+    );
+    errors.append(&mut runner.errors);
+
+    let seen: std::collections::BTreeSet<&str> =
+        dispatched.lock().unwrap().iter().copied().collect();
+    assert_eq!(
+        seen,
+        std::collections::BTreeSet::from([
+            "input",
+            "before_agent_start",
+            "message_end",
+            "agent_end",
+            "context",
+            "before_provider_request",
+            "before_provider_headers",
+        ])
+    );
+    assert!(
+        stopped
+            .iter()
+            .all(|message| message.as_deref() == Some(RETIRED)),
+        "{stopped:?}"
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn reports_a_genuine_lifecycle_and_context_failure_after_retirement() {
+    // Adapted: each handler retires its own runner and then fails. agent_end goes through `emit`, which returns the
+    // stale guard's failure before it reports, so message_end carries the lifecycle half; context_with_system has no
+    // fork event.
+    for failure in [
+        "GENUINE_HANDLER_FAILURE".to_owned(),
+        format!("GENUINE_HANDLER_FAILURE: {RETIRED}"),
+    ] {
+        let runtime = ExtensionRuntime::default();
+        let handler = retire_then_fail(runtime.clone(), failure.clone());
+        let mut lifecycle = retirable_runner(
+            vec![extension("/ext/genuine", EventKind::MessageEnd, handler)],
+            runtime,
+        );
+        let runtime = ExtensionRuntime::default();
+        let handler = retire_then_fail(runtime.clone(), failure.clone());
+        let mut context_runner = retirable_runner(
+            vec![extension("/ext/genuine", EventKind::Context, handler)],
+            runtime,
+        );
+
+        let ended = lifecycle.emit_message_end(user("after retirement")).await;
+        let contexted = context_runner
+            .emit_context(&[], ContextEntryIds::default(), None)
+            .await;
+
+        assert!(ended.is_err() && contexted.is_err());
+        let reported: Vec<(&str, &str)> = lifecycle
+            .errors
+            .iter()
+            .chain(&context_runner.errors)
+            .map(|error| (error.event.as_str(), error.error.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("message_end", failure.as_str()),
+                ("context", failure.as_str())
+            ],
+            "{failure}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn still_reports_a_non_boundary_handler_failure_while_the_runner_is_active() {
+    let fail: ExtensionHandler =
+        Arc::new(|_, _| Box::pin(async { Err(ExtensionFailure::new("ACTIVE_AGENT_END_FAILURE")) }));
+    let mut runner = runner(vec![extension("/ext/active", EventKind::AgentEnd, fail)]);
+
+    runner.emit(agent_end()).await.unwrap();
+
+    assert!(runner.runtime.assert_active().is_ok());
+    assert_eq!(
+        runner
+            .errors
+            .iter()
+            .map(|error| (error.event.as_str(), error.error.as_str()))
+            .collect::<Vec<_>>(),
+        [("agent_end", "ACTIVE_AGENT_END_FAILURE")]
+    );
+}
+
+#[tokio::test]
+async fn still_reports_a_genuine_failure_from_a_cleanup_handler_dispatched_on_the_retired_runner() {
+    let cleanup: ExtensionHandler =
+        Arc::new(|_, _| Box::pin(async { Err(ExtensionFailure::new("CLEANUP_FAILED")) }));
+    // Cleanup handlers are the fork's only dispatch on a runner that is already retired, so this case also carries
+    // one that only touched its stale ctx: that leftover is dropped beside the genuine failure.
+    let touch: ExtensionHandler = Arc::new(|_, ctx| {
+        Box::pin(async move {
+            ctx.session_manager.session_id();
+            Ok(EventResult::None)
+        })
+    });
+    let mut runner = retirable_runner(
+        vec![
+            extension("/ext/cleanup", EventKind::SessionExtensionsRemoved, cleanup),
+            extension("/ext/stale", EventKind::SessionExtensionsRemoved, touch),
+        ],
+        ExtensionRuntime::default(),
+    );
+    // A session replacement disposes the old session first, then reports removed extensions on its runner.
+    runner.invalidate(RETIRED);
+    runner
+        .emit_removed_extensions(
+            SessionReason::New,
+            vec![ExtensionIdentity {
+                path: "removed.ts".into(),
+                resolved_path: "/removed.ts".into(),
+            }],
+        )
+        .await;
+
+    assert_eq!(
+        runner
+            .errors
+            .iter()
+            .map(|error| (error.event.as_str(), error.error.as_str()))
+            .collect::<Vec<_>>(),
+        [("session_extensions_removed", "CLEANUP_FAILED")]
     );
 }
 

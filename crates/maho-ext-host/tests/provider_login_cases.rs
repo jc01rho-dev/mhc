@@ -136,6 +136,28 @@ async fn other_provider_login_does_not_download_claude() {
 }
 
 #[tokio::test]
+async fn a_login_start_handler_reads_the_bound_system_prompt() {
+    let mut fixture = Fixture::new();
+    fixture
+        .runner
+        .bind_context_actions(crate::runner::bound_context_actions())
+        .expect("bind context actions");
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .runtime
+            .login(OTHER_PROVIDER, AuthType::OAuth, Interaction::new()),
+    )
+    .await
+    .expect("login timeout")
+    .expect("login");
+    assert_eq!(
+        *fixture.login_prompts.lock().expect("prompts"),
+        ["live prompt"]
+    );
+}
+
+#[tokio::test]
 async fn cancelling_login_leaves_shared_download_available_to_the_next_login() {
     let mut fixture = Fixture::new();
     let cancelled = Interaction::new();

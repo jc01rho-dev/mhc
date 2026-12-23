@@ -67,6 +67,32 @@ fn cache_preserves_insertion_order_without_duplicates() {
     );
 }
 #[test]
+fn injection_prefers_override_over_agents_md() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let child = root_path.join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("AGENTS.md"), "TEAM").unwrap();
+    std::fs::write(child.join("AGENTS.override.md"), "MINE").unwrap();
+    std::fs::write(child.join("target"), "target").unwrap();
+    let result = inject_directory_context(
+        &child.join("target"),
+        &root_path,
+        &mut InjectionCache::default(),
+        "s",
+        &InjectionConfig::default(),
+    );
+    assert_eq!(result.injected_files.len(), 1);
+    assert!(
+        result.injected_files[0]
+            .absolute_path
+            .ends_with("AGENTS.override.md")
+    );
+    assert!(result.injected_text.contains("MINE"));
+    assert!(!result.injected_text.contains("TEAM"));
+}
+
+#[test]
 fn injection_excludes_root_and_orders_parent_first() {
     let root = tempfile::tempdir().unwrap();
     let root_path = root.path().canonicalize().unwrap();

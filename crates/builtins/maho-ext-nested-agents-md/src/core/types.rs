@@ -1,6 +1,6 @@
 use super::errors::InjectionFileReadError;
 use std::path::PathBuf;
-pub const DEFAULT_FILE_NAMES: &[&str] = &["AGENTS.md"];
+pub const DEFAULT_FILE_NAMES: &[&str] = &["AGENTS.override.md", "AGENTS.md"];
 pub const DEFAULT_MAX_BYTES_PER_FILE: usize = 32 * 1024;
 pub const DEFAULT_MAX_BYTES_PER_READ: usize = 128 * 1024;
 #[derive(Clone, Debug)]

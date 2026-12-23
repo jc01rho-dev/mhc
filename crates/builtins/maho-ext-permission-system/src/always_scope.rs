@@ -34,10 +34,11 @@ const NEVER_WIDENED: &[&str] = &[
     "ls",
 ];
 
-/// `http(s)://`, an ASCII DNS host (no trailing dot), an optional port, then `/`, `?`, `#` or the end.
+/// `http(s)://` in any letter case, an ASCII DNS host (no trailing dot), an optional port, then
+/// `/`, `?`, `#` or the end.
 static UNAMBIGUOUS_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(https?)://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?(?:[/?#]|$)",
+        r"(?i)^(https?)://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?(?:[/?#]|$)",
     )
     .expect("static regex")
 });
@@ -68,10 +69,18 @@ pub fn canonical_url_origin(raw: &str) -> Option<String> {
     let captures = UNAMBIGUOUS_URL.captures(raw)?;
     let scheme = captures.get(1)?.as_str().to_ascii_lowercase();
     let host = captures.get(2)?.as_str().to_ascii_lowercase();
-    let port = match captures.get(3).map(|port| port.as_str()) {
+    // The port is compared with the scheme's default only after numeric normalization, so a padded
+    // default port (`:0443`) is the empty default port the WHATWG parser reports (senpi#3458).
+    let port = match captures.get(3) {
         None => String::new(),
-        Some(port) if port == default_port(&scheme) => String::new(),
-        Some(port) => port.parse::<u32>().ok()?.to_string(),
+        Some(port) => {
+            let numeric = port.as_str().parse::<u32>().ok()?.to_string();
+            if numeric == default_port(&scheme) {
+                String::new()
+            } else {
+                numeric
+            }
+        }
     };
     let url = url::Url::parse(raw).ok()?;
     let url_port = url.port().map(|port| port.to_string()).unwrap_or_default();
@@ -155,6 +164,28 @@ mod tests {
             "https://example.invalid:443/x",
         ] {
             assert!(allowed_under(grant, url), "{url}");
+        }
+    }
+
+    /// senpi#3458: schemes are case-insensitive and ports are compared after numeric normalization.
+    #[test]
+    fn normalizes_the_domain_grant_for_uppercase_schemes_and_padded_ports() {
+        for (raw, origin) in [
+            ("HTTPS://EXAMPLE.invalid/a", "https://example.invalid"),
+            ("https://example.invalid:0443/a", "https://example.invalid"),
+            ("http://example.invalid:00080/a", "http://example.invalid"),
+            (
+                "https://example.invalid:00080/a",
+                "https://example.invalid:80",
+            ),
+        ] {
+            assert_eq!(
+                wider_always_scope("fetch_fixture", "url", raw).map(|scope| scope.patterns),
+                Some(vec![format!("origin={origin}")]),
+                "{raw}"
+            );
+            assert!(allowed_under(raw, &format!("{origin}/other")), "{raw}");
+            assert!(allowed_under(&format!("{origin}/first"), raw), "{raw}");
         }
     }
 

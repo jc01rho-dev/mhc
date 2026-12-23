@@ -358,19 +358,23 @@ impl ParserRegistry {
         input: &Value,
         location: (&Path, &Path),
     ) -> Vec<PermissionRequest> {
-        if let Some(parser) = self.parsers.get(name) {
-            return parser(input, location.0, location.1);
-        }
-        if let Some(resolver) = &self.definition_resolver
-            && let Some(definition) = resolver(name)
-            && let Some(custom) = &definition.permission_parser
-        {
-            return custom(input, location.0)
-                .into_iter()
-                .map(PermissionRequest::from)
-                .collect();
-        }
-        fallback_for_tool(name, input)
+        // One parse is one permission decision: its path walks reuse the decision's first walk of each path
+        // and the next parse walks afresh (senpi dcb20941b3).
+        crate::path_facts::decide_with_path_facts(|| {
+            if let Some(parser) = self.parsers.get(name) {
+                return parser(input, location.0, location.1);
+            }
+            if let Some(resolver) = &self.definition_resolver
+                && let Some(definition) = resolver(name)
+                && let Some(custom) = &definition.permission_parser
+            {
+                return custom(input, location.0)
+                    .into_iter()
+                    .map(PermissionRequest::from)
+                    .collect();
+            }
+            fallback_for_tool(name, input)
+        })
     }
 }
 /// Registry whose credential check uses the process default agent dir; sessions use [`create_builtin_parser_registry_in`].

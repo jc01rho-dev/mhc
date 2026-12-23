@@ -1,6 +1,7 @@
 //! Port of `prompt-preset/gpt-6.2-rules.ts` (senpi#7101 / senpi#7110).
 
 use crate::gpt_surface::{GPT_APP_UNRUN_CHECK_RULE, GPT_APP_UNVERIFIED_SLOT};
+use crate::rule_table::PromptRule;
 use maho_core::dynamic_prompt::{PromptSurface, handoff::CHAT_REPLY_RULE};
 
 /// `GPT62_SECTIONS`.
@@ -17,16 +18,7 @@ pub const GPT62_SECTIONS: [&str; 9] = [
 ];
 
 /// `Gpt62Rule`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gpt62Rule {
-    pub id: &'static str,
-    pub section: &'static str,
-    pub directive: String,
-    /// Rendered only when the session has one of these tools; empty means always.
-    pub requires_tool: &'static [&'static str],
-    /// Rendered only on these surfaces; empty means every surface.
-    pub surfaces: &'static [PromptSurface],
-}
+pub type Gpt62Rule = PromptRule;
 
 const OPENER_TIMING: &str = "Say it once per request: at once when the request stands on its own, and after that first look when its meaning depends on what it points at. Name any assumption your reading rests on.";
 

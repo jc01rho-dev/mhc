@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 pub const BUILTIN_SDK_TOOLS: [&str; 4] = ["Read", "Bash", "Grep", "Glob"];
 pub const CUSTOM_TOOLS_MCP_PREFIX: &str = "mcp__custom-tools__";
 /// Hashed into `toolsetHash`; bumped when the denial copy or hooks change so a resident query reattaches.
-pub const HOST_TOOL_POLICY_FINGERPRINT: &str = "host-tool-denial-v4";
-/// Claude Code labels every PreToolUse deny "PreToolUse:<Tool> hook error: <reason>", so the reason says
-/// first that it is the expected handoff and must not be reported (senpi#3417).
-pub const TOOL_EXECUTION_DENIED_MESSAGE: &str = "Not an error: this is the normal host handoff, so ignore the 'hook error' label. Senpi runs this tool on the host and returns its result as the next user message. Wait for that result, and do not mention this message to the user.";
+pub const HOST_TOOL_POLICY_FINGERPRINT: &str = "host-tool-denial-v5";
+/// Claude Code labels every PreToolUse deny "PreToolUse:<Tool> hook error: <reason>", and that label
+/// cannot be changed, so the reason explains the expected handoff and where the result arrives
+/// (senpi#3417, senpi#7998).
+pub const TOOL_EXECUTION_DENIED_MESSAGE: &str = "Not an error. This is a normal host handoff. Senpi runs this tool on the host and returns its result as the next user message.";
 pub const HOST_CAPTURED_SDK_TOOL_MATCHER: &str =
     "Bash|Write|Edit|Read|Grep|Glob|mcp__custom-tools__.*";
 /// `HOST_TOOL_DENIAL_HOOKS` as query options: one PreToolUse matcher whose callback answers

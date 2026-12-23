@@ -159,6 +159,7 @@ pub struct McpLogger {
     max_file_bytes: usize,
     ring: VecDeque<String>,
     file_retry_at: Option<std::time::Instant>,
+    file_sink_outage_noted: bool,
     file_mode_set: bool,
     clock: LogClock,
 }
@@ -184,6 +185,7 @@ impl McpLogger {
             max_file_bytes: max_file_bytes.unwrap_or(1024 * 1024),
             ring: VecDeque::new(),
             file_retry_at: None,
+            file_sink_outage_noted: false,
             file_mode_set: false,
             clock: std::sync::Arc::new(std::time::Instant::now),
         })
@@ -243,15 +245,25 @@ impl McpLogger {
         let line = self.format_line(level, message, data, channel.unwrap_or("server"))?;
         self.push_ring(line.clone());
         let now = (self.clock)();
-        if self.file_retry_at.is_none_or(|at| now >= at) && self.write_file(&line).is_err() {
-            self.file_retry_at = Some(now + FILE_SINK_RETRY_DELAY);
-            let warning = self.format_line(
-                "warning",
-                "file sink disabled after write failure",
-                None,
-                "file",
-            )?;
-            self.push_ring(warning);
+        if self.file_retry_at.is_none_or(|at| now >= at) {
+            match self.write_file(&line) {
+                Ok(()) => {
+                    self.file_sink_outage_noted = false;
+                }
+                Err(_) => {
+                    self.file_retry_at = Some(now + FILE_SINK_RETRY_DELAY);
+                    if !self.file_sink_outage_noted {
+                        self.file_sink_outage_noted = true;
+                        let warning = self.format_line(
+                            "warning",
+                            "file sink paused after write failure; retrying",
+                            None,
+                            "file",
+                        )?;
+                        self.push_ring(warning);
+                    }
+                }
+            }
         }
         Ok(())
     }

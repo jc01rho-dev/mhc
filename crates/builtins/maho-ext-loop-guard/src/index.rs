@@ -1,6 +1,6 @@
 use crate::{
     detectors::{LoopGuardDetection, NoticeGate, detect_loop},
-    escalation::{IdenticalEscalationDecision, IdenticalLoopEscalation},
+    escalation::{LoopEscalation, LoopEscalationDecision},
     notice::*,
     tracker::ToolCallTracker,
 };
@@ -15,7 +15,7 @@ const WAKE_SOURCE: &str = "loop-guard-hard-stop";
 struct State {
     tracker: ToolCallTracker,
     gate: NoticeGate,
-    escalation: IdenticalLoopEscalation,
+    escalation: LoopEscalation,
     pending_recovery_tool_name: Option<String>,
     recovery_wake_source_active: bool,
     continuation_hold_active: bool,
@@ -80,6 +80,13 @@ fn detection_details(d: &LoopGuardDetection) -> serde_json::Value {
             fingerprint,
         } => {
             serde_json::json!({"kind":"identical","toolName":tool_name,"count":count,"fingerprint":fingerprint})
+        }
+        LoopGuardDetection::Discovery {
+            tool_name,
+            count,
+            fingerprint,
+        } => {
+            serde_json::json!({"kind":"discovery","toolName":tool_name,"count":count,"fingerprint":fingerprint})
         }
         LoopGuardDetection::Similar {
             tool_name,
@@ -146,12 +153,12 @@ fn handle(
                 .escalation
                 .consume_tool_call(&call.tool_call_id)
             {
-                IdenticalEscalationDecision::Allow => return Ok(EventResult::None),
-                IdenticalEscalationDecision::Block {
+                LoopEscalationDecision::Allow => return Ok(EventResult::None),
+                LoopEscalationDecision::Block {
                     tool_name,
                     blocked_call_count,
                 } => (tool_name, blocked_call_count),
-                IdenticalEscalationDecision::HardStop {
+                LoopEscalationDecision::HardStop {
                     tool_name,
                     blocked_call_count,
                     announce,
@@ -159,7 +166,7 @@ fn handle(
                     let warning =
                         build_loop_guard_hard_stop_warning(&tool_name, blocked_call_count);
                     state.set_wake(&api.events, true);
-                    if !announce {
+                    if !announce && state.pending_recovery_tool_name.is_none() {
                         state.set_hold(&api.events, true);
                     }
                     if announce {

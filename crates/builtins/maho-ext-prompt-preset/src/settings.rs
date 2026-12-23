@@ -37,6 +37,7 @@ pub enum PromptPresetName {
     Gpt56,
     Gpt6Astra,
     Gpt62,
+    Gpt63,
 }
 impl PromptPresetName {
     pub const fn as_str(self) -> &'static str {
@@ -77,6 +78,7 @@ impl PromptPresetName {
             Self::Gpt56 => "gpt-5.6",
             Self::Gpt6Astra => "gpt-6-astra",
             Self::Gpt62 => "gpt-6.2",
+            Self::Gpt63 => "gpt-6.3",
         }
     }
 }
@@ -118,6 +120,7 @@ pub fn parse_prompt_preset(value: Option<&str>) -> Option<PromptPresetName> {
         "gpt-5.6" => Some(PromptPresetName::Gpt56),
         "gpt-6-astra" => Some(PromptPresetName::Gpt6Astra),
         "gpt-6.2" => Some(PromptPresetName::Gpt62),
+        "gpt-6.3" => Some(PromptPresetName::Gpt63),
         _ => None,
     }
 }
@@ -166,6 +169,7 @@ pub const VALID_PRESETS: &[&str] = &[
     "gpt-5.5",
     "gpt-5.6",
     "gpt-6-astra",
+    "gpt-6.3",
     "gpt-6.2",
 ];
 

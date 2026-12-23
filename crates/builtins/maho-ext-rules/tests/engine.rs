@@ -92,6 +92,19 @@ fn session_brand_home_selects_its_rules_and_invalidates_the_previous_home() {
 }
 
 #[test]
+fn static_root_single_file_prefers_override() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("Cargo.toml"), "").unwrap();
+    fs::write(root.path().join("AGENTS.md"), "TEAM-ROOT").unwrap();
+    fs::write(root.path().join("AGENTS.override.md"), "MINE-ROOT").unwrap();
+    let mut engine = Engine::new(config_from_environment(|_| None), home.path().into());
+    let loaded = engine.load_static_rules(root.path());
+    assert_eq!(loaded.rules.len(), 1);
+    assert_eq!(loaded.rules[0].candidate.source, "AGENTS.override.md");
+    assert_eq!(loaded.rules[0].body.trim(), "MINE-ROOT");
+}
+#[test]
 fn dynamic_targets_deduplicate_shared_rule() {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

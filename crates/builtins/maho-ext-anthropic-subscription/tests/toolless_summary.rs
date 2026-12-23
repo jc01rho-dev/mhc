@@ -9,6 +9,7 @@ fn normal_tool_request_keeps_selected_tools_without_turn_cap() {
         false,
         false,
         Some(&["mcp__custom-tools__lookup".into()]),
+        false,
     );
     assert_eq!(options["tools"], json!(["mcp__custom-tools__lookup"]));
     assert!(!options.contains_key("maxTurns"));
@@ -21,6 +22,6 @@ fn explicit_strict_mcp_config_applies_to_normal_streams() {
         &Value::Null,
         &Default::default(),
     );
-    let options = tool_options(&settings, false, false, None);
+    let options = tool_options(&settings, false, false, None, false);
     assert_eq!(options["extraArgs"], json!({"strict-mcp-config":null}));
 }

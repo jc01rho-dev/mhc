@@ -88,6 +88,8 @@ pub struct RetireDuplicateAccountDirsOptions<'a> {
 /// `claude` CLI, which must not hold the lock across a subprocess. Each dir is checked again against a fresh read
 /// right before its removal, so a dir a slot references by then is kept. `removeAccountDir` signs out first and only
 /// then removes; a sign-out that cannot run still removes the dir and is reported, as an account removal is.
+/// A dir a live re-login may still roll back to is kept: the re-login writes its marker before it publishes the slot
+/// that stops referencing the dir, so a listed dir is seen as pending.
 pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOptions<'_>) {
     if options.signal.is_some_and(AbortSignal::aborted) {
         return;
@@ -108,6 +110,9 @@ pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOp
     for dir_id in candidates {
         if options.signal.is_some_and(AbortSignal::aborted) {
             return;
+        }
+        if crate::claude_cli_relogin_pending::relogin_pending(options.agent_dir, &dir_id).await {
+            continue;
         }
         let still_duplicate =
             duplicate_account_dirs(options.agent_dir, &(options.read_accounts)().await)
@@ -317,6 +322,48 @@ mod tests {
 
     fn collect_reports() -> Arc<Mutex<Vec<String>>> {
         Arc::new(Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test]
+    async fn a_live_relogin_marker_keeps_the_duplicate_until_it_is_cleared() {
+        let fixture = Fixture::new(None);
+        let agent = fixture.agent_dir.as_path();
+        for dir_id in [OLDER, OLDEST, SIGNED_IN] {
+            write_duplicate(agent, dir_id, Some(r#"{"name":"default","signedInAt":0}"#));
+        }
+        crate::claude_cli_relogin_pending::mark_relogin_pending(agent, OLDER)
+            .await
+            .expect("mark live");
+        let mut child = std::process::Command::new("true").spawn().expect("child");
+        let ended_pid = child.id();
+        child.wait().expect("child ends");
+        std::fs::write(
+            fixture
+                .account_dir(OLDEST)
+                .join(".senpi-relogin-pending.json"),
+            format!("{{\"pid\":{ended_pid}}}"),
+        )
+        .expect("dead marker");
+        let store = InMemoryCredentialStore::new();
+        seed_accounts(&store, vec![healthy_slot(SIGNED_IN)]).await;
+        let resolve = fixture.resolver();
+        let retire = || {
+            retire_duplicates_in_store(&store, agent, &fixture.environment, &resolve, None, &|_| {})
+        };
+
+        retire().await;
+        assert!(fixture.account_dir(OLDER).exists());
+        assert!(
+            !fixture.account_dir(OLDEST).exists(),
+            "a marker whose process is gone protects nothing"
+        );
+
+        crate::claude_cli_relogin_pending::clear_relogin_pending(agent, OLDER)
+            .await
+            .expect("clear");
+        retire().await;
+        assert!(!fixture.account_dir(OLDER).exists());
+        assert!(fixture.account_dir(SIGNED_IN).exists());
     }
 
     #[tokio::test]

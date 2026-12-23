@@ -1,4 +1,7 @@
-use maho_ai::{types::AssistantMessageEvent, utils::event_stream::AssistantMessageEventStream};
+use maho_ai::{
+    types::{AssistantMessageEvent, ContentBlock, Message},
+    utils::event_stream::AssistantMessageEventStream,
+};
 pub const DEFAULT_ESTABLISHMENT_TIMEOUT_MS: u64 = 30_000;
 pub const SIDE_QUERY_INSTRUCTION: &str = "The user is asking a side question about the conversation so far, outside the main task. Answer it directly and concisely from the context above. Do not continue any task, do not modify anything, and do not treat this as new work.";
 pub fn get_side_query_prompt_context_window(model: &maho_ai::types::Model) -> f64 {
@@ -7,6 +10,27 @@ pub fn get_side_query_prompt_context_window(model: &maho_ai::types::Model) -> f6
         Some(model.max_tokens as f64),
     )
 }
+/// Removes native `web_search_call` replay blocks from an assistant message; one left without
+/// content is dropped. A message the caller still shares is copied on write, never mutated.
+fn without_native_web_search_replay(message: Message) -> Option<Message> {
+    match message {
+        Message::Assistant(mut assistant) => {
+            let is_replay = |block: &ContentBlock| {
+                matches!(
+                    block,
+                    ContentBlock::ProviderNative(native) if native.subtype == "web_search_call"
+                )
+            };
+            if !assistant.content.iter().any(is_replay) {
+                return Some(Message::Assistant(assistant));
+            }
+            let content = &mut std::sync::Arc::make_mut(&mut assistant).content;
+            content.retain(|block| !is_replay(block));
+            (!content.is_empty()).then_some(Message::Assistant(assistant))
+        }
+        other => Some(other),
+    }
+}
 pub fn build_side_query_context(
     system_prompt: &str,
     history: Vec<maho_ai::types::Message>,
@@ -14,6 +38,11 @@ pub fn build_side_query_context(
     model: &maho_ai::types::Model,
 ) -> Result<maho_ai::types::Context, String> {
     let system_prompt = format!("{system_prompt}\n\n{SIDE_QUERY_INSTRUCTION}");
+    // Native web-search replay requires a tool declaration; side queries deliberately have none.
+    let history: Vec<Message> = history
+        .into_iter()
+        .filter_map(without_native_web_search_replay)
+        .collect();
     let window = get_side_query_prompt_context_window(model);
     let system_tokens = maho_core::compaction::compaction::estimate_tokens(
         &serde_json::json!({"role":"user","content":system_prompt,"timestamp":0}),

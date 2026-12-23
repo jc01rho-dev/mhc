@@ -6,9 +6,10 @@ pub const SOURCE_PRIORITY: &[(&str, usize)] = &[
     (".cursor/rules", 3),
     (".github/instructions", 4),
     (".github/copilot-instructions.md", 5),
-    ("AGENTS.md", 6),
-    ("CLAUDE.md", 7),
-    ("CONTEXT.md", 8),
+    ("AGENTS.override.md", 6),
+    ("AGENTS.md", 7),
+    ("CLAUDE.md", 8),
+    ("CONTEXT.md", 9),
     ("~/.pi/rules", 100),
     ("~/.omo/rules", 101),
     ("~/.opencode/rules", 102),
@@ -42,10 +43,12 @@ pub const PROJECT_MARKERS: &[&str] = &[
 ];
 pub const PROJECT_SINGLE_FILES: &[&str] = &[
     ".github/copilot-instructions.md",
+    "AGENTS.override.md",
     "AGENTS.md",
     "CLAUDE.md",
     "CONTEXT.md",
 ];
+pub const OVERRIDDEN_SINGLE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 pub const USER_HOME_RULE_SUBDIRS: &[&str] = &[
     ".pi/rules",
     ".omo/rules",
