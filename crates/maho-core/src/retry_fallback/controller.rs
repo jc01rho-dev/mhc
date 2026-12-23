@@ -1,4 +1,5 @@
 use super::{
+    candidates::rung_selector,
     chains::*,
     controller_types::FallbackBoundary,
     cooldown::{SelectorCooldowns, SelectorFailure},
@@ -233,6 +234,130 @@ mod tests {
                 .expect("fallback")
         );
         assert_eq!(controller.deps.current.0.id, "a");
+    }
+    /// senpi#3302: an exhausted chain wraps back to the original head once it has recovered (its cooldown
+    /// lifted), returning to the primary through a revert instead of a second fallback switch.
+    #[tokio::test]
+    async fn an_exhausted_chain_wraps_back_to_the_original_head_once_it_recovered() {
+        let mut controller = staying_controller();
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        controller.cooldowns.clear_all();
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("wrap")
+        );
+        assert_eq!(controller.deps.current.0.id, "a");
+        assert!(controller.state.is_none());
+        assert!(matches!(
+            controller.deps.events.last(),
+            Some(FallbackEvent::Reverted { from, to, stranded })
+                if from == "p/b" && to == "p/a" && !stranded
+        ));
+    }
+    /// senpi#3302 review: the wrap holds the policy: a pin or a deliberate "never" selection keeps the
+    /// fallback, and a head the session still knows spent is never wrapped to.
+    #[tokio::test]
+    async fn a_pinned_or_never_fallback_never_wraps_back_to_the_original_head() {
+        let mut never = controller_with(FallbackRevertPolicy::Never);
+        assert!(
+            never
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("fallback")
+        );
+        never.cooldowns.clear_all();
+        assert!(
+            !never
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("exhausted")
+        );
+        assert_eq!(never.deps.current.0.id, "b");
+        assert_eq!(never.exhausted_chain_key.as_deref(), Some("p/a"));
+
+        let mut pinned = staying_controller();
+        assert!(
+            pinned
+                .try_fallback(FallbackReason::Billing, Default::default())
+                .await
+                .expect("fallback")
+        );
+        assert!(
+            pinned.state.as_ref().is_some_and(|state| state.pinned),
+            "billing on the original pins"
+        );
+        pinned.cooldowns.clear_all();
+        assert!(
+            !pinned
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("exhausted")
+        );
+        assert_eq!(pinned.deps.current.0.id, "b");
+        assert!(pinned.exhausted_chain_key.as_deref().is_some());
+    }
+    #[tokio::test]
+    async fn a_spent_original_head_is_not_wrapped_to() {
+        let mut controller = staying_controller();
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("fallback")
+        );
+        controller.cooldowns.clear_all();
+        let a = controller.deps.models[0].clone();
+        controller.note_unusable(
+            &a,
+            SelectorFailure {
+                retry_after_ms: None,
+                error_message: Some("You have hit your session limit"),
+            },
+        );
+        assert!(controller.is_provider_spent("p"));
+        assert!(
+            !controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("no wrap onto a spent head")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(controller.exhausted_chain_key.as_deref().is_some());
+    }
+    /// senpi#3302/#3131 `tryFallback(reason, failure, false)`: routing around a remembered failure charges
+    /// no cooldown to the failing model, the way a wake's own preparation must not extend the hold.
+    #[tokio::test]
+    async fn an_unobserved_fallback_does_not_note_a_cooldown_on_the_failing_model() {
+        let mut controller = staying_controller();
+        assert!(
+            controller
+                .try_fallback_unobserved(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("overloaded_error"),
+                    },
+                )
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(!controller.cooldowns.is_suppressed("p/a"));
+        assert!(
+            !controller
+                .deps
+                .logs
+                .iter()
+                .any(|(_, event, _)| event == "cooldown_noted")
+        );
     }
     /// senpi controller.ts `applyCandidate`/`maybeRestorePrimary`: a usage-limited switch names who the limit binds, and a
     /// fallback that is itself unusable while the original is not returns early as `fallback-unusable` (senpi#2376).
@@ -714,6 +839,17 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             };
             return Some((key, selector, model.clone()));
         }
+        if let Some(state) = self.state.clone()
+            && let Some(candidate) = self.wrap_candidate(
+                &key,
+                &state,
+                &current,
+                refused_provider,
+                config_failed_model,
+            )
+        {
+            return Some(candidate);
+        }
         self.exhausted_chain_key = Some(key.clone());
         if log_decision {
             self.deps.log(
@@ -723,6 +859,76 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             );
         }
         None
+    }
+    /// senpi `nextCandidate`'s wrap (senpi#3302): with the chain exhausted, the original head may still be
+    /// taken back once per turn, and only once it has actually recovered: spent accounts and entries its
+    /// cooldown still holds never wrap, and a pin or a deliberate "never" selection keeps the fallback.
+    fn wrap_candidate(
+        &mut self,
+        key: &str,
+        state: &ActiveFallbackState,
+        current: &Model,
+        refused_provider: Option<&str>,
+        config_failed_model: Option<&str>,
+    ) -> Option<(String, FallbackSelector, Model)> {
+        let hold_primary =
+            state.pinned || self.deps.settings().revert_policy == FallbackRevertPolicy::Never;
+        if hold_primary {
+            return None;
+        }
+        let models = self.deps.models();
+        let original = parse_fallback_selector(&state.original_selector, &models)?;
+        let model = models
+            .iter()
+            .find(|m| m.provider == original.provider && m.id == original.id)?
+            .clone();
+        if self.unusable().is_unusable(&model) {
+            return None;
+        }
+        let raw = rung_selector(
+            &original.provider,
+            &original.id,
+            state.original_thinking_level,
+        );
+        let selector = parse_fallback_selector(&raw, &models)?;
+        if selector.provider == current.provider && selector.id == current.id {
+            self.skip(&raw, "self");
+            return None;
+        }
+        if maho_ai::model_execution_gate::execution_refusal(&selector.provider, &selector.id)
+            .is_some()
+        {
+            self.skip(&raw, "execution-gate");
+            return None;
+        }
+        if refused_provider == Some(selector.provider.as_str())
+            || self.refused_providers.contains(&selector.provider)
+        {
+            self.skip(&raw, "request-refused");
+            return None;
+        }
+        let base = base_selector(&selector);
+        if config_failed_model == Some(base.as_str()) {
+            self.skip(&raw, "model-config");
+            return None;
+        }
+        if self.turn_blips.contains(&base) {
+            self.skip(&raw, "network-blip");
+            return None;
+        }
+        if self.tried.contains(&base) {
+            self.skip(&raw, "tried");
+            return None;
+        }
+        if self.cooldowns.is_suppressed(&base) {
+            self.skip(&raw, "suppressed");
+            return None;
+        }
+        if !self.deps.is_auth_available(&selector.provider) {
+            self.skip(&raw, "unauthenticated");
+            return None;
+        }
+        Some((key.to_owned(), selector, model))
     }
     fn skip(&mut self, candidate: &str, skip_reason: &str) {
         self.deps.log(
@@ -781,7 +987,16 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         reason: FallbackReason,
         failure: SelectorFailure<'_>,
     ) -> Result<bool, String> {
-        self.try_fallback_for(reason, failure, false).await
+        self.try_fallback_for(reason, failure, false, true).await
+    }
+    /// senpi `tryFallback(reason, failure, false)`: the call routes around a remembered failure instead of one
+    /// this walk observed, so it charges no cooldown to the failing model (senpi#3131, senpi#3302).
+    pub async fn try_fallback_unobserved(
+        &mut self,
+        reason: FallbackReason,
+        failure: SelectorFailure<'_>,
+    ) -> Result<bool, String> {
+        self.try_fallback_for(reason, failure, false, false).await
     }
     /// senpi `tryFallback(reason, { ...failure, modelConfig: true })`: a model configuration error's walk, which
     /// excludes every rung of the failing model (senpi#8557).
@@ -790,13 +1005,14 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         reason: FallbackReason,
         failure: SelectorFailure<'_>,
     ) -> Result<bool, String> {
-        self.try_fallback_for(reason, failure, true).await
+        self.try_fallback_for(reason, failure, true, true).await
     }
     async fn try_fallback_for(
         &mut self,
         reason: FallbackReason,
         failure: SelectorFailure<'_>,
         model_config: bool,
+        failure_observed: bool,
     ) -> Result<bool, String> {
         let config_failed_model = model_config
             .then(|| {
@@ -805,14 +1021,20 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                     .map(|(model, _)| format_selector(&model, None))
             })
             .flatten();
-        self.try_fallback_walk(reason, failure, config_failed_model.as_deref())
-            .await
+        self.try_fallback_walk(
+            reason,
+            failure,
+            config_failed_model.as_deref(),
+            failure_observed,
+        )
+        .await
     }
     async fn try_fallback_walk(
         &mut self,
         reason: FallbackReason,
         failure: SelectorFailure<'_>,
         config_failed_model: Option<&str>,
+        failure_observed: bool,
     ) -> Result<bool, String> {
         let Some((current, current_thinking)) = self.deps.current() else {
             return Ok(false);
@@ -833,10 +1055,12 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         let limit = self
             .unusable()
             .scope(&current, failure.error_message, &models);
-        if matches!(
-            reason,
-            FallbackReason::Transient | FallbackReason::HardError | FallbackReason::Billing
-        ) {
+        if failure_observed
+            && matches!(
+                reason,
+                FallbackReason::Transient | FallbackReason::HardError | FallbackReason::Billing
+            )
+        {
             self.cooldowns.note(&from, failure);
             self.deps.log(
                 FallbackLogLevel::Info,
@@ -846,6 +1070,23 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                     ("errorMessage", failure.error_message),
                 ],
             );
+        }
+        let prior_state = self.state.clone();
+        let hold_primary = prior_state.as_ref().is_some_and(|state| {
+            state.pinned || self.deps.settings().revert_policy == FallbackRevertPolicy::Never
+        });
+        if let Some(prior) = prior_state.as_ref()
+            && !hold_primary
+            && base_selector(&selector) == prior.original_selector
+            && (selector.thinking_level.is_none()
+                || selector.thinking_level == prior.original_thinking_level)
+        {
+            // senpi controller.ts `applyCandidate` (senpi#3302): an exhausted tail that leads back to the
+            // original head is a revert to the primary, not another fallback switch; the fallback window ends.
+            let stranded =
+                self.unusable().is_unusable(&current) && !self.unusable().is_unusable(&model);
+            self.tried.insert(base_selector(&selector));
+            return self.revert_to(model, prior, stranded).await;
         }
         let thinking = maho_ai::models::clamp_thinking_level(
             &model,
