@@ -6,7 +6,10 @@ use maho_ai::auth::types::{ModelAuth, OAuthAuth, OAuthCredential, ProviderAuthIn
 use maho_ai::utils::abort::AbortSignal;
 use maho_core::agent_session_runtime::ExtensionModelRuntimeActions;
 use maho_core::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
-use maho_ext_api::{Extension, ExtensionApi, ExtensionSessionProfile, ProviderConfig, SourceInfo};
+use maho_ext_api::{
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionSessionProfile, ProviderConfig,
+    SourceInfo,
+};
 use maho_ext_host::ExtensionRunner;
 use maho_ext_host::loader::{NativeExtensionFactory, load_extensions};
 use maho_omo_claude_code::acquire::ClaudeCodeDownloadProgress;
@@ -96,9 +99,27 @@ impl Extension for FixtureProviders {
     }
 }
 
+/// Records the system prompt each `provider_login_start` handler reads from its context.
+struct PromptObserver(Arc<Mutex<Vec<String>>>);
+impl Extension for PromptObserver {
+    fn register(&self, api: &mut ExtensionApi) {
+        let prompts = Arc::clone(&self.0);
+        api.on(
+            EventKind::ProviderLoginStart,
+            Arc::new(move |_, ctx| {
+                prompts
+                    .lock()
+                    .expect("prompts")
+                    .push(ctx.get_system_prompt());
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+    }
+}
+
 struct Fixture {
     _directory: tempfile::TempDir,
-    _runner: ExtensionRunner,
+    runner: ExtensionRunner,
     runtime: ModelRuntime,
     environment: Environment,
     requests: Arc<AtomicUsize>,
@@ -107,6 +128,7 @@ struct Fixture {
     started: mpsc::UnboundedReceiver<()>,
     release: Arc<Notify>,
     oauth: Weak<FixtureOAuth>,
+    login_prompts: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
@@ -194,6 +216,7 @@ impl Fixture {
             requires_executable: false,
             calls: Arc::new(AtomicUsize::new(0)),
         });
+        let login_prompts: Arc<Mutex<Vec<String>>> = Arc::default();
         let loaded = load_extensions(
             vec![
                 NativeExtensionFactory {
@@ -205,6 +228,11 @@ impl Fixture {
                     path: "providers".into(),
                     source_info: SourceInfo::default(),
                     extension: Box::new(FixtureProviders { claude, other }),
+                },
+                NativeExtensionFactory {
+                    path: "prompt-observer".into(),
+                    source_info: SourceInfo::default(),
+                    extension: Box::new(PromptObserver(Arc::clone(&login_prompts))),
                 },
             ],
             directory.path(),
@@ -224,7 +252,7 @@ impl Fixture {
             .expect("bind providers");
         Self {
             _directory: directory,
-            _runner: runner,
+            runner,
             runtime,
             environment,
             requests,
@@ -233,6 +261,7 @@ impl Fixture {
             started,
             release,
             oauth,
+            login_prompts,
         }
     }
 }

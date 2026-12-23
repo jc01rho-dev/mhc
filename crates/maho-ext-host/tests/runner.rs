@@ -5375,6 +5375,15 @@ async fn invocation_disposes_when_pending_execution_is_dropped() {
 }
 
 type PrivateMonitorFixture = (String, JsonValue, Option<std::path::PathBuf>);
+/// Bound context actions whose system prompt is `live prompt`, unlike [`context`]'s initial `base`.
+pub(super) fn bound_context_actions() -> Arc<dyn ExtensionContextActions> {
+    Arc::new(ContextActions {
+        revision: std::sync::atomic::AtomicU64::new(0),
+        aborted: Mutex::new(None),
+        monitor: Mutex::new(None),
+        activity: Default::default(),
+    })
+}
 struct ContextActions {
     revision: std::sync::atomic::AtomicU64,
     aborted: Mutex<Option<AbortSource>>,
