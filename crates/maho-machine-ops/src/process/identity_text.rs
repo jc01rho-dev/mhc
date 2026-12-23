@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_malformed_unicode_escape_before_a_nested_human_record_still_redacts_it() {
-        let input = r#"{"payload":"{\"path\":\"C:\\\\users\\\\\\uZZZZ\",\"kind\":\"human\",\"v\":1,\"secretKey\":\"fixture-pass\",\"sealedKey\":\"fixture-box\"}"}"#;
+        let input = r#"{"payload":"{\"path\":\"C:\\\\users\uZZZZ\",\"kind\":\"human\",\"v\":1,\"secretKey\":\"fixture-pass\",\"sealedKey\":\"fixture-box\"}"}"#;
         let redacted = redact_identity_text(input);
         assert!(!redacted.contains("fixture-pass"), "{redacted}");
         assert!(!redacted.contains("fixture-box"), "{redacted}");
