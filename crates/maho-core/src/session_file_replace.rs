@@ -264,17 +264,7 @@ pub fn create_file_atomically_if_absent(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp_path = directory.join(format!(".{base}.{}.tmp", uuid::Uuid::new_v4()));
-    let Some(temp) = open_temp(&temp_path)? else {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target.path)?;
-        write_durably(file, chunks, &target, file_path, &mut captured)?;
-        if let (Some(capture), Some(identity)) = (capture, identity) {
-            capture(identity);
-        }
-        return Ok(());
-    };
+    let temp = open_temp(&temp_path)?;
     let written = write_durably(temp, chunks, &target, file_path, &mut captured).and_then(|()| {
         match std::fs::hard_link(&temp_path, &target.path) {
             Ok(()) => Ok(()),
