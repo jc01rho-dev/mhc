@@ -6,14 +6,23 @@
 use serde_json::{Map, Value, json};
 
 use super::kernel_registry_read::read_codemode_kernel_listings;
+use super::memory_report_regions::FootprintRegionsReading;
 use super::memory_report_registry::{
     MemoryReportSessionSource, RESERVED_MEMORY_REPORT_KEYS, tui_render_cache_totals,
 };
 
+/// What one report request shares across its sessions: one heap snapshot (never written natively) and one region
+/// reading (darwin, with the regions flag).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MemoryReportShared<'a> {
+    pub heap_snapshot: Option<&'a str>,
+    pub regions: Option<&'a FootprintRegionsReading>,
+}
+
 /// One report: the core sections plus one section per extension reporter, keyed by the reporter's name.
 pub fn build_memory_report(
     source: &dyn MemoryReportSessionSource,
-    heap_snapshot: Option<&str>,
+    shared: MemoryReportShared<'_>,
     taken_at: &str,
 ) -> Value {
     let (sections, errors) = reporter_sections(&source.reporters());
@@ -47,7 +56,17 @@ pub fn build_memory_report(
     );
     report.insert(
         "residentStore".into(),
-        json!({"entries":resident.entries,"approxBytes":resident.approx_bytes}),
+        json!({"entries":resident.entries,"approxBytes":resident.approx_bytes,"utf8Bytes":resident.utf8_bytes}),
+    );
+    let messages = source.runtime_messages();
+    report.insert(
+        "runtimeMessages".into(),
+        json!({"count":messages.count,"utf16Units":messages.utf16_units,"representationBytes":messages.representation_bytes}),
+    );
+    let index = source.session_index();
+    report.insert(
+        "sessionIndex".into(),
+        json!({"fileEntries":index.file_entries,"indexedEntries":index.indexed_entries}),
     );
     if let Some(totals) = tui_render_cache_totals() {
         report.insert(
@@ -55,7 +74,10 @@ pub fn build_memory_report(
             json!({"components":totals.components,"cachedLines":totals.cached_lines,"images":totals.images,"finishedCards":totals.finished_cards,"cachedLinesBytes":totals.cached_lines_bytes,"resultBytes":totals.result_bytes}),
         );
     }
-    if let Some(snapshot) = heap_snapshot {
+    if let Some(regions) = shared.regions {
+        report.insert("regions".into(), regions.to_json());
+    }
+    if let Some(snapshot) = shared.heap_snapshot {
         report.insert("heapSnapshot".into(), snapshot.into());
     }
     if !errors.is_empty() {
@@ -122,6 +144,20 @@ mod tests {
             ResidentStoreSize {
                 entries: 2,
                 approx_bytes: 10,
+                utf8_bytes: 14,
+            }
+        }
+        fn runtime_messages(&self) -> super::super::memory_report_registry::RuntimeMessageFigures {
+            super::super::memory_report_registry::RuntimeMessageFigures {
+                count: 3,
+                utf16_units: 40,
+                representation_bytes: 40,
+            }
+        }
+        fn session_index(&self) -> super::super::memory_report_registry::SessionIndexFigures {
+            super::super::memory_report_registry::SessionIndexFigures {
+                file_entries: 5,
+                indexed_entries: 4,
             }
         }
         fn reporters(&self) -> Vec<maho_ext_api::NamedMemoryReporter> {
@@ -143,7 +179,7 @@ mod tests {
                 reporter("cache", 2),
                 reporter("pid", 3),
             ]),
-            None,
+            MemoryReportShared::default(),
             "t",
         );
         assert_eq!(report["cache"], json!({"n":1}));
@@ -152,8 +188,33 @@ mod tests {
         assert_eq!(report["takenAt"], "t");
         assert_eq!(
             report["residentStore"],
-            json!({"entries":2,"approxBytes":10})
+            json!({"entries":2,"approxBytes":10,"utf8Bytes":14})
+        );
+        assert_eq!(
+            report["runtimeMessages"],
+            json!({"count":3,"utf16Units":40,"representationBytes":40})
+        );
+        assert_eq!(
+            report["sessionIndex"],
+            json!({"fileEntries":5,"indexedEntries":4})
         );
         assert!(report.get("reporterErrors").is_none());
+    }
+
+    #[test]
+    fn a_region_reading_rides_the_report_when_the_request_shared_one() {
+        let report = build_memory_report(
+            &Source(Vec::new()),
+            MemoryReportShared {
+                heap_snapshot: None,
+                regions: Some(
+                    &super::super::memory_report_regions::FootprintRegionsReading::Error(
+                        "no vmmap".into(),
+                    ),
+                ),
+            },
+            "t",
+        );
+        assert_eq!(report["regions"], json!({"error":"no vmmap"}));
     }
 }

@@ -22,6 +22,9 @@ pub struct TurnFacts {
     pub aborted_by: Option<ClientAbort>,
     /// `session.currentDeadline`: the deadline that stopped the turn.
     pub deadline: Option<Value>,
+    /// senpi `agent_end.deadlineUnsettled` (senpi#8804): the deadline-stopped run outlived both abort graces and was
+    /// force-settled.
+    pub deadline_unsettled: bool,
 }
 
 fn aborted_by_value(abort: &ClientAbort) -> Value {
@@ -81,6 +84,9 @@ pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
             if let Some(deadline) = &facts.deadline {
                 object.insert("deadline".into(), deadline.clone());
             }
+            if facts.deadline_unsettled {
+                object.insert("deadlineUnsettled".into(), Value::Bool(true));
+            }
         }
         Some("session_abort") => {
             if let Some(abort) = &facts.aborted_by {
@@ -134,11 +140,13 @@ mod tests {
             &TurnFacts {
                 aborted_by: None,
                 deadline: Some(deadline.clone()),
+                deadline_unsettled: true,
             },
         );
         assert_eq!(projected["aborted"], true);
         assert_eq!(projected["abortSource"], "system");
         assert_eq!(projected["deadline"], deadline);
+        assert_eq!(projected["deadlineUnsettled"], true);
     }
 
     // senpi session-record-stream-projection.test.ts: "names the client that aborted on session_abort".
@@ -155,6 +163,7 @@ mod tests {
         let facts = TurnFacts {
             aborted_by: admissions.aborted_by(),
             deadline: None,
+            deadline_unsettled: false,
         };
         assert_eq!(
             session_record_with(json!({"type":"session_abort"}), &facts),

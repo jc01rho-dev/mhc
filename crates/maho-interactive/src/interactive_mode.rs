@@ -13607,6 +13607,22 @@ impl InteractiveMode {
             AgentSessionEvent::ResumeCompactionRequired { notice, .. } | AgentSessionEvent::ResumeContextReduced { notice, .. } => self.show_warning(notice),
             // senpi `offload_module_stuck`: `showWarning` naming the module, the files whose locks it holds, and the `--tool-runtime child` alternative.
             AgentSessionEvent::OffloadModuleStuck { notice, .. } => self.show_warning(&maho_tui::terminal_text::sanitize_terminal_label(notice)),
+            // senpi `turn_deadline_stop` (senpi#8804): the stopped run can take up to two abort graces to settle, so it
+            // must not read as still working until the next run starts.
+            AgentSessionEvent::TurnDeadlineStop { kind, limit_ms, elapsed_ms } => {
+                self.clear_status_indicator(Some(StatusIndicatorKind::Working));
+                // Without an indicator owning the editor border the working row renders from `working_started_ms`.
+                self.working_started_ms = None;
+                self.show_warning(&maho_core::turn_deadline::build_deadline_stopped_status(
+                    &maho_core::turn_deadline::TurnDeadline {
+                        kind: maho_core::turn_deadline::TurnDeadlineKind::parse(kind)
+                            .unwrap_or(maho_core::turn_deadline::TurnDeadlineKind::Inactivity),
+                        limit_ms: *limit_ms,
+                        elapsed_ms: *elapsed_ms,
+                    },
+                ));
+                self.editor_host.request_render();
+            }
             // senpi `system_prompt_change`.
             AgentSessionEvent::SystemPromptChange { system_prompt_name, .. } => self.show_status(system_prompt_name.as_ref().filter(|name| !name.is_empty()).map_or_else(|| "System prompt changed".to_owned(), |name| format!("System prompt: {name}"))),
             // senpi `settings_source_selected` -> `showSettingsSourceSelected`.
