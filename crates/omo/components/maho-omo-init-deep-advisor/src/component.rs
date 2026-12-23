@@ -3,7 +3,7 @@ use crate::{
     runtime::AdvisorPreflight,
 };
 use std::sync::Arc;
-use std::{path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 static PROCESS_START_TIME: OnceLock<f64> = OnceLock::new();
 pub fn process_start_time() -> f64 {
     *PROCESS_START_TIME.get_or_init(|| {
@@ -48,6 +48,9 @@ pub type OnboardingMarkerMtime = std::sync::Arc<dyn Fn(&Path) -> Option<f64> + S
 pub struct InitDeepAdvisorComponent {
     pub state_dir: std::path::PathBuf,
     pub skills_root: std::path::PathBuf,
+    /// Overrides the process environment the run message resolves the skill reference against
+    /// (`disabled_skills`); `None` reads `std::env::vars()` per run.
+    pub env: Option<BTreeMap<String, String>>,
     pub marker_mtime: OnboardingMarkerMtime,
     pub process_start: f64,
 }
@@ -57,11 +60,17 @@ impl InitDeepAdvisorComponent {
         Self {
             state_dir: maho_omo_telemetry::product_identity::get_omo_native_state_dir(&env),
             skills_root,
+            env: None,
             marker_mtime: std::sync::Arc::new(
                 maho_omo_onboarding::state::get_onboarding_marker_mtime,
             ),
             process_start: process_start_time(),
         }
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = Some(env);
+        self
     }
 }
 impl maho_ext_api::Extension for InitDeepAdvisorComponent {
@@ -69,6 +78,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
         use maho_ext_api::{EventKind, EventResult, ExtensionEvent, FlagValue};
         let state_dir = self.state_dir.clone();
         let skills = self.skills_root.clone();
+        let env = self.env.clone();
         let marker = std::sync::Arc::clone(&self.marker_mtime);
         let start = self.process_start;
         let runtime = api.runtime.clone();
@@ -119,6 +129,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                     let events = events.clone();
                     let state_dir = state_dir.clone();
                     let skills = skills.clone();
+                    let env = env.clone();
                     let marker = std::sync::Arc::clone(&marker);
                     let attempted = Arc::clone(&attempted_before_agent_start);
                     let run = move || {
@@ -150,7 +161,12 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                                         .as_secs_f64()
                                         * 1000.0;
                                     if let Err(error) = crate::runtime::run_advisor_after_preflight(
-                                        &api, &ctx, &preflight, &skills, now,
+                                        &api,
+                                        &ctx,
+                                        &preflight,
+                                        &skills,
+                                        env.as_ref(),
+                                        now,
                                     )
                                     .await
                                     {

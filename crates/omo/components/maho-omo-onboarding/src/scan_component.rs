@@ -19,6 +19,7 @@ use maho_ext_api::{
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::component::{OnboardingLog, report_failure};
 use crate::scan_contract::{
     ONBOARDING_APPLY_RPC_METHOD, ONBOARDING_SCAN_RPC_EVENT, ONBOARDING_SCAN_RPC_METHOD,
     OnboardingApplyResponse, OnboardingApplyStage, OnboardingScanAll, OnboardingScanEvent,
@@ -236,6 +237,8 @@ pub struct OnboardingScanComponentDependencies {
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     /// Where finished scans wait for their apply; defaults to the one store every session shares.
     pub scan_store: Option<Arc<OnboardingScanStore>>,
+    /// Where failures are reported (the session log); `None` falls back to stderr.
+    pub log: Option<OnboardingLog>,
 }
 
 #[derive(Default)]
@@ -287,10 +290,12 @@ fn json_handler(
 impl Extension for OnboardingScanComponent {
     fn register(&self, api: &mut ExtensionApi) {
         if let Err(error) = self.register_rpc(api) {
-            maho_ext_api::diagnostic(&format!(
-                "onboarding scan registration failed: {}",
-                error.message
-            ));
+            report_failure(
+                self.dependencies.log.as_ref(),
+                None,
+                "register",
+                &format!("scan: {}", error.message),
+            );
         }
     }
 }
@@ -543,6 +548,7 @@ async fn apply_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::LOG_EVENT;
     use crate::scan_runtime::OnboardingScanEnvironment;
 
     fn api_with(deps: OnboardingScanComponentDependencies) -> ExtensionApi {
@@ -658,6 +664,51 @@ mod tests {
         )
         .await;
         assert_eq!(stale["kind"], "stale");
+    }
+
+    #[test]
+    fn a_refused_scan_registration_goes_to_the_session_log() {
+        let records: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let sink = Arc::clone(&records);
+        let log: OnboardingLog = Arc::new(
+            move |_agent_dir: Option<&std::path::Path>,
+                  event: &str,
+                  record: &serde_json::Map<String, Value>| {
+                sink.lock()
+                    .expect("records")
+                    .push((event.to_owned(), Value::Object(record.clone())));
+            },
+        );
+        let store = create_onboarding_scan_store();
+        let mut api = ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "scan",
+                "/tmp".into(),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            EventBus::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        );
+        // given the scan component already registered on this api
+        OnboardingScanComponent::new(deps(Arc::clone(&store))).register(&mut api);
+        assert!(records.lock().expect("records").is_empty());
+        // when it registers again, its RPC handlers are refused as duplicates
+        OnboardingScanComponent::new(OnboardingScanComponentDependencies {
+            log: Some(log),
+            ..deps(store)
+        })
+        .register(&mut api);
+        // then one content-free refusal record reaches the log
+        let records = records.lock().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, LOG_EVENT);
+        assert_eq!(records[0].1["action"], "register");
+        assert!(
+            records[0].1["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("already registered"))
+        );
     }
 
     #[test]

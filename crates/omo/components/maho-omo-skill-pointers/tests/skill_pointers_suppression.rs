@@ -293,15 +293,14 @@ async fn given_suppression_conditions_when_the_text_has_no_keyword_then_nothing_
 #[tokio::test]
 async fn given_a_real_skills_root_when_a_matched_skill_is_not_shipped_then_its_pointer_is_withheld()
 {
-    let root = std::env::temp_dir().join(format!("skill-pointers-shipped-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("ulw-plan")).expect("create skill dir");
+    let root = tempfile::tempdir().expect("temp skills root");
+    std::fs::create_dir_all(root.path().join("ulw-plan")).expect("create skill dir");
     std::fs::write(
-        root.join("ulw-plan").join("SKILL.md"),
+        root.path().join("ulw-plan").join("SKILL.md"),
         "---\nname: ulw-plan\n---\n",
     )
     .expect("write SKILL.md");
-    let root_str = format!("{}/", root.display());
+    let root_str = format!("{}/", root.path().display());
     assert!(skill_is_shipped(&root_str, "ulw-plan"));
     assert!(!skill_is_shipped(&root_str, "ulw-loop"));
     assert!(skill_is_shipped(
@@ -326,7 +325,6 @@ async fn given_a_real_skills_root_when_a_matched_skill_is_not_shipped_then_its_p
             skill_name: "ulw-plan",
         }],
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -352,6 +350,9 @@ fn forbidding_advice_without_an_invocation_verb_is_masked_in_strip_quoted_region
         "no ulw-research for docs",
         "skip ulw, ulw-loop and ultrawork here",
         "Rules from the guide:\n- avoid ulw on tiny tasks\n- no ultrawork for docs\n- skip ulw-loop when unsure",
+        "this is not an ulw-loop task",
+        "not a ulw-plan run, just answer",
+        "answer directly instead of ulw-research",
     ] {
         assert_eq!(
             matched_skill_pointer_names(text),
@@ -366,6 +367,18 @@ fn forbidding_advice_without_an_invocation_verb_is_masked_in_strip_quoted_region
     );
     assert_eq!(
         matched_skill_pointer_names("skip ulw-plan, ulw-loop the fix"),
+        vec!["ulw-loop"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("no tmux, ulw-loop this"),
+        vec!["ulw-loop"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("not that one. ulw-plan the fix"),
+        vec!["ulw-plan"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("it is not hard, ulw-loop this"),
         vec!["ulw-loop"]
     );
 }

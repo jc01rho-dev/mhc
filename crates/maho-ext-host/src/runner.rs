@@ -407,6 +407,172 @@ fn with_provider_exclude_path(path: String, handler: ExtensionHandler) -> Extens
         ))
     })
 }
+fn provider_login_start_hook(
+    extensions: Arc<Vec<LoadedExtension>>,
+    runtime: ExtensionRuntime,
+    bindings: Arc<SharedLoginBindings>,
+    live_bindings: Arc<std::sync::Mutex<LiveBindings>>,
+    reload: ReloadState,
+    handle_ledgers: crate::extension_handle_ledger::RunnerHandleLedgers,
+) -> ProviderLoginStartHook {
+    Arc::new(move |event| {
+        let runtime = runtime.clone();
+        let extensions = Arc::clone(&extensions);
+        let bindings = Arc::clone(&bindings);
+        let live_bindings = Arc::clone(&live_bindings);
+        let reload = Arc::clone(&reload);
+        let handle_ledgers = handle_ledgers.clone();
+        Box::pin(async move {
+            let mut event = ExtensionEvent::ProviderLoginStart(event);
+            for (path, handler) in
+                raw_handlers_for_extensions(&extensions, &runtime, EventKind::ProviderLoginStart)
+            {
+                let handler = crate::extension_handle_ledger::owned_by(
+                    handle_ledgers.ledger_for(&path),
+                    handler,
+                );
+                let handler = with_provider_exclude_path(path.clone(), handler);
+                let context = match login_context(
+                    &extensions,
+                    &runtime,
+                    &bindings,
+                    &live_bindings,
+                    &reload,
+                ) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        report_login_error(&bindings, &path, error);
+                        continue;
+                    }
+                };
+                if let Err(error) = handler(&mut event, &context).await {
+                    report_login_error(&bindings, &path, error);
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+fn raw_handlers_for_extensions(
+    extensions: &[LoadedExtension],
+    runtime: &ExtensionRuntime,
+    kind: EventKind,
+) -> Vec<(String, ExtensionHandler)> {
+    let mut out = Vec::new();
+    for extension in extensions {
+        let loaded = extension.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
+        let live = runtime
+            .live_handlers(&extension.identity.path, kind)
+            .unwrap_or_default();
+        if loaded.is_empty() && live.is_empty() {
+            continue;
+        }
+        let start = out.len();
+        for handler in loaded {
+            out.push((extension.identity.path.clone(), handler.clone()));
+        }
+        for handler in live {
+            let pointer = Arc::as_ptr(&handler) as *const ();
+            if !out[start..]
+                .iter()
+                .any(|(_, seen): &(String, ExtensionHandler)| {
+                    Arc::as_ptr(seen) as *const () == pointer
+                })
+            {
+                out.push((extension.identity.path.clone(), handler));
+            }
+        }
+    }
+    out
+}
+
+fn login_context(
+    extensions: &[LoadedExtension],
+    runtime: &ExtensionRuntime,
+    bindings: &SharedLoginBindings,
+    live_bindings: &std::sync::Mutex<LiveBindings>,
+    reload: &ReloadState,
+) -> Result<ExtensionContext, ExtensionFailure> {
+    runtime.assert_active()?;
+    let mut context = bindings
+        .base_context
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    {
+        let live = live_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ui) = &live.ui {
+            context.ui = Arc::clone(ui);
+        }
+        if let Some((mode, has_ui)) = live.mode {
+            context.mode = mode;
+            context.has_ui = has_ui;
+        }
+    }
+    let actions = bindings
+        .context_actions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(actions) = actions {
+        // `base_context` is stored before `bind_context_actions` binds these on the runner's own context.
+        let prompt_actions = Arc::clone(&actions);
+        context.get_system_prompt_fn = Arc::new(move || prompt_actions.get_system_prompt());
+        let option_actions = Arc::clone(&actions);
+        context.get_system_prompt_options_fn =
+            Arc::new(move || option_actions.get_system_prompt_options());
+        context.session_manager = Arc::new(ContextSessionManager {
+            session: Arc::clone(&context.session_manager),
+            actions: Arc::clone(&actions),
+            runtime: runtime.clone(),
+            reload: Arc::clone(reload),
+            provider_runner: None,
+            errors: error_sink_from(&bindings.errors),
+        });
+        context.compaction_signal = Arc::new(std::sync::Mutex::new(None));
+    }
+    if let Some(actions) = context.session_manager.extension_context_actions() {
+        actions.assert_active()?;
+        context.model = actions.get_model();
+        context.service_tier = actions.get_service_tier();
+        context.effective_service_tier = actions.get_effective_service_tier();
+        context.scoped_models = actions.get_scoped_models();
+        context.agent_dir = actions.get_agent_dir();
+        context.signal = actions.get_signal();
+        context.steering_signal = actions.get_steering_signal();
+        context.thinking_level = actions.get_thinking_level();
+    }
+    context.loaded_extension_paths = extensions
+        .iter()
+        .map(|extension| extension.identity.resolved_path.clone())
+        .collect();
+    Ok(context)
+}
+
+fn error_sink_from(
+    sinks: &std::sync::Mutex<(Vec<ErrorListener>, Option<ErrorListener>)>,
+) -> ErrorListener {
+    let (listeners, session) = {
+        let sinks = sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (sinks.0.clone(), sinks.1.clone())
+    };
+    Arc::new(move |error: &ExtensionError| {
+        for listener in listeners.iter().chain(&session) {
+            listener(error);
+        }
+    })
+}
+
+fn report_login_error(bindings: &SharedLoginBindings, path: &str, error: ExtensionFailure) {
+    let error = ExtensionError::from_failure(path, EventKind::ProviderLoginStart.as_str(), &error);
+    error_sink_from(&bindings.errors)(&error);
+}
+
 struct ContextSessionManager {
     session: Arc<dyn SessionManager>,
     actions: Arc<dyn ExtensionContextActions>,
@@ -1201,8 +1367,18 @@ pub struct ExtensionRunner {
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
     /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
     pub tool_call_work: crate::tool_call_work::ToolCallWork,
+    /// Bindings a `provider_login_start` dispatch reads, shared with the hook the runtime holds so a
+    /// login that starts outside a runner call still sees the runner's UI, context and error sinks.
+    shared_login: Arc<SharedLoginBindings>,
+    /// Keeps the hook alive for as long as this runner exists; the runtime only holds a `Weak`.
+    login_start_guard: Arc<std::sync::Mutex<Option<ProviderLoginStartHook>>>,
     /// Cached flattened handler lists per event type (senpi eced5a9577).
     handler_entry_cache: Arc<std::sync::Mutex<BTreeMap<EventKind, Arc<CachedHandlerEntries>>>>,
+}
+struct SharedLoginBindings {
+    base_context: std::sync::Mutex<ExtensionContext>,
+    context_actions: std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>,
+    errors: std::sync::Mutex<(Vec<ErrorListener>, Option<ErrorListener>)>,
 }
 /// senpi `QUEUED_LIFECYCLE_EVENTS` plus the boundary events `emitBoundary` walks under the same budget.
 const fn is_budgeted_event(kind: EventKind) -> bool {
@@ -1269,6 +1445,23 @@ impl ExtensionRunner {
             crate::extension_handle_ledger::RunnerHandleLedgers::register_runner_extensions(
                 &extensions,
             );
+        let extensions = Arc::new(extensions);
+        let reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
+        let live_bindings: Arc<std::sync::Mutex<LiveBindings>> = Arc::default();
+        let shared_login = Arc::new(SharedLoginBindings {
+            base_context: std::sync::Mutex::new(context.clone()),
+            context_actions: std::sync::Mutex::new(None),
+            errors: std::sync::Mutex::new((Vec::new(), None)),
+        });
+        let login_hook = provider_login_start_hook(
+            Arc::clone(&extensions),
+            runtime.clone(),
+            Arc::clone(&shared_login),
+            Arc::clone(&live_bindings),
+            Arc::clone(&reload),
+            handle_ledgers.clone(),
+        );
+        runtime.set_provider_login_start(Some(Arc::downgrade(&login_hook)));
         let handler_entry_cache = Arc::new(std::sync::Mutex::new(BTreeMap::<
             EventKind,
             Arc<CachedHandlerEntries>,
@@ -1292,7 +1485,7 @@ impl ExtensionRunner {
                 crate::session_start_turn_gate::SessionStartTurnGate::new(Arc::new(|_| {})),
             ),
             reported_child_module_replacements: Arc::default(),
-            extensions: Arc::new(extensions),
+            extensions,
             runtime,
             events,
             factory_context: context.clone(),
@@ -1308,13 +1501,13 @@ impl ExtensionRunner {
             warning_listener: None,
             next_hook_index: 0,
             context_actions: None,
-            reload: Arc::new(std::sync::Mutex::new(None)),
+            reload,
             shutdown_budget: None,
             shutdown_quit_budget: None,
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
             runtime_factory: None,
             context_session_manager: Arc::new(std::sync::Mutex::new(None)),
-            live_bindings: Arc::default(),
+            live_bindings,
             session_error_listener: None,
             event_handler_budget: None,
             handler_stall_listener: None,
@@ -1322,6 +1515,8 @@ impl ExtensionRunner {
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
             tool_call_work: crate::tool_call_work::ToolCallWork::default(),
+            shared_login,
+            login_start_guard: Arc::new(std::sync::Mutex::new(Some(login_hook))),
             handler_entry_cache,
         }
     }
@@ -1441,6 +1636,14 @@ impl ExtensionRunner {
         runner.runtime_factory = self.runtime_factory.clone();
         runner.error_listeners = self.error_listeners.clone();
         runner.session_error_listener = self.session_error_listener.clone();
+        *runner
+            .shared_login
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (
+            runner.error_listeners.clone(),
+            runner.session_error_listener.clone(),
+        );
         runner.warning_listener = self.warning_listener.clone();
         runner.hook_observer = self.hook_observer.clone();
         runner.shutdown_budget = self.shutdown_budget.clone();
@@ -1464,6 +1667,11 @@ impl ExtensionRunner {
             inner: actions,
             gate: Arc::clone(&self.session_start_turns),
         }));
+        *self
+            .shared_login
+            .base_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context.clone();
         self.context = context;
         *self
             .context_session_manager
@@ -1481,6 +1689,11 @@ impl ExtensionRunner {
         self.context.get_system_prompt_options_fn =
             Arc::new(move || option_actions.get_system_prompt_options());
         self.context_actions = Some(Arc::clone(&actions));
+        *self
+            .shared_login
+            .context_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&actions));
         self.context.session_manager = Arc::new(ContextSessionManager {
             session: Arc::clone(&self.context.session_manager),
             actions,
@@ -1932,6 +2145,10 @@ impl ExtensionRunner {
     pub fn invalidate(&self, message: &str) {
         self.runtime.invalidate(message);
         self.events.clear();
+        *self
+            .login_start_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     pub async fn emit_removed_extensions(
         &mut self,
@@ -1946,11 +2163,22 @@ impl ExtensionRunner {
         }
     }
     pub fn on_error(&mut self, listener: ErrorListener) {
-        self.error_listeners.push(listener);
+        self.error_listeners.push(listener.clone());
+        self.shared_login
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .push(listener);
     }
     /// Replace the single session-bound error listener (pinned unsubscribe-then-`onError`).
     pub fn set_session_error_listener(&mut self, listener: Option<ErrorListener>) {
-        self.session_error_listener = listener;
+        self.session_error_listener = listener.clone();
+        self.shared_login
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = listener;
     }
     pub fn has_session_error_listener(&self) -> bool {
         self.session_error_listener.is_some()
@@ -2395,38 +2623,7 @@ impl ExtensionRunner {
         }
     }
     fn raw_handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
-        let mut out = Vec::new();
-        for e in self.extensions.iter() {
-            // Load-registered handlers stay authoritative; a late runtime registration (e.g. the
-            // OMO task component at SessionStart) adds to them instead of hiding them. Dedup by
-            // handler identity: `ExtensionApi::on` re-publishes the full registered list, which can
-            // already include the load-registered handlers, so a plain extend would double-dispatch.
-            // Extensions with no handler for `kind` are skipped without allocating.
-            let loaded = e.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
-            let live = self
-                .runtime
-                .live_handlers(&e.identity.path, kind)
-                .unwrap_or_default();
-            if loaded.is_empty() && live.is_empty() {
-                continue;
-            }
-            let start = out.len();
-            for handler in loaded {
-                out.push((e.identity.path.clone(), handler.clone()));
-            }
-            for handler in live {
-                let ptr = Arc::as_ptr(&handler) as *const ();
-                if !out[start..]
-                    .iter()
-                    .any(|(_, seen): &(String, ExtensionHandler)| {
-                        Arc::as_ptr(seen) as *const () == ptr
-                    })
-                {
-                    out.push((e.identity.path.clone(), handler));
-                }
-            }
-        }
-        out
+        raw_handlers_for_extensions(self.extensions.as_slice(), &self.runtime, kind)
     }
     /// Whether `cached` still matches the loaded and live handlers for this event.
     fn handler_entries_current(

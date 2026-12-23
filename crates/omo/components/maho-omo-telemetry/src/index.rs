@@ -22,6 +22,8 @@ pub struct SenpiTelemetryOptions {
     pub is_config_enabled: Option<crate::omo_native_component::ConfigEnabled>,
     /// Device-reported IANA zone; `None` reads `TZ` from the environment.
     pub time_zone: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// The device's UTC offset in minutes at session start; `None` reads the local clock.
+    pub utc_offset_minutes: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// The account home the shared-queue purge reads the persisted setting from.
     pub account_home_dir: Option<PathBuf>,
     /// Share of sessions that also send every raw `turn_completed`; tests pin it to 0 or 1.

@@ -8,6 +8,7 @@ autotests = false
 
 [dependencies]
 maho-ext-api = { path = "../../../maho-ext-api" }
+maho-omo-bundled-skills = { path = "../maho-omo-bundled-skills" }
 maho-ultrawork = { path = "../../../maho-ultrawork" }
 fancy-regex = "=0.16.2"
 regex = "=1.12.3"
@@ -15,6 +16,7 @@ regex = "=1.12.3"
 [dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt"] }
 serde_json = "=1.0.157"
+tempfile = "=3.27.0"
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@ use telemetry_core::{OtlpWireProjection, SpanAllowlist, WireAttributes};
 
 use crate::event_schemas::OMO_NATIVE_EVENT_SCHEMAS;
 pub use crate::otlp_events::is_otlp_event;
+use crate::otlp_value_list::{is_value_list_wire_key, known_value_list};
 use crate::pinned_model_ids::pinned_model_id;
 
 type Fields = &'static [(&'static str, &'static str)];
@@ -241,6 +242,14 @@ const EVENT_FIELDS: &[(&str, Fields)] = &[
                 "non_eval_saved_round_trips",
                 "omo.non_eval_saved_round_trips",
             ),
+            ("non_eval_wave_size_b1", "omo.non_eval_wave_size_b1"),
+            ("non_eval_wave_size_b2", "omo.non_eval_wave_size_b2"),
+            ("non_eval_wave_size_b3", "omo.non_eval_wave_size_b3"),
+            ("non_eval_wave_size_b4", "omo.non_eval_wave_size_b4"),
+            ("non_eval_wave_size_b5", "omo.non_eval_wave_size_b5"),
+            ("non_eval_wave_size_b6", "omo.non_eval_wave_size_b6"),
+            ("non_eval_wave_size_b7", "omo.non_eval_wave_size_b7"),
+            ("non_eval_wave_size_b8", "omo.non_eval_wave_size_b8"),
             ("non_eval_waves_multi", "omo.non_eval_waves_multi"),
             ("non_eval_waves_total", "omo.non_eval_waves_total"),
             ("schema_kind", "omo.schema_kind"),
@@ -293,15 +302,18 @@ const EVENT_FIELDS: &[(&str, Fields)] = &[
         "session_started",
         &[
             ("configured_provider_count", "omo.configured_provider_count"),
+            ("connected_account_count", "omo.connected_account_count"),
             ("cpu_count", "omo.cpu_count"),
             ("default_model", "omo.default_model"),
             ("default_provider", "omo.default_provider"),
             ("memory_bucket", "omo.memory_bucket"),
             ("model_count", "omo.model_count"),
             ("provider_count", "omo.provider_count"),
+            ("providers", "omo.providers"),
             ("session_role", "omo.session.role"),
             ("signed_in_provider_count", "omo.signed_in_provider_count"),
             ("reason", "omo.start_trigger"),
+            ("utc_offset_minutes", "omo.utc_offset_minutes"),
             ("$session_id", "session.id"),
         ],
     ),
@@ -580,6 +592,11 @@ pub fn project_otlp_event(event: &str, properties: &Map<String, Value>) -> WireA
             continue;
         }
         match value {
+            Some(Value::String(text)) if is_value_list_wire_key(wire) => {
+                if let Some(list) = known_value_list(wire, text) {
+                    attributes.insert((*wire).into(), list.into());
+                }
+            }
             Some(Value::String(text)) if MODEL_WIRE_KEYS.contains(wire) => {
                 attributes.insert((*wire).into(), pinned_model_id(text).into());
             }

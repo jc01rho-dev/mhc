@@ -67,6 +67,7 @@ async fn registered_startup_defers_preflight_until_host_callback_runs() {
     let component = InitDeepAdvisorComponent {
         state_dir: state.path().into(),
         skills_root: state.path().join("skills"),
+        env: None,
         process_start: 2.0,
         marker_mtime: Arc::new(move |_| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -119,6 +120,7 @@ async fn faux_component_runs_real_session_startup_and_turn() {
     let component = InitDeepAdvisorComponent {
         state_dir: state.path().into(),
         skills_root: state.path().join("skills"),
+        env: None,
         marker_mtime: Arc::new(|_| None),
         process_start: 2.0,
     };
@@ -287,6 +289,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
     let counting = InitDeepAdvisorComponent {
         state_dir: state.path().into(),
         skills_root: state.path().join("skills"),
+        env: None,
         process_start: 2.0,
         marker_mtime: Arc::new(move |_| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

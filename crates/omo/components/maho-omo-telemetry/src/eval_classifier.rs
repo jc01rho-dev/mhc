@@ -14,6 +14,8 @@ pub struct NonEvalWaveCounters {
     pub waves_multi: usize,
     pub joined_calls: usize,
     pub wave_size_histogram: String,
+    /// The same buckets as numbers, smallest wave size first: the wire carries these.
+    pub wave_size_buckets: Vec<usize>,
 }
 #[derive(Debug, Default, PartialEq)]
 pub struct WaveBucketSummary {
@@ -86,6 +88,7 @@ pub fn summarize_wave_buckets(waves: &[ClassifiableWave]) -> WaveBucketSummary {
             }
         }
     }
+    result.non_eval.wave_size_buckets = histogram.to_vec();
     result.non_eval.wave_size_histogram = histogram
         .iter()
         .map(usize::to_string)
@@ -200,9 +203,18 @@ mod tests {
             tool_names: vec!["bash".into(); size],
             span_ms: 1.0,
         });
+        let summary = summarize_wave_buckets(&waves);
+        assert_eq!(summary.non_eval.wave_size_histogram, "1:1:1:1:1:1:1:1");
+        // The wire carries the same buckets as integers; the collector joins them back into this string.
         assert_eq!(
-            summarize_wave_buckets(&waves).non_eval.wave_size_histogram,
-            "1:1:1:1:1:1:1:1"
+            summary
+                .non_eval
+                .wave_size_buckets
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(":"),
+            summary.non_eval.wave_size_histogram
         );
     }
     #[test]

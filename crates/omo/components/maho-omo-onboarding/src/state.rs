@@ -16,6 +16,63 @@ fn private_file(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
+fn open_new_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    private_file(&mut options).open(path)
+}
+
+pub(crate) fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes).and_then(|()| file.sync_all())
+}
+
+/// Creates `path` exclusively (mode 0600 on Unix) with `bytes`; a failed write removes it again.
+pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = open_new_private(path)?;
+    if let Err(error) = write_and_sync(&mut file, bytes) {
+        drop(file);
+        let _ignored = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn link_exclusive(staged: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(staged, path)
+}
+
+/// Creates `path` exclusively with its full content in one step: the bytes go to a private
+/// staged file that is then hard-linked into place (the link fails if `path` exists). A process
+/// that dies mid-write leaves only the staged file, never a partial marker, which would read as
+/// an older-format marker and mean "completed" forever. A failed link is reported rather than
+/// falling back to a direct write, because a direct write can leave a partial final marker.
+pub(crate) fn publish_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_exclusive_with(path, bytes, write_and_sync, link_exclusive)
+}
+
+pub(crate) fn publish_exclusive_with(
+    path: &Path,
+    bytes: &[u8],
+    write: fn(&mut fs::File, &[u8]) -> io::Result<()>,
+    link: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let published = (|| {
+        let mut file = open_new_private(&staged)?;
+        let written = write(&mut file, bytes);
+        drop(file);
+        written?;
+        link(&staged, path)
+    })();
+    // The staged name is private to this call; a leftover after a failed removal is inert.
+    let _ = fs::remove_file(&staged);
+    published
+}
+
 pub const COOLDOWN_DAYS: u64 = 7;
 /// The claim keeps its historical name: a marker an older engine wrote (no `claimedAt`) means completed.
 pub const ONBOARDING_MARKER: &str = "onboarding-completed";
@@ -28,15 +85,10 @@ pub fn claim_onboarding(state_dir: &Path) -> bool {
     if state_dir.join(COMPLETION_MARKER).exists() {
         return false;
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    let Ok(mut file) = private_file(&mut options).open(state_dir.join(ONBOARDING_MARKER)) else {
-        return false;
-    };
-    file.write_all(
-        json!({"claimedAt":jiff::Timestamp::now().to_string(),"version":2})
-            .to_string()
-            .as_bytes(),
+    let record = json!({"claimedAt":jiff::Timestamp::now().to_string(),"version":2});
+    publish_exclusive(
+        &state_dir.join(ONBOARDING_MARKER),
+        record.to_string().as_bytes(),
     )
     .is_ok()
 }
@@ -44,16 +96,13 @@ pub fn claim_onboarding(state_dir: &Path) -> bool {
 /// Records that onboarding finished; the first completion's time is kept (an existing record is left alone).
 pub fn complete_onboarding(state_dir: &Path) -> io::Result<()> {
     fs::create_dir_all(state_dir)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    match private_file(&mut options).open(state_dir.join(COMPLETION_MARKER)) {
-        Ok(mut file) => file.write_all(
-            json!({"completedAt":jiff::Timestamp::now().to_string(),"version":2})
-                .to_string()
-                .as_bytes(),
-        ),
+    let record = json!({"completedAt":jiff::Timestamp::now().to_string(),"version":2});
+    match create_exclusive(
+        &state_dir.join(COMPLETION_MARKER),
+        record.to_string().as_bytes(),
+    ) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+        other => other,
     }
 }
 

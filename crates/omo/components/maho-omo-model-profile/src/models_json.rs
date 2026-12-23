@@ -1,5 +1,5 @@
 //! Port of omo-senpi `components/model-profile/models-json.ts` at omo `v5.1.47`: one parse of
-//! `<agent_dir>/models.json` per process while the file is unchanged.
+//! `<agent_dir>/models.json` per profile query while the file is unchanged.
 //!
 //! Session start resolves several profiles and retries after auth-probe exclusions, and each pass
 //! used to re-read and re-parse the file. The stamp (modification time + size) keeps an edited file
@@ -38,6 +38,44 @@ struct FileStamp {
 fn cache() -> &'static Mutex<HashMap<PathBuf, CachedModelsJson>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedModelsJson>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Test probe: whether `<agent_dir>/models.json` is in this process's cache.
+pub fn models_json_cache_contains_for_tests(agent_dir: &Path) -> bool {
+    cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&agent_dir.join("models.json"))
+}
+
+/// Upstream `releaseModelsJson(agentDir)`: drops the cached parse of `<agent_dir>/models.json` so
+/// a finished profile query leaves nothing behind in this process.
+pub fn release_models_json(agent_dir: &Path) {
+    cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&agent_dir.join("models.json"));
+}
+
+/// Upstream `try { ... } finally { releaseModelsJson(agentDir) }`: held while a profile query owns
+/// the parse, so the release also runs when the owner is cancelled and its future dropped
+/// mid-await.
+pub struct ModelsJsonRelease {
+    agent_dir: PathBuf,
+}
+
+impl ModelsJsonRelease {
+    pub fn new(agent_dir: &Path) -> Self {
+        Self {
+            agent_dir: agent_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ModelsJsonRelease {
+    fn drop(&mut self) {
+        release_models_json(&self.agent_dir);
+    }
 }
 
 /// Upstream `fileStamp`: `None` when the file cannot be statted.

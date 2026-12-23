@@ -1,13 +1,18 @@
 use crate::support;
 
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use maho_ai::types::ModelThinkingLevel;
-use maho_ext_api::{EventKind, ExtensionEvent, ExtensionMode, ProviderAuthStatus, SessionReason};
+use maho_ext_api::{
+    EventKind, ExtensionEvent, ExtensionFuture, ExtensionMode, ModelRegistry, ProviderAuthStatus,
+    SessionReason, SessionStartEvent,
+};
 use maho_omo_model_profile::index::{
     MODEL_PROFILE_APPLIED_TYPE, MODEL_PROFILE_UNAVAILABLE_TYPE, MODEL_PROFILE_UNKNOWN_TYPE,
     ModelProfileComponent,
 };
+use maho_omo_model_profile::models_json::models_json_cache_contains_for_tests;
 use serde_json::json;
 use support::{PRIVATE_MARKER, TestRegistry, model};
 
@@ -1648,4 +1653,121 @@ async fn a_models_json_declared_provider_serves_a_builtin_lane_through_the_compo
     );
     assert_eq!(harness.first_details()["profile"], json!("daily-normal"));
     assert_eq!(harness.first_custom_type(), MODEL_PROFILE_APPLIED_TYPE);
+}
+
+#[tokio::test]
+async fn successive_model_profile_queries_leave_no_parsed_models_files_cached() {
+    let initial_agent_dir = tempfile::tempdir().expect("temp dir");
+    let mut harness = support::harness(
+        component(json!({"model_profile": "daily-normal"})),
+        Arc::new(TestRegistry::new(fixture(&[OPUS]))),
+        "session-0",
+        ExtensionMode::Rpc,
+        "/project",
+        initial_agent_dir.path().to_path_buf(),
+    );
+    for index in 0..4 {
+        let agent_dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(agent_dir.path().join("models.json"), r#"{"providers":{}}"#)
+            .expect("models.json");
+        harness.ctx = support::context_with(
+            harness.registry.clone(),
+            &format!("session-{index}"),
+            ExtensionMode::Rpc,
+            "/project",
+            agent_dir.path().to_path_buf(),
+            harness.logger.clone(),
+        );
+        harness.start(STARTUP, Some("settings")).await;
+        assert!(
+            !models_json_cache_contains_for_tests(agent_dir.path()),
+            "the profile query's parsed models.json does not outlive the query"
+        );
+    }
+    assert_eq!(
+        selectors(&harness.session_models()),
+        [
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+        ]
+    );
+}
+
+/// Credential resolution that never answers: the profile query parks inside the auth probe.
+struct PendingAuthRegistry {
+    models: Vec<maho_ai::model::Model>,
+}
+
+impl ModelRegistry for PendingAuthRegistry {
+    fn get_all(&self) -> Vec<maho_ai::model::Model> {
+        self.models.clone()
+    }
+    fn get_available(&self) -> Vec<maho_ai::model::Model> {
+        self.models.clone()
+    }
+    fn find(&self, provider: &str, id: &str) -> Option<maho_ai::model::Model> {
+        self.models
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .cloned()
+    }
+    fn has_configured_auth(&self, _model: &maho_ai::model::Model) -> bool {
+        true
+    }
+    fn get_api_key_for_provider<'a>(
+        &'a self,
+        _provider: &'a str,
+    ) -> ExtensionFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn get_provider_auth_for_slot<'a>(
+        &'a self,
+        _provider: &'a str,
+        _slot_name: Option<&'a str>,
+    ) -> ExtensionFuture<'a, Option<maho_ai::models::AuthResolution>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_profile_query_still_releases_its_models_json_parse() {
+    let agent_dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(agent_dir.path().join("models.json"), r#"{"providers":{}}"#)
+        .expect("models.json");
+    let mut harness = support::harness(
+        component(json!({"model_profile": "daily-normal"})),
+        Arc::new(TestRegistry::new(fixture(&[OPUS]))),
+        "session-cancel",
+        ExtensionMode::Rpc,
+        "/project",
+        agent_dir.path().to_path_buf(),
+    );
+    harness.ctx.model_registry = Arc::new(PendingAuthRegistry {
+        models: fixture(&[OPUS]),
+    });
+    let handler = Arc::clone(&harness.api.registered.handlers[&EventKind::SessionStart][0]);
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: STARTUP,
+        initial_model_provenance: Some("settings".to_owned()),
+        previous_session_file: None,
+        attended: None,
+    });
+    let mut query = handler(&mut event, &harness.ctx);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(query.as_mut().poll(&mut cx), Poll::Pending),
+        "the profile query parks at the pending auth probe"
+    );
+    assert!(
+        models_json_cache_contains_for_tests(agent_dir.path()),
+        "the parked query read and cached <agent_dir>/models.json"
+    );
+    drop(query);
+    assert!(
+        !models_json_cache_contains_for_tests(agent_dir.path()),
+        "dropping the cancelled query releases its models.json parse"
+    );
 }

@@ -112,7 +112,7 @@ impl ExtensionUiFactories for TestUi {
         Box::pin(async { Err("UI not available".into()) })
     }
 }
-fn context() -> ExtensionContext {
+pub(super) fn context() -> ExtensionContext {
     ExtensionContext {
         ui: Arc::new(TestUi),
         mode: ExtensionMode::Print,

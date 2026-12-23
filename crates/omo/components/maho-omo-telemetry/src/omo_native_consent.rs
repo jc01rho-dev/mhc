@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::index::SenpiTelemetryOptions;
 use crate::omo_native_session::{
-    OPTED_OUT_SESSION_HASH, is_omo_native_telemetry_config_enabled, is_omo_native_telemetry_enabled,
+    OPTED_OUT_SESSION_HASH, is_omo_native_telemetry_config_enabled,
+    is_omo_native_telemetry_enabled, with_account_home,
 };
 use crate::product_identity::hash_session_id;
 use crate::session_summary_purge::{ConfigSelection, config_selection_of, with_config_selection};
@@ -127,11 +128,15 @@ impl NativeConsent {
         self.is_consented(false)
     }
 
-    /// A record is sent, resumed or kept by its writer's config, with this process's own env opt-outs.
+    /// A record is sent, resumed or kept by its writer's config, with this process's own env opt-outs. A
+    /// selection naming no home is read from the injected account home, not this process's own (#14187).
     pub fn is_scope_consented(&self, scope: &ConsentScope) -> bool {
         let env = match &scope.config {
             None => self.env.clone(),
-            Some(selection) => with_config_selection(&self.env, selection),
+            Some(selection) => with_account_home(
+                &with_config_selection(&self.env, selection),
+                self.options.account_home_dir.as_deref(),
+            ),
         };
         is_omo_native_telemetry_enabled(&self.options, scope.cwd.as_deref().map(Path::new), &env)
     }

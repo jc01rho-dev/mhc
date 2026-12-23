@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
+use maho_omo_config_resolution::SenpiOmoConfigResult;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -119,6 +120,31 @@ pub fn native_install_hash(env: &BTreeMap<String, String>, state_dir: &Path) -> 
     Some(format!("{:x}", Sha256::digest(install_id.as_bytes())))
 }
 
+/// What the identity-hash gate reads: the env and the session's cwd (its omo config scope).
+pub struct IdentityHashConsentFacts<'a> {
+    pub env: &'a BTreeMap<String, String>,
+    pub cwd: Option<&'a str>,
+}
+
+fn load_config(facts: &IdentityHashConsentFacts<'_>) -> SenpiOmoConfigResult {
+    maho_omo_config_resolution::load_senpi_omo_config(omo_config_core::LoadOmoConfigOptions {
+        cwd: facts.cwd.map(str::to_string),
+        env: Some(facts.env.clone()),
+        ..Default::default()
+    })
+}
+
+fn hashes_allowed_for(facts: &IdentityHashConsentFacts<'_>, loaded: &SenpiOmoConfigResult) -> bool {
+    loaded.diagnostics.is_empty() && telemetry_allowed(facts.env, &loaded.config, facts.cwd)
+}
+
+/// The one gate for the install and session hashes, read fresh from the env and the omo config on
+/// disk. `prepare` collects the hashes through it and `submit` asks it again, so consent withdrawn in
+/// between is honored (#11638).
+pub fn identity_hashes_allowed(facts: &IdentityHashConsentFacts<'_>) -> bool {
+    hashes_allowed_for(facts, &load_config(facts))
+}
+
 fn telemetry_allowed(env: &BTreeMap<String, String>, config: &Value, cwd: Option<&str>) -> bool {
     let telemetry_env: HashMap<String, String> = env
         .iter()
@@ -152,19 +178,15 @@ fn home_dir(env: &BTreeMap<String, String>) -> PathBuf {
 }
 
 pub fn collect_host_sections(facts: &HostFacts) -> HostCollection {
-    let cwd_override = facts
-        .session
-        .as_ref()
-        .and_then(|session| session.cwd.clone());
-    let cwd_for_gate = cwd_override.clone();
-    let loaded =
-        maho_omo_config_resolution::load_senpi_omo_config(omo_config_core::LoadOmoConfigOptions {
-            cwd: cwd_override,
-            env: Some(facts.env.clone()),
-            ..Default::default()
-        });
-    let hashes_allowed = loaded.diagnostics.is_empty()
-        && telemetry_allowed(&facts.env, &loaded.config, cwd_for_gate.as_deref());
+    let gate = IdentityHashConsentFacts {
+        env: &facts.env,
+        cwd: facts
+            .session
+            .as_ref()
+            .and_then(|session| session.cwd.as_deref()),
+    };
+    let loaded = load_config(&gate);
+    let hashes_allowed = hashes_allowed_for(&gate, &loaded);
 
     let telemetry_env: HashMap<String, String> = facts
         .env

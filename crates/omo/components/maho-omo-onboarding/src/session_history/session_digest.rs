@@ -73,12 +73,29 @@ fn summarize_tools(records: &[TranscriptRecord]) -> (Vec<SessionToolUse>, Vec<St
     (tools, files)
 }
 
+/// Secret-like material in digest text is masked with the same scanner the memory store writes through
+/// (`memory_core::sync::redact`).
+fn redact_secret_like(text: &str) -> String {
+    memory_core::sync::redact::redact_secret_like_material(text)
+}
+
 /// A bounded, local-only summary of one session: the first request, the tools used, the files changed and
 /// the last assistant answer. Lists are cut first, then the two texts, until the JSON fits the byte cap.
+/// Every text field is redacted before it is clipped.
 pub fn build_session_digest(
     thread: &AgentSessionThread,
     records: &[TranscriptRecord],
     cwd: &str,
+) -> SessionDigest {
+    build_session_digest_with(thread, records, cwd, &redact_secret_like)
+}
+
+/// `build_session_digest` with the redactor the caller wants applied to every text field.
+pub fn build_session_digest_with(
+    thread: &AgentSessionThread,
+    records: &[TranscriptRecord],
+    cwd: &str,
+    redact: &dyn Fn(&str) -> String,
 ) -> SessionDigest {
     let first_user = thread.messages.iter().find(|m| m.role == MessageRole::User);
     let last_assistant = thread
@@ -86,19 +103,21 @@ pub fn build_session_digest(
         .iter()
         .rev()
         .find(|m| m.role == MessageRole::Assistant);
+    // Redact the whole text before clipping: a secret cut at the clip boundary would no longer
+    // match the redaction patterns and could survive in part.
     let request = clip(
-        first_user.map_or("", |m| m.text.as_str()),
+        &redact(first_user.map_or("", |m| m.text.as_str())),
         FIRST_REQUEST_CHARS,
     );
     let outcome = clip(
-        last_assistant.map_or("", |m| m.text.as_str()),
+        &redact(last_assistant.map_or("", |m| m.text.as_str())),
         OUTCOME_CHARS,
     );
     let (tools, all_files) = summarize_tools(records);
     let files: Vec<String> = all_files
         .iter()
         .take(MAX_FILES)
-        .map(|f| clip(f, MAX_PATH_CHARS).text)
+        .map(|f| clip(&redact(f), MAX_PATH_CHARS).text)
         .collect();
     let truncated = request.clipped
         || outcome.clipped
@@ -109,7 +128,7 @@ pub fn build_session_digest(
         source: thread.source,
         provider_session_id: thread.provider_session_id.clone(),
         cwd: cwd.to_owned(),
-        title: thread.title.clone(),
+        title: redact(&thread.title),
         model: thread.model.clone(),
         started_at: thread.created_at.clone(),
         last_active_at: thread.updated_at.clone(),
@@ -193,5 +212,73 @@ mod tests {
         assert!(digest.truncated);
         assert!(digest_byte_length(&digest) <= MAX_SESSION_DIGEST_BYTES);
         assert!(digest.first_request.ends_with('…') || digest.first_request.chars().count() < 1500);
+    }
+
+    /// Replaces every `sk-` key with at least 20 alphanumerics after it, like a real redactor that
+    /// recognises a token only when it is whole.
+    fn redact_keys(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("sk-") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 3..];
+            let len = tail
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(tail.len());
+            if len >= 20 {
+                out.push_str("[redacted]");
+            } else {
+                out.push_str(&rest[at..at + 3 + len]);
+            }
+            rest = &tail[len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_clip_is_still_redacted() {
+        // given a first request whose key straddles the 1500-character clip boundary
+        let key = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
+        let request = format!("{} {key} tail", "a".repeat(1480));
+        // when the thread is digested with a redactor that only recognises a whole key
+        let digest =
+            build_session_digest_with(&thread(&request, "Done."), &[], "/work/alpha", &redact_keys);
+        let first = digest.first_request;
+        // then no part of the key survives
+        assert!(!first.contains("sk-ABCDE"), "{first}");
+        assert!(first.contains("[redacted]"), "{first}");
+    }
+
+    #[test]
+    fn the_default_redactor_runs_before_the_clip() {
+        // given a private-key block whose begin line straddles the 1500-character clip boundary
+        let block = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----";
+        let request = format!("{} {block} tail", "a".repeat(1490));
+        // when the thread is digested
+        let digest = build_session_digest(&thread(&request, "Done."), &[], "/work/alpha");
+        // then the block was masked whole, so no part of it is in the clipped text
+        assert!(
+            !digest.first_request.contains("-----BEGIN"),
+            "{}",
+            digest.first_request
+        );
+        assert!(
+            digest.first_request.contains("***"),
+            "{}",
+            digest.first_request
+        );
+    }
+
+    #[test]
+    fn every_text_field_of_the_default_digest_is_redacted() {
+        let secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
+        let digest = build_session_digest(
+            &thread(&format!("key {secret}"), &format!("used {secret}")),
+            &[],
+            "/p",
+        );
+        assert_eq!(digest.first_request, "key ***");
+        assert_eq!(digest.outcome, "used ***");
     }
 }

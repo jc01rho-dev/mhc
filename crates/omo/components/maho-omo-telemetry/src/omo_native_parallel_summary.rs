@@ -50,7 +50,7 @@ pub fn build_parallelism_summary(snapshot: &ParallelSessionSnapshot, hash: &str)
         })
         .collect();
     let counters = &snapshot.assembly.counters;
-    Some(json!({
+    let mut summary = json!({
         "$session_id":hash,"clock_anomalies":counters.clock_anomalies,"dropped_calls":counters.dropped_calls,
         "eval_execution_detached_count":eval.detached_count,"eval_execution_event_bus_available":snapshot.eval_execution_event_bus_available,"eval_execution_event_count":eval.event_count,"eval_execution_event_rejected_count":eval.rejected_count,"eval_execution_ok_count":eval.ok_count,
         "eval_nested_tool_call_count":eval.nested_tool_call_count,"eval_nested_tool_call_error_count":eval.nested_tool_call_error_count,"eval_nested_tool_call_ok_count":eval.nested_tool_call_ok_count,"eval_nested_tool_call_pending_count":eval.nested_tool_call_pending_count,
@@ -59,7 +59,13 @@ pub fn build_parallelism_summary(snapshot: &ParallelSessionSnapshot, hash: &str)
         "mixed_non_eval_joined_calls":buckets.mixed_non_eval_joined_calls,"mixed_waves":buckets.mixed_waves,"modeled_wallclock_saved_ms":waves.iter().map(|w|modeled_wall_clock_saved_ms(w).value_ms).sum::<f64>(),
         "non_eval_joined_calls":buckets.non_eval.joined_calls,"non_eval_saved_round_trips":saved_round_trips(&waves),"non_eval_wave_size_histogram":buckets.non_eval.wave_size_histogram,"non_eval_waves_multi":buckets.non_eval.waves_multi,"non_eval_waves_total":buckets.non_eval.waves_total,
         "schema_kind":"parallelism_v2","upper_bound_saved_ms":waves.iter().map(|w|upper_bound_saved_ms(w).value_ms).sum::<f64>()
-    }))
+    });
+    if let Some(object) = summary.as_object_mut() {
+        for (index, count) in buckets.non_eval.wave_size_buckets.iter().enumerate() {
+            object.insert(format!("non_eval_wave_size_b{}", index + 1), json!(*count));
+        }
+    }
+    Some(summary)
 }
 pub type SummaryCapture = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub fn register_omo_native_parallel_summary(
@@ -202,6 +208,12 @@ mod tests {
         call(&mut r, "c", "read", 2100.0, 2400.0);
         let p = build_parallelism_summary(&r.snapshot("s").unwrap(), "hash").unwrap();
         assert_eq!(p["non_eval_wave_size_histogram"], "1:1:0:0:0:0:0:0");
+        assert_eq!(p["non_eval_wave_size_b1"], 1);
+        assert_eq!(p["non_eval_wave_size_b2"], 1);
+        for bucket in 3..=8 {
+            let key = format!("non_eval_wave_size_b{bucket}");
+            assert_eq!(p[key.as_str()], 0, "b{bucket}");
+        }
     }
     #[test]
     fn cap_accounting() {

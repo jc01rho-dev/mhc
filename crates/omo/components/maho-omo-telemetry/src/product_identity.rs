@@ -125,10 +125,13 @@ pub fn selected_skill_names(skills_root: &Path) -> Vec<String> {
     staged_skill_names(skills_root).unwrap_or_else(pinned_skill_names)
 }
 static FALLBACK_SALTS: OnceLock<Mutex<HashMap<PathBuf, [u8; 32]>>> = OnceLock::new();
-pub fn get_omo_native_state_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
+/// `<agentDir>` resolved from the injected environment, the same owner the telemetry and session
+/// log paths resolve beneath.
+pub fn get_omo_agent_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
     crate::index::get_senpi_agent_dir(env)
-        .join("omo-senpi")
-        .join("omo-native")
+}
+pub fn get_omo_native_state_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
+    get_omo_agent_dir(env).join("omo-senpi").join("omo-native")
 }
 pub fn hash_session_id(raw: &str, state_dir: &Path) -> std::io::Result<String> {
     let path = state_dir.join("session-id-salt");
@@ -197,7 +200,10 @@ pub fn mask_provider_and_model(provider: &str, model: &str) -> (String, String) 
 }
 
 /// Schema version shared by every native client.
-pub const OMO_NATIVE_SCHEMA_VERSION: u32 = 4;
+///
+/// v5: the collector path carries what the direct PostHog rows carry — the client's own PostHog property
+/// names, the provider and account lists, `utc_offset_minutes` and the wave-size buckets.
+pub const OMO_NATIVE_SCHEMA_VERSION: u32 = 5;
 
 const INSTALL_ID_FILE_NAME: &str = "install-id";
 
@@ -732,6 +738,10 @@ mod identity_tests {
             .join(":");
         assert_eq!(widest.len(), 39);
         assert!(widest.len() <= 64);
+    }
+    #[test]
+    fn schema_version_is_five() {
+        assert_eq!(OMO_NATIVE_SCHEMA_VERSION, 5);
     }
     #[test]
     fn static_allowlists_unique() {
