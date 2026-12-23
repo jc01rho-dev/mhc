@@ -2571,7 +2571,17 @@ impl SessionManager {
             .map_err(std::io::Error::other)?;
         crate::session_write_reservation::reserve_session_write(&session_file);
         if let Some(expected) = self.deferred_migration_hash.clone() {
-            let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            // senpi#8483: the entry stays in memory and the old file stays whole; say why nothing was written.
+            let still_deferred = |error: std::io::Error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Session migration deferred. Restore write access to the session directory before appending: {error}"
+                    ),
+                )
+            };
+            let _lock = crate::session_file_lock::lock_transcript(&session_file)
+                .map_err(still_deferred)?;
             let on_disk = hash_file_raw_bytes(&session_file)?;
             if on_disk != expected {
                 return Err(std::io::Error::other(
@@ -2586,7 +2596,7 @@ impl SessionManager {
                     self.flushed = true;
                     return Err(error);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(still_deferred(error)),
             }
             self.deferred_migration_hash = None;
             self.flushed = true;
