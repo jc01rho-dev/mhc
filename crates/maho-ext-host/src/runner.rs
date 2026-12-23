@@ -809,6 +809,10 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.has_pending_messages()
     }
+    fn last_agent_end_continuation(&self) -> Option<&'static str> {
+        self.active();
+        self.actions.last_agent_end_continuation()
+    }
     fn request_reload(&self) -> ExtensionFuture<'_, ()> {
         let actions = self.actions.clone();
         Box::pin(async move {
