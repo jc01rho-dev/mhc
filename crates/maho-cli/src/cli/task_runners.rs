@@ -221,6 +221,13 @@ pub fn live_parent_registry(
 pub fn native_child_session_manager(
     child: &senpi_task::runners::in_process::child_options::ChildSessionOptions,
 ) -> Result<maho_core::session_manager::SessionManager, senpi_task::host::HostError> {
+    // An ephemeral child keeps no transcript (senpi#8850): it runs on an in-memory session.
+    if !child.session_manager.is_persisted() {
+        return Ok(maho_core::session_manager::SessionManager::in_memory(
+            &child.cwd, None, None,
+        ));
+    }
+    super::default_extensions::register_history_load_folds();
     maho_core::session_manager::SessionManager::open(
         &child.session_manager.session_file().to_string_lossy(),
         Some(child.session_manager.session_dir()),

@@ -1632,9 +1632,21 @@ impl Editor {
                     self.try_trigger_autocomplete(false);
                 }
             }
+        } else if is_whitespace_char(character) && self.is_unquoted_path_picker() {
+            // The space ends the path; re-querying would find an empty token and list the working directory.
+            self.cancel_autocomplete();
         } else {
             self.update_autocomplete();
         }
+    }
+
+    /// senpi `isUnquotedPathPicker`: an unquoted @ mention or a Tab path list; quoted paths may contain spaces.
+    fn is_unquoted_path_picker(&self) -> bool {
+        let prefix = self.autocomplete_prefix.as_str();
+        if prefix.starts_with('"') || prefix.starts_with("@\"") {
+            return false;
+        }
+        prefix.starts_with('@') || self.autocomplete_state == Some(AutocompleteState::Force)
     }
 
     fn handle_paste(&mut self, pasted_text: &str) {

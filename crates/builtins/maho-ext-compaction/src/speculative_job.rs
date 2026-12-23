@@ -1,5 +1,8 @@
 use maho_ai::utils::abort::AbortController;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Debug)]
 pub struct JobSettlement<R, E> {
@@ -15,6 +18,7 @@ pub struct SpeculativeJob<S, R, E> {
     pub armed_at_tokens: u64,
     settlement: Arc<Mutex<Option<JobSettlement<R, E>>>>,
     completion: tokio::sync::watch::Receiver<bool>,
+    idle_apply_in_flight: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +176,26 @@ pub fn claim_live_warm_job(
     job.take()
 }
 
+/// senpi `idleApplyInFlight`: held while the idle path applies this job; dropping it (refusal,
+/// error, panic) releases the job for the next offer.
+pub struct IdleApplyClaim(Arc<AtomicBool>);
+
+impl Drop for IdleApplyClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<S, R, E> SpeculativeJob<S, R, E> {
+    /// `None` while another offer of this job is being applied.
+    pub fn try_claim_idle_apply(&self) -> Option<IdleApplyClaim> {
+        self.idle_apply_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| IdleApplyClaim(Arc::clone(&self.idle_apply_in_flight)))
+    }
+}
+
 impl<S, R: Clone, E: Clone> SpeculativeJob<S, R, E> {
     pub async fn cancel(&self) -> JobSettlement<R, E> {
         self.controller.abort(None);
@@ -221,6 +245,7 @@ pub fn track_speculative_job<S, R: Send + 'static, E: Send + 'static>(
         armed_at_tokens,
         settlement,
         completion,
+        idle_apply_in_flight: Arc::new(AtomicBool::new(false)),
     }
 }
 

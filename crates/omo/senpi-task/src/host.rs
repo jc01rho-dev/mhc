@@ -12,6 +12,23 @@ pub struct HostError {
     pub message: String,
 }
 
+/// Options for a blocking one-shot live catalog refresh (omo #16731/#16732), the fork analog of
+/// senpi `modelRuntime.refresh({ allowNetwork, force, signal })`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CatalogRefreshOptions {
+    /// `false` when an OFFLINE env var is set: the refresh stays on stored catalogs.
+    pub allow_network: bool,
+    /// Bypass provider freshness windows so a persisted extension catalog is re-read.
+    pub force: bool,
+}
+
+/// The settled refresh: per-provider non-fatal errors; an empty list is a clean refresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogRefreshReport {
+    /// `(provider id, error message)` for providers whose refresh failed.
+    pub errors: Vec<(String, String)>,
+}
+
 /// The host's model registry (`SenpiModelRegistryPort` in TypeScript).
 ///
 /// `get_available` returns the auth-filtered model list the machine can actually call, while
@@ -23,6 +40,22 @@ pub trait SenpiModelRegistry: Send + Sync {
     fn get_available(&self) -> Result<Value, HostError>;
     /// The catalog entry for `provider`/`model_id`, when one exists.
     fn find(&self, provider: &str, model_id: &str) -> Option<Value>;
+    /// Fork analog of the TS `typeof modelRuntime.refresh === "function"` probe: `true` when this
+    /// registry exposes a refreshable live runtime. Defaults to no refreshable catalog.
+    fn catalog_refresh_supported(&self) -> bool {
+        false
+    }
+    /// Blocking forced catalog refresh. Async hosts bridge their runtime onto a worker thread.
+    /// Only called when [`Self::catalog_refresh_supported`] is `true`; the default reports the
+    /// unsupported runtime the TS structural probe returns as `undefined`.
+    fn refresh_catalog_blocking(
+        &self,
+        _options: CatalogRefreshOptions,
+    ) -> Result<CatalogRefreshReport, HostError> {
+        Err(HostError {
+            message: "model catalog refresh is not supported by this model registry".to_string(),
+        })
+    }
 }
 
 /// A registry model that passed the boundary checks.

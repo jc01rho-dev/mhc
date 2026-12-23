@@ -185,7 +185,7 @@ impl ScrollBuffer {
 }
 
 /// Upstream `nonBlankRows(terminal)`: rows of the full buffer (scrollback included).
-fn buffer_rows(terminal: &CountingTerminal) -> Vec<String> {
+pub(crate) fn buffer_rows(terminal: &CountingTerminal) -> Vec<String> {
     let mut buffer = ScrollBuffer::new(terminal.columns, terminal.rows);
     buffer.write(&terminal.out);
     buffer.non_blank_rows()

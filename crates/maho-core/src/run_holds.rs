@@ -20,6 +20,13 @@ pub enum InheritResult {
     WrongParent,
 }
 #[derive(Debug, PartialEq, Eq)]
+pub enum CancelInheritedResult {
+    Released,
+    Stale,
+    WrongParent,
+    NotHeld,
+}
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReleaseInheritedResult {
     Released { other_hold_live: bool },
     Stale,
@@ -104,10 +111,14 @@ impl<'a> RunHolds<'a> {
         {
             return Ok(InheritResult::WrongParent);
         }
-        let high_water = current
-            .as_ref()
-            .map_or(0, |owner| owner.high_water)
-            .max(parent_pause_seq);
+        if let Some(owner) = current.as_ref()
+            && parent_pause_seq <= owner.high_water
+        {
+            return Ok(InheritResult::Inherited {
+                child_seq: self.ledger.current_pause_seq(),
+            });
+        }
+        let high_water = parent_pause_seq;
         let raised = current.is_some();
         // A raised pause replaces the held record in place: the session never stops being held (senpi#3944).
         let data = Some(json!(InheritedData {
@@ -125,6 +136,27 @@ impl<'a> RunHolds<'a> {
         Ok(InheritResult::Inherited {
             child_seq: self.ledger.current_pause_seq(),
         })
+    }
+    /// senpi#8949 (b832270fae): cancellation retires only the run's inherited hold; even direct
+    /// Stops observed before it survive.
+    pub fn cancel_inherited(
+        &mut self,
+        parent_session_id: &str,
+        parent_pause_seq: u64,
+        run_ref: &RunRef,
+    ) -> Result<CancelInheritedResult, String> {
+        let Some(owner) = self.inherited_owner() else {
+            return Ok(CancelInheritedResult::NotHeld);
+        };
+        if owner.parent_session_id != parent_session_id {
+            return Ok(CancelInheritedResult::WrongParent);
+        }
+        if owner.high_water != parent_pause_seq || owner.run_ref != *run_ref {
+            return Ok(CancelInheritedResult::Stale);
+        }
+        self.ledger
+            .release(&["inherited_hold".into()], HoldReleaseCause::RunCancelled)?;
+        Ok(CancelInheritedResult::Released)
     }
     pub fn release_inherited(
         &mut self,
@@ -306,5 +338,72 @@ mod tests {
             RunHolds::new(&mut reopened).release_inherited("parent", 1, 9),
             Ok(ReleaseInheritedResult::Stale)
         );
+    }
+
+    #[test]
+    fn cancel_inherited_retires_only_matching_run_and_keeps_direct_stops() {
+        let mut ledger = ledger();
+        let mut holds = RunHolds::new(&mut ledger);
+        let run = RunRef {
+            kind: "task".into(),
+            id: "child".into(),
+        };
+        assert!(matches!(
+            holds.inherit("parent", 2, run.clone()),
+            Ok(InheritResult::Inherited { .. })
+        ));
+        holds.stamp();
+        // A stale pause_for_run cannot retarget the latest inherited hold's run_ref.
+        assert!(matches!(
+            holds.inherit(
+                "parent",
+                1,
+                RunRef {
+                    kind: "task".into(),
+                    id: "old".into(),
+                }
+            ),
+            Ok(InheritResult::Inherited { .. })
+        ));
+        assert_eq!(
+            holds.cancel_inherited("foreign", 2, &run),
+            Ok(CancelInheritedResult::WrongParent)
+        );
+        assert_eq!(
+            holds.cancel_inherited("parent", 1, &run),
+            Ok(CancelInheritedResult::Stale)
+        );
+        assert_eq!(
+            holds.cancel_inherited(
+                "parent",
+                2,
+                &RunRef {
+                    kind: "dag".into(),
+                    id: "child".into(),
+                }
+            ),
+            Ok(CancelInheritedResult::Stale)
+        );
+        assert_eq!(
+            holds.cancel_inherited(
+                "parent",
+                2,
+                &RunRef {
+                    kind: "task".into(),
+                    id: "other".into(),
+                }
+            ),
+            Ok(CancelInheritedResult::Stale)
+        );
+        assert_eq!(
+            holds.cancel_inherited("parent", 2, &run),
+            Ok(CancelInheritedResult::Released)
+        );
+        assert_eq!(
+            holds.cancel_inherited("parent", 2, &run),
+            Ok(CancelInheritedResult::NotHeld)
+        );
+        let remaining: Vec<HoldKind> = ledger.holds().into_iter().map(|h| h.kind).collect();
+        assert_eq!(remaining, vec![HoldKind::SessionHold]);
     }
 }

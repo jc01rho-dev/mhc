@@ -8,11 +8,18 @@ use crate::schedule::runner_lease::{SessionHold, hold_session_file_with_endpoint
 use crate::session_manager::SessionManager;
 use serde_json::Value;
 
+/// senpi `hasAssistantReply`: whether the history holds an assistant message, including one before
+/// the last compaction. Folded over the whole history and seeded at the initial load (`foldAtLoad`).
+pub static HAS_ASSISTANT_REPLY: crate::session_history_reduce::HistoryReducer<bool> =
+    crate::session_history_reduce::HistoryReducer {
+        initial: || false,
+        add: |seen, entry| *seen = *seen || is_assistant_message(entry),
+    };
+
 /// A persisted session is written to disk with its first assistant message, so one that has an assistant
 /// message and no file was moved away after it was read (senpi `wasFlushed`).
 pub fn was_flushed(session_manager: &SessionManager) -> bool {
-    // senpi#7967: stops at the first assistant message instead of holding every body of the session at once.
-    session_manager.any_entry(&is_assistant_message)
+    session_manager.reduce_history(&HAS_ASSISTANT_REPLY)
 }
 
 fn is_assistant_message(entry: &Value) -> bool {
@@ -99,6 +106,19 @@ mod tests {
             .position(is_assistant_message)
             .expect("an assistant message");
         assert_eq!(read.get(), messages_before_first_assistant + 1);
+    }
+
+    // senpi `hasAssistantReply`: the reply may precede the last compaction, and the fold remembers it
+    // over the whole history.
+    #[test]
+    fn an_assistant_reply_before_the_last_compaction_stays_flushed() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({"role":"user","content":"one","timestamp":1}));
+        manager.append_message(json!({"role":"assistant","content":[],"timestamp":2}));
+        let kept = manager.append_message(json!({"role":"user","content":"two","timestamp":3}));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("summary", &kept_id, 10, None, None, None);
+        assert!(was_flushed(&manager));
     }
 
     #[test]

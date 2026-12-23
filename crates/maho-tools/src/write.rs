@@ -42,7 +42,9 @@ pub async fn read_local_write_baseline_checked(path: &Path) -> Result<WriteBasel
             if error.io_kind == Some(std::io::ErrorKind::NotFound) {
                 return Ok(WriteBaseline::Missing);
             }
-            if error.is_filesystem_not_answering() {
+            if error.is_filesystem_not_answering()
+                || error.code == maho_machine_ops::OpErrorCode::PolicyDenied
+            {
                 return Err(crate::path_utils::machine_op_error_to_tool_error(error));
             }
             return Ok(WriteBaseline::Unavailable);

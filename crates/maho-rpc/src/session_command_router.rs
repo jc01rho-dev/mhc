@@ -31,6 +31,7 @@ pub struct HandoffDrain {
     /// session (senpi `RouterContext.handoffGraceMs`). Unset until a drain resolves it: a drain begun without one
     /// never abandons a preflight.
     grace_ms: Option<f64>,
+    retire_ms: Option<f64>,
 }
 impl HandoffDrain {
     pub fn begin(&mut self) {
@@ -64,13 +65,38 @@ impl HandoffDrain {
     pub fn set_grace_ms(&mut self, grace_ms: f64) {
         self.grace_ms = Some(grace_ms);
     }
-    /// Whether the drain has waited the whole handoff grace on an unsettled preflight, so it is abandoned
-    /// instead of pinning this generation (senpi `abandonOverduePreflights`, senpi#8061).
-    pub fn preflight_overdue(&self, now: f64) -> bool {
+    /// The retirement deadline the supervisor applies to this drain (senpi#8511 `handoffRetireMs`).
+    pub fn set_retire_ms(&mut self, retire_ms: f64) {
+        self.retire_ms = Some(retire_ms);
+    }
+    /// Whether this drain has run for its whole handoff grace (senpi `pastHandoffGrace`, senpi#8514).
+    pub fn past_grace(&self, now: f64) -> bool {
         self.draining
-            && self
-                .grace_ms
-                .is_some_and(|grace| now - self.drain_started_at.unwrap_or(now) >= grace)
+            && matches!((self.grace_ms, self.drain_started_at), (Some(grace), Some(started)) if now - started >= grace)
+    }
+    /// Whether the drain has waited the whole handoff grace (senpi#8061).
+    pub fn preflight_overdue(&self, now: f64) -> bool {
+        self.past_grace(now)
+    }
+    /// senpi#8514 `abandonOverduePreflights`: a preflight first seen at `since` is overdue after its
+    /// own grace, or for every preflight once the drain is one grace short of its retirement deadline.
+    pub fn preflight_overdue_since(&self, since: f64, now: f64) -> bool {
+        let Some((retiring, grace)) = self.preflight_overdue_check(now) else {
+            return false;
+        };
+        retiring || now - since >= grace
+    }
+    /// Snapshot `(retiring, grace)` for lock-free per-preflight overdue checks.
+    pub fn preflight_overdue_check(&self, now: f64) -> Option<(bool, f64)> {
+        let (true, Some(grace), Some(started)) =
+            (self.draining, self.grace_ms, self.drain_started_at)
+        else {
+            return None;
+        };
+        let retiring = self
+            .retire_ms
+            .is_some_and(|retire| now - started >= retire - grace);
+        Some((retiring, grace))
     }
     /// Park what has settled, and exit once the host holds nothing. A busy accepted open
     /// (`active_open`) blocks the pass, exactly as senpi's `activeRequests.has(undefined)` guard
@@ -156,6 +182,26 @@ mod drain_tests {
             "counted from the new start"
         );
         assert!(drain.preflight_overdue(5_010.));
+    }
+    #[test]
+    fn per_preflight_age_uses_own_grace_and_caps_one_grace_before_retirement() {
+        let mut drain = HandoffDrain::default();
+        drain.set_grace_ms(1_000.);
+        drain.set_retire_ms(3_000.);
+        drain.begin_at(10_000.);
+        assert!(!drain.past_grace(10_999.));
+        assert!(drain.past_grace(11_000.));
+        // Preflight seen at 11_100 (after drain grace) still gets its own 1_000ms grace while retirement is >1 grace away.
+        assert!(!drain.preflight_overdue_since(11_100., 11_500.));
+        assert!(!drain.preflight_overdue_since(11_100., 11_999.));
+        // Once drain reaches retire - grace (12_000), every preflight is overdue even if just seen.
+        assert!(drain.preflight_overdue_since(11_950., 12_000.));
+        // Without retirement cap, only the preflight's own age triggers.
+        let mut uncapped = HandoffDrain::default();
+        uncapped.set_grace_ms(1_000.);
+        uncapped.begin_at(10_000.);
+        assert!(!uncapped.preflight_overdue_since(11_100., 12_099.));
+        assert!(uncapped.preflight_overdue_since(11_100., 12_100.));
     }
 }
 #[derive(Default)]

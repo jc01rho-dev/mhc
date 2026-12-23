@@ -952,3 +952,48 @@ fn incremental_tail_cache_reads_appended_rows_and_reloads_on_shrink_or_mtime_cha
     assert_eq!(after_same_size.len(), 1);
     assert_eq!(after_same_size[0].source_message_id(), "msg-b");
 }
+
+#[test]
+fn get_state_recomputes_unreflected_bytes_from_current_transcript() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let journal = create_journal(temp.path());
+    let first = TranscriptEntry::Text(crate::journal::entries::TextTranscriptEntry::new(
+        "assistant",
+        "first reflected answer",
+        "2026-08-09T12:00:00.000Z",
+        "line-a",
+        "msg-a",
+    ));
+    journal.append(&[first]).unwrap();
+    let mut initial = journal.get_state().unwrap();
+    initial.reflected_through_message_id = Some("msg-a".into());
+    initial.reflected_through_byte_offset = None;
+    initial.unreflected_bytes = Some(0);
+    std::fs::write(
+        &journal.state_path,
+        serde_json::to_string_pretty(&initial).unwrap(),
+    )
+    .unwrap();
+
+    let unreflected = TranscriptEntry::Text(crate::journal::entries::TextTranscriptEntry::new(
+        "user",
+        "new message after reflection",
+        "2026-08-09T12:01:00.000Z",
+        "line-b",
+        "msg-b",
+    ));
+    let line = format!("{}\n", serde_json::to_string(&unreflected).unwrap());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal.transcript_path)
+        .unwrap()
+        .write_all(line.as_bytes())
+        .unwrap();
+
+    let state = journal.get_state().unwrap();
+    assert!(
+        state.unreflected_bytes.is_some_and(|bytes| bytes > 0),
+        "get_state must recompute unreflected_bytes from transcript entries: {state:?}"
+    );
+}

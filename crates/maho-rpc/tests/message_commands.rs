@@ -421,3 +421,81 @@ async fn an_unknown_command_prompt_is_refused_with_a_resend_hint() {
     .expect("the confirmed message reaches the model context");
     session.dispose().await;
 }
+
+/// `#8834`: the public prompt record admits the same binary parts a session persists, and the user
+/// turn keeps them after the text block.
+#[tokio::test]
+async fn an_rpc_prompt_accepts_native_media_and_retains_the_parts_on_the_user_turn() {
+    let temp = tempfile::tempdir().expect("root");
+    let cwd = temp.path().to_string_lossy().into_owned();
+    let directory = temp.path().join("sessions");
+    let manager = SessionManager::create(&cwd, Some(directory.to_str().expect("directory")), None);
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("model");
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        providers: Some(vec![provider.provider.clone()]),
+        ..Default::default()
+    })
+    .expect("valid model runtime");
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(cwd),
+        model_runtime: Some(runtime),
+        model: Some(model),
+        session_manager: Some(manager),
+        settings_manager: Some(SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        )),
+        no_tools: Some(NoToolsMode::All),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session;
+    let content = json!([
+        {"type":"audio","mimeType":"audio/wav","data":"AQID"},
+        {"type":"video","mimeType":"video/mp4","data":"BAUG"}
+    ]);
+    let refused = command(
+        &session,
+        json!({
+            "type":"prompt",
+            "message":"inspect",
+            "content":[{"type":"audio","mimeType":"video/mp4","data":"AQID"}]
+        }),
+    )
+    .await;
+    assert_eq!(refused["success"], false, "response: {refused}");
+    assert!(session.messages().is_empty(), "a refused part ran no turn");
+    provider.append_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let accepted = command(
+        &session,
+        json!({"type":"prompt","message":"inspect","content":content}),
+    )
+    .await;
+    assert_eq!(accepted["success"], true, "response: {accepted}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("the prompt turn settles");
+    let users: Vec<_> = session
+        .messages()
+        .into_iter()
+        .filter(|message| message.role() == "user")
+        .collect();
+    assert_eq!(users.len(), 1);
+    let value = serde_json::to_value(&users[0]).expect("user payload");
+    assert_eq!(
+        value["content"],
+        json!([
+            {"type":"text","text":"inspect"},
+            {"type":"audio","mimeType":"audio/wav","data":"AQID"},
+            {"type":"video","mimeType":"video/mp4","data":"BAUG"}
+        ])
+    );
+    session.dispose().await;
+}

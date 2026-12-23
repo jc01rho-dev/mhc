@@ -3,7 +3,7 @@
 //! back through one channel that `poll` drains once per frame, so the TUI loop never blocks on the
 //! endpoint; only `connect` and `close` block.
 use crate::{
-    attach_client::{AttachClient, RequestError},
+    attach_client::{AttachClient, AttachRequestOptions, CancelSignal, RequestError},
     attach_dialogs::{AttachDialogs, AttachEditorHost},
     chat_viewport::{ChatViewportOptions, create_chat_viewport},
     components::{
@@ -24,12 +24,79 @@ use std::{
     collections::VecDeque,
     path::Path,
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicBool, mpsc},
+    time::{Duration, Instant},
 };
 
 /// What an attached TUI declares in `set_client_info`; it renders tool arguments only from
 /// `toolcall_end`. Secret input is not declared: this view cannot mask typed text.
 pub const ATTACH_CLIENT_CAPABILITIES: [&str; 3] = ["interactive_user", "question", "grant_select"];
+
+/// Capped backoff after a timed-out idempotent `get_entries` read (senpi#8484).
+const HISTORY_RETRY_BASE_MS: u64 = 1_000;
+const HISTORY_RETRY_MAX_MS: u64 = 5_000;
+
+fn sleep_with_cancel(ms: u64, signal: &CancelSignal, client: &AttachClient) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if signal.is_cancelled() || !client.is_connected() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+/// Requests idempotent `get_entries` history, retrying a timed-out attempt with capped backoff
+/// while the view stays attached (senpi#8484). A late answer to a timed-out id is dropped by the
+/// client because its pending entry is gone.
+fn history_with_retry(
+    client: &AttachClient,
+    command: Value,
+    deadline_ms: Option<u64>,
+    retry_base_ms: u64,
+    retry_max_ms: u64,
+    signal: &CancelSignal,
+    mut on_timeout: impl FnMut(u32),
+) -> Result<Value, String> {
+    let mut attempt: u32 = 1;
+    loop {
+        if signal.is_cancelled() {
+            return Err("History load interrupted".to_owned());
+        }
+        match client.request_with_options(
+            command.clone(),
+            AttachRequestOptions {
+                deadline_ms,
+                signal: Some(signal.clone()),
+            },
+        ) {
+            Ok(response) => return Ok(response),
+            Err(RequestError::TimedOut { .. }) => {
+                if signal.is_cancelled() {
+                    return Err("History load interrupted".to_owned());
+                }
+                on_timeout(attempt);
+                let delay =
+                    retry_max_ms.min(retry_base_ms.saturating_mul(1u64 << (attempt - 1).min(16)));
+                if !sleep_with_cancel(delay, signal, client) {
+                    return Err("History load interrupted".to_owned());
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => {
+                return Err(if signal.is_cancelled() {
+                    "History load interrupted".to_owned()
+                } else {
+                    error.to_string()
+                });
+            }
+        }
+    }
+}
 
 pub fn validate_attach_terminal(input_is_tty: bool, output_is_tty: bool) -> Result<(), String> {
     if input_is_tty && output_is_tty {
@@ -71,6 +138,8 @@ enum Incoming {
         entries: Vec<Value>,
         next_before: Option<String>,
     },
+    HistoryRetry(u32),
+    HistoryFailed(String),
 }
 
 #[derive(Default)]
@@ -107,7 +176,12 @@ pub struct AttachedTui {
     closing: bool,
     streaming: bool,
     loading_history: bool,
+    history_buffer: Option<Vec<Value>>,
     before: Option<String>,
+    history_request_deadline_ms: Option<u64>,
+    history_retry_base_ms: u64,
+    history_retry_max_ms: u64,
+    cancel: CancelSignal,
 }
 
 impl AttachedTui {
@@ -225,8 +299,33 @@ impl AttachedTui {
             closing: false,
             streaming: false,
             loading_history: false,
+            history_buffer: None,
             before: None,
+            history_request_deadline_ms: None,
+            history_retry_base_ms: HISTORY_RETRY_BASE_MS,
+            history_retry_max_ms: HISTORY_RETRY_MAX_MS,
+            cancel: CancelSignal::default(),
         }
+    }
+
+    /// Per-attempt deadline and capped backoff for idempotent `get_entries` history reads.
+    pub fn with_history_retry(
+        mut self,
+        request_deadline_ms: Option<u64>,
+        retry_base_ms: u64,
+        retry_max_ms: u64,
+    ) -> Self {
+        self.history_request_deadline_ms = request_deadline_ms;
+        self.history_retry_base_ms = retry_base_ms;
+        self.history_retry_max_ms = retry_max_ms;
+        self
+    }
+
+    /// A flag another thread sets to abort a retrying history load (the TUI's interrupt signal). The view only
+    /// reads it: `close` cancels through the view's own flag.
+    pub fn with_cancel_signal(mut self, signal: Arc<AtomicBool>) -> Self {
+        self.cancel = CancelSignal::following(signal);
+        self
     }
 
     /// The root of the alternate screen: the transcript scrolls above the pinned dock.
@@ -406,7 +505,9 @@ impl AttachedTui {
         for dialog in &pending {
             self.dialogs.borrow_mut().accept(dialog);
         }
-        self.show_status(if self.streaming {
+        self.show_status(if self.loading_history {
+            "Loading history (attempt 1 timed out, retrying)..."
+        } else if self.streaming {
             "Running"
         } else {
             "Attached"
@@ -441,9 +542,21 @@ impl AttachedTui {
         let Some(session_id) = self.link.borrow().session_id.clone() else {
             return Ok(());
         };
-        let response = client
-            .request(self.history_command(&session_id))
-            .map_err(|error| error.to_string())?;
+        let response = match client.request_with_options(
+            self.history_command(&session_id),
+            AttachRequestOptions {
+                deadline_ms: self.history_request_deadline_ms,
+                signal: Some(self.cancel.clone()),
+            },
+        ) {
+            Ok(response) => response,
+            Err(RequestError::TimedOut { .. }) if !self.cancel.is_cancelled() => {
+                self.history_buffer = Some(Vec::new());
+                self.load_history(&session_id, true);
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if response["command"] != "get_entries" {
             return Err("Expected history entries".to_owned());
         }
@@ -485,10 +598,16 @@ impl AttachedTui {
                 {
                     return;
                 }
-                self.record(&record);
+                if let Some(buffer) = &mut self.history_buffer {
+                    buffer.push(record);
+                } else {
+                    self.record(&record);
+                }
             }
             Incoming::Disconnected(reason) => {
                 self.connected = false;
+                self.loading_history = false;
+                self.history_buffer = None;
                 self.dialogs.borrow_mut().dispose();
                 self.show_status(&match reason {
                     Some(reason) => format!("Disconnected: {reason}"),
@@ -496,7 +615,6 @@ impl AttachedTui {
                 });
             }
             Incoming::ActionFailed { message, restore } => {
-                self.loading_history = false;
                 if let Some(text) = restore {
                     self.restore_text(&text);
                 }
@@ -513,10 +631,39 @@ impl AttachedTui {
                 entries,
                 next_before,
             } => {
+                if self.closing || !self.connected {
+                    return;
+                }
                 self.loading_history = false;
                 self.before = next_before;
                 self.transcript.borrow_mut().prepend(&entries);
+                self.replay_buffered_records();
+                self.show_status(if self.streaming {
+                    "Running"
+                } else {
+                    "Attached"
+                });
             }
+            Incoming::HistoryRetry(attempt) => {
+                if !self.closing && self.connected {
+                    self.show_status(&format!(
+                        "Loading history (attempt {attempt} timed out, retrying)..."
+                    ));
+                }
+            }
+            Incoming::HistoryFailed(message) => {
+                self.loading_history = false;
+                if !self.closing && self.connected {
+                    self.replay_buffered_records();
+                    self.show_status(&message);
+                }
+            }
+        }
+    }
+
+    fn replay_buffered_records(&mut self) {
+        for record in self.history_buffer.take().unwrap_or_default() {
+            self.record(&record);
         }
     }
 
@@ -648,7 +795,7 @@ impl AttachedTui {
         };
         if trimmed == "/history" {
             if self.before.is_some() && !self.loading_history {
-                self.load_history(&session_id);
+                self.load_history(&session_id, false);
             }
             return;
         }
@@ -684,15 +831,43 @@ impl AttachedTui {
         }
     }
 
-    fn load_history(&mut self, session_id: &str) {
+    fn load_history(&mut self, session_id: &str, after_timeout: bool) {
         let Some(client) = self.link.borrow().client.clone() else {
             return;
         };
         self.loading_history = true;
         let command = self.history_command(session_id);
         let tx = self.outgoing.clone();
+        let deadline = self.history_request_deadline_ms;
+        let base = self.history_retry_base_ms;
+        let max = self.history_retry_max_ms;
+        let signal = self.cancel.clone();
         std::thread::spawn(move || {
-            let outcome = match client.request(command) {
+            if after_timeout && !sleep_with_cancel(base.min(max), &signal, &client) {
+                // Connect left the view buffering live records until history settles.
+                let _ = tx.send(Incoming::HistoryFailed(
+                    "History load interrupted".to_owned(),
+                ));
+                return;
+            }
+            let retry_base = if after_timeout {
+                base.saturating_mul(2)
+            } else {
+                base
+            };
+            let outcome = match history_with_retry(
+                &client,
+                command,
+                deadline,
+                retry_base,
+                max,
+                &signal,
+                |attempt| {
+                    let _ = tx.send(Incoming::HistoryRetry(
+                        attempt.saturating_add(u32::from(after_timeout)),
+                    ));
+                },
+            ) {
                 Ok(response) if response["command"] == "get_entries" => Incoming::History {
                     entries: response["data"]["entries"]
                         .as_array()
@@ -700,14 +875,8 @@ impl AttachedTui {
                         .unwrap_or_default(),
                     next_before: response["data"]["next_before"].as_str().map(str::to_owned),
                 },
-                Ok(_) => Incoming::ActionFailed {
-                    message: "Expected history entries".to_owned(),
-                    restore: None,
-                },
-                Err(error) => Incoming::ActionFailed {
-                    message: error.to_string(),
-                    restore: None,
-                },
+                Ok(_) => Incoming::HistoryFailed("Expected history entries".to_owned()),
+                Err(message) => Incoming::HistoryFailed(message),
             };
             let _ = tx.send(outcome);
         });
@@ -732,6 +901,7 @@ impl AttachedTui {
             return Ok(());
         }
         self.closing = true;
+        self.cancel.cancel();
         self.dialogs.borrow_mut().dispose();
         let (client, session_id) = {
             let link = self.link.borrow();
@@ -792,7 +962,10 @@ mod tests {
         attach_test_endpoint::{AnswerBehavior, Endpoint, EndpointOptions},
         theme::ColorMode,
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
 
     fn new_view() -> AttachedTui {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1059,5 +1232,264 @@ mod tests {
         assert!(view.finished());
         assert!(validate_attach_terminal(true, true).is_ok());
         assert!(validate_attach_terminal(true, false).is_err());
+    }
+
+    #[test]
+    fn timed_out_history_read_retries_while_attached_and_drops_the_late_answer() {
+        let endpoint = Arc::new(Endpoint::start(EndpointOptions::default()));
+        let endpoint_weak = Arc::downgrade(&endpoint);
+        type DeferredReply = Box<dyn FnOnce(Value) + Send>;
+        let late: Arc<std::sync::Mutex<Option<DeferredReply>>> = Arc::default();
+        let late_reply = late.clone();
+        *endpoint
+            .on_get_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(
+            move |attempt, respond| {
+                if attempt == 1 {
+                    *late_reply
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(respond);
+                    return;
+                }
+                let endpoint = endpoint_weak.upgrade().expect("endpoint is alive");
+                let message =
+                    json!({"role": "user", "content": "Delayed tail entry", "timestamp": 10});
+                endpoint.send(&json!({"type": "message_start", "entryId": "tail-1", "message": message.clone()}));
+                endpoint
+                    .send(&json!({"type": "message_end", "entryId": "tail-1", "message": message}));
+                respond(json!({
+                    "entries": [{
+                        "type": "message",
+                        "id": "tail-1",
+                        "parentId": null,
+                        "timestamp": "2026-01-01",
+                        "message": {"role": "user", "content": "Delayed tail entry", "timestamp": 10},
+                    }],
+                    "leafId": "tail-1",
+                    "next_before": "tail-1",
+                }));
+            },
+        ));
+        let mut view = new_view().with_history_retry(Some(40), 15, 30);
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        assert!(view.status().contains("Loading history"));
+        wait_until(&mut view, |view| !view.loading_history);
+        // Deliver the late answer for the timed-out first attempt after the second one succeeded.
+        let respond = late
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the first attempt was held");
+        respond(json!({
+            "entries": [
+                {
+                    "type": "message",
+                    "id": "stale-late",
+                    "parentId": null,
+                    "timestamp": "2026-01-01",
+                    "message": {"role": "user", "content": "Stale late entry", "timestamp": 9},
+                },
+                {
+                    "type": "message",
+                    "id": "tail-1",
+                    "parentId": null,
+                    "timestamp": "2026-01-01",
+                    "message": {"role": "user", "content": "Delayed tail entry", "timestamp": 10},
+                },
+            ],
+            "leafId": "tail-1",
+            "next_before": "stale-late",
+        }));
+        // A later round trip on the same FIFO socket proves the late answer was read and dropped.
+        let client = view.link.borrow().client.clone().expect("attached client");
+        client
+            .request(json!({"type": "get_state", "sessionId": "live", "observe": true}))
+            .expect("the follow-up response follows the late response");
+        let commands = endpoint.commands();
+        let get_entries: Vec<&Value> = commands
+            .iter()
+            .filter(|command| command["type"] == "get_entries")
+            .collect();
+        assert_eq!(get_entries.len(), 2);
+        assert_ne!(get_entries[0]["id"], get_entries[1]["id"]);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "attach_session")
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "subscribe_sessions")
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "release_attachment")
+                .count(),
+            0
+        );
+        let rendered = view.render(80).join("\n");
+        assert!(rendered.contains("Attached"), "{rendered}");
+        assert_eq!(
+            rendered.matches("Delayed tail entry").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Stale late entry"), "{rendered}");
+    }
+
+    #[test]
+    fn a_refused_history_read_is_not_retried() {
+        let mut options = EndpointOptions::default();
+        options
+            .refuse
+            .insert("get_entries".to_owned(), "not_found".to_owned());
+        let endpoint = Endpoint::start(options);
+        let mut view = new_view().with_history_retry(Some(50), 10, 20);
+        let error = view
+            .connect(&endpoint.path, "durable", 80, None)
+            .unwrap_err();
+        assert!(error.contains("not_found"), "{error}");
+        assert_eq!(
+            endpoint
+                .commands()
+                .iter()
+                .filter(|command| command["type"] == "get_entries")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn closing_cancels_an_in_flight_history_request() {
+        let endpoint = Endpoint::start(EndpointOptions::default());
+        let mut view = new_view().with_history_retry(Some(5_000), 20, 50);
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("initial attachment");
+        view.poll();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        *endpoint
+            .on_get_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |_, _respond| {
+                seen_tx.send(()).expect("history observer");
+            }));
+        view.submit("/history".to_owned());
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("history request starts");
+        view.close().expect("release succeeds");
+        let event = view
+            .incoming
+            .recv_timeout(Duration::from_secs(1))
+            .expect("history request stops");
+        assert!(matches!(event, Incoming::HistoryFailed(_)));
+        assert_eq!(
+            endpoint
+                .commands()
+                .iter()
+                .filter(|command| command["type"] == "release_attachment")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn closing_stops_the_history_load_without_setting_the_callers_flag() {
+        let endpoint = Endpoint::start(EndpointOptions {
+            hold: vec!["get_entries".to_owned()],
+            ..Default::default()
+        });
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let mut view = new_view()
+            .with_history_retry(Some(30), 60_000, 60_000)
+            .with_cancel_signal(Arc::clone(&interrupted));
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        view.close().expect("release succeeds");
+        let stopped =
+            std::iter::from_fn(|| view.incoming.recv_timeout(Duration::from_secs(5)).ok())
+                .any(|event| matches!(event, Incoming::HistoryFailed(_)));
+        assert!(stopped, "closing ends the retrying load");
+        assert!(!interrupted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancelling_the_first_backoff_reports_that_the_history_load_stopped() {
+        let endpoint = Endpoint::start(EndpointOptions::default());
+        *endpoint
+            .on_get_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |_, _respond| {}));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut view = new_view()
+            .with_history_retry(Some(30), 60_000, 60_000)
+            .with_cancel_signal(Arc::clone(&cancel));
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = view
+                .incoming
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the stopped load is reported");
+            if matches!(event, Incoming::HistoryFailed(_)) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_history_load_returns_promptly_and_releases_the_attachment() {
+        let endpoint = Endpoint::start(EndpointOptions::default());
+        let (retry_seen, retry) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancel);
+        *endpoint
+            .on_get_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |attempt, _respond| {
+                if attempt == 2 {
+                    signal.store(true, Ordering::SeqCst);
+                    retry_seen.send(()).expect("retry observer");
+                }
+            }));
+        let mut view = new_view()
+            .with_history_retry(Some(30), 20, 50)
+            .with_cancel_signal(cancel);
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        retry
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retry starts");
+        let started = Instant::now();
+        view.close().expect("release succeeds");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let commands = endpoint.commands();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "get_entries")
+                .count(),
+            2
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "release_attachment")
+                .count(),
+            1
+        );
     }
 }

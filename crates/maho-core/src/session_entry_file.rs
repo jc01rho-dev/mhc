@@ -265,7 +265,19 @@ pub fn terminate_final_session_line(
         return Ok(None);
     }
     let mut file = OpenOptions::new().read(true).write(true).open(file_path)?;
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    // Another name for this inode has its own sibling lock, so its writer may still be appending: not even a
+    // line is terminated under that uncertainty (senpi#8656).
+    // PLATFORM-DIVERGENCE(senpi session-entry-file.ts): the link count is read on Unix only; stable Rust exposes
+    // none on Windows.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Ok(Some(FinalLineRepair::Deferred));
+        }
+    }
     let segment_start = final_segment_start(&mut file, size)?;
     if segment_start == size {
         return Ok(None);
@@ -373,6 +385,27 @@ mod tests {
             std::fs::read_to_string(&path).expect("read"),
             "{\"type\":\"session\",\"id\":\"s\"}\n"
         );
+    }
+
+    // senpi#8656: the other name's writer may still be appending, so not even a line is terminated.
+    #[cfg(unix)]
+    #[test]
+    fn a_multiply_linked_tail_is_deferred_and_left_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for content in [
+            "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"mess",
+            "{\"type\":\"session\",\"id\":\"s\"}",
+        ] {
+            let path = write(dir.path(), "s.jsonl", content);
+            let alias = dir.path().join("alias.jsonl");
+            std::fs::hard_link(&path, &alias).expect("link");
+            assert_eq!(
+                terminate_final_session_line(&path, SessionRecoveryCause::Unknown).expect("repair"),
+                Some(FinalLineRepair::Deferred)
+            );
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), content);
+            std::fs::remove_file(&alias).expect("unlink");
+        }
     }
 
     #[test]

@@ -87,7 +87,9 @@ pub fn register_loop_lifecycle_hooks(
                             }
                             persist = true;
                         }
-                        ExtensionEvent::SessionAbort => {
+                        ExtensionEvent::SessionAbort { abort_source, .. }
+                            if *abort_source != Some(maho_ext_api::AbortSource::System) =>
+                        {
                             let LoopRuntime {
                                 scheduler,
                                 attribution,

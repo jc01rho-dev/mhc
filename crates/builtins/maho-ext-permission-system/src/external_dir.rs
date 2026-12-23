@@ -3,6 +3,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A Windows network root (`\\host\share`, `//host/share`, `\\?\UNC\host`): any probe of it opens SMB to that
+/// host and can block for minutes (senpi#3404), and may send credentials to a host named only in a command's text
+/// (senpi#6509), so such a path is judged by its text alone. Device paths (`\\?\C:\`, `\\.\pipe`) are local.
+pub fn network_root(path: &str) -> bool {
+    network_root_on(path, cfg!(windows))
+}
+/// `networkRoot(path, platform)` with the platform given as `windows`.
+pub fn network_root_on(path: &str, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let separator = |byte: u8| byte == b'/' || byte == b'\\';
+    if bytes.len() >= 8
+        && separator(bytes[0])
+        && separator(bytes[1])
+        && matches!(bytes[2], b'?' | b'.')
+        && separator(bytes[3])
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && separator(bytes[7])
+    {
+        return true;
+    }
+    bytes.len() >= 2
+        && separator(bytes[0])
+        && separator(bytes[1])
+        && !(bytes.len() >= 4 && matches!(bytes[2], b'?' | b'.') && separator(bytes[3]))
+}
 pub fn expand_home(input: &str, home: &Path) -> PathBuf {
     if input == "~" || input == "$HOME" {
         return home.to_owned();
@@ -191,8 +219,26 @@ pub fn resolve_without_open(path: &Path) -> PathBuf {
 }
 /// The resolved target if it is external, shared by classification and the permission request.
 pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<String> {
-    let cwd = resolve_without_open(cwd);
     let expanded = expand_home(input, home);
+    // A network root names another host: external by its text alone, never probed (senpi#6509).
+    let expanded_text = expanded.to_string_lossy();
+    if network_root(&expanded_text) {
+        let target = lexical_resolve(Path::new(""), Path::new(&expanded_text.replace('/', "\\")))
+            .to_string_lossy()
+            .into_owned();
+        let base = lexical_resolve(cwd, Path::new("."))
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase();
+        let folded = target.to_lowercase();
+        let prefix = if base.ends_with('\\') {
+            base.clone()
+        } else {
+            format!("{base}\\")
+        };
+        return (folded != base && !folded.starts_with(&prefix)).then_some(target);
+    }
+    let cwd = resolve_without_open(cwd);
     let target = resolve_without_open(&if expanded.has_root() {
         expanded
     } else {
@@ -539,6 +585,45 @@ mod tests {
                 "{command} must not keep the URL as a path: {paths:?}"
             );
         }
+    }
+
+    #[test]
+    fn network_roots_are_recognized_by_their_text_on_windows_only() {
+        // senpi#6509: `networkRoot` moved to utils; device paths stay local.
+        for root in [
+            "//192.0.2.1/share/probe.txt",
+            r"\\host\share",
+            r"\\?\UNC\host\share",
+            r"\\?\unc\host\share",
+            r"\\.\UNC\host\share",
+            "//?/UNC/host/share",
+            "//./UNC/host/share",
+            r"\\?\UNC/host/share",
+            "//h",
+        ] {
+            assert!(network_root_on(root, true), "{root}");
+            assert!(!network_root_on(root, false), "{root}");
+        }
+        for local in [
+            r"\\?\C:\x",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            "/etc/hosts",
+            r"C:\x",
+        ] {
+            assert!(!network_root_on(local, true), "{local}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_root_is_external_by_its_text() {
+        // senpi#6509: classified without a probe of the host, spelled as `path.win32.resolve` spells it.
+        let cwd = std::env::temp_dir();
+        assert_eq!(
+            resolve_external_path("//192.0.2.1/share/probe.txt", &cwd, &cwd).as_deref(),
+            Some(r"\\192.0.2.1\share\probe.txt")
+        );
     }
 
     #[cfg(windows)]

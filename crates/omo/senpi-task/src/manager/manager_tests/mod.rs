@@ -10,6 +10,7 @@ mod fallback;
 mod leaf_policies;
 mod names;
 mod parent_registry;
+mod plan_catalog_refresh;
 mod provisional_exit;
 mod residency_unlimited;
 mod respawn;

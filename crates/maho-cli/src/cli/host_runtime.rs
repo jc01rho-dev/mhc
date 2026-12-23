@@ -702,6 +702,9 @@ pub struct CliRuntimeRequest {
     pub tool_runtime: Option<maho_core::tool_dispatch::tool_dispatcher::ToolRuntimeKind>,
     /// senpi#7944 `launchProfile.persona.grants`: the session's grant policy, in force before its resources load.
     pub session_grants: Option<Vec<String>>,
+    /// Host-internal: the open continues a session that was live on its predecessor (senpi#7020), so binding
+    /// releases the restart's holds instead of holding its turns (senpi#8551). Never set from the wire.
+    pub continued: bool,
 }
 
 /// The mounted session runtime plus the diagnostics senpi reports before the first turn.
@@ -734,6 +737,7 @@ pub async fn mount_agent_session_runtime(
     model_runtime: Option<ModelRuntime>,
     settings_manager: Option<SettingsManager>,
 ) -> Result<MountedRuntime, String> {
+    super::default_extensions::register_history_load_folds();
     let CliRuntimeRequest {
         cwd,
         session_manager,
@@ -755,6 +759,7 @@ pub async fn mount_agent_session_runtime(
         extension_ui,
         tool_runtime,
         session_grants,
+        continued,
     } = request;
     // Session-role policy (`memory_write`, `effect_tools`, `tools_exclude`): validated, unioned with
     // what this session recorded on earlier opens, and enforced at construction - excluded names
@@ -991,6 +996,11 @@ pub async fn mount_agent_session_runtime(
         );
         created.session.set_extension_command_gate(Some(gate));
         created.session.set_user_bash_denied(true);
+    }
+    // senpi#7020/senpi#8551: a successor reopens a session that was live on its predecessor, and a client's wake of
+    // a parked session, as a continued start: binding releases the restart's holds, the handoff drain's included.
+    if continued {
+        created.session.set_continued_start(true);
     }
     let mut bindings = extension_bindings
         .map(|factory| factory(&created.session))
@@ -1242,11 +1252,9 @@ pub fn create_host_core_refreshing_catalogs(
     let tool_runtime = config
         .tool_runtime
         .unwrap_or(super::tool_runtime::ToolRuntimeKind::InProcess);
-    let create_runtime = host_runtime_factory_with_mcp_registry(
-        config.clone(),
-        model_runtime,
-        Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default()),
-    );
+    let mcp_registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
+    let create_runtime =
+        host_runtime_factory_with_mcp_registry(config.clone(), model_runtime, mcp_registry.clone());
     // A socket host answers each connection through its own writer, so its fallback writer is a
     // sink; the stdio host answers on stdout (senpi `runSocketHost` vs `runStdioHost`).
     let writer = match listen {
@@ -1257,7 +1265,7 @@ pub fn create_host_core_refreshing_catalogs(
             tokio::io::sink(),
         )),
     };
-    Ok(std::sync::Arc::new(
+    let core = std::sync::Arc::new(
         maho_rpc::multi_session_host::HostCore::new(
             maho_rpc::multi_session_host::HostCoreOptions {
                 agent_dir: PathBuf::from(&config.agent_dir),
@@ -1276,7 +1284,17 @@ pub fn create_host_core_refreshing_catalogs(
             writer,
         )
         .with_tool_runtime(tool_runtime),
-    ))
+    );
+    let drain_registry = mcp_registry;
+    core.set_host_mcp_drainer(std::sync::Arc::new(move || {
+        let registry = drain_registry.clone();
+        Box::pin(async move {
+            if let Err(error) = registry.dispose().await {
+                eprintln!("senpi rpc host: could not drain the MCP registry: {error}");
+            }
+        })
+    }));
+    Ok(core)
 }
 
 /// senpi main.ts:1112-1154 with \`resolveSessionRuntime(parsed) === "worker"\`: the host passes its
@@ -1605,6 +1623,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                         .persona
                         .as_ref()
                         .and_then(|persona| persona.grants.clone()),
+                    continued: profile.continued,
                     ..Default::default()
                 };
                 let missed_request = !is_continuing

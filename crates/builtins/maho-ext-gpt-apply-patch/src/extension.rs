@@ -31,6 +31,61 @@ pub fn has_apply_patch_failures(details: &Value) -> bool {
 }
 /// The session record that keeps the edit-family tools a GPT swap replaced across a reload or resume.
 pub const EDIT_TOOL_SWAP_ENTRY: &str = "gpt-apply-patch:edit-tool-swap";
+
+/// The fold's `'static` address keys its state in the session's history memo (upstream: the exported
+/// reducer object). Nothing is read from it; it exists to be stable, and it is not a zero-sized type so
+/// the linker cannot fold its address onto another static's.
+pub struct EditToolSwapFold {
+    pub identity: u8,
+}
+pub static EDIT_TOOL_SWAP_FOLD: EditToolSwapFold = EditToolSwapFold { identity: 0 };
+
+pub fn edit_tool_swap_key() -> usize {
+    std::ptr::from_ref(&EDIT_TOOL_SWAP_FOLD) as usize
+}
+
+/// `swappedTools`: an empty or malformed later swap clears the previous one, but a swap on a sibling
+/// has no effect.
+pub fn edit_tool_swap_initial() -> Value {
+    serde_json::json!([])
+}
+
+pub fn edit_tool_swap_projection(entry: &Value) -> Option<Value> {
+    if entry["type"] != "custom" || entry["customType"] != EDIT_TOOL_SWAP_ENTRY {
+        return None;
+    }
+    Some(Value::Array(
+        entry["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| matches!(*name, "write" | "edit"))
+            .map(|name| Value::String(name.to_owned()))
+            .collect(),
+    ))
+}
+
+pub fn edit_tool_swap_apply(state: &mut Value, fact: Value) {
+    *state = fact;
+}
+
+pub fn edit_tool_swap_add(state: &mut Value, entry: &Value) {
+    if let Some(fact) = edit_tool_swap_projection(entry) {
+        edit_tool_swap_apply(state, fact);
+    }
+}
+
+/// Registers the branch fold so the session's initial load restores the current branch's swap.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_branch_at_load_json(
+        edit_tool_swap_key(),
+        edit_tool_swap_initial,
+        edit_tool_swap_add,
+        edit_tool_swap_projection,
+        edit_tool_swap_apply,
+    );
+}
 /// The edit tools the current branch's latest swap record names; only `write` and `edit` can be restored.
 pub fn restored_edit_swap(branch: &[maho_ext_api::SessionEntry]) -> Vec<String> {
     branch
@@ -350,7 +405,29 @@ pub fn register_apply_patch_extension(api: &mut maho_ext_api::ExtensionApi) {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.1 = mode;
                     if kind == EventKind::SessionStart {
-                        state.2 = restored_edit_swap(&context.session_manager.get_branch());
+                        state.2 =
+                            context
+                                .session_manager
+                                .get_leaf_id()
+                                .map_or_else(Vec::new, |tip| {
+                                    let folded =
+                                        context.session_manager.reduce_branch_history_memoized(
+                                            edit_tool_swap_key(),
+                                            &tip,
+                                            edit_tool_swap_initial,
+                                            edit_tool_swap_add,
+                                        );
+                                    folded
+                                        .as_array()
+                                        .map(|items| {
+                                            items
+                                                .iter()
+                                                .filter_map(Value::as_str)
+                                                .map(str::to_owned)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                });
                     }
                     let current = api.get_active_tools()?;
                     if mode != ApplyPatchWireMode::None && state.0 != mode {
@@ -598,6 +675,29 @@ mod tests {
         ];
         assert_eq!(restored_edit_swap(&branch), ["edit"]);
         assert!(restored_edit_swap(&[]).is_empty());
+    }
+    #[test]
+    fn the_swap_fold_takes_the_latest_record_and_honors_a_malformed_replacement() {
+        let mut state = edit_tool_swap_initial();
+        edit_tool_swap_add(
+            &mut state,
+            &serde_json::json!({"type":"custom","customType":EDIT_TOOL_SWAP_ENTRY,"data":["edit"]}),
+        );
+        edit_tool_swap_add(
+            &mut state,
+            &serde_json::json!({"type":"custom","customType":EDIT_TOOL_SWAP_ENTRY,"data":["write","bash",7]}),
+        );
+        assert_eq!(state, serde_json::json!(["write"]));
+        edit_tool_swap_add(
+            &mut state,
+            &serde_json::json!({"type":"custom","customType":EDIT_TOOL_SWAP_ENTRY,"data":"invalid"}),
+        );
+        assert_eq!(state, serde_json::json!([]));
+        edit_tool_swap_add(
+            &mut state,
+            &serde_json::json!({"type":"custom","customType":"other","data":["edit"]}),
+        );
+        assert_eq!(state, serde_json::json!([]));
     }
     #[test]
     fn no_mode_no_removed_tools_leaves_active_list_untouched() {

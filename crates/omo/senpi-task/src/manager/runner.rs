@@ -327,6 +327,8 @@ pub fn to_child_spec(spec: &ManagedStartSpec, context: InProcessSessionContext) 
         workpool_run_epoch: spec.workpool_run_epoch,
         workpool_state_dir,
         session_dir: Some(resolve_child_session_dir(&spec.state_dir, &spec.task_id)),
+        // A manager-routed child is a revivable task: its session is always persisted.
+        ephemeral_session: false,
         depth: spec.depth,
         parent_session_id: spec.parent_session_id.clone(),
         root_session_id: spec.root_session_id.clone(),

@@ -13,6 +13,14 @@ pub struct PromptMatch<'a> {
 }
 
 pub fn extract_prompt_match(prompt: &str) -> Option<PromptMatch<'_>> {
+    // Both formats name GitHub. Avoid two multiline searches through a large pasted prompt.
+    if !prompt
+        .as_bytes()
+        .windows(6)
+        .any(|window| window.eq_ignore_ascii_case(b"github"))
+    {
+        return None;
+    }
     for (prefix, kind) in [
         ("You are given one or more GitHub PR URLs:", PromptKind::Pr),
         ("Analyze GitHub issue(s):", PromptKind::Issue),
@@ -76,7 +84,57 @@ pub fn desired_session_name(
 
 use maho_ext_api::*;
 use std::sync::{Arc, Mutex};
-pub struct PromptUrlWidget;
+
+/// The fold's `'static` address keys its state in the session's history memo (upstream: the exported
+/// reducer object). Nothing is read from it; it exists to be stable, and it is not a zero-sized type so
+/// the linker cannot fold its address onto another static's.
+pub struct LatestPromptUrlFold {
+    pub identity: u8,
+}
+pub static LATEST_PROMPT_URL_FOLD: LatestPromptUrlFold = LatestPromptUrlFold { identity: 0 };
+
+pub fn latest_prompt_url_key() -> usize {
+    std::ptr::from_ref(&LATEST_PROMPT_URL_FOLD) as usize
+}
+
+pub fn latest_prompt_url_initial() -> Value {
+    Value::Null
+}
+
+/// `latestPromptUrl`: the newest user prompt naming a GitHub PR or issue.
+pub fn latest_prompt_url_add(state: &mut Value, entry: &Value) {
+    if entry.get("type").and_then(Value::as_str) != Some("message") {
+        return;
+    }
+    let message = &entry["message"];
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return;
+    }
+    let content = &message["content"];
+    if content.is_null() {
+        return;
+    }
+    let text = user_text(content);
+    if let Some(found) = extract_prompt_match(&text) {
+        *state = serde_json::json!({
+            "kind": match found.kind {
+                PromptKind::Pr => "pr",
+                PromptKind::Issue => "issue",
+            },
+            "url": found.url,
+        });
+    }
+}
+
+/// Registers the fold so the session's initial load restores the latest prompt URL.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_at_load(
+        latest_prompt_url_key(),
+        latest_prompt_url_initial,
+        latest_prompt_url_add,
+    );
+}
+
 fn user_text(content: &Value) -> String {
     content.as_str().map(str::to_owned).unwrap_or_else(|| {
         content.as_array().map_or_else(String::new, |parts| {
@@ -127,6 +185,7 @@ fn display(
     }
     Ok(())
 }
+pub struct PromptUrlWidget;
 impl Extension for PromptUrlWidget {
     fn register(&self, api: &mut ExtensionApi) {
         let sender = Arc::new(ExtensionApi::new(
@@ -148,31 +207,33 @@ impl Extension for PromptUrlWidget {
                         if !ctx.has_ui {
                             return Ok(EventResult::None);
                         }
-                        let prompt = match event {
-                            ExtensionEvent::BeforeAgentStart(event) => event.prompt.clone(),
+                        let found: Option<(PromptKind, String)> = match event {
+                            ExtensionEvent::BeforeAgentStart(event) => {
+                                extract_prompt_match(&event.prompt)
+                                    .map(|found| (found.kind, found.url.to_owned()))
+                            }
                             _ => {
-                                let mut found = String::new();
-                                ctx.session_manager.for_each_entry(&mut |entry| {
-                                    if entry.data["type"] == "message"
-                                        && entry.data["message"]["role"] == "user"
-                                    {
-                                        let text = user_text(&entry.data["message"]["content"]);
-                                        if extract_prompt_match(&text).is_some() {
-                                            found = text;
-                                        }
-                                    }
-                                });
-                                found
+                                let state = ctx.session_manager.reduce_history_memoized(
+                                    latest_prompt_url_key(),
+                                    latest_prompt_url_initial,
+                                    latest_prompt_url_add,
+                                );
+                                state["url"].as_str().map(|url| {
+                                    let found_kind = if state["kind"] == "pr" {
+                                        PromptKind::Pr
+                                    } else {
+                                        PromptKind::Issue
+                                    };
+                                    (found_kind, url.to_owned())
+                                })
                             }
                         };
-                        let Some(found) = extract_prompt_match(&prompt) else {
+                        let Some((found_kind, url)) = found else {
                             if kind == EventKind::SessionStart {
                                 ctx.ui.set_widget("prompt-url", None, Default::default());
                             }
                             return Ok(EventResult::None);
                         };
-                        let url = found.url.to_owned();
-                        let found_kind = found.kind;
                         display(ctx, &sender, found_kind, &url, None)?;
                         let owner = ctx.clone();
                         let task = tokio::spawn(async move {

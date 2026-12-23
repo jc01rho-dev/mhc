@@ -1,4 +1,4 @@
-//! Short-lived, attach-before-act clients for `senpi host session` (senpi `rpc/host-session-runner.ts`,
+//! Short-lived clients for `senpi host session` (senpi `rpc/host-session-runner.ts`,
 //! senpi#3073). Each request opens one connection, resolves its session reference, acts, then asks the host
 //! to drop the connection's attachments before closing. Callers tell a refusal, a caller error and a broken
 //! transport apart by exit code and `reason`, never by scraping prose.
@@ -384,7 +384,11 @@ async fn act(
     let mut durable_session_id = None;
     if let Some(reference) = request.action.reference() {
         let rows = client.list_sessions(ListSessionsOptions::default()).await?;
-        let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir).await {
+        let teardown = matches!(
+            &request.action,
+            HostSessionAction::Close { .. } | HostSessionAction::Unload { .. }
+        );
+        match resolve_session_ref(&rows, reference, &request.target.agent_dir).await {
             ResolvedSessionRef::TooMany(detail) => {
                 return Ok(too_many_refusal(socket, reference, &detail));
             }
@@ -411,28 +415,89 @@ async fn act(
                     ]),
                 ));
             }
-            // A parked session resumes from its transcript and stays retained past this short-lived client.
             ResolvedSessionRef::Parked {
+                session_id: listed,
                 session_path,
                 cwd,
                 durable_session_id: durable,
             } => {
                 durable_session_id = Some(durable);
-                json!({"sessionPath": session_path, "cwd": cwd, "retain_on_disconnect": true, "attended": false})
+                if teardown {
+                    // Teardown must never start a runtime (senpi#8554): a listed park has no attachments, and a
+                    // transcript alone is already off the host.
+                    match listed {
+                        Some(handle) => session_id = Some(handle),
+                        None => {
+                            let payload = match &request.action {
+                                HostSessionAction::Unload { .. } => json!({
+                                    "action": "unload",
+                                    "durableSessionId": durable_session_id,
+                                    "outcome": "unloaded",
+                                    "sessionPath": session_path,
+                                }),
+                                _ => json!({
+                                    "action": "close",
+                                    "durableSessionId": durable_session_id,
+                                    "closed": true,
+                                }),
+                            };
+                            return Ok(ok(payload));
+                        }
+                    }
+                } else {
+                    let opened = client
+                        .open_session(json!({
+                            "sessionPath": session_path,
+                            "cwd": cwd,
+                            "retain_on_disconnect": true,
+                            "attended": false,
+                        }))
+                        .await?;
+                    session_id = opened["sessionId"].as_str().map(str::to_owned);
+                }
             }
             ResolvedSessionRef::Live(row) => {
                 durable_session_id = row["durableSessionId"].as_str().map(str::to_owned);
-                let mut reopen = json!({});
-                for key in ["sessionPath", "cwd"] {
-                    if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
-                        reopen[key] = value.clone();
+                if teardown && row["dormant"] != true {
+                    let Some(row_session) = row["sessionId"].as_str() else {
+                        return Ok(refusal(
+                            false,
+                            None,
+                            body(vec![
+                                ("reason", "unknown_session".into()),
+                                ("ref", reference.into()),
+                                ("socket", socket.into()),
+                            ]),
+                        ));
+                    };
+                    let Some(durable) = durable_session_id.as_deref() else {
+                        return Ok(refusal(
+                            false,
+                            None,
+                            body(vec![
+                                ("reason", "session_identity_mismatch".into()),
+                                ("ref", reference.into()),
+                                ("socket", socket.into()),
+                            ]),
+                        ));
+                    };
+                    session_id = Some(client.attach_session(row_session, durable).await?);
+                } else if teardown {
+                    // A dormant row that resolved Live (a park with no durable id in the row) still tears down
+                    // by its listed handle rather than opening the transcript.
+                    session_id = row["sessionId"].as_str().map(str::to_owned);
+                } else {
+                    let mut reopen = json!({});
+                    for key in ["sessionPath", "cwd"] {
+                        if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
+                            reopen[key] = value.clone();
+                        }
                     }
+                    let opened = client.open_session(reopen).await?;
+                    session_id = opened["sessionId"].as_str().map(str::to_owned);
                 }
-                reopen
             }
-        };
-        let opened = client.open_session(reopen).await?;
-        session_id = opened["sessionId"].as_str().map(str::to_owned);
+        }
     }
     let sid = session_id.as_deref();
     Ok(match &request.action {
@@ -835,6 +900,7 @@ mod tests {
         durable: String,
         name: Option<String>,
         attachments: u64,
+        dormant: bool,
         streaming: bool,
         steering: Vec<String>,
         model: &'static str,
@@ -864,6 +930,7 @@ mod tests {
                 durable: format!("durable-{id}"),
                 name: name.map(str::to_owned),
                 attachments,
+                dormant: false,
                 streaming: false,
                 steering: Vec::new(),
                 model: "mock-claude-rpc",
@@ -871,8 +938,15 @@ mod tests {
             });
         }
         fn row(session: &FakeSession) -> Value {
-            json!({"sessionId": session.id, "durableSessionId": session.durable, "sessionPath": session.path,
-                "cwd": session.cwd, "name": session.name, "status": "open", "attachments": session.attachments})
+            let mut row = json!({"sessionId": session.id, "durableSessionId": session.durable, "sessionPath": session.path,
+                "cwd": session.cwd, "name": session.name, "status": "open", "attachments": session.attachments});
+            if session.dormant {
+                row["dormant"] = true.into();
+            }
+            if session.durable.is_empty() {
+                row["durableSessionId"] = Value::Null;
+            }
+            row
         }
         fn state(session: &FakeSession) -> Value {
             json!({"isStreaming": session.streaming, "sessionId": session.durable, "sessionFile": session.path,
@@ -938,13 +1012,30 @@ mod tests {
                         json!({"sessionId": session.id, "state": Self::state(session), "attached": false}),
                     )]
                 }
+                "attach_session" => {
+                    let Some(index) = session else {
+                        return vec![refuse("unknown_session", Some("unknown_session"))];
+                    };
+                    let session = &mut self.sessions[index];
+                    if command["durableSessionId"].as_str() != Some(session.durable.as_str()) {
+                        return vec![refuse(
+                            "session_identity_mismatch",
+                            Some("session_identity_mismatch"),
+                        )];
+                    }
+                    session.attachments += 1;
+                    attached.push(session.id.clone());
+                    vec![ok(json!({"sessionId": session.id, "attached": true}))]
+                }
                 "close_session" => {
                     let Some(index) = session else {
                         return vec![refuse("missing_session_id", Some("missing_session_id"))];
                     };
                     let id = self.sessions[index].id.clone();
                     attached.retain(|held| *held != id);
-                    self.sessions[index].attachments -= 1;
+                    if !self.sessions[index].dormant {
+                        self.sessions[index].attachments -= 1;
+                    }
                     if self.sessions[index].attachments > 0 {
                         return vec![ok(json!({}))];
                     }
@@ -1861,5 +1952,108 @@ mod tests {
             assert_eq!(outcome.payload["reason"], "invalid_launch_profile");
             assert_eq!(outcome.payload["detail"], message);
         }
+    }
+
+    fn unload_action(id: &str) -> HostSessionAction {
+        HostSessionAction::Unload {
+            reference: reference(id),
+            interrupt: false,
+            force: false,
+            clear_queue: false,
+            children: UnloadChildren::Refuse,
+        }
+    }
+
+    // senpi#8554: tearing down a listed park names its handle and never opens or attaches it, with a durable id in the
+    // row (a parked reference) or without one (a live one).
+    #[tokio::test]
+    async fn teardown_of_a_dormant_session_uses_its_listed_handle_without_opening_it() {
+        for durable in ["durable-rpc-1", ""] {
+            let rig = Rig::new(|fake| {
+                fake.seed("rpc-1", None, 0);
+                fake.sessions[0].dormant = true;
+                fake.sessions[0].durable = durable.into();
+                fake.unload_answer =
+                    json!({"outcome":"unloaded","sessionPath":"/sessions/rpc-1.jsonl"});
+            });
+            let unloaded = rig.run(unload_action("rpc-1")).await;
+            assert_eq!(unloaded.exit_code, HOST_EXIT_OK, "{}", unloaded.payload);
+            assert_eq!(rig.seen("unload_session")[0]["sessionId"], "rpc-1");
+            let closed = rig
+                .run(HostSessionAction::Close {
+                    reference: reference("rpc-1"),
+                })
+                .await;
+            assert_eq!(closed.exit_code, HOST_EXIT_OK, "{}", closed.payload);
+            assert_eq!(closed.payload["closed"], true);
+            assert_eq!(rig.seen("close_session")[0]["sessionId"], "rpc-1");
+            assert!(rig.seen("open_session").is_empty());
+            assert!(rig.seen("attach_session").is_empty());
+        }
+    }
+
+    // senpi#8554: a transcript the host does not list is already off the host: teardown answers without a command.
+    #[tokio::test]
+    async fn teardown_of_an_unlisted_transcript_answers_without_touching_the_host() {
+        const ID: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5";
+        let rig = Rig::new(|_| {});
+        let sessions = rig.target.agent_dir.join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        let file = sessions.join(format!("2026-11-11T00-00-00-000Z_{ID}.jsonl"));
+        let header = json!({"type":"session","version":3,"id":ID,"timestamp":"2026-11-11T00:00:00.000Z","cwd":sessions});
+        std::fs::write(&file, format!("{header}\n")).expect("transcript");
+
+        let closed = rig
+            .run(HostSessionAction::Close {
+                reference: reference(ID),
+            })
+            .await;
+        assert_eq!(closed.exit_code, HOST_EXIT_OK, "{}", closed.payload);
+        assert_eq!(closed.payload["closed"], true);
+        assert_eq!(closed.payload["durableSessionId"], ID);
+        let unloaded = rig.run(unload_action(ID)).await;
+        assert_eq!(unloaded.exit_code, HOST_EXIT_OK, "{}", unloaded.payload);
+        assert_eq!(unloaded.payload["outcome"], "unloaded");
+        assert_eq!(
+            unloaded.payload["sessionPath"],
+            file.to_string_lossy().into_owned()
+        );
+        for command in [
+            "open_session",
+            "attach_session",
+            "close_session",
+            "unload_session",
+        ] {
+            assert!(rig.seen(command).is_empty(), "{command} was sent");
+        }
+    }
+
+    // A live session is torn down through an attach that names its durable id; one that states none is refused.
+    #[tokio::test]
+    async fn teardown_of_a_live_session_attaches_by_identity_and_never_opens_it() {
+        let rig = Rig::new(|fake| fake.seed("rpc-1", None, 0));
+        let closed = rig
+            .run(HostSessionAction::Close {
+                reference: reference("rpc-1"),
+            })
+            .await;
+        assert_eq!(closed.payload["closed"], true, "{}", closed.payload);
+        let attached = rig.seen("attach_session");
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0]["durableSessionId"], "durable-rpc-1");
+        assert!(rig.seen("open_session").is_empty());
+
+        let unnamed = Rig::new(|fake| {
+            fake.seed("rpc-1", None, 0);
+            fake.sessions[0].durable.clear();
+        });
+        let refused = unnamed
+            .run(HostSessionAction::Close {
+                reference: reference("rpc-1"),
+            })
+            .await;
+        assert_eq!(refused.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(refused.payload["reason"], "session_identity_mismatch");
+        assert!(unnamed.seen("close_session").is_empty());
     }
 }

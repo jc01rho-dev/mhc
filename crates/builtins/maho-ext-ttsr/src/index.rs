@@ -11,7 +11,10 @@ use crate::{
     message_update::get_ttsr_stream_delta_from_value,
     prompts::REPETITIVE_TURNS_RULE_CONTENT,
     remediation::{TtsrNudgeMessage, build_nudge_message},
-    repetitive_turns_lane::{RepetitiveTurnsLane, read_persisted_assistant_texts},
+    repetitive_turns_lane::{
+        RepetitiveTurnsLane, persisted_assistant_texts_add, persisted_assistant_texts_initial,
+        persisted_assistant_texts_key, persisted_assistant_texts_of,
+    },
     stream_remediation::{StreamRemediationInput, StreamReplacement, build_stream_remediation},
     types::*,
     watch::StreamWatcher,
@@ -177,63 +180,38 @@ impl State {
             disabled_rules: disabled.clone(),
             ..Default::default()
         });
-        // PERF-DIVERGENCE(senpi ttsr): upstream scans a copy of every entry; this visits them one at
-        // a time and keeps only custom records and assistant replies, the two kinds read below.
-        let mut entries = Vec::new();
-        ctx.session_manager.for_each_entry(&mut |entry| {
-            if entry.kind == "custom"
-                || (entry.kind == "message" && entry.data["message"]["role"] == "assistant")
-            {
-                entries.push(entry);
-            }
-        });
-        for entry in &entries {
-            let value = &entry.data;
-            if value["type"] != "custom" {
-                continue;
-            }
-            let data = &value["data"];
-            let legacy = value["customType"] == TTSR_INJECTION_CUSTOM_TYPE;
-            let activation = value["customType"] == "rule-activation"
-                && data["kind"] == "ttsr"
-                && data["owner"]
-                    .as_str()
-                    .is_some_and(|owner| !owner.is_empty())
-                && matches!(
-                    data["remediation"].as_str(),
-                    Some("nudge" | "provider-error")
-                )
-                && data["rules"].as_array().is_some_and(|rules| {
-                    !rules.is_empty()
-                        && rules
-                            .iter()
-                            .all(|rule| rule.as_str().is_some_and(|rule| !rule.is_empty()))
-                });
-            if (legacy || activation)
-                && let Some(rules) = data["rules"].as_array()
-            {
-                manager.restore_injected(
-                    &rules
+        // senpi `injectedTtsrRules` and `persistedAssistantTexts`: the session's memoized folds,
+        // seeded while the initial history loaded, instead of a walk of every entry here.
+        let injected = ctx.session_manager.reduce_history_memoized(
+            injected_ttsr_rules_key(),
+            injected_ttsr_rules_initial,
+            injected_ttsr_rules_add,
+        );
+        manager.restore_injected(
+            &injected
+                .as_array()
+                .map(|rules| {
+                    rules
                         .iter()
                         .filter_map(serde_json::Value::as_str)
                         .map(str::to_owned)
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
         for rule in builtin_ttsr_rules() {
             manager.add_rule(rule);
         }
         for rule in discovered {
             manager.add_rule(rule);
         }
+        let persisted = ctx.session_manager.reduce_history_memoized(
+            persisted_assistant_texts_key(),
+            persisted_assistant_texts_initial,
+            persisted_assistant_texts_add,
+        );
         self.repetitive_turns
-            .restore_from_history(&read_persisted_assistant_texts(
-                &entries
-                    .into_iter()
-                    .map(|entry| entry.data)
-                    .collect::<Vec<_>>(),
-            ));
+            .restore_from_history(&persisted_assistant_texts_of(&persisted));
         self.watcher = Some(StreamWatcher::new(manager, &disabled));
     }
     fn public_state(&self) -> TtsrPublicState {
@@ -250,6 +228,87 @@ impl State {
         }
     }
 }
+/// The fold's `'static` address keys injected rule names in the session's history memo.
+pub struct InjectedTtsrRulesFold {
+    pub identity: u8,
+}
+pub static INJECTED_TTSR_RULES_FOLD: InjectedTtsrRulesFold = InjectedTtsrRulesFold { identity: 0 };
+
+pub fn injected_ttsr_rules_key() -> usize {
+    std::ptr::from_ref(&INJECTED_TTSR_RULES_FOLD) as usize
+}
+
+pub fn injected_ttsr_rules_initial() -> serde_json::Value {
+    serde_json::json!([])
+}
+
+fn activation_rule_names(data: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    let valid = data["kind"] == "ttsr"
+        && data["owner"]
+            .as_str()
+            .is_some_and(|owner| !owner.is_empty())
+        && matches!(
+            data["remediation"].as_str(),
+            Some("nudge" | "provider-error")
+        )
+        && data["rules"].as_array().is_some_and(|rules| {
+            !rules.is_empty()
+                && rules
+                    .iter()
+                    .all(|rule| rule.as_str().is_some_and(|rule| !rule.is_empty()))
+        });
+    valid.then(|| data["rules"].as_array()).flatten()
+}
+
+/// `injectedTtsrRules`: the rule names TTSR injected in a session's history, in order, which a new
+/// manager restores.
+pub fn injected_ttsr_rules_add(state: &mut serde_json::Value, entry: &serde_json::Value) {
+    if entry["type"] != "custom" {
+        return;
+    }
+    let custom_type = entry["customType"].as_str().unwrap_or_default();
+    let data = &entry["data"];
+    let names: Vec<String> = if custom_type == "rule-activation" {
+        activation_rule_names(data)
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if custom_type == TTSR_INJECTION_CUSTOM_TYPE {
+        data["rules"]
+            .as_array()
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if names.is_empty() {
+        return;
+    }
+    if let Some(rules) = state.as_array_mut() {
+        rules.extend(names.into_iter().map(serde_json::Value::String));
+    }
+}
+
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_at_load(
+        injected_ttsr_rules_key(),
+        injected_ttsr_rules_initial,
+        injected_ttsr_rules_add,
+    );
+    crate::repetitive_turns_lane::register_history_load_folds();
+}
+
 fn handle(
     state: &mut State,
     api: &ExtensionApi,
@@ -257,7 +316,7 @@ fn handle(
     ctx: &ExtensionContext,
 ) -> Result<EventResult, ExtensionFailure> {
     match event {
-        ExtensionEvent::SessionAbort | ExtensionEvent::Input(_) => state.cancel(),
+        ExtensionEvent::SessionAbort { .. } | ExtensionEvent::Input(_) => state.cancel(),
         ExtensionEvent::AgentEnd {
             abort_source,
             will_retry,
@@ -618,6 +677,28 @@ impl Extension for TtsrExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_history_fold_collects_the_rules_of_valid_records_in_order() {
+        let custom = |kind: &str, data: serde_json::Value| serde_json::json!({"type":"custom","customType":kind,"data":data});
+        let mut state = injected_ttsr_rules_initial();
+        for entry in [
+            custom(
+                TTSR_INJECTION_CUSTOM_TYPE,
+                serde_json::json!({"rules":["legacy"]}),
+            ),
+            custom(
+                "rule-activation",
+                serde_json::json!({"kind":"ttsr","owner":"o","remediation":"nudge","rules":["active"]}),
+            ),
+            custom(
+                "rule-activation",
+                serde_json::json!({"kind":"ttsr","owner":"","remediation":"nudge","rules":["ownerless"]}),
+            ),
+        ] {
+            injected_ttsr_rules_add(&mut state, &entry);
+        }
+        assert_eq!(state, serde_json::json!(["legacy", "active"]));
+    }
     #[test]
     fn activation_failure_appends_remediation_error_and_preserves_failure_message() {
         use maho_ext_api::*;

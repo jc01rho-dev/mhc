@@ -174,9 +174,13 @@ pub enum RpcCommandBody {
     Prompt {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         images: Option<Vec<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         streaming_behavior: Option<StreamingBehavior>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,6 +226,8 @@ pub enum RpcCommandBody {
         enqueue_order: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
     },
@@ -233,6 +239,8 @@ pub enum RpcCommandBody {
         enqueue_order: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
     },
@@ -247,6 +255,11 @@ pub enum RpcCommandBody {
         input_id: String,
     },
     PauseForRun {
+        parent_session_id: String,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    },
+    CancelForRun {
         parent_session_id: String,
         parent_pause_seq: u64,
         run_ref: maho_core::run_holds::RunRef,

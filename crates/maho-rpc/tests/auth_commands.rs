@@ -1330,6 +1330,165 @@ fn a_queued_person_prompt_is_kept_by_a_stop_with_keep_queued() {
         .unwrap();
 }
 
+/// `#8834`: media queued behind a running turn, by a client's prompt and by a reopened admission record, reaches the
+/// user messages that follow it.
+// Like the tests above, it drives full turns, so it runs on a large-stack thread.
+#[test]
+fn queued_and_restored_media_reach_the_user_messages_that_follow() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use maho_ai::types::{
+                        AssistantMessageEvent, AssistantMessageEventStream, DoneReason,
+                    };
+                    use maho_rpc::client_admission_record::{
+                        PreparedAdmissionInput, PreparedInputMode, PreparedMedia,
+                    };
+                    use maho_rpc::effect_session::EffectSession;
+
+                    let answer = || {
+                        maho_ai::providers::faux::faux_assistant_message(
+                            "answered",
+                            Default::default(),
+                        )
+                    };
+                    let done = move || AssistantMessageEvent::Done {
+                        reason: DoneReason::Stop,
+                        message: answer(),
+                    };
+                    // The first provider call stays open until the test ends it; later calls answer at once.
+                    let first: Arc<std::sync::Mutex<Option<AssistantMessageEventStream>>> =
+                        Arc::default();
+                    let first_started = Arc::new(tokio::sync::Notify::new());
+                    let stream_fn: maho_agent::types::StreamFn = {
+                        let first = first.clone();
+                        let first_started = first_started.clone();
+                        Arc::new(move |_model, _context, _options| {
+                            let stream = AssistantMessageEventStream::assistant();
+                            stream.push(AssistantMessageEvent::Start { partial: answer() });
+                            let mut first = first.lock().unwrap();
+                            if first.is_none() {
+                                *first = Some(stream.clone());
+                                first_started.notify_one();
+                            } else {
+                                stream.push(done());
+                            }
+                            stream
+                        })
+                    };
+                    let temp = tempfile::tempdir().expect("root");
+                    let session = make_session(temp.path()).await;
+                    session.agent().set_stream_function(stream_fn);
+                    let handler =
+                        RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new())
+                            .await;
+                    let queue = |data: &str| {
+                        json!({
+                            "id":"q","type":"prompt","message":"queued","streamingBehavior":"followUp",
+                            "clientMessageId":"m1",
+                            "content":[{"type":"audio","data":data,"mimeType":"audio/wav"}]
+                        })
+                    };
+                    let open_line = json!({"id":"p","type":"prompt","message":"open"}).to_string();
+                    let open = handler.handle_input_line(&open_line);
+                    let control = async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            first_started.notified(),
+                        )
+                        .await
+                        .expect("the first turn started");
+                        let queued = handler.handle_input_line(&queue("AQID").to_string()).await;
+                        assert!(queued.is_ok(), "{queued:?}");
+                        // The admission record a reopen restores from holds the media too.
+                        let record = session
+                            .with_session_manager(|manager| manager.entries_of_types(&["custom"]))
+                            .into_iter()
+                            .map(|entry| entry["data"].clone())
+                            .find(|data| data["clientMessageId"] == "m1" && data["state"] == "queued")
+                            .expect("the queued admission record");
+                        assert_eq!(
+                            record["prepared"]["content"],
+                            json!([{"type":"audio","data":"AQID","mimeType":"audio/wav"}])
+                        );
+                        maho_rpc::agent_effect_session::AgentEffectSession::new(
+                            session.clone(),
+                            "restored-media".into(),
+                        )
+                        .restore_queued_input(PreparedAdmissionInput {
+                            client_message_id: Some("m2".into()),
+                            client_turn_id: None,
+                            text: "restored".into(),
+                            content: Some(vec![PreparedMedia {
+                                r#type: "video".into(),
+                                data: "BAUG".into(),
+                                mime_type: "video/mp4".into(),
+                            }]),
+                            images: None,
+                            mode: PreparedInputMode::FollowUp,
+                            enqueue_order: 1.0,
+                        })
+                        .await
+                        .expect("restored");
+                        assert_eq!(session.get_queued_inputs().len(), 2);
+                        first
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .expect("the first stream")
+                            .push(done());
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            session.wait_for_idle(),
+                        )
+                        .await
+                        .expect("the queued turns settle");
+                    };
+                    let (opened, ()) =
+                        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                            tokio::join!(open, control)
+                        })
+                        .await
+                        .expect("every turn settles");
+                    assert!(opened.is_ok(), "{opened:?}");
+                    let content_of = |text: &str| {
+                        session
+                            .messages()
+                            .iter()
+                            .filter(|message| message.role() == "user")
+                            .map(|message| serde_json::to_value(message).expect("user message"))
+                            .find(|message| message["content"][0]["text"] == text)
+                            .unwrap_or_else(|| panic!("no user message {text}"))["content"]
+                            .clone()
+                    };
+                    assert_eq!(
+                        content_of("queued")[1],
+                        json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+                    );
+                    assert_eq!(
+                        content_of("restored")[1],
+                        json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+                    );
+                    // A resend of the same media is that admission; other media under its id is the conflict.
+                    let before = session.messages().len();
+                    let resent = send(&handler, queue("AQID")).await;
+                    assert_eq!(resent["success"], true, "{resent}");
+                    let changed = send(&handler, queue("BAUG")).await;
+                    assert_eq!(changed["errorCode"], "client_message_id_conflict", "{changed}");
+                    assert_eq!(session.messages().len(), before, "neither resend ran a turn");
+                    handler.dispose().await;
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// senpi#7985: the typed entry (a host session's) refuses `keepQueued` with `clearQueue` as the line entry does, with
 /// the same `errorData` reason, before anything is aborted.
 #[tokio::test]

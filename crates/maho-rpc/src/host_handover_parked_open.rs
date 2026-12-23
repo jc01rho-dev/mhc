@@ -335,6 +335,7 @@ mod tests {
             memory_only: false,
             speculative: false,
             telemetry_consent: None,
+            continued: false,
         }
     }
 

@@ -78,6 +78,7 @@ pub const METHOD_EFFECTS: &[(&str, MethodEffect)] = &[
     ("set_permission_preset", Other),
     ("set_retry_fallback", Other),
     ("pause_for_run", Other),
+    ("cancel_for_run", Other),
     ("resume_for_run", Other),
     ("wake", NewWork),
     ("admit_external_message", NewWork),

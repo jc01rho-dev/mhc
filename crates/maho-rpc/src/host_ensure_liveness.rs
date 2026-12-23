@@ -75,6 +75,25 @@ pub async fn unregistered_endpoint_held(socket: &str) -> bool {
     }
 }
 
+/// Whether an endpoint whose probe accepted nothing (`absent`) may really be gone: only a public entry
+/// the start could lose counts (never a named pipe or an abstract socket, and never an entry this process
+/// cannot stat), and a live listener whose listen backlog is full fails the connect probe without being
+/// gone (oh-my-openagent#15634). Anything else keeps the `foreign_writer` refusal.
+pub async fn registered_entry_may_be_absent(socket: &str) -> bool {
+    if cfg!(windows) || socket.starts_with('\0') {
+        return false;
+    }
+    // A missing entry (`Ok(None)`) counts too: its listener state is `gone`, so a probe that accepted nothing
+    // really means nobody serves this path. A stat this process cannot complete stays refused.
+    if stat_socket_identity(Path::new(socket)).is_err() {
+        return false;
+    }
+    socket_entry_listener_state(socket, node_platform(), lsof_socket_holders)
+        .await
+        .verdict
+        != ListenerVerdict::Live
+}
+
 const HOLDER_COMMAND_TIMEOUT_MS: u64 = 2_000;
 const HOLDER_COMMAND_MAX_CHARS: usize = 200;
 

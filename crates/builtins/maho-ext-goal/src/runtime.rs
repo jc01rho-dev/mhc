@@ -407,6 +407,10 @@ impl GoalRuntime {
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
+                        // Work done between wakes means the goal is not only waiting on the question (#5160).
+                        if tool_effect.new_effect || human_input {
+                            monitor.reset_ask_user_wait_wakes();
+                        }
                         monitor.last_turn_progress = (tool_effect.progress, human_input);
                         let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
                             || messages
@@ -578,7 +582,9 @@ impl GoalRuntime {
                     // The delivery owner appends the matching resume marker after this transition.
                 }
             }
-            ExtensionEvent::SessionAbort => {
+            ExtensionEvent::SessionAbort { abort_source, .. }
+                if *abort_source != Some(maho_ext_api::AbortSource::System) =>
+            {
                 if goal
                     .as_ref()
                     .is_some_and(|goal| goal.status == GoalStatus::Active)
@@ -617,6 +623,9 @@ impl GoalRuntime {
                     state.accounting.clear();
                 }
             }
+            // senpi#6194: a host shutdown between turns is not a user interrupt; the active goal
+            // is neither blocked nor paused, and shutdown owns teardown.
+            ExtensionEvent::SessionAbort { .. } => {}
             ExtensionEvent::SessionShutdown(_) => {
                 if state.accounting.window.is_some() {
                     goal = state
@@ -652,7 +661,14 @@ impl GoalRuntime {
     /// senpi `onUserAbort` for the idle-Escape wait interrupt: the same accounting and
     /// pause/block transition as `SessionAbort`, driven directly at the idle prompt.
     pub async fn on_user_abort(&self, context: &ExtensionContext) -> Result<(), ExtensionFailure> {
-        self.event(&ExtensionEvent::SessionAbort, context).await?;
+        self.event(
+            &ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
+            context,
+        )
+        .await?;
         Ok(())
     }
     /// Records the shared owner `extension.rs` built, so the idle-Escape handler can reach
@@ -1806,6 +1822,48 @@ mod tests {
         assert_eq!(goal.status, GoalStatus::Complete);
         assert_eq!(goal.time_used_seconds, 3.0);
     }
+    // senpi#6194: a host-shutdown session_abort (system source + host_shutdown cause) must not
+    // block or pause an active goal; only a user abort does that.
+    #[tokio::test]
+    async fn host_shutdown_abort_keeps_an_active_goal_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reading = clock.clone();
+        let runtime = GoalRuntime::new(
+            Arc::new(move |_| stored.clone()),
+            Arc::new(move || reading.load(std::sync::atomic::Ordering::SeqCst) as f64),
+        );
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let context = crate::test_context::context();
+        runtime
+            .event(&ExtensionEvent::AgentStart, &context)
+            .await
+            .unwrap();
+        clock.store(1500, std::sync::atomic::Ordering::SeqCst);
+        let result = runtime
+            .event(
+                &ExtensionEvent::SessionAbort {
+                    abort_source: Some(maho_ext_api::AbortSource::System),
+                    abort_cause: Some(maho_ext_api::HostShutdownCause::HostShutdown),
+                },
+                &context,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.id, goal.id);
+        assert_eq!(result.status, GoalStatus::Active);
+        let stored_goal = crate::store::read_goal(&reference).unwrap().unwrap();
+        assert_eq!(stored_goal.status, GoalStatus::Active);
+    }
+
     #[tokio::test]
     async fn owned_runtime_accounts_aborts_and_cleans_up_session_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -1831,7 +1889,13 @@ mod tests {
         assert!(runtime.state.lock().await.ticker.running());
         clock.store(1500, std::sync::atomic::Ordering::SeqCst);
         let blocked = runtime
-            .event(&ExtensionEvent::SessionAbort, &context)
+            .event(
+                &ExtensionEvent::SessionAbort {
+                    abort_source: None,
+                    abort_cause: None,
+                },
+                &context,
+            )
             .await
             .unwrap()
             .unwrap();

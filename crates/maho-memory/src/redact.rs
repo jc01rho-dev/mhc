@@ -86,7 +86,8 @@ pub fn scan_secret_like_material(value: &str) -> Vec<SecretMatch> {
     keep_uncovered(found)
 }
 
-/// Replace every secret-like span with [`MASK`].
+/// Replace every secret-like span with [`MASK`], preserving quoted keys and their quotes when
+/// both the credential key and value are quoted (JSON/YAML: `{"apiKey":"***"}`).
 ///
 /// The mask is three characters and the surrounding text is preserved exactly, so redacting an
 /// already-redacted value changes nothing.
@@ -99,11 +100,47 @@ pub fn redact_secret_like_material(value: &str) -> String {
     let mut cursor = 0usize;
     for span in spans {
         out.push_str(&value[cursor..span.start]);
-        out.push_str(MASK);
+        out.push_str(&mask_span(&value[span.start..span.end]));
         cursor = span.end;
     }
     out.push_str(&value[cursor..]);
     out
+}
+
+fn quoted_key_quoted_value(span: &str) -> Option<(&str, char)> {
+    let bytes = span.as_bytes();
+    let prefix_end = bytes
+        .iter()
+        .position(|byte| matches!(*byte, b'"' | b'\'' | b'\r' | b'\n'))?;
+    if matches!(bytes[prefix_end], b'\r' | b'\n') {
+        return None;
+    }
+    let mut cursor = prefix_end + 1;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    if !matches!(bytes.get(cursor), Some(b':' | b'=')) {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    let quote = match bytes.get(cursor)? {
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => return None,
+    };
+    let rest = &span[cursor + 1..];
+    let closes = rest.ends_with(quote) && !rest.contains(['\r', '\n']);
+    closes.then_some((&span[..cursor], quote))
+}
+
+fn mask_span(span: &str) -> String {
+    match quoted_key_quoted_value(span) {
+        Some((key, quote)) => format!("{key}{quote}{MASK}{quote}"),
+        None => MASK.to_owned(),
+    }
 }
 
 /// The secret classes present in `value`, without spans.
@@ -130,27 +167,92 @@ fn eq_ignore_ascii(value: &str, expected: &str) -> bool {
 }
 
 fn starts_with_ignore_ascii(value: &str, prefix: &str) -> bool {
-    value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+    // `get`, not an index: the value may hold a multi-byte character across the prefix's length.
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn is_value_delimiter(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ',' | '}' | ']' | ')' | '`')
 }
 
+fn is_ident(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 fn is_placeholder(value: &str) -> bool {
     let lowered = value.to_ascii_lowercase();
-    if PLACEHOLDERS.iter().any(|known| *known == lowered) {
+    if PLACEHOLDERS.iter().any(|known| *known == lowered)
+        || matches!(
+            lowered.as_str(),
+            "redacted" | "filtered" | "[redacted]" | "[filtered]"
+        )
+    {
         return true;
     }
-    if lowered == "redacted" || lowered == "filtered" {
-        return true;
+    if let Some(rest) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return is_ident(rest);
     }
-    starts_with_ignore_ascii(value, "process.env.")
-        || starts_with_ignore_ascii(value, "os.environ")
-        || starts_with_ignore_ascii(value, "env.")
-        || value.starts_with("${")
-        || value.starts_with('$')
-        || value.starts_with("{{")
+    if let Some(rest) = value.strip_prefix('$') {
+        return is_ident(rest);
+    }
+    if let Some(rest) = value.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+        return !rest.contains('\n') && !rest.contains('}');
+    }
+    if starts_with_ignore_ascii(value, "process.env.") {
+        return is_ident(&value["process.env.".len()..]);
+    }
+    if starts_with_ignore_ascii(value, "env.") {
+        return is_ident(&value["env.".len()..]);
+    }
+    if starts_with_ignore_ascii(value, "os.environ") {
+        let tail = &value["os.environ".len()..];
+        if tail.is_empty() {
+            return true;
+        }
+        if let Some(key) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return is_environ_key(key);
+        }
+        if let Some(args) = tail.strip_prefix(".get(").and_then(|s| s.strip_suffix(')')) {
+            // A default other than an empty one may itself be the secret.
+            return match args.split_once(',') {
+                Some((key, default)) => {
+                    is_environ_key(key) && matches!(default.trim(), "None" | "\"\"" | "''")
+                }
+                None => is_environ_key(args),
+            };
+        }
+    }
+    false
+}
+
+/// A variable name as `os.environ[...]` takes it: a string literal or an identifier.
+fn is_environ_key(key: &str) -> bool {
+    let key = key.trim();
+    let name = ['"', '\'']
+        .iter()
+        .find_map(|quote| key.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(key);
+    is_ident(name)
+}
+
+/// The length of an unquoted `os.environ[...]` or `os.environ.get(...)` that closes on its own line; its quotes and
+/// brackets would otherwise end the bare value early.
+fn environ_reference_len(rest: &str) -> Option<usize> {
+    let close = if starts_with_ignore_ascii(rest, "os.environ[") {
+        ']'
+    } else if starts_with_ignore_ascii(rest, "os.environ.get(") {
+        ')'
+    } else {
+        return None;
+    };
+    let end = rest.find(close)?;
+    (!rest[..end].contains(['\r', '\n'])).then_some(end + 1)
 }
 
 fn collect_pem_blocks(value: &str, found: &mut Vec<SecretMatch>) {
@@ -390,8 +492,42 @@ fn split_credential_name_end(value: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn find_closing_quote(body: &str, quote: char) -> Option<usize> {
+    let mut chars = body.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            return None;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some((_, '\r' | '\n')) | None => return None,
+                Some(_) => continue,
+            }
+        }
+        if ch == quote {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn bare_value_len(rest: &str) -> usize {
+    let mut len = 0usize;
+    for ch in rest.chars() {
+        if is_value_delimiter(ch) {
+            break;
+        }
+        len += ch.len_utf8();
+    }
+    len
+}
+
 fn assignment_value_end(value: &str, name_end: usize) -> Option<usize> {
     let mut cursor = name_end;
+    // A key written as a JSON or YAML string (`"password": ...`) closes its quote before the separator.
+    if let Some(quote @ ('"' | '\'')) = value[cursor..].chars().next() {
+        cursor += quote.len_utf8();
+    }
     while value[cursor..].starts_with([' ', '\t']) {
         cursor += 1;
     }
@@ -404,40 +540,69 @@ fn assignment_value_end(value: &str, name_end: usize) -> Option<usize> {
         cursor += 1;
     }
     let rest = &value[cursor..];
-    let (len, close) = match rest.chars().next()? {
+    match rest.chars().next()? {
         quote @ ('"' | '\'') => {
-            let body = &rest[quote.len_utf8()..];
-            let end = body.find(quote)?;
-            (quote.len_utf8() + end + quote.len_utf8(), true)
+            let quote_len = quote.len_utf8();
+            let body = &rest[quote_len..];
+            if let Some(close_offset) = find_closing_quote(body, quote) {
+                let inner = &body[..close_offset];
+                if inner.is_empty()
+                    || inner.len() > 256
+                    || inner.starts_with(|ch: char| ch.is_whitespace() || ch == '<')
+                    || is_placeholder(inner)
+                {
+                    return None;
+                }
+                return Some(cursor + quote_len + close_offset + quote_len);
+            }
+            let tail = &rest[quote_len..];
+            let len = bare_value_len(tail);
+            if len == 0 || len > 256 || is_placeholder(&tail[..len]) {
+                return None;
+            }
+            Some(cursor + quote_len + len)
         }
         '[' => {
             let end = rest.find(']')?;
-            (end + 1, true)
+            let len = end + 1;
+            if len > 256 {
+                return None;
+            }
+            let candidate = &rest[..len];
+            if is_placeholder(candidate)
+                || is_placeholder(rest[1..end].trim().trim_matches(['"', '\'']))
+            {
+                return None;
+            }
+            Some(cursor + len)
         }
         _ => {
-            let mut len = 0usize;
-            for ch in rest.chars() {
-                if is_value_delimiter(ch) {
-                    break;
+            let len = if rest.starts_with("{{") {
+                match rest.find("}}") {
+                    Some(end) if !rest[..end].contains(['\r', '\n']) => {
+                        let after = end + 2;
+                        after + bare_value_len(&rest[after..])
+                    }
+                    _ => bare_value_len(rest),
                 }
-                len += ch.len_utf8();
+            } else if rest.starts_with("${") {
+                match rest.find('}') {
+                    Some(end) if !rest[..end].contains(['\r', '\n']) => {
+                        end + 1 + bare_value_len(&rest[end + 1..])
+                    }
+                    _ => bare_value_len(rest),
+                }
+            } else if let Some(end) = environ_reference_len(rest) {
+                end + bare_value_len(&rest[end..])
+            } else {
+                bare_value_len(rest)
+            };
+            if len == 0 || len > 256 || is_placeholder(&rest[..len]) {
+                return None;
             }
-            (len, false)
+            Some(cursor + len)
         }
-    };
-    if len == 0 || len > 256 {
-        return None;
     }
-    let candidate = &rest[..len];
-    let bare = if close {
-        candidate.trim_matches(['"', '\'', '[', ']'])
-    } else {
-        candidate
-    };
-    if is_placeholder(bare) {
-        return None;
-    }
-    Some(cursor + len)
 }
 
 fn keep_uncovered(mut spans: Vec<SecretMatch>) -> Vec<SecretMatch> {
@@ -508,6 +673,47 @@ mod tests {
                 "should not match: {text}"
             );
         }
+    }
+
+    #[test]
+    fn python_environment_references_are_left_alone_but_not_a_secret_beside_them() {
+        for text in [
+            "api_key = os.environ[\"OPENAI_API_KEY\"]",
+            "password = os.environ[KEY]",
+            "token = os.environ.get(\"TOKEN\")",
+            "connect(token=os.environ.get('TOKEN', None))",
+        ] {
+            assert_eq!(redacted(text), text);
+        }
+        for (text, expected) in [
+            ("token = os.environ[\"KEY\"]||realSecret9", "***"),
+            ("token = os.environ.get(\"KEY\", \"realSecret9\")", "***"),
+        ] {
+            assert_eq!(redacted(text), expected);
+        }
+    }
+
+    #[test]
+    fn bracketed_placeholders_are_left_alone() {
+        for text in [
+            "password: [changeme]",
+            "token: [\"placeholder\"]",
+            "secret: [null]",
+        ] {
+            assert_eq!(redacted(text), text);
+        }
+        assert_eq!(redacted("password: [hunter2real]"), "***");
+    }
+
+    #[test]
+    fn an_unclosed_reference_never_masks_the_following_lines() {
+        let out = redacted("token = ${UNCLOSED\nordinary note\n}");
+        assert!(out.ends_with("\nordinary note\n}"), "{out}");
+    }
+
+    #[test]
+    fn a_multi_byte_value_is_masked_without_a_panic() {
+        assert_eq!(redacted("password: 가나다라마바사"), "***");
     }
 
     #[test]
@@ -646,5 +852,69 @@ mod tests {
     fn a_longer_value_keeps_its_trailing_delimiter() {
         let text = "password: \"hunter2\"";
         assert_eq!(redacted(text), "***");
+    }
+
+    #[test]
+    fn quoted_credential_key_and_value_keeps_key_and_quotes() {
+        let json = r#"{"apiKey":"sk-proj-abcDEF123_456","url":"https://example.com/x"}"#;
+        assert_eq!(
+            redacted(json),
+            r#"{"apiKey":"***","url":"https://example.com/x"}"#
+        );
+        let object = r#"{"user":"bob","password":"hunter2Abrx9","n":3}"#;
+        assert_eq!(redacted(object), r#"{"user":"bob","password":"***","n":3}"#);
+        assert_eq!(
+            redacted("'api_key': 'Qx9realSecretVal'"),
+            "'api_key': '***'"
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_and_backslash_runs_stay_within_quoted_values() {
+        let escaped = r#"{"password":"abc\"SuffixExample9","user":"keepme"}"#;
+        assert_eq!(redacted(escaped), r#"{"password":"***","user":"keepme"}"#);
+        let even = r#"{"password":"abcdef\\","user":"keepme"}"#;
+        assert_eq!(redacted(even), r#"{"password":"***","user":"keepme"}"#);
+        let odd = r#"token = "a\\\"bcSuffix9" next"#;
+        assert_eq!(redacted(odd), "*** next");
+    }
+
+    #[test]
+    fn quoted_split_credential_key_preserves_key_and_quotes() {
+        let text = "\"p a s s w o r d\" : \"hunter2Abrx9\"";
+        assert_eq!(
+            scan_secret_like_material(text)
+                .into_iter()
+                .map(|m| m.class)
+                .collect::<Vec<_>>(),
+            vec![SecretClass::SplitCredentialAssignment]
+        );
+        assert_eq!(redacted(text), "\"p a s s w o r d\" : \"***\"");
+    }
+
+    #[test]
+    fn quoted_key_placeholders_and_empty_values_are_not_secrets() {
+        for text in [
+            "\"password\": \"${VAR}\"",
+            "\"password\": \"\"",
+            "\"password\": \" \"",
+            "'token': '$TOKEN'",
+            "\"api_key\": \"<your-key>\"",
+            "\"password\": null",
+            "\"secret\": \"changeme\"",
+            "\"token\": \"{{ secrets.TOKEN }}\"",
+            "\"secret\": \"[REDACTED]\"",
+        ] {
+            assert!(
+                !contains_secret_like_material(text),
+                "should not match: {text}"
+            );
+        }
+        for text in [
+            "token = \"${FOO}realsecret\"",
+            "password: 'process.env.X||hunter2real'",
+        ] {
+            assert!(contains_secret_like_material(text), "should match: {text}");
+        }
     }
 }

@@ -935,3 +935,205 @@ fn given_git_wrote_stderr_when_the_error_is_built_then_stderr_stays_the_detail()
 
     assert_eq!(error.to_string(), "git add failed: fatal: bad");
 }
+
+// --- omo #17213: pin GIT_OPTIONAL_LOCKS=0 on memory git commands so read-only commands skip
+// opportunistic .git/index refreshes and cannot leave a stranded 0-byte .git/index.lock.
+
+const CLEAN_TREE_STATUS: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+];
+
+struct StatDirtyRepo {
+    _root: tempfile::TempDir,
+    dir: PathBuf,
+    index_path: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+fn create_stat_dirty_repo() -> StatDirtyRepo {
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("repo");
+    std::fs::create_dir(&dir).expect("mkdir repo");
+    let empty_gitconfig = root.path().join("empty-gitconfig");
+    std::fs::write(&empty_gitconfig, "").expect("write empty gitconfig");
+    let env = BTreeMap::from([
+        (
+            "GIT_CONFIG_GLOBAL".to_string(),
+            empty_gitconfig.to_string_lossy().into_owned(),
+        ),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+    ]);
+    let run_plain = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .envs(&env)
+            .output()
+            .expect("spawn plain git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run_plain(&["init", "--quiet"]);
+    run_plain(&["config", "user.name", "Memory Test"]);
+    run_plain(&["config", "user.email", "memory-test@example.com"]);
+    let note_path = dir.join("note.md");
+    std::fs::write(&note_path, "---\ndescription: test note\n---\nhello\n").expect("write note");
+    run_plain(&["add", "note.md"]);
+    run_plain(&["commit", "--quiet", "-m", "init"]);
+
+    // Advance note.md's mtime without changing its contents so git status has to re-hash it and
+    // would opportunistically lock and rewrite .git/index unless optional locks are disabled.
+    let future_time = SystemTime::now() + Duration::from_secs(60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&note_path)
+        .expect("open note")
+        .set_modified(future_time)
+        .expect("set note mtime");
+
+    let index_path = dir.join(".git").join("index");
+    let old_index_time = SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&index_path)
+        .expect("open index")
+        .set_modified(old_index_time)
+        .expect("set index mtime");
+
+    StatDirtyRepo {
+        _root: root,
+        dir,
+        index_path,
+        env,
+    }
+}
+
+#[test]
+fn given_stat_dirty_tracked_file_when_plain_git_status_runs_then_index_is_rewritten_as_positive_control()
+ {
+    let fixture = create_stat_dirty_repo();
+    let before = std::fs::metadata(&fixture.index_path).expect("before");
+
+    let output = std::process::Command::new("git")
+        .args(CLEAN_TREE_STATUS)
+        .current_dir(&fixture.dir)
+        .envs(&fixture.env)
+        .output()
+        .expect("plain git status");
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let after = std::fs::metadata(&fixture.index_path).expect("after");
+    assert_ne!(
+        after.modified().expect("after mtime"),
+        before.modified().expect("before mtime")
+    );
+}
+
+#[test]
+fn given_stat_dirty_tracked_file_and_git_optional_locks_1_when_memory_exec_runs_status_then_index_is_not_rewritten()
+ {
+    let fixture = create_stat_dirty_repo();
+    let before = std::fs::metadata(&fixture.index_path).expect("before");
+    let mut env = fixture.env.clone();
+    env.insert("GIT_OPTIONAL_LOCKS".to_string(), "1".to_string());
+
+    let result = system_git_exec()
+        .run(
+            &argv(CLEAN_TREE_STATUS),
+            &GitExecOptions {
+                cwd: fixture.dir.clone(),
+                timeout_ms: 30_000,
+                env,
+                stdin: None,
+            },
+        )
+        .expect("exec status");
+
+    assert_eq!(result.code, 0);
+    assert_eq!(result.stdout, "");
+    let after = std::fs::metadata(&fixture.index_path).expect("after");
+    assert_eq!(
+        after.modified().expect("after mtime"),
+        before.modified().expect("before mtime")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.ino(), before.ino());
+    }
+}
+
+#[test]
+fn given_stat_dirty_memory_repo_when_status_runs_then_index_is_untouched_while_commit_write_still_commits()
+ {
+    let fixture = create_stat_dirty_repo();
+    let before = std::fs::metadata(&fixture.index_path).expect("before");
+    let repo = super::GitMemoryRepo::new(super::GitMemoryRepoOptions {
+        dir: fixture.dir.clone(),
+        agent_id: "test-agent".to_string(),
+        exec: None,
+        install_hooks: None,
+    })
+    .expect("open repo");
+
+    assert_eq!(repo.status(&[] as &[&str]).expect("status"), "");
+    let after_status = std::fs::metadata(&fixture.index_path).expect("after status");
+    assert_eq!(
+        after_status.modified().expect("after mtime"),
+        before.modified().expect("before mtime")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after_status.ino(), before.ino());
+    }
+
+    std::fs::write(
+        fixture.dir.join("note.md"),
+        "---\ndescription: test note\n---\nupdated\n",
+    )
+    .expect("update note");
+    let commit = repo
+        .commit_write(
+            &["note.md"],
+            "update note",
+            &super::GitCommitAuthor {
+                agent_id: "test-agent".to_string(),
+                author_name: "Memory Test".to_string(),
+                author_email: Some("memory-test@example.com".to_string()),
+            },
+        )
+        .expect("commit write");
+    assert_eq!(commit.sha.len(), 40);
+    assert!(commit.sha.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(repo.status(&[] as &[&str]).expect("status after"), "");
+}
+
+#[test]
+fn given_windows_mixed_case_git_optional_locks_when_with_no_optional_locks_runs_then_only_zero_remains()
+ {
+    let env = BTreeMap::from([
+        ("PATH".to_string(), "C:\\Windows".to_string()),
+        ("Git_Optional_Locks".to_string(), "1".to_string()),
+    ]);
+    let normalized = super::exec::with_no_optional_locks(&env, GitPlatform::Windows);
+    assert_eq!(
+        normalized,
+        BTreeMap::from([
+            ("PATH".to_string(), "C:\\Windows".to_string()),
+            ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+        ])
+    );
+}

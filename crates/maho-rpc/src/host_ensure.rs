@@ -112,6 +112,27 @@ pub async fn ensure_prepared_host(
         prepared.protocol = protocol;
         prepared.decision = decision;
     }
+    // senpi `ensureHostLocked`: an unresponsive generation is replaced, never attached to (oh-my-openagent#14659).
+    if let Some(protocol) = prepared.protocol.clone().filter(|protocol| {
+        protocol.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
+    }) {
+        let registered = prepared.registration.clone().filter(|owner| {
+            owner
+                .socket
+                .as_deref()
+                .is_none_or(|recorded| recorded == socket)
+        });
+        let result = crate::host_ensure_handoff::replace_unresponsive_generation(
+            socket,
+            agent_dir,
+            handoff,
+            &protocol,
+            registered.as_ref(),
+        )
+        .await;
+        prepared.lock.release().map_err(std::io::Error::other)?;
+        return result;
+    }
     let attached_pid = prepared
         .registration
         .as_ref()
@@ -151,6 +172,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::HostUnresponsive => "host_unresponsive",
                 RefuseReason::ProfileIsolationUnmet => "profile_isolation_unmet",
             }));
         }
@@ -627,7 +649,9 @@ pub async fn refuse_if_foreign_held(
     registered: &crate::host_daemon_registration::RegisteredHost,
     socket: &str,
 ) -> Result<(), ForeignWriterRefusal> {
-    if !public_endpoint_accepts(socket).await {
+    if !public_endpoint_accepts(socket).await
+        && crate::host_ensure_liveness::registered_entry_may_be_absent(socket).await
+    {
         return Ok(());
     }
     Err(ForeignWriterRefusal {
@@ -816,7 +840,9 @@ pub fn ensure_host_args(options: &EnsureHostOptions) -> Vec<String> {
 }
 /// Whether a host argument vector runs `--no-extensions` (senpi#8586): a task host never discovers extensions.
 pub fn host_runs_without_extensions(host_args: &[String]) -> bool {
-    host_args.iter().any(|arg| arg == "--no-extensions")
+    host_args
+        .iter()
+        .any(|arg| arg == "--no-extensions" || arg == "-ne")
 }
 /// Whether `start_host` failed because the spawned host never came up (senpi `ensureHost` refuses
 /// rather than reporting an opaque IO error for a host it could not bring online).
@@ -912,13 +938,15 @@ async fn ensure_host_in_key_root(
             .as_deref(),
     );
     let generation = 0u64;
-    let build = maho_core::engine_build_identity::engine_build_identity().clone();
+    let build = options
+        .engine
+        .clone()
+        .unwrap_or_else(|| maho_core::engine_build_identity::engine_build_identity().clone());
     let host_args = ensure_host_args(&options);
     let cwd = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // senpi `hostLaunchProfile(hostChildArgv(hostArgs), process.cwd())`: the profile describes the host child the
-    // supervisor launches (`--mode rpc --multi-session --listen unix://...` plus these args).
+    // The profile describes the host child the supervisor actually launches.
     let launch_profile =
         crate::protocol_identity::socket_host_launch_profile(&host_args, &cwd).ok();
     let client = crate::host_decision::HostDecisionClient {
@@ -993,6 +1021,7 @@ async fn ensure_host_in_key_root(
         launch_profile_id,
         readiness_ms: options.readiness_ms,
         launch: None,
+        allow_downgrade: false,
     };
     let outcome =
         match ensure_prepared_host(prepared, &socket, &agent_dir, &launch, start, handoff).await {
@@ -1234,6 +1263,7 @@ mod tests {
                 launch_profile_id: String::new(),
                 readiness_ms: 1000,
                 launch: None,
+                allow_downgrade: false,
             },
         )
         .await
@@ -1445,6 +1475,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ensure_host_args(&stated), vec!["--no-extensions"]);
+        assert!(host_runs_without_extensions(&["-ne".into()]));
     }
     #[test]
     fn logical_socket_scheme_and_child_profile_args_match() {

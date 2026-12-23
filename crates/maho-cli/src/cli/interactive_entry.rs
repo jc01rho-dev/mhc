@@ -1,4 +1,8 @@
-use maho_tui::{components::editor::EditorTuiHost, terminal::Terminal, tui::Component};
+use maho_tui::{
+    components::editor::EditorTuiHost,
+    terminal::Terminal,
+    tui::{Component, RenderedFrame},
+};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -32,9 +36,12 @@ impl EditorTuiHost for EditorHost {
     }
 }
 
-struct RenderedMode(Vec<String>);
+struct RenderedMode(RenderedFrame);
 impl Component for RenderedMode {
     fn render(&mut self, _width: usize) -> Vec<String> {
+        self.0.lines().to_vec()
+    }
+    fn render_frame(&mut self, _width: usize) -> RenderedFrame {
         self.0.clone()
     }
     fn invalidate(&mut self) {}
@@ -55,6 +62,31 @@ impl std::task::Wake for ParkedWake {
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_one();
+    }
+}
+
+/// Whether the chunks carry key content. A terminal with `report_event_types` on sends the
+/// release of every key as its own read: those still reach the focused component, but they must
+/// not count as input, or a static screen rebuilds (and repaints) twice per keystroke.
+fn input_has_content(chunks: &[String]) -> bool {
+    chunks
+        .iter()
+        .any(|chunk| !maho_tui::keys::is_release_only(chunk))
+}
+
+/// Wait for the next widget request so a request queued off the render loop ends the host's
+/// input wait. A closed channel parks forever instead of resolving at once: the loop's own
+/// `try_recv` drain keeps whatever was queued before the close, and an always-ready arm would
+/// spin the loop.
+#[cfg(unix)]
+async fn recv_widget_request(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<
+        maho_interactive::interactive_extension_ui::UiRequest,
+    >,
+) -> maho_interactive::interactive_extension_ui::UiRequest {
+    match requests.recv().await {
+        Some(request) => request,
+        None => std::future::pending().await,
     }
 }
 
@@ -215,6 +247,10 @@ pub async fn run(
             })),
         }
     });
+    // Declared before the mode: the extension UI's wake hook is installed right after it exists,
+    // so a request queued off the render loop ends the loop's input wait at once.
+    let parked_wake = std::sync::Arc::new(ParkedWake::default());
+    let parked_waker = std::task::Waker::from(parked_wake.clone());
     let mut mode = InteractiveMode::new_with_options(
         session.clone(),
         theme.clone(),
@@ -269,6 +305,10 @@ pub async fn run(
             })),
         },
     );
+    mode.set_ui_request_wake(Arc::new({
+        let parked_wake = parked_wake.clone();
+        move || std::task::Wake::wake_by_ref(&parked_wake)
+    }));
     *mode
         .extension_ui
         .registered_themes
@@ -289,7 +329,7 @@ pub async fn run(
         == Some("fullscreen");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
-    let rendered = Rc::new(RefCell::new(RenderedMode(Vec::new())));
+    let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
     // senpi `onRightClickPaste`: the alternate screen flags the press; the loop reads the clipboard.
     let right_click_paste = Rc::new(Cell::new(false));
     let MountedScreen {
@@ -363,7 +403,7 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
-        rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+        rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
     mode.after_frame_written();
@@ -399,7 +439,7 @@ pub async fn run(
             mode.drain_events();
             let now = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
             let chunks = std::mem::take(&mut *input.borrow_mut());
-            let had_input = !chunks.is_empty();
+            let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 if let Some(data) = route_terminal_input(
                     &mut screen,
@@ -418,7 +458,7 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
-                rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+                rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
@@ -523,6 +563,7 @@ pub async fn run(
             reporter.sync(target.as_ref(), refresh || changed);
         };
     let mut progress_active = false;
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
@@ -530,7 +571,7 @@ pub async fn run(
         // brief chance to consume terminal query replies, then stop instead of running the loop.
         if startup_benchmark {
             maho_core::timings::time("interactiveMode.init", maho_core::timings::TimingLabel::Main);
-            rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+            rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             // senpi's `start()` requests an ordinary (unforced) first frame; paint it now.
             screen.do_render(&mut terminal);
             terminal.pump(150).map_err(|error| error.to_string())?;
@@ -539,17 +580,13 @@ pub async fn run(
         let progress_active = &mut progress_active;
         // The first code block would otherwise load the syntax grammars on the render thread.
         maho_interactive::theme::highlight::warm_syntax_set();
-        if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
+        if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images, initial.initial_content); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
-        let parked_wake = std::sync::Arc::new(ParkedWake::default());
-        let parked_waker = std::task::Waker::from(parked_wake.clone());
         let mut installed_native_renderers = Vec::new();
         let mut installed_renderer_revision: Option<(u64, u64)> = None;
-        // senpi `applyTerminalTitle` / `setProgress`: written only when the value changes.
-        let mut applied_title: Option<String> = None;
         let mut last_size = (terminal.columns(), terminal.rows());
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
@@ -634,7 +671,7 @@ pub async fn run(
             host.rows.set(usize::from(terminal.rows()));
             let now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let chunks = std::mem::take(&mut *input.borrow_mut());
-            let had_input = !chunks.is_empty();
+            let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 if let Some(data) = route_terminal_input(&mut screen, &mut terminal, &mut mode, &component, &chunk, now) {
                     mode.set_selection_copy_available(!screen.get_copy_on_select() && screen.has_active_selection());
@@ -708,7 +745,8 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    let mut mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    mounted.screen.take_program_status_from(&mut screen);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
                     screen.base_mut().prepare_start();
@@ -737,8 +775,10 @@ pub async fn run(
             screen.base_mut().set_clear_on_shrink(clear_on_shrink);
             let progress = mode.terminal_progress_active();
             if progress != *progress_active { terminal.set_progress(progress); *progress_active = progress; }
+            // senpi `applyTerminalTitle`: the TUI writes the title with its next frame, and not at all when the
+            // terminal already shows it.
             let title = mode.terminal_window_title();
-            if applied_title.as_deref() != Some(title.as_str()) { terminal.set_title(&title); applied_title = Some(title); }
+            screen.base_mut().set_title(&mut terminal, &title, now);
             // senpi repaints only on `requestRender`: the mode's lines are rebuilt when input, a
             // resize, a host repaint request or a mode state change asks for it, or while a
             // time-driven element runs. A long idle transcript is not re-laid-out every frame; a
@@ -751,15 +791,44 @@ pub async fn run(
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
             let mut content_changed = false;
             if had_input || resized || host_requested || mode_requested || backstop {
+                if resized || host_requested || mode_requested || backstop {
+                    mode.clear_cached_document_reuse();
+                }
                 last_rebuild_ms = now;
-                if fullscreen {
-                    let (document, dock) = mode.render_split(usize::from(terminal.columns()));
+                let width = usize::from(terminal.columns());
+                let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
+                    mode.render_dialog_dock_if_cached(width, !fullscreen)
+                } else {
+                    None
+                };
+                if let Some((doc_len, dock)) = cached_dock {
+                    if fullscreen && document_lines.borrow().len() == doc_len {
+                        if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                    } else if !fullscreen && rendered.borrow().0.lines().len() >= doc_len {
+                        let mut rendered = rendered.borrow_mut();
+                        if rendered.0.lines()[doc_len..] != dock[..] {
+                            rendered.0.replace_rows_from(doc_len, dock);
+                            content_changed = true;
+                        }
+                    } else if fullscreen {
+                        let (document, dock) = mode.render_split(width);
+                        if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
+                        if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                    } else {
+                        let frame = mode.render_frame(width);
+                        let mut rendered = rendered.borrow_mut();
+                        if rendered.0.lines() != frame.lines() { content_changed = true; }
+                        rendered.0 = frame;
+                    }
+                } else if fullscreen {
+                    let (document, dock) = mode.render_split(width);
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
-                    let lines = mode.render(usize::from(terminal.columns()));
+                    let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
-                    if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
+                    if rendered.0.lines() != frame.lines() { content_changed = true; }
+                    rendered.0 = frame;
                 }
             }
             // senpi `applySmoothStreamingRenderFps` + `requestRender(false, "input")`: the frame
@@ -774,6 +843,8 @@ pub async fn run(
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
+            // After the frame, whose render drains the extension requests that carry the report.
+            if stdout_is_tty { mode.write_program_status(&mut screen, &mut terminal); }
             // First poll of a turn started this iteration, and any action parked so this frame
             // could paint, run only after paint. Input is read next (`terminal.pump`).
             parked_wake.woken.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -817,6 +888,10 @@ pub async fn run(
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
+            // A widget request raised off the render loop ends the wait like the parked waker:
+            // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
+            #[cfg(unix)]
+            let mut widget_request = None;
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
@@ -831,6 +906,10 @@ pub async fn run(
                             }
                         }) => signalled,
                         () = parked_wake.notify.notified() => false,
+                        request = recv_widget_request(&mut widget_requests) => {
+                            widget_request = Some(request);
+                            false
+                        }
                         () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
                     };
                     if signalled {
@@ -843,8 +922,17 @@ pub async fn run(
                 }
                 None => terminal.pump(wait_ms),
             };
+            // Non-unix hosts have no stdin reactor to select on: this blocking wait cannot be
+            // cut short by the parked waker or a widget request. While something animates, parks
+            // work, or has a pending autocomplete the wait is one frame, so the wake lands on the
+            // next frame; an idle session waits the idle interval, so an off-loop wake can trail
+            // by up to that interval.
             #[cfg(not(unix))]
             let pumped = terminal.pump(wait_ms);
+            #[cfg(unix)]
+            if let Some(request) = widget_request {
+                mode.handle_ui_request(request);
+            }
             match pumped {
                 Ok(()) => {}
                 // The terminal closed without a SIGHUP reaching this process (the PTY master went
@@ -875,6 +963,8 @@ pub async fn run(
     if progress_active {
         terminal.set_progress(false);
     }
+    // senpi `stop()`: clear the program status before handing the terminal back.
+    screen.set_program_status(None, Some(&maho_core::config::app_command()), &mut terminal);
     // senpi `stopInteractiveTui`: the "transcript" exit output switches fullscreen to the regular
     // renderer (without starting it) and renders once, so the transcript lands in scrollback.
     if fullscreen && (mode.fatal_runtime_error || mode.fullscreen_exit_output() == maho_interactive::components::settings_selector::FullscreenExitOutput::Transcript) {
@@ -890,7 +980,7 @@ pub async fn run(
         screen = mount_screen(&session, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
-        rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+        rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
     // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse
@@ -1640,5 +1730,30 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), parked)
             .await
             .expect("waker notifies parked waiter");
+    }
+
+    /// A read that holds only Kitty key releases carries no key content: it must still reach the
+    /// focused component, but it must not count as input, or a static screen rebuilds and
+    /// repaints twice per keystroke.
+    #[test]
+    fn only_reads_with_key_content_count_as_input() {
+        let chunks = |data: &[&str]| {
+            data.iter()
+                .map(|chunk| (*chunk).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!input_has_content(&[]));
+        assert!(!input_has_content(&chunks(&["\x1b[97;1:3u"])));
+        assert!(!input_has_content(&chunks(
+            &["\x1b[1;1:3A", "\x1b[1;1:3B",]
+        )));
+        assert!(input_has_content(&chunks(&["a"])));
+        assert!(input_has_content(&chunks(&["\x1b[97;1:1u"])));
+        assert!(input_has_content(&chunks(&["\x1b[97;1:2u"])));
+        assert!(input_has_content(&chunks(&[
+            "\x1b[97;1:1u",
+            "\x1b[97;1:3u"
+        ])));
+        assert!(input_has_content(&chunks(&["\x1b[200~paste\x1b[201~"])));
     }
 }
