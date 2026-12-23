@@ -38,7 +38,7 @@ fn bearer_sk() -> &'static Regex {
 fn log_credential_text() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))[^\s&,"'}\]]+"#)
+        Regex::new(r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))(?:\[redacted\]|[^\s&,"'}\]])+"#)
             .expect("log credential text regex")
     })
 }
@@ -249,6 +249,27 @@ mod tests {
         assert_eq!(
             redact_log_text("settings changed: theme dark, model sonnet"),
             "settings changed: theme dark, model sonnet"
+        );
+    }
+
+    #[test]
+    fn log_text_redacts_an_already_redacted_value_once() {
+        let credential = concat!("sk-", "placeholder", "1234");
+        let bearer = format!("Authorization: Bearer {credential}");
+        let query = format!("GET /v1?api_key={credential}&x=1");
+        let json = format!("{{\"message\":\"Bearer {credential}\"}}");
+
+        for text in [&bearer, &query, &json] {
+            let once = redact_log_text(text);
+            assert!(!once.contains("]]"), "no doubled bracket in {once:?}");
+            assert_eq!(once.matches("[redacted]").count(), 1, "{once:?}");
+            assert_eq!(redact_log_text(&once), once, "idempotent for {text:?}");
+        }
+        assert_eq!(redact_log_text(&bearer), "Authorization: Bearer [redacted]");
+        assert_eq!(redact_log_text(&query), "GET /v1?api_key=[redacted]&x=1");
+        assert_eq!(
+            redact_log_text(&json),
+            "{\"message\":\"Bearer [redacted]\"}"
         );
     }
 

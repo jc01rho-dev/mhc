@@ -24305,7 +24305,24 @@ impl AgentSession {
             if let Some(runner) = release_runner {
                 runner.yield_settled_handlers(window);
             }
-            let task = tokio::spawn(handlers);
+            let provider_scope = maho_ai::node::provider_scope::active_provider_scope();
+            let reporter_for_task = self.clone();
+            let task = if let Some(scope) = provider_scope {
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        maho_ai::node::provider_scope::run_with_provider_scope_async(
+                            &scope, handlers,
+                        )
+                        .await
+                    {
+                        reporter_for_task.emit(AgentSessionEvent::ContinuationError {
+                            error_message: format!("agent_settled handlers failed: {error}"),
+                        });
+                    }
+                })
+            } else {
+                tokio::spawn(handlers)
+            };
             let reporter = self.clone();
             self.spawn_session_task(async move {
                 if let Err(error) = task.await {

@@ -241,7 +241,11 @@ pub async fn run_budgeted_handler<T>(
             biased;
             value = &mut handler => return BudgetedHandlerOutcome::Settled(value),
             reason = &mut released => {
-                stall(ExtensionHandlerStallStage::Released);
+                // A yielded handler was handed to the person on purpose; the runner keeps its own
+                // report, so it is not a turn-deadline release.
+                if reason != HandlerStopVerdict::Yielded {
+                    stall(ExtensionHandlerStallStage::Released);
+                }
                 return BudgetedHandlerOutcome::Stopped(reason);
             }
             () = &mut cap, if budget.timeout_ms > 0 => {
@@ -359,6 +363,66 @@ mod tests {
             run.await,
             BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Released)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_turn_deadline_release_reports_one_stall() {
+        let waits = HeldHandlerWaits::default();
+        let stalls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stalls);
+        let listener: HandlerStallListener =
+            Arc::new(move |stall: &ExtensionHandlerStall| seen.lock().unwrap().push(stall.stage));
+        let run = run_budgeted_handler(
+            "ext",
+            "turn_end",
+            ExtensionHandlerBudget::UNBOUNDED,
+            Some((&waits, 7, None)),
+            Some(&listener),
+            std::future::pending::<()>(),
+        );
+        tokio::pin!(run);
+        // The handler is held: poll once so the wait is registered, then release turn 7.
+        assert!(futures_poll_once(run.as_mut()).await.is_none());
+        assert_eq!(waits.release(7), 1);
+        assert!(matches!(
+            run.await,
+            BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Released)
+        ));
+        assert_eq!(
+            *stalls.lock().unwrap(),
+            [ExtensionHandlerStallStage::Released]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yielding_a_settled_observer_stops_it_without_reporting_a_stall() {
+        let waits = HeldHandlerWaits::default();
+        let stalls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stalls);
+        let listener: HandlerStallListener =
+            Arc::new(move |stall: &ExtensionHandlerStall| seen.lock().unwrap().push(stall.stage));
+        // The observer is held under its settled window, the way the runner tags an agent_settled
+        // emission with `set_settled_window` and `yield_settled_handlers` releases it.
+        let run = run_budgeted_handler(
+            "ext",
+            "agent_settled",
+            ExtensionHandlerBudget::UNBOUNDED,
+            Some((&waits, 7, Some(1))),
+            Some(&listener),
+            std::future::pending::<()>(),
+        );
+        tokio::pin!(run);
+        // Poll once so the wait is registered, then yield settled window 1.
+        assert!(futures_poll_once(run.as_mut()).await.is_none());
+        assert_eq!(waits.yield_settled(1), 1);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("bounded yield");
+        assert!(matches!(
+            outcome,
+            BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Yielded)
+        ));
+        assert!(stalls.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -30,8 +30,12 @@ const SAME_COMMAND: &str = r"(?:\\(?:\r\n|\n)|[^;&|\n])*?";
 /// `-p` rule must not reach past them into that command.
 const SSHPASS_OPTIONS: &str =
     r"(?:(?:[ \t]|\\(?:\r\n|\n))+(?:-[ev]|-[fdP](?:(?:[ \t]|\\(?:\r\n|\n))+)?[^\s-][^\s]*))*";
-/// A value: double-quoted, single-quoted or bare. Always the last three groups of a pattern.
-const VALUE: &str = r#"(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|([^\s"'\\][^\s"']*))"#;
+/// A value: double-quoted, single-quoted or bare. Always the last three groups of a pattern. A bare
+/// value may start with an escaped character (`\$hunter2`), never with a line continuation.
+const VALUE: &str = r#"(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|((?:\\[^\r\n]|[^\s"'\\])[^\s"']*))"#;
+/// curl's short flags that take no value: only these can come before `u` in a cluster (`-sSu`). After
+/// any other letter the rest is that flag's value (`-durl=https://x`).
+const CURL_SWITCHES: &str = "012346aBfgGiIjJklLMnNOpqRsSvVZ#";
 
 struct Flags {
     /// `--password x`, `--token=x`, across a continuation or after `=` with any number of
@@ -46,7 +50,7 @@ struct Flags {
     /// continuation: the prefix with the user, then the quote, the quoted user and password, the
     /// bare user and password.
     curl_user: Regex,
-    /// `password is hunter2x`: the words that stay, then [`VALUE`], then the word going on.
+    /// `password is hunter2x`: the words that stay, then [`VALUE`].
     prose: Regex,
     /// Boolean switches whose names read as sensitive take no value (`pg_dump --no-password db`).
     boolean_switch: Regex,
@@ -88,16 +92,16 @@ fn flags() -> &'static Flags {
                 r"\b((?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH|SSHPASS)[ \t]*=[ \t]*){VALUE}"
             )),
             curl_user: compile(&format!(
-                r#"(\bcurl\b{SAME_COMMAND}{CMD_SEP}(?:-[A-Za-z]*u|--user(?![\w-]))(?:=|{CMD_SEP})?)(?:(["'])([^:\n"'\\]*:)((?:(?!\2)[^\n])*)\2|([^\s:"'\\]*:)([^\s"'\\][^\s"']*))"#
+                r#"(\bcurl\b{SAME_COMMAND}{CMD_SEP}(?:-[{CURL_SWITCHES}]*u|--user(?![\w-]))(?:=|{CMD_SEP})?)(?:(["'])([^:\n"'\\]*:)((?:(?!\2)[^\n])*)\2|((?:\\[^\r\n]|[^\s:"'\\])*:)((?:\\[^\r\n]|[^\s"'\\])[^\s"']*))"#
             )),
             prose: compile(&format!(
-                r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}([ \t]+[A-Za-z]+)?"
+                r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}"
             )),
             boolean_switch: compile(r"(?i)^(?:no|ask|skip)-"),
             from_elsewhere: compile(r"(?i)-(?:stdin|file|path|env|prompt|command|cmd)$"),
             prompting_client: compile(r"(?i)^(?:psql|mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)$"),
             not_program: compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=.*|(?i:sudo)|(?i:env))$"),
-            length_unit: compile(r"(?i)^[ \t]+(?:characters?|chars?|letters?|digits?|bytes?|long)$"),
+            length_unit: compile(r"(?i)^[ \t]+(?:characters?|chars?|letters?|digits?|bytes?|long)\b"),
             prose_word: compile(r"^[A-Za-z]+(?:-[A-Za-z]+)*$"),
         }
     })
@@ -111,7 +115,8 @@ fn takes_no_value(name: &str) -> bool {
 }
 
 /// senpi `proseLooksSecret`: a bare value in prose goes only when it looks like a secret (a digit
-/// or a symbol in it). A word, also a hyphenated one (`short-lived`), and a length stay.
+/// or a symbol in it). A word, also a hyphenated one (`short-lived`), and a length stay. `next` is the
+/// text after the value.
 fn prose_looks_secret(value: &str, next: &str) -> bool {
     let flags = flags();
     if !value.is_empty()
@@ -220,12 +225,13 @@ pub fn redact_flag_secrets(text: &str, tally: &mut ShareRedactionTally) -> Strin
     });
     replace_all(&flags.prose, &result, |caps| {
         let (value, quote) = value_and_quote(caps, 2);
-        let next = group(caps, 5);
+        // Read, not matched: the next word may start the next secret (`... is expired password is x`).
+        let next = caps.get(0).map_or("", |found| &result[found.end()..]);
         if (quote.is_empty() && !prose_looks_secret(value, next)) || already_redacted(value) {
             return group(caps, 0).to_owned();
         }
         count(tally, ShareRedactionCategory::Credential);
-        format!("{}{quote}{REDACTED}{quote}{next}", group(caps, 1))
+        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
     })
 }
 
@@ -279,20 +285,22 @@ fn argv_client(items: &[Value], index: usize) -> Option<ArgvClient> {
 fn is_curl_user_flag(word: &str) -> bool {
     word == "--user"
         || word.strip_prefix('-').is_some_and(|rest| {
-            rest.ends_with('u') && rest.chars().all(|c| c.is_ascii_alphabetic())
+            rest.strip_suffix('u')
+                .is_some_and(|switches| switches.chars().all(|c| CURL_SWITCHES.contains(c)))
         })
 }
 
-/// The redacted form of `item` when it is a client's password value, else `None`.
+/// The redacted form of `item` when it is a client's password value, else `None`. Only a value that is
+/// already the whole placeholder is left alone: an earlier rule may have replaced just a part of it.
 fn client_secret(client: Option<ArgvClient>, previous: Option<&str>, item: &str) -> Option<String> {
     match client? {
         ArgvClient::Mysql => item
             .strip_prefix("-p")
-            .filter(|rest| !rest.is_empty() && !rest.starts_with("assword"))
+            .filter(|rest| !rest.is_empty() && *rest != REDACTED && !rest.starts_with("assword"))
             .map(|_| format!("-p{REDACTED}")),
         ArgvClient::Sshpass => {
-            if item.strip_prefix("-p").is_some_and(|rest| !rest.is_empty()) {
-                return Some(format!("-p{REDACTED}"));
+            if let Some(rest) = item.strip_prefix("-p").filter(|rest| !rest.is_empty()) {
+                return (rest != REDACTED).then(|| format!("-p{REDACTED}"));
             }
             if previous == Some("-p") {
                 return Some(REDACTED.to_owned());
@@ -308,10 +316,14 @@ fn client_secret(client: Option<ArgvClient>, previous: Option<&str>, item: &str)
         }
         ArgvClient::DockerLogin => {
             if previous == Some("-p") {
-                Some(REDACTED.to_owned())
-            } else {
-                None
+                return Some(REDACTED.to_owned());
             }
+            // Glued: `-ppw`, `-p=pw`.
+            let (flag, value) = match item.strip_prefix("-p=") {
+                Some(value) => ("-p=", value),
+                None => ("-p", item.strip_prefix("-p")?),
+            };
+            (!value.is_empty() && value != REDACTED).then(|| format!("{flag}{REDACTED}"))
         }
         ArgvClient::Curl => {
             // Glued: `-ualice:pw`, `-sualice:pw`, `--user=alice:pw`.
@@ -320,19 +332,20 @@ fn client_secret(client: Option<ArgvClient>, previous: Option<&str>, item: &str)
                 .map(|rest| ("--user=", rest))
                 .or_else(|| {
                     let body = item.strip_prefix('-')?;
-                    let letters = body
-                        .find(|c: char| !c.is_ascii_alphabetic())
-                        .unwrap_or(body.len());
-                    let at = body[..letters].rfind('u')?;
-                    Some((&item[..at + 2], &body[at + 1..]))
+                    let at = body.find(|c: char| !CURL_SWITCHES.contains(c))?;
+                    let rest = body[at..].strip_prefix('u')?;
+                    Some((&item[..at + 2], rest))
                 });
             if let Some((flag, rest)) = glued
                 && let Some(colon) = rest.find(':').filter(|colon| *colon + 1 < rest.len())
             {
-                return Some(format!("{flag}{}{REDACTED}", &rest[..=colon]));
+                return (rest[colon + 1..] != *REDACTED)
+                    .then(|| format!("{flag}{}{REDACTED}", &rest[..=colon]));
             }
             let colon = item.find(':').filter(|colon| {
-                *colon + 1 < item.len() && !item[..*colon].chars().any(char::is_whitespace)
+                *colon + 1 < item.len()
+                    && item[*colon + 1..] != *REDACTED
+                    && !item[..*colon].chars().any(char::is_whitespace)
             })?;
             previous
                 .filter(|flag| is_curl_user_flag(flag))
@@ -347,9 +360,10 @@ fn client_secret(client: Option<ArgvClient>, previous: Option<&str>, item: &str)
 pub fn redact_flag_arguments(items: &[Value], tally: &mut ShareRedactionTally) -> Vec<Value> {
     let mut out = items.to_vec();
     for (index, item) in items.iter().enumerate() {
-        let Some(text) = item.as_str().filter(|text| {
-            !text.is_empty() && !already_redacted(text) && !text.ends_with(REDACTED)
-        }) else {
+        let Some(text) = item
+            .as_str()
+            .filter(|text| !text.is_empty() && !already_redacted(text))
+        else {
             continue;
         };
         let previous = index
@@ -637,6 +651,44 @@ mod tests {
         }
     }
 
+    /// A shell-escaped first character is part of the secret, and so is a Windows domain's backslash
+    /// part of curl's user.
+    #[test]
+    fn a_value_starting_with_an_escaped_character_is_redacted() {
+        for (command, expected) in [
+            (r"tool --password \$hunter2", "tool --password <redacted>"),
+            (r"PGPASSWORD=\!hunter2 psql", "PGPASSWORD=<redacted> psql"),
+            (
+                r"sshpass -p \$hunter2 ssh host",
+                "sshpass -p <redacted> ssh host",
+            ),
+            (
+                r"curl -u alice:\!hunter2 https://x",
+                "curl -u alice:<redacted> https://x",
+            ),
+            (
+                r"curl -u corp\\alice:hunter2 https://x",
+                r"curl -u corp\\alice:<redacted> https://x",
+            ),
+            (
+                "tool --password \\\n \\$hunter2",
+                "tool --password \\\n <redacted>",
+            ),
+        ] {
+            assert_eq!(redact(command), expected, "{command}");
+        }
+    }
+
+    /// Another curl flag's glued value may hold a `u` and a colon without being a credential.
+    #[test]
+    fn another_curl_flags_glued_value_is_kept() {
+        for flag in ["-durl=https://example.com", "-Fupload=a:b", "-Acurl/8:test"] {
+            let command = format!("curl {flag} https://x");
+            assert_eq!(redact(&command), command);
+            assert_eq!(redact_args(&["curl", flag]), ["curl", flag]);
+        }
+    }
+
     /// sshpass's `-p` rule stops at the command it runs, and curl's `--user-agent` is not a
     /// credential.
     #[test]
@@ -665,6 +717,15 @@ mod tests {
         assert_eq!(
             redact(&format!("my password is {PASSWORD} for the db")),
             "my password is <redacted> for the db"
+        );
+        // The word after one value may start the next secret.
+        assert_eq!(
+            redact(&format!("the token is expired password is {PASSWORD}")),
+            "the token is expired password is <redacted>"
+        );
+        assert_eq!(
+            redact(&format!("password is {PASSWORD} token is tok9876")),
+            "password is <redacted> token is <redacted>"
         );
         // A plain word cannot be told from a sentence, so it stays (documented, accepted).
         for sentence in [
@@ -699,6 +760,29 @@ mod tests {
             redact_args(&["tool", "--token", PASSWORD]),
             ["tool", "--token", REDACTED]
         );
+    }
+
+    /// `docker login` takes its password glued on, and a value an earlier rule redacted in part goes
+    /// whole, while a finished placeholder is not counted again.
+    #[test]
+    fn argument_lists_redact_glued_and_partly_redacted_values() {
+        for (args, expected) in [
+            (vec!["docker", "login", "-phunter2x"], "-p<redacted>"),
+            (vec!["docker", "login", "-p=hunter2x"], "-p=<redacted>"),
+            (vec!["tool", "--password", "prefix_<redacted>"], REDACTED),
+            (
+                vec!["curl", "-u", "alice:secret_<redacted>"],
+                "alice:<redacted>",
+            ),
+            (vec!["mysql", "-psecret_<redacted>"], "-p<redacted>"),
+        ] {
+            let once = redact_args(&args);
+            assert_eq!(once.last().map(String::as_str), Some(expected), "{args:?}");
+            let items: Vec<Value> = once.into_iter().map(Value::String).collect();
+            let mut second = ShareRedactionTally::new();
+            assert_eq!(redact_flag_arguments(&items, &mut second), items);
+            assert!(second.is_empty(), "a second pass counts nothing: {args:?}");
+        }
     }
 
     /// A known client's password value in an argument list is redacted, while the command

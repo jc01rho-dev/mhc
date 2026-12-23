@@ -132,7 +132,16 @@ fn rotate_log(file_path: &str, incoming_bytes: u64, max_bytes: u64) -> io::Resul
         Err(error) => return Err(error),
     };
     let rotated = (|| {
-        lock.write_all(format!("{}:{nonce}", std::process::id()).as_bytes())?;
+        if let Err(error) = lock.write_all(format!("{}:{nonce}", std::process::id()).as_bytes()) {
+            drop(lock);
+            // We created this lock with create_new, so the failed write left it without another
+            // owner's content; remove it when it does not record one, rather than leaving an
+            // ownerless lock behind until it goes stale.
+            if matches!(read_lock_owner(&lock_path), Ok(None)) {
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            return Err(error);
+        }
         drop(lock);
         let Some(size) = size_of(file_path)? else {
             return Ok(());
@@ -148,14 +157,7 @@ fn rotate_log(file_path: &str, incoming_bytes: u64, max_bytes: u64) -> io::Resul
         }
     })();
     // Only our own lock: another process may have taken a fresh one if ours was cleared while we held it.
-    let cleanup = match read_lock_owner(&lock_path) {
-        Ok(Some(owner)) if owner.nonce == nonce => match std::fs::remove_file(&lock_path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        },
-        Ok(_) => Ok(()),
-        Err(error) => Err(error),
-    };
+    let cleanup = clear_owned_lock(&lock_path, &nonce);
     rotated.and(cleanup)
 }
 
@@ -164,6 +166,30 @@ fn finish_rotation(file_path: &str) {
     rotations.remove(file_path);
     drop(rotations);
     ROTATIONS_SETTLED.notify_all();
+}
+
+/// Marks the rotation finished on every exit, including a panic in the rotation thread.
+struct FinishRotation {
+    file_path: String,
+}
+
+impl Drop for FinishRotation {
+    fn drop(&mut self) {
+        finish_rotation(&self.file_path);
+    }
+}
+
+/// Removes the rotation lock only while it still records our own nonce: another process may have
+/// cleared ours and taken a fresh one while we held it.
+fn clear_owned_lock(lock_path: &str, nonce: &str) -> io::Result<()> {
+    match read_lock_owner(lock_path) {
+        Ok(Some(owner)) if owner.nonce == nonce => match std::fs::remove_file(lock_path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Schedules a rotation of `file_path` to `file_path.1` once appending `incoming_bytes` would pass `max_bytes`. The
@@ -187,10 +213,14 @@ pub fn rotate_log_if_needed(
     let spawned = std::thread::Builder::new()
         .name("log-rotation".to_owned())
         .spawn(move || {
+            let _finish = FinishRotation {
+                file_path: owned.clone(),
+            };
             if let Err(error) = rotate_log(&owned, incoming_bytes, max_bytes) {
-                eprintln!("Warning: log rotation of {owned} failed: {error}");
+                crate::output_guard::maho_write_stderr(&format!(
+                    "Warning: log rotation of {owned} failed: {error}\n"
+                ));
             }
-            finish_rotation(&owned);
         });
     if let Err(error) = spawned {
         finish_rotation(file_path);
@@ -265,6 +295,45 @@ mod tests {
             Some(owner.as_str())
         );
         assert!(!std::path::Path::new(&format!("{log}.1")).exists());
+    }
+
+    #[test]
+    fn clears_an_abandoned_lock_even_though_its_owner_process_is_alive() {
+        let Some(dir) = tempfile::tempdir().ok() else {
+            panic!("tempdir")
+        };
+        let owner = format!("{}:{}", std::process::id(), uuid::Uuid::new_v4());
+        let (log, lock) = locked_log(
+            &dir,
+            Some(&owner),
+            Duration::from_millis(ROTATION_LOCK_ABANDONED_MS + 60_000),
+        );
+        assert!(rotate_log_if_needed(&log, 1, 10).is_ok());
+        settled_log_rotations();
+        assert!(!std::path::Path::new(&lock).exists());
+        assert_eq!(
+            std::fs::read_to_string(format!("{log}.1"))
+                .ok()
+                .map(|s| s.len()),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn cleanup_leaves_a_lock_whose_nonce_belongs_to_another_owner() {
+        let Some(dir) = tempfile::tempdir().ok() else {
+            panic!("tempdir")
+        };
+        let other = format!("{}:{}", std::process::id(), uuid::Uuid::new_v4());
+        let (_, lock) = locked_log(&dir, Some(&other), Duration::ZERO);
+        let ours = uuid::Uuid::new_v4().to_string();
+        assert!(clear_owned_lock(&lock, &ours).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&lock).ok().as_deref(),
+            Some(other.as_str())
+        );
+        assert!(clear_owned_lock(&lock, &other).is_ok());
+        assert!(!std::path::Path::new(&lock).exists());
     }
 
     #[cfg(unix)]
