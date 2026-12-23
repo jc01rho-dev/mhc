@@ -84,10 +84,14 @@ fn destroy_current(
         if let Some(handle) = resident.as_ref() {
             best_effort(handle.task_id(), "dispose", handle.dispose(), "teardown");
         }
-        if let Some(resident) = resident {
-            context.registry.forget_if_current(task_id, &resident);
+        // Only the destruction that consumed a confirmed end may clear it: a detach that found no
+        // resident (or a replaced one) leaves a newer run's end in place.
+        let forgot = resident
+            .as_ref()
+            .is_some_and(|resident| context.registry.forget_if_current(task_id, resident));
+        if forgot || (expected.is_none() && resident.is_none()) {
+            clear_host_session_end(context, task_id);
         }
-        clear_host_session_end(context, task_id);
         return Ok(());
     }
     let resident = context.registry.get(task_id);

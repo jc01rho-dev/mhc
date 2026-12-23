@@ -1,6 +1,6 @@
 //! manager/isolation-wiring.ts: the seam between the manager's start/outcome paths and isolation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -77,6 +77,13 @@ struct Binding {
 }
 
 /// The isolation capability the manager drives (TS IsolationWiring).
+/// The run whose isolated merge was claimed: a revived run of the same task never matches it.
+#[derive(Clone, Copy)]
+struct ApplyClaim {
+    run_start_epoch: i64,
+    run_epoch: i64,
+}
+
 pub struct IsolationWiring {
     runtime: Option<Arc<dyn IsolationRuntime>>,
     store: TaskRecordStore,
@@ -85,7 +92,7 @@ pub struct IsolationWiring {
     settings: IsolationSettings,
     bindings: Mutex<HashMap<String, Binding>>,
     /// Tasks whose completed child is applying its isolated merge to the parent checkout.
-    applying: Mutex<HashSet<String>>,
+    applying: Mutex<HashMap<String, ApplyClaim>>,
     /// Per-task gates serialize an apply decision with that task's cancellation.
     merge_cancel_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
@@ -98,7 +105,7 @@ pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
         host_pid: ports.host_pid,
         settings: ports.settings,
         bindings: Mutex::new(HashMap::new()),
-        applying: Mutex::new(HashSet::new()),
+        applying: Mutex::new(HashMap::new()),
         merge_cancel_gates: Mutex::new(HashMap::new()),
     }
 }
@@ -216,7 +223,13 @@ impl IsolationWiring {
             self.applying
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(task_id.to_string());
+                .insert(
+                    task_id.to_string(),
+                    ApplyClaim {
+                        run_start_epoch: fresh.run_start_epoch,
+                        run_epoch: fresh.notification.run_epoch,
+                    },
+                );
             true
         };
         let result = settle_isolation(&SettleIsolationInput {
@@ -264,12 +277,13 @@ impl IsolationWiring {
         gate
     }
 
-    /// Whether this task's isolated merge has been claimed and may be changing the parent.
-    pub fn applying(&self, task_id: &str) -> bool {
+    /// Whether the isolated merge of `record`'s run has been claimed and may be changing the parent.
+    pub fn applying(&self, record: &crate::state::TaskRecord) -> bool {
         self.applying
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(task_id)
+            .get(&record.task_id)
+            .is_some_and(|claim| claim.run_start_epoch == record.run_start_epoch)
     }
 
     /// The merge/terminal path finished (or failed); a later cancellation walks the ordinary path.
@@ -280,8 +294,64 @@ impl IsolationWiring {
             .remove(task_id);
     }
 
+    /// The run's outcome was processed: a claim its terminal write did not release (the write was refused, or
+    /// the watcher panicked) ends here. A later run's claim is left alone.
+    pub fn release_run_apply(&self, task_id: &str, run_epoch: i64) {
+        let mut applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        if applying
+            .get(task_id)
+            .is_some_and(|claim| claim.run_epoch == run_epoch)
+        {
+            applying.remove(task_id);
+        }
+    }
+
     /// The state dir the manager wires the artifacts through.
     pub fn state_dir(&self) -> PathBuf {
         self.store.state_dir().to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_apply_claim_belongs_to_one_run() {
+        let root = tempfile::tempdir().expect("state");
+        let wiring = create_isolation_wiring(IsolationWiringPorts {
+            runtime: None,
+            store: TaskRecordStore::new(&crate::store::StateDirConfig {
+                project_dir: root.path().to_path_buf(),
+                task_state_dir: None,
+            }),
+            cwd: root.path().to_string_lossy().into_owned(),
+            host_pid: 1,
+            settings: IsolationSettings::default(),
+        });
+        let mut record = crate::test_support::base_record("st_00000001", "parent");
+        record.run_start_epoch = 1;
+        wiring
+            .applying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                record.task_id.clone(),
+                ApplyClaim {
+                    run_start_epoch: 1,
+                    run_epoch: 2,
+                },
+            );
+        assert!(wiring.applying(&record));
+        let revived = crate::state::TaskRecord {
+            run_start_epoch: 3,
+            ..record.clone()
+        };
+        assert!(!wiring.applying(&revived));
+
+        wiring.release_run_apply(&record.task_id, 3);
+        assert!(wiring.applying(&record));
+        wiring.release_run_apply(&record.task_id, 2);
+        assert!(!wiring.applying(&record));
     }
 }

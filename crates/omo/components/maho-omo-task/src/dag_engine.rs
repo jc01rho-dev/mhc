@@ -280,8 +280,8 @@ impl crate::dag_status_ui::DagStatusUiManager for DagManager {
 /// TS `createDagRetentionSweep` logger seam over the component logger.
 struct RetentionLogger(Option<Arc<dyn ComponentLogger>>);
 
-/// The children a settled run still owns that no node of it runs, read from the checkpoint the
-/// retention scan already parsed: a run with a live child is never reclaimed.
+/// The children a run still owns, read from the checkpoint the retention scan already parsed: a
+/// run with any live task of its own is never reclaimed.
 fn live_run_children(
     manager: &senpi_task::manager::TaskManager,
     checkpoint: &serde_json::Value,
@@ -289,26 +289,7 @@ fn live_run_children(
     let Some(run_id) = checkpoint.get("runId").and_then(serde_json::Value::as_str) else {
         return true;
     };
-    let running: Vec<&str> = checkpoint
-        .get("nodes")
-        .and_then(serde_json::Value::as_array)
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter(|node| {
-                    matches!(
-                        node.get("state").and_then(serde_json::Value::as_str),
-                        Some("running" | "scheduled")
-                    )
-                })
-                .filter_map(|node| node.get("taskId").and_then(serde_json::Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
-    manager
-        .live_owned_tasks(run_id)
-        .into_iter()
-        .any(|task| !running.contains(&task.task_id.as_str()))
+    !manager.live_owned_tasks(run_id).is_empty()
 }
 impl crate::dag_retention_sweep::DagRetentionSweepLogger for RetentionLogger {
     fn info(&self, message: &str) {

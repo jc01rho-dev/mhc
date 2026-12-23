@@ -144,7 +144,9 @@ pub struct Report {
 }
 
 /// Applies every directive in `prompt` to the session's plan, one revision per directive. A prompt
-/// without directives touches nothing; a missing plan is an error from the batch steering.
+/// without directives touches nothing; a missing plan is an error from the batch steering. Once a
+/// directive has been applied, a later failure stops the rest and is reported with the applied
+/// reports instead of discarding them.
 pub fn apply_prompt(
     repo_root: &Path,
     scope: Option<&UlwLoopScope>,
@@ -161,6 +163,7 @@ pub fn apply_prompt(
             rejected_reasons: vec![malformed.reason.clone()],
         })
         .collect();
+    let mut applied = false;
     for directive in &found.directives {
         let mut proposals = Vec::with_capacity(directive.proposals.len());
         let mut invalid: Option<String> = None;
@@ -185,7 +188,23 @@ pub fn apply_prompt(
             });
             continue;
         }
-        let result = steer_ulw_loop_batch(repo_root, &proposals, scope)?;
+        let result = match steer_ulw_loop_batch(repo_root, &proposals, scope) {
+            Ok(result) => result,
+            Err(error) if applied => {
+                reports.push(Report {
+                    directive_text: directive.text.clone(),
+                    accepted: false,
+                    deduped: false,
+                    rejected_reasons: vec![format!(
+                        "{} ({}); later directives were not applied",
+                        error.message, error.code
+                    )],
+                });
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        applied = true;
         let rejected_reasons = if result.rejected_reasons.is_empty() {
             result
                 .results

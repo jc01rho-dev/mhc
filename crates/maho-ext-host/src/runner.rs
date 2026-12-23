@@ -3504,7 +3504,6 @@ impl ExtensionRunner {
         self.emit_before_provider_request_with_metadata(payload, None, None, exclude_path)
             .await
     }
-
     pub async fn emit_before_provider_request_with_metadata(
         &mut self,
         payload: JsonValue,

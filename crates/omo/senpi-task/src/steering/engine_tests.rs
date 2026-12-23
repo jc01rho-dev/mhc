@@ -1986,3 +1986,20 @@ fn given_only_pool_assignments_queued_when_notify_started_runs_then_they_stay_qu
         Some(vec![assignment])
     );
 }
+
+#[test]
+fn given_a_destruction_port_without_fencing_when_recovery_detach_runs_then_nothing_is_destroyed() {
+    let destruction = FakeDestruction::default();
+    let handle = FakeHandle::new("st_00000001", Flavor::InProcess);
+
+    destruction
+        .destroy_resident_task_if_current(
+            "st_00000001",
+            DestroyCause::RecoveryDetach,
+            &(Arc::clone(&handle) as Arc<dyn ManagedChildHandle>),
+        )
+        .expect("the default fenced destruction is a no-op");
+
+    assert!(lock(&destruction.calls).is_empty());
+    assert!(handle.order().is_empty());
+}

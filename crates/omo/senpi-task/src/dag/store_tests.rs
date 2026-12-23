@@ -1446,6 +1446,10 @@ fn retention_now() -> i64 {
 }
 
 fn retention_store(project: &Path) -> DagFileStore {
+    retention_store_with(project, DagStoreOptions::default())
+}
+
+fn retention_store_with(project: &Path, options: DagStoreOptions) -> DagFileStore {
     create_dag_file_store(
         &config_with(
             project,
@@ -1454,7 +1458,7 @@ fn retention_store(project: &Path) -> DagFileStore {
                 ..DagSettingsOverrides::default()
             },
         ),
-        DagStoreOptions::default(),
+        options,
     )
     .expect("store opens")
 }
@@ -1541,6 +1545,94 @@ fn given_expired_run_with_live_lease_or_running_child_when_retention_runs_then_r
     );
     assert!(store.paths.run(RUN_ID).exists());
     assert!(store.paths.run(OTHER_RUN_ID).exists());
+}
+
+#[test]
+fn given_expired_run_with_active_node_and_live_children_callback_when_retention_runs_then_run_is_preserved()
+ {
+    let project = temp_project();
+    let old = "2000-01-01T00:00:00.000Z";
+    let store = retention_store_with(
+        project.path(),
+        DagStoreOptions {
+            has_live_children: Some(Arc::new(|_checkpoint: &Value| false)),
+            ..DagStoreOptions::default()
+        },
+    );
+    store
+        .write_checkpoint(
+            RUN_ID,
+            &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[{"state":"running"}]}),
+        )
+        .expect("active node run");
+    assert!(
+        store
+            .prune_expired(Some(retention_now()))
+            .expect("prune")
+            .is_empty()
+    );
+    assert!(store.paths.run(RUN_ID).exists());
+}
+
+#[test]
+fn given_expired_run_with_null_lease_and_live_previous_holder_when_retention_runs_then_run_is_preserved()
+ {
+    let project = temp_project();
+    let old = "2000-01-01T00:00:00.000Z";
+    let previous_holder_pid: i64 = 424_242;
+    let store = retention_store_with(
+        project.path(),
+        DagStoreOptions {
+            is_process_alive: alive_fn(move |pid| pid == previous_holder_pid),
+            ..DagStoreOptions::default()
+        },
+    );
+    store
+        .write_checkpoint(
+            RUN_ID,
+            &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"leaseHolderPid":null,"previousLeaseHolderPid":previous_holder_pid,"nodes":[]}),
+        )
+        .expect("previous lease holder run");
+    assert!(
+        store
+            .prune_expired(Some(retention_now()))
+            .expect("prune")
+            .is_empty()
+    );
+    assert!(store.paths.run(RUN_ID).exists());
+}
+
+#[test]
+fn given_expired_run_without_live_lease_holders_when_retention_runs_then_runs_are_collected() {
+    let project = temp_project();
+    let old = "2000-01-01T00:00:00.000Z";
+    let dead_pid = i64::from(std::process::id()) + 1_000_000;
+    let previous_dead_pid = dead_pid + 1;
+    let store = retention_store_with(
+        project.path(),
+        DagStoreOptions {
+            is_process_alive: alive_fn(|_| false),
+            ..DagStoreOptions::default()
+        },
+    );
+    store
+        .write_checkpoint(
+            RUN_ID,
+            &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"leaseHolderPid":null,"previousLeaseHolderPid":null,"nodes":[]}),
+        )
+        .expect("null lease holders");
+    store
+        .write_checkpoint(
+            OTHER_RUN_ID,
+            &json!({"schemaVersion":1,"runId":OTHER_RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"leaseHolderPid":dead_pid,"previousLeaseHolderPid":previous_dead_pid,"nodes":[]}),
+        )
+        .expect("dead lease holders");
+    assert_eq!(
+        store.prune_expired(Some(retention_now())).expect("prune"),
+        vec![RUN_ID.to_string(), OTHER_RUN_ID.to_string()]
+    );
+    assert!(!store.paths.run(RUN_ID).exists());
+    assert!(!store.paths.run(OTHER_RUN_ID).exists());
 }
 
 #[test]

@@ -245,10 +245,7 @@ impl RpcProcessRunner {
                 descriptor.command,
                 crate::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION
             ));
-            return Err(RunnerFailure::new(
-                refusal.failure.kind,
-                refusal.failure.message,
-            ));
+            return Err(refusal.failure);
         }
         let child = (self.spawn_child)(&descriptor);
         let protocol = Arc::new(RpcProtocolClient::new(

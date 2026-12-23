@@ -355,7 +355,9 @@ mod win32 {
                     &mut user,
                 )
             };
-            (ok != 0).then(|| exit.ticks())
+            // `lpExitTime` is left as zero while the process is still running, so a non-zero
+            // exit time is the proof it has exited; a zero one must not be reported as an exit.
+            (ok != 0).then(|| exit.ticks()).filter(|ticks| *ticks != 0)
         }
 
         pub(super) fn close(&mut self) {

@@ -116,12 +116,19 @@ fn narrow_task_allowed_providers(config: &mut Value, kept: &Option<Vec<String>>)
     else {
         return;
     };
-    let Some(root) = config.as_object_mut() else {
-        return;
-    };
+    // The kept allowlist must survive a live config whose root or `task` entry is not an object
+    // (`null`, `false`, ...): rebuild the missing objects rather than leaving the allowlist off.
+    let root = config.as_object_mut().unwrap_or_else(|| {
+        *config = Value::Object(serde_json::Map::new());
+        // `config` is an object now, so the conversion cannot fail.
+        config.as_object_mut().unwrap_or_else(|| unreachable!())
+    });
     let task = root
         .entry("task")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !task.is_object() {
+        *task = Value::Object(serde_json::Map::new());
+    }
     if let Some(task) = task.as_object_mut() {
         task.insert(
             "allowedProviders".to_string(),
@@ -481,4 +488,73 @@ fn trusted_respawn_launch(
             }),
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn narrow_task_allowed_providers_keeps_the_allowlist_when_live_config_or_task_is_not_an_object()
+    {
+        let kept = Some(vec!["opencodex".to_string()]);
+        for (label, live, expected) in [
+            (
+                "a null root",
+                Value::Null,
+                json!({ "task": { "allowedProviders": ["opencodex"] } }),
+            ),
+            (
+                "a null task entry",
+                json!({ "task": null }),
+                json!({ "task": { "allowedProviders": ["opencodex"] } }),
+            ),
+            (
+                "a false task entry",
+                json!({ "task": false }),
+                json!({ "task": { "allowedProviders": ["opencodex"] } }),
+            ),
+            (
+                "an empty task object",
+                json!({ "task": {} }),
+                json!({ "task": { "allowedProviders": ["opencodex"] } }),
+            ),
+            (
+                "a task object with other keys",
+                json!({ "task": { "max_depth": 3, "categories": { "quick": { "model": "good/model" } } } }),
+                json!({
+                    "task": {
+                        "allowedProviders": ["opencodex"],
+                        "max_depth": 3,
+                        "categories": { "quick": { "model": "good/model" } },
+                    }
+                }),
+            ),
+        ] {
+            let mut config = live.clone();
+            narrow_task_allowed_providers(&mut config, &kept);
+            assert_eq!(config, expected, "{label}");
+            assert_eq!(
+                senpi_task::child_model_scope::allowed_providers_from_config(&config),
+                kept,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_task_allowed_providers_leaves_the_config_unchanged_when_nothing_is_kept_or_live() {
+        for live in [
+            Value::Null,
+            json!({ "task": null }),
+            json!({ "task": false }),
+            json!({ "task": {} }),
+            json!({ "task": { "allowedProviders": [] } }),
+        ] {
+            let mut config = live.clone();
+            narrow_task_allowed_providers(&mut config, &None);
+            assert_eq!(config, live);
+        }
+    }
 }

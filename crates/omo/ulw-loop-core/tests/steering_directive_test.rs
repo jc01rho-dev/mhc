@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use serde_json::json;
+use std::fs;
 use ulw_loop_core::domain_types::{UlwLoopItem, UlwLoopPlan};
 use ulw_loop_core::plan_io::{read_steering_ledger_entries, read_ulw_loop_plan, write_plan};
 use ulw_loop_core::steering_directive::apply_prompt;
@@ -146,6 +147,45 @@ fn malformed_directive_is_reported_without_touching_the_plan() {
         read_ulw_loop_plan(d.path(), None).unwrap().goals.len(),
         before
     );
+}
+
+#[test]
+fn a_later_directive_failure_keeps_the_reports_already_applied() {
+    let d = repo();
+    let blocked_revision = read_ulw_loop_plan(d.path(), None)
+        .unwrap()
+        .revision
+        .unwrap_or(0)
+        + 2;
+    let revisions = d.path().join(".omo/ulw-loop/revisions");
+    fs::create_dir_all(&revisions).unwrap();
+    fs::write(
+        revisions.join(format!("{blocked_revision:08}.json")),
+        "{not json",
+    )
+    .unwrap();
+    let prompt = concat!(
+        "first\n",
+        "OMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Docs\",\"objective\":\"Do Docs\",\"evidence\":\"asked\",\"rationale\":\"scope\"}\n",
+        "OMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Bench\",\"objective\":\"Do Bench\",\"evidence\":\"asked\",\"rationale\":\"scope\"}",
+    );
+
+    let reports = apply_prompt(d.path(), None, prompt).unwrap();
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports[0].accepted, "{reports:?}");
+    assert!(!reports[1].accepted, "{reports:?}");
+    let failure = reports[1].rejected_reasons.join(" ");
+    assert!(failure.contains("Another writer published"), "{failure}");
+    assert!(failure.contains("ULW_LOOP_PUBLISH_CONFLICT"), "{failure}");
+    let titles: Vec<String> = read_ulw_loop_plan(d.path(), None)
+        .unwrap()
+        .goals
+        .iter()
+        .map(|goal| goal.title.clone())
+        .collect();
+    assert!(titles.iter().any(|title| title == "Docs"), "{titles:?}");
+    assert!(!titles.iter().any(|title| title == "Bench"), "{titles:?}");
 }
 
 #[test]

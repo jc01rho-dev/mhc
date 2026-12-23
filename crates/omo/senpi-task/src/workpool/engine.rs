@@ -204,6 +204,11 @@ impl WorkpoolEngine {
                     && worker.run_epoch == binding.run_epoch
                     && self.admission.get(&binding.task_id).is_some_and(|record| {
                         record.notification.run_epoch == i64::from(binding.run_epoch)
+                            && matches!(
+                                record.status,
+                                crate::state::TaskStatus::Pending
+                                    | crate::state::TaskStatus::Running
+                            )
                     })
                 {
                     return Ok(false);
@@ -862,5 +867,97 @@ mod tests {
         assert!(engine.owns_task("st_worker_01"));
         assert!(engine.owns_task("st_item_01"));
         assert!(!engine.owns_task("st_other"));
+    }
+
+    #[tokio::test]
+    async fn closing_pool_holds_delivery_only_for_a_worker_record_still_pending_or_running() {
+        use crate::state::TaskStatus;
+
+        let root = tempfile::tempdir().expect("state");
+        let admission = std::sync::Arc::new(admission(false));
+        let mut engine = WorkpoolEngine::new(root.path(), admission.clone());
+        let deliveries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = deliveries.clone();
+        engine.set_aggregate_port(std::sync::Arc::new(
+            move |_: super::super::aggregate::WorkpoolAggregateMessage,
+                  receipts: super::super::aggregate::WorkpoolAggregateReceipts| {
+                count.fetch_add(1, Ordering::SeqCst);
+                (receipts.ack)();
+                Ok(())
+            },
+        ));
+        let pool = engine.create(&caller(), &input()).expect("pool");
+        let task_id = "st_00000001";
+        let record_for = |status: TaskStatus| TaskRecord {
+            task_id: task_id.into(),
+            status,
+            notification: crate::state::TaskNotification {
+                run_epoch: 1,
+                ..Default::default()
+            },
+            ..crate::test_support::base_record(task_id, "parent")
+        };
+        engine
+            .store
+            .mutate(&pool.pool_id, |pool| {
+                let mut next = pool.clone();
+                next.status = super::super::types::WorkpoolStatus::Closing;
+                next.workers.push(WorkpoolWorker {
+                    task_id: task_id.into(),
+                    run_epoch: 1,
+                    status: WorkpoolWorkerStatus::Busy,
+                    completed_turns: 0,
+                    idle_since: 0,
+                });
+                next.items.push(super::super::types::WorkpoolItem {
+                    key: "k1".into(),
+                    input: serde_json::Value::Null,
+                    item_id: "item_01".into(),
+                    status: super::super::types::WorkpoolItemStatus::Error,
+                    binding: Some(super::super::types::WorkpoolBinding {
+                        task_id: task_id.into(),
+                        run_epoch: 1,
+                        generation: pool.generation,
+                    }),
+                    delivery: None,
+                    data: None,
+                    error: Some(super::super::types::WorkpoolYieldError {
+                        code: super::super::types::WorkpoolErrorCode::DeliveryUncertain
+                            .as_str()
+                            .into(),
+                        message: "acknowledgment lost".into(),
+                    }),
+                    yield_sha256: None,
+                });
+                next
+            })
+            .expect("pool fixture");
+
+        // The record says the worker is still on the run: the durable yield may still replace the
+        // lost acknowledgment, so the aggregate stays held.
+        admission
+            .tasks
+            .save(&record_for(TaskStatus::Running))
+            .expect("running record");
+        assert!(!engine.flush_aggregate(&pool.pool_id).expect("held"));
+        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+
+        // A finished worker must not hold the delivery forever: once its record leaves Pending or
+        // Running, the aggregate is delivered even though the worker entry still reads Busy.
+        admission
+            .tasks
+            .replace(&record_for(TaskStatus::Completed))
+            .expect("finished record");
+        assert!(engine.flush_aggregate(&pool.pool_id).expect("released"));
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        assert!(
+            engine
+                .store
+                .load(&pool.pool_id)
+                .expect("record")
+                .aggregate
+                .expect("aggregate")
+                .delivered
+        );
     }
 }

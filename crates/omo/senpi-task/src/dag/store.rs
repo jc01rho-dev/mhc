@@ -239,7 +239,7 @@ pub struct DagStoreOptions {
     /// Ordering-focused tests can disable fsync without bypassing real filesystem writes.
     pub fsync: Option<bool>,
     pub fs: Option<Arc<dyn DagFs>>,
-    /// A run's own manager says whether a child still owns it; without one the store reads the
+    /// A run's own manager says whether a child still owns it, checked in addition to the
     /// checkpoint's running/scheduled nodes.
     pub has_live_children: Option<DagHasLiveChildrenFn>,
 }
@@ -757,31 +757,34 @@ impl DagFileStore {
                     if !checkpoint_expired(&checkpoint, cutoff) {
                         return Ok(false);
                     }
-                    let lease = checkpoint
-                        .get("leaseHolderPid")
-                        .or_else(|| checkpoint.get("previousLeaseHolderPid"))
-                        .and_then(Value::as_i64);
+                    let lease_held = ["leaseHolderPid", "previousLeaseHolderPid"]
+                        .into_iter()
+                        .filter_map(|key| checkpoint.get(key).and_then(Value::as_i64))
+                        .any(|pid| pid == host_pid() || self.alive(pid));
                     // Unlike re-entry, GC cannot take over even our own lease.
-                    if lease.is_some_and(|pid| pid == host_pid() || self.alive(pid)) {
+                    if lease_held {
                         return Ok(false);
                     }
-                    let live = self.has_live_children.as_ref().map_or_else(
-                        || {
-                            checkpoint
-                                .get("nodes")
-                                .and_then(Value::as_array)
-                                .is_some_and(|nodes| {
-                                    nodes.iter().any(|node| {
-                                        matches!(
-                                            node.get("state").and_then(Value::as_str),
-                                            Some("running" | "scheduled")
-                                        )
-                                    })
-                                })
-                        },
-                        |has_live| has_live(&checkpoint),
-                    );
-                    if live {
+                    // An active node keeps the run whatever the manager callback reports.
+                    let active_node = checkpoint
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                matches!(
+                                    node.get("state").and_then(Value::as_str),
+                                    Some("running" | "scheduled")
+                                )
+                            })
+                        });
+                    if active_node {
+                        return Ok(false);
+                    }
+                    if self
+                        .has_live_children
+                        .as_ref()
+                        .is_some_and(|has_live| has_live(&checkpoint))
+                    {
                         return Ok(false);
                     }
                     self.prune_run_artifacts_fenced(&run_id, &artifacts)

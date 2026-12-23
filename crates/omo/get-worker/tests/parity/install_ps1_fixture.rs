@@ -135,16 +135,21 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 fn request_target(stream: &mut TcpStream) -> String {
-    let mut line = Vec::new();
+    // Read the whole request head (the request line plus every header up to the blank line that
+    // ends it) before the response is written: closing the socket with unread bytes still in the
+    // receive buffer makes Winsock send a RST instead of a FIN, which the client can see as a
+    // reset on Windows.
+    let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while stream.read(&mut byte).unwrap_or(0) == 1 {
-        if byte[0] == b'\n' {
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
             break;
         }
-        line.push(byte[0]);
     }
-    let text = String::from_utf8_lossy(&line).trim().to_string();
-    text.split_whitespace().nth(1).unwrap_or("/").to_string()
+    let text = String::from_utf8_lossy(&head);
+    let line = text.lines().next().unwrap_or("").trim();
+    line.split_whitespace().nth(1).unwrap_or("/").to_string()
 }
 
 fn write_head(

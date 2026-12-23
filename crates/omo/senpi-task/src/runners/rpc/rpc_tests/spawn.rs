@@ -759,6 +759,11 @@ fn an_ancestry_required_child_with_an_unproven_engine_is_not_spawned() {
             RunnerFailureKind::ModelUnavailable,
             "{version:?}"
         );
+        assert!(
+            failure.message.contains("cannot prove support for senpi"),
+            "{version:?}: {}",
+            failure.message
+        );
     }
 
     let runtime = no_executable(runtime(env(&[("PATH", "")])));

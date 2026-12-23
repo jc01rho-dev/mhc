@@ -10,9 +10,12 @@ use super::fakes::{
     named, started,
 };
 use crate::manager::execution_mode::ExecutionMode;
-use crate::manager::types::{ManagerStartSpec, StartResult, TaskManagerOptions};
+use crate::manager::types::{
+    ManagedRunnerError, ManagerStartSpec, StartResult, TaskManagerOptions,
+};
 use crate::state::{
-    TaskRecord, TaskRecordInput, TaskStatus, bump_task_id, create_task_record, parse_task_id,
+    DeliverAs, PendingSteeringEntry, ResidencyState, TaskRecord, TaskRecordInput, TaskStatus,
+    bump_task_id, create_task_record, parse_task_id,
 };
 use crate::store::{StoreError, TaskRecordSaver, TaskRecordStore};
 use crate::team::normalize::normalize_senpi_team_spec;
@@ -177,6 +180,42 @@ fn given_background_spec_when_started_then_manager_tracks_it_as_background() {
     }));
 
     assert!(harness.manager.was_background(&task.task_id));
+}
+
+/// omo 12cacfca56: a launch the session's shutdown parks is revived by the next session, so the input
+/// queued for it stays on the record.
+#[test]
+fn given_launch_parked_by_shutdown_when_it_ends_then_its_queued_input_is_kept() {
+    let harness = make_manager(HarnessOptions::default());
+    let queued = PendingSteeringEntry::new("msg-1".into(), "later".into(), DeliverAs::FollowUp);
+    let (manager, store, entry) = (
+        harness.manager.clone(),
+        harness.store.clone(),
+        queued.clone(),
+    );
+    *lock(&harness.in_process.hook) = Some(Arc::new(move |spec, _| {
+        store
+            .mutate(&spec.task_id, |fresh| TaskRecord {
+                pending_steering: Some(vec![entry.clone()]),
+                ..fresh.clone()
+            })
+            .expect("queue input");
+        manager.begin_shutdown(true);
+        Some(Err(ManagedRunnerError::Other("session retired".into())))
+    }));
+
+    let task = started(harness.manager.start(&ManagerStartSpec {
+        run_in_background: true,
+        ..base_spec()
+    }));
+
+    let record = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(record.residency_state, ResidencyState::PersistedOnly);
+    assert_eq!(record.pending_steering, Some(vec![queued]));
 }
 
 #[test]

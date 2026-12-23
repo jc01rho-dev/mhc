@@ -2301,7 +2301,7 @@ impl TaskManager {
         // Cancellation either persists first or observes the same task's applying claim before
         // it changes the checkout (926a044c49).
         if let Some(record) = self.inner.try_load(&task_id)
-            && self.inner.isolation.applying(&task_id)
+            && self.inner.isolation.applying(&record)
             && options.expected_run_epoch.is_none_or(|expected| {
                 crate::state::fence_run(&record, expected) == crate::state::RunFence::Live
             })
@@ -4357,7 +4357,7 @@ impl Inner {
                 if let Some(admission) = &context.managed_spec.admission {
                     admission.leave();
                 }
-                self.drop_pending(&record.task_id);
+                // Input queued for the parked task stays with it, like `forget_parked`.
                 return Ok(());
             }
             Err(error) => {
@@ -6254,6 +6254,7 @@ impl OutcomeTrackerPorts for Inner {
     }
 
     fn outcome_processed(&self, task_id: &str, epoch: i64, generation: u64) {
+        self.isolation.release_run_apply(task_id, epoch);
         let mut state = lock(&self.state);
         // A cancellation can arrive after this watcher passed its initial stop check while an
         // isolation delta was being captured. An obsolete watcher must never clear a new one's

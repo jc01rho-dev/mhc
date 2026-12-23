@@ -164,11 +164,15 @@ mod platform {
         }
         // Retain the root observer until any outstanding taskkill lookup finishes (upstream
         // tree.close on lookup exit), so PID reuse cannot be mistaken for the original root.
-        if child.has_exited()
+        // The reap's own result is returned only after the observer handover and the taskkill
+        // handoff below have both run, so a timed-out reap never skips them.
+        let reap_result = if child.has_exited()
             && let Some(tree) = tree.as_mut()
         {
-            reap_parked_descendants(&tree.survivors(), remaining(deadline))?;
-        }
+            reap_parked_descendants(&tree.survivors(), remaining(deadline))
+        } else {
+            Ok(())
+        };
         let mut observer = tree.as_mut().map(|tree| tree.take_observer()).flatten();
         if let Some(mut lookup) = taskkill {
             if lookup.try_wait()?.is_some() {
@@ -190,6 +194,6 @@ mod platform {
         if let Some(observer) = observer {
             drop(observer);
         }
-        Ok(())
+        reap_result
     }
 }
