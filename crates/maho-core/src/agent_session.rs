@@ -441,7 +441,7 @@ pub struct QueuedInputOptions {
         Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
     pub client_turn_id: Option<String>,
     pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
-    pub on_queue_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
+    pub on_queue_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
     pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub source: Option<InputSource>,
     /// Internal: the input already went through `prompt()`, so a held session was already released for it.
@@ -9885,10 +9885,6 @@ impl AgentSession {
         }
         if text.starts_with('/') && heap_future(|| self.try_execute_extension_command(text)).await?
         {
-            *disposition_reported = true;
-            if let Some(admitted) = &options.prompt_admitted {
-                admitted(PromptDisposition::Handled);
-            }
             return Ok(PromptDisposition::Handled);
         }
         // senpi `prompt()`: manual compaction owns admission; only extension prompts may wait on it.
@@ -10026,9 +10022,8 @@ impl AgentSession {
                         preflight_abort: options.preflight_abort.clone(),
                         preflight_claim: options.preflight_claim.clone(),
                         on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
-                            let reported: Arc<dyn Fn(PromptDisposition) + Send + Sync> =
-                                Arc::new(move |disposition| admitted(disposition));
-                            reported
+                            Arc::new(move || admitted(PromptDisposition::Queued))
+                                as Arc<dyn Fn() + Send + Sync>
                         }),
                         details: options.details.clone(),
                         person_started: options.person_started,
@@ -10041,7 +10036,6 @@ impl AgentSession {
             })
             .await?;
             if queued_disposition == PromptDisposition::Handled {
-                *disposition_reported = true;
                 return Ok(PromptDisposition::Handled);
             }
             if options.prompt_admitted.is_some() {
@@ -10066,8 +10060,6 @@ impl AgentSession {
                 );
                 self.run_kept_queue();
             }
-            // `queue_user_input` reports both dispositions through `on_queue_admitted`: Queued for an
-            // input it queued, Handled for one an input handler consumed.
             return Ok(PromptDisposition::Queued);
         }
         let _admission = if let Some(signal) = &options.signal {
@@ -11132,9 +11124,6 @@ impl AgentSession {
             )
             .await?
         else {
-            if let Some(admitted) = &options.on_queue_admitted {
-                admitted(PromptDisposition::Handled);
-            }
             return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
@@ -11222,7 +11211,7 @@ impl AgentSession {
             update.is_none(),
         );
         if let Some(admitted) = &options.on_queue_admitted {
-            admitted(PromptDisposition::Queued);
+            admitted();
         }
         if let Some(update) = update {
             update.flush();
@@ -14420,6 +14409,14 @@ impl AgentSession {
                 self.clear_tool_barrier();
                 return Ok(());
             }
+            // The lease may have moved while the usage hold awaited: a run that took the agent, or a stop
+            // that began, owns the queue now and this continuation must not arm over it.
+            if self.agent.signal().is_some() || self.agent_run_active.load(Ordering::SeqCst) {
+                if self.agent.signal().is_none() {
+                    self.clear_tool_barrier();
+                }
+                return Ok(());
+            }
             // The queued input is a new turn with its own deadline and handler waits: the stop it waited behind must
             // neither end it, release its handlers, nor be reported on its agent_end.
             let armed = if deadline_stop_releases_queue
@@ -14433,14 +14430,19 @@ impl AgentSession {
             } else {
                 None
             };
+            // Every caller of `finish_provider_turn` holds `prompt_admission` until it returns, so no other
+            // admission can start a run between the checks above and the lease armed here.
             self.flush_model_switch_markers();
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
                 // The turn was refused before it ran: the lease armed for it must not outlive it, and a
-                // stop that already moved on to another turn owns its own tracker.
+                // stop that already moved on to another turn owns its own tracker. A run that took the
+                // agent meanwhile has its own deadline; disarming would clear it under that run.
                 if armed
                     .is_some_and(|armed| self.handler_turn_scope.load(Ordering::SeqCst) == armed)
+                    && self.agent.signal().is_none()
+                    && !self.agent_run_active.load(Ordering::SeqCst)
                     && let Some(tracker) = self.deadline_tracker.get()
                 {
                     tracker.disarm();
