@@ -1867,7 +1867,9 @@ impl SessionManager {
         if Path::new(&current).exists() {
             // This process opens the session for append; a final line torn by an interrupted write is set aside
             // now (senpi#4295: every open path, `-c` included), never from read-only load_entries_from_file callers.
-            if self.persist {
+            // Only a file whose header the loader accepts is repaired (senpi#8483): even adding a newline would
+            // change a rejected file the caller may still be able to recover.
+            if self.persist && read_session_header(&current).is_some() {
                 self.settle_final_line(&current, recovery_cause)?;
             }
             self.deferred_migration_hash = None;
@@ -1942,12 +1944,6 @@ impl SessionManager {
                 // No header reached the disk: an append now would leave a headerless file.
                 self.flushed = self.last_persistence_error().is_none();
                 return Ok(());
-            }
-            // Repair a torn tail only after the loader accepted the header (senpi#8483): even adding a newline
-            // would change a rejected file the caller may still be able to recover. Every append-open path
-            // settles its final line here, `-c` included (senpi#4295), never a read-only load caller.
-            if self.persist {
-                self.settle_final_line(&current, recovery_cause)?;
             }
             self.file_entries = entries;
             self.malformed_move_id_at_load = malformed_move_id;
@@ -10216,7 +10212,7 @@ mod discard_header_only_file_tests {
 
     // senpi#8483: a rejected headerless file stays byte-identical; a newline alone would change it.
     #[test]
-    fn opening_a_headerless_transcript_fails_after_settling_its_final_line() {
+    fn opening_a_headerless_transcript_leaves_it_byte_identical() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("tail.jsonl");
         let tail = r#"{"type":"custom","id":"one","parentId":null,"customType":"work-custody"}"#;
@@ -10229,11 +10225,7 @@ mod discard_header_only_file_tests {
         )
         .expect_err("headerless refused");
         assert!(error.contains("Missing or invalid header"), "{error}");
-        // senpi#4295 settles the torn final line on every append-open path before the load refuses the file.
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("settled"),
-            format!("{tail}\n")
-        );
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), tail);
     }
 
     #[test]
