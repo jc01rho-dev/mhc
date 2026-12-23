@@ -5649,9 +5649,14 @@ mod new_session_tests {
         .expect("run reaches the held subscriber within the bound");
         let mut end: Option<serde_json::Value> = None;
         let mut earlier = Vec::new();
+        // The prompt dispatch returns once the agent run ends; the run's agent_end record reaches
+        // the sink through the session listener just before it. Keep draining records after the
+        // dispatch has finished instead of treating its return as a missing agent_end.
+        let mut dispatch_done: Option<Result<Option<String>, serde_json::Error>> = None;
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 tokio::select! {
+                    biased;
                     record = records_rx.recv() => {
                         let record = record.expect("record channel stays open");
                         if record["type"] == "agent_end" {
@@ -5660,8 +5665,8 @@ mod new_session_tests {
                         }
                         earlier.push(record);
                     }
-                    outcome = &mut dispatch => {
-                        panic!("prompt dispatch ended ({outcome:?}) before agent_end arrived");
+                    outcome = &mut dispatch, if dispatch_done.is_none() => {
+                        dispatch_done = Some(outcome);
                     }
                 }
             }
