@@ -4,8 +4,9 @@
 //! `SENPI_MEMORY_REPORT_SNAPSHOT=1` adds nothing and no report names a `heapSnapshot`.
 use std::path::PathBuf;
 
-use super::memory_report_build::build_memory_report;
-use super::memory_report_registry::MemoryReportSessionSource;
+use super::memory_report_build::{MemoryReportShared, build_memory_report};
+use super::memory_report_regions::read_footprint_regions;
+use super::memory_report_registry::{MemoryReportSessionSource, memory_report_regions_enabled};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryReportOutcome {
@@ -44,11 +45,28 @@ pub async fn write_memory_reports(
     let now = chrono::Utc::now();
     let taken_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let stamp = taken_at.replace(':', "-");
+    // One region reading per request: `vmmap -summary` on darwin, only with the regions flag. Elsewhere, or
+    // without it, nothing runs and no report carries `regions`.
+    let regions = if cfg!(target_os = "macos")
+        && !sources.is_empty()
+        && memory_report_regions_enabled(&crate::config::current_env())
+    {
+        Some(read_footprint_regions(std::process::id()).await)
+    } else {
+        None
+    };
     let mut outcomes = Vec::new();
     for source in sources {
         let dir = memory_report_dir(source.session_file().as_deref(), Some(&source.session_id()));
         let path = dir.join(format!("{stamp}.json"));
-        let report = build_memory_report(source.as_ref(), None, &taken_at);
+        let report = build_memory_report(
+            source.as_ref(),
+            MemoryReportShared {
+                heap_snapshot: None,
+                regions: regions.as_ref(),
+            },
+            &taken_at,
+        );
         let written = async {
             tokio::fs::create_dir_all(&dir).await?;
             let mut text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;

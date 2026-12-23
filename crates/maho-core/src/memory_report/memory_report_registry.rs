@@ -12,6 +12,8 @@ use crate::session_resident_store_size::ResidentStoreSize;
 pub const MEMORY_REPORT_ENV: &str = "SENPI_MEMORY_REPORT";
 /// `SENPI_MEMORY_REPORT_SNAPSHOT=1` adds a heap snapshot to each report (itself a large allocation).
 pub const MEMORY_REPORT_SNAPSHOT_ENV: &str = "SENPI_MEMORY_REPORT_SNAPSHOT";
+/// `SENPI_MEMORY_REPORT_REGIONS=1` adds the `vmmap -summary` region breakdown on darwin; nothing runs without it.
+pub const MEMORY_REPORT_REGIONS_ENV: &str = "SENPI_MEMORY_REPORT_REGIONS";
 
 /// Keys the report owns; an extension reporter cannot shadow them.
 pub use maho_ext_api::RESERVED_MEMORY_REPORT_KEYS;
@@ -24,11 +26,38 @@ pub fn memory_report_snapshot_enabled(env: &HashMap<String, String>) -> bool {
     crate::brand::env_value("MEMORY_REPORT_SNAPSHOT", env).as_deref() == Some("1")
 }
 
+pub fn memory_report_regions_enabled(env: &HashMap<String, String>) -> bool {
+    crate::brand::env_value("MEMORY_REPORT_REGIONS", env).as_deref() == Some("1")
+}
+
+/// The agent's runtime messages as they sit in memory: resident tokens count as the tokens, not the text they
+/// stand for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeMessageFigures {
+    pub count: usize,
+    pub utf16_units: usize,
+    /// Representation bytes of those strings (`string_representation_bytes`).
+    pub representation_bytes: usize,
+}
+
+/// The session mirror's index: entries it holds and ids its index maps to them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionIndexFigures {
+    pub file_entries: usize,
+    pub indexed_entries: usize,
+}
+
 /// What a live session contributes to its report; read only when a report is requested.
 pub trait MemoryReportSessionSource: Send + Sync {
     fn session_id(&self) -> String;
     fn session_file(&self) -> Option<String>;
     fn resident_store(&self) -> ResidentStoreSize;
+    fn runtime_messages(&self) -> RuntimeMessageFigures {
+        RuntimeMessageFigures::default()
+    }
+    fn session_index(&self) -> SessionIndexFigures {
+        SessionIndexFigures::default()
+    }
     fn reporters(&self) -> Vec<maho_ext_api::NamedMemoryReporter>;
 }
 
@@ -127,6 +156,7 @@ mod tests {
             ResidentStoreSize {
                 entries: 0,
                 approx_bytes: 0,
+                utf8_bytes: 0,
             }
         }
         fn reporters(&self) -> Vec<maho_ext_api::NamedMemoryReporter> {

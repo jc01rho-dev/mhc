@@ -15,6 +15,8 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::session_resident_store_size::{ResidentStoreSize, string_representation_bytes};
+
 const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Shared with extensions, whose resident-form keep predicates must recognize a token.
@@ -50,6 +52,7 @@ struct ResidentStoreInner {
     // resident for concurrent readers. Same texts.
     strings: IndexMap<String, Arc<String>>,
     bytes: usize,
+    utf8_bytes: usize,
     evicted_count: usize,
     evicted_bytes: usize,
     /// Ids whose blob file this store wrote, or found already written, in `spilled_dir`. Reset
@@ -112,6 +115,7 @@ impl ResidentStringStore {
             inner: Arc::new(Mutex::new(ResidentStoreInner {
                 strings: IndexMap::new(),
                 bytes: 0,
+                utf8_bytes: 0,
                 evicted_count: 0,
                 evicted_bytes: 0,
                 spilled: HashSet::new(),
@@ -148,6 +152,7 @@ impl ResidentStringStore {
         let mut inner = self.inner.lock().expect("resident store lock");
         inner.strings = IndexMap::new();
         inner.bytes = 0;
+        inner.utf8_bytes = 0;
         inner.evicted_count = 0;
         inner.evicted_bytes = 0;
         forget_spilled(&mut inner);
@@ -253,6 +258,7 @@ impl ResidentStringStore {
         let ResidentStoreInner {
             strings,
             bytes,
+            utf8_bytes,
             evicted_count,
             evicted_bytes,
             ..
@@ -261,9 +267,10 @@ impl ResidentStringStore {
             if !written.contains(id) {
                 return true;
             }
-            *bytes = bytes.saturating_sub(text.len());
+            *bytes = bytes.saturating_sub(string_representation_bytes(text));
+            *utf8_bytes = utf8_bytes.saturating_sub(text.len());
             *evicted_count += 1;
-            *evicted_bytes += text.len();
+            *evicted_bytes += string_representation_bytes(text);
             false
         });
         true
@@ -278,6 +285,7 @@ impl ResidentStringStore {
         let drained: Vec<(String, Arc<String>)> = {
             let mut source = other.inner.lock().expect("resident store lock");
             source.bytes = 0;
+            source.utf8_bytes = 0;
             source.strings.drain(..).collect()
         };
         let dir = self.resolved_blobs_dir();
@@ -296,10 +304,11 @@ impl ResidentStringStore {
             // wrote to the current directory stays on disk, counted as evicted as that spill would.
             if dir.is_some() && inner.spilled.contains(&id) {
                 inner.evicted_count += 1;
-                inner.evicted_bytes += text.len();
+                inner.evicted_bytes += string_representation_bytes(&text);
                 continue;
             }
-            inner.bytes += text.len();
+            inner.bytes += string_representation_bytes(&text);
+            inner.utf8_bytes += text.len();
             inner.strings.insert(id, text);
         }
         self.enforce_budget(&mut inner);
@@ -312,6 +321,16 @@ impl ResidentStringStore {
             blob_bytes: inner.bytes,
             evicted_count: inner.evicted_count,
             evicted_bytes: inner.evicted_bytes,
+        }
+    }
+
+    /// Strings held in memory, their representation bytes and their UTF-8 length, kept as strings come and go.
+    pub fn size(&self) -> ResidentStoreSize {
+        let inner = self.inner.lock().expect("resident store lock");
+        ResidentStoreSize {
+            entries: inner.strings.len(),
+            approx_bytes: inner.bytes,
+            utf8_bytes: inner.utf8_bytes,
         }
     }
 
@@ -388,7 +407,8 @@ impl ResidentStringStore {
             inner.strings.move_index(index, last);
             return;
         }
-        inner.bytes += owned.len();
+        inner.bytes += string_representation_bytes(&owned);
+        inner.utf8_bytes += owned.len();
         inner.strings.insert(id, Arc::new(owned));
         self.enforce_budget(&mut inner);
     }
@@ -407,7 +427,8 @@ impl ResidentStringStore {
             return token;
         }
         inner.strings.insert(id, Arc::new(text.to_owned()));
-        inner.bytes += text.len();
+        inner.bytes += string_representation_bytes(text);
+        inner.utf8_bytes += text.len();
         self.enforce_budget(&mut inner);
         token
     }
@@ -449,7 +470,10 @@ impl ResidentStringStore {
                 inner.strings.shift_insert(0, oldest_id, oldest);
                 return;
             }
-            inner.bytes = inner.bytes.saturating_sub(oldest.len());
+            inner.bytes = inner
+                .bytes
+                .saturating_sub(string_representation_bytes(&oldest));
+            inner.utf8_bytes = inner.utf8_bytes.saturating_sub(oldest.len());
         }
     }
 
@@ -464,7 +488,7 @@ impl ResidentStringStore {
             inner.spilled.insert(id.to_owned());
         }
         inner.evicted_count += 1;
-        inner.evicted_bytes += text.len();
+        inner.evicted_bytes += string_representation_bytes(text);
         true
     }
 
@@ -685,6 +709,24 @@ mod tests {
             .unwrap_or_default();
         files.sort();
         files
+    }
+
+    #[test]
+    fn externalizing_the_same_string_twice_counts_it_once() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let text = "a".repeat(40 * KB);
+        let first = store.externalize_string(&text);
+        let after_first = store.size();
+        assert_eq!(after_first.entries, 1);
+        let second = store.externalize_string(&text);
+        assert_eq!(second, first);
+        assert_eq!(store.size(), after_first);
+        assert_eq!(store.size().utf8_bytes, 40 * KB);
+        assert_eq!(store.stats().blob_count, 1);
+        assert_eq!(store.materialize_string(&second, None), text);
     }
 
     #[test]

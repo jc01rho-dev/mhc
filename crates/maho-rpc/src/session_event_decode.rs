@@ -464,6 +464,14 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             files: get(record, "files")?,
             notice: get(record, "notice")?,
         }),
+        "turn_deadline_stop" => {
+            let deadline = record.get("deadline")?;
+            Some(E::TurnDeadlineStop {
+                kind: deadline.get("kind")?.as_str()?.to_owned(),
+                limit_ms: deadline.get("limitMs")?.as_u64()?,
+                elapsed_ms: deadline.get("elapsedMs")?.as_u64()?,
+            })
+        }
         "bash_execution_update" => Some(E::BashExecutionUpdate {
             id: get(record, "id"),
             delta: get(record, "delta")?,
@@ -625,6 +633,11 @@ mod tests {
                 deadline_ms: 5000,
                 files: vec!["/a".into()],
                 notice: "stuck".into(),
+            },
+            AgentSessionEvent::TurnDeadlineStop {
+                kind: "inactivity".into(),
+                limit_ms: 3_600_000,
+                elapsed_ms: 5_043_630,
             },
             AgentSessionEvent::BashExecutionUpdate {
                 id: Some("b".into()),

@@ -284,9 +284,10 @@ pub fn rpc_session_event_record(
     rpc_session_event_record_routed(session, event, last_abort_source, None)
 }
 /// [`rpc_session_event_record`] for a session the host routes as `route`: the turn facts senpi reads off the
-/// session (`ClientAdmissions.forSession(session).abortedBy`) come from the client-admission ledger published
-/// under that route. Only a ledger that already exists is read; none is built here (that would restore queued
-/// input). `deadline` stays empty: maho-core arms no turn deadline on a live session, so no turn ends on one.
+/// session (`ClientAdmissions.forSession(session).abortedBy`, `currentDeadline`) come from the client-admission
+/// ledger published under that route. Only a ledger that already exists is read; none is built here (that would
+/// restore queued input). The deadline that stopped a turn and whether the run had to be force-settled
+/// (senpi#8804) ride only on `agent_end`.
 pub fn rpc_session_event_record_routed(
     session: &AgentSession,
     event: &maho_ext_api::AgentSessionEvent,
@@ -294,11 +295,23 @@ pub fn rpc_session_event_record_routed(
     route: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let record = rpc_session_event_projection(session, event, last_abort_source)?;
+    let agent_end = matches!(event, maho_ext_api::AgentSessionEvent::AgentEnd { .. });
+    let deadline = agent_end
+        .then(|| session.current_deadline())
+        .flatten()
+        .map(|deadline| {
+            serde_json::json!({
+                "kind": deadline.kind.as_str(),
+                "limitMs": deadline.limit_ms,
+                "elapsedMs": deadline.elapsed_ms,
+            })
+        });
     let facts = crate::session_record_stream::TurnFacts {
         aborted_by: route
             .and_then(crate::client_admissions::ClientAdmissions::existing)
             .and_then(|admissions| admissions.aborted_by()),
-        deadline: None,
+        deadline,
+        deadline_unsettled: agent_end && session.current_deadline_unsettled(),
     };
     Ok(crate::session_record_stream::session_record_with(
         record, &facts,
@@ -5576,6 +5589,181 @@ mod new_session_tests {
                 .unwrap();
         assert!(other.get("abortedBy").is_none());
         ClientAdmissions::forget(route);
+    }
+    // senpi#8804: the deadline that stopped a turn and whether it had to be force-settled ride only on
+    // `agent_end`; a session that never hit a deadline carries neither key.
+    #[tokio::test]
+    async fn routed_records_carry_the_deadline_only_on_agent_end() {
+        let session = session();
+        let last: LastAbortSource = Default::default();
+        let end = rpc_session_event_record_routed(
+            &session,
+            &maho_ext_api::AgentSessionEvent::AgentEnd {
+                messages: vec![],
+                aborted: true,
+                will_retry: false,
+                abort_source: Some(maho_ext_api::AbortSource::System),
+            },
+            &last,
+            None,
+        )
+        .unwrap();
+        assert!(end.get("deadline").is_none());
+        assert!(end.get("deadlineUnsettled").is_none());
+        let other = rpc_session_event_record_routed(
+            &session,
+            &maho_ext_api::AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
+            &last,
+            None,
+        )
+        .unwrap();
+        assert!(other.get("deadline").is_none());
+        assert!(other.get("deadlineUnsettled").is_none());
+    }
+    // senpi#8804: a turn the runtime deadline stopped and had to force-settle reaches a client as an
+    // `agent_end` record carrying the deadline that stopped it and the unsettled flag; `turn_deadline_stop`
+    // carries its own `deadline` (kind/limitMs/elapsedMs) while the run settles, and no record carries
+    // `deadlineUnsettled` except `agent_end`.
+    // Drives a full native turn through RpcConnectionHandler::handle_input_line; see the stack note on
+    // when_idle_start_answers_before_the_admitted_turn_ends.
+    #[test]
+    fn a_deadline_force_settled_turn_routes_its_deadline_on_agent_end() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+        use maho_agent::types::AgentEvent;
+        use maho_test_support::faux::{FauxResponse, FauxScript};
+        use maho_test_support::faux_session::FauxSession;
+        let native = FauxSession::new(FauxScript {
+            name: "deadline-force-settled-record".into(),
+            prompt: String::new(),
+            responses: vec![FauxResponse {
+                content: "unreached".into(),
+                stop_reason: "stop".into(),
+            }],
+        })
+        .with_settings(serde_json::json!({
+            "turn_inactivity_ms": 0,
+            "turn_max_runtime_ms": 1_000,
+            "extensionEventHandlerWarnMs": 0,
+            "extensionEventHandlerTimeoutMs": 0,
+        }))
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        // An unbounded subscriber is never dropped by the abort signal: the run stays held until the
+        // deadline force-settle path calls `abandon_run`, which is what marks the turn unsettled.
+        let _held = session.agent().subscribe_unbounded(Arc::new(move |event, _signal| {
+            let holds = matches!(
+                &event,
+                AgentEvent::MessageStart { message, .. } if message.as_assistant().is_some()
+            );
+            let sender = holds
+                .then(|| started_tx.lock().ok().and_then(|mut slot| slot.take()))
+                .flatten();
+            Box::pin(async move {
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        let (records_tx, mut records_rx) = tokio::sync::mpsc::unbounded_channel();
+        let record_tx = records_tx.clone();
+        let rpc = RpcConnectionHandler::create(
+            session.clone(),
+            Arc::new(move |record| {
+                let _ = records_tx.send(record);
+            }),
+            Vec::new(),
+        )
+        .await;
+        // The connection handler does not subscribe to the session: a binding streams the session's
+        // records into the same sink (session_binding.rs), so this test wires that stream itself.
+        let record_session = session.weak_accessor();
+        let record_abort_source = rpc.last_abort_source.clone();
+        let _records = session.subscribe(Arc::new(move |event| {
+            let record = match record_session() {
+                Some(session) => rpc_session_event_record(&session, event, &record_abort_source),
+                None => crate::session_binding::session_event_record(event),
+            };
+            let _ = record_tx.send(record.unwrap_or_else(|error| {
+                serde_json::json!({"type":"rpc_error","error":error.to_string()})
+            }));
+        }));
+        let line =
+            serde_json::json!({"id":"p1","type":"prompt","message":"start"}).to_string();
+        let dispatch = rpc.handle_input_line(&line);
+        tokio::pin!(dispatch);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                () = async { started_rx.await.expect("run reached the held subscriber") } => {}
+                outcome = &mut dispatch => panic!("prompt dispatch ended ({outcome:?}) before the run was held"),
+            }
+        })
+        .await
+        .expect("run reaches the held subscriber within the bound");
+        let mut end: Option<serde_json::Value> = None;
+        let mut earlier = Vec::new();
+        // The prompt dispatch returns once the agent run ends; the run's agent_end record reaches
+        // the sink through the session listener just before it. Keep draining records after the
+        // dispatch has finished instead of treating its return as a missing agent_end.
+        let mut dispatch_done: Option<Result<Option<String>, serde_json::Error>> = None;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    record = records_rx.recv() => {
+                        let record = record.expect("record channel stays open");
+                        if record["type"] == "agent_end" {
+                            end = Some(record);
+                            break;
+                        }
+                        earlier.push(record);
+                    }
+                    outcome = &mut dispatch, if dispatch_done.is_none() => {
+                        dispatch_done = Some(outcome);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("agent_end within the bound");
+        let end = end.expect("agent_end record");
+        assert_eq!(end["deadline"]["kind"], "max_runtime", "{end}");
+        assert_eq!(end["deadline"]["limitMs"], 1_000, "{end}");
+        assert!(end["deadline"]["elapsedMs"].is_u64(), "{end}");
+        assert_eq!(end["deadlineUnsettled"], true, "{end}");
+        assert!(!earlier.is_empty(), "records before agent_end");
+        for record in &earlier {
+            if record["type"] == "turn_deadline_stop" {
+                // senpi lifecycle-session-binding.ts `deadlineStopped`: the stop names the same deadline.
+                assert_eq!(record["deadline"]["kind"], "max_runtime", "{record}");
+                assert_eq!(record["deadline"]["limitMs"], 1_000, "{record}");
+                assert!(record["deadline"]["elapsedMs"].is_u64(), "{record}");
+            } else {
+                assert!(record.get("deadline").is_none(), "{record}");
+            }
+            assert!(record.get("deadlineUnsettled").is_none(), "{record}");
+        }
+        rpc.release().await;
+        native.close().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
     #[tokio::test]
     async fn agent_end_records_abort_source_for_get_state_and_omits_aborted_when_false() {

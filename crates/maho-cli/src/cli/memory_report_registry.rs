@@ -90,7 +90,11 @@ impl maho_ext_api::Extension for MemoryReportCommand {
                     context.ui.notify("No live registered session to report.", NotificationType::Warning);
                     return Ok(());
                 }
-                let outcome = super::memory_report_write::write_memory_reports(&sessions);
+                let regions =
+                    super::memory_report_write::read_regions_for_report(!sessions.is_empty())
+                        .await;
+                let outcome =
+                    super::memory_report_write::write_memory_reports(&sessions, regions.as_ref());
                 for path in &outcome.paths {
                     context.ui.notify(
                         &format!("Memory report written: {}", path.display()),

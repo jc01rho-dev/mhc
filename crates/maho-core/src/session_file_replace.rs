@@ -1,9 +1,8 @@
 //! Port of senpi packages/coding-agent/src/core/session-file-replace.ts.
 //!
 //! Replaces a session file through a temp file in the same directory: write, fsync, rename, then fsync
-//! the directory, so a crash or a full disk never leaves a half-written file at the path. When the
-//! directory refuses the temp file (EACCES/EPERM/EROFS) the file is rewritten in place as before, so a
-//! writable file in a read-only directory still migrates.
+//! the directory, so a crash or a full disk never leaves a half-written file at the path. If the directory
+//! refuses staging, the caller can defer migration. Never truncate the original.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -57,16 +56,45 @@ fn directory_not_writable(error: &std::io::Error) -> bool {
     )
 }
 
-fn open_temp(temp_path: &Path) -> std::io::Result<Option<File>> {
+fn open_temp(temp_path: &Path) -> std::io::Result<File> {
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temp_path)
     {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if directory_not_writable(&error) => Ok(None),
+        Ok(file) => Ok(file),
+        Err(error) if directory_not_writable(&error) => Err(std::io::Error::new(
+            error.kind(),
+            SessionStagingError {
+                code: error.raw_os_error(),
+            },
+        )),
         Err(error) => Err(error),
     }
+}
+
+/// senpi `SessionStagingError`: the directory refuses the temp file a session rewrite needs
+/// (EACCES/EPERM/EROFS), so the rewrite cannot be staged and the original stays byte-identical.
+#[derive(Debug)]
+pub struct SessionStagingError {
+    pub code: Option<i32>,
+}
+
+impl std::fmt::Display for SessionStagingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Cannot stage a session rewrite. Reopen after restoring directory write access.",
+        )
+    }
+}
+
+impl std::error::Error for SessionStagingError {}
+
+/// Whether a rewrite failed because the directory refused its temp file (senpi `SessionStagingError`).
+pub fn is_staging_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SessionStagingError>())
 }
 
 fn finish(file: File, path: &Path, capture: &mut Option<CaptureIdentity<'_>>) {
@@ -77,18 +105,6 @@ fn finish(file: File, path: &Path, capture: &mut Option<CaptureIdentity<'_>>) {
         )),
         None => drop(file),
     }
-}
-
-/// The pre-atomic rewrite, kept for a writable file in a directory that takes no new entries.
-fn rewrite_in_place(
-    path: &Path,
-    chunks: &[&[u8]],
-    capture: &mut Option<CaptureIdentity<'_>>,
-) -> std::io::Result<()> {
-    let mut file = File::create(path)?;
-    let result = chunks.iter().try_for_each(|chunk| file.write_all(chunk));
-    finish(file, path, capture);
-    result
 }
 
 fn write_durably(
@@ -164,7 +180,8 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
 }
 
 /// Replaces `file_path` with `chunks` atomically. `capture` receives the written descriptor's identity
-/// before it closes (senpi#4272); it is delivered only once the replacement is in place.
+/// before it closes (senpi#4272); it is delivered only once the replacement is in place. A directory that
+/// refuses the temp file fails with [`SessionStagingError`] before the original is touched (senpi#8483).
 pub fn replace_file_atomically(
     file_path: &Path,
     chunks: &[&[u8]],
@@ -189,13 +206,7 @@ pub fn replace_file_atomically(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp_path = directory.join(format!(".{base}.{}.tmp", uuid::Uuid::new_v4()));
-    let Some(temp) = open_temp(&temp_path)? else {
-        rewrite_in_place(&target.path, chunks, &mut captured)?;
-        if let (Some(capture), Some(identity)) = (capture, identity) {
-            capture(identity);
-        }
-        return Ok(());
-    };
+    let temp = open_temp(&temp_path)?;
     let written = write_durably(temp, chunks, &target, file_path, &mut captured)
         .and_then(|()| rename_over(&temp_path, &target.path));
     if let Err(error) = written {
@@ -253,17 +264,7 @@ pub fn create_file_atomically_if_absent(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp_path = directory.join(format!(".{base}.{}.tmp", uuid::Uuid::new_v4()));
-    let Some(temp) = open_temp(&temp_path)? else {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target.path)?;
-        write_durably(file, chunks, &target, file_path, &mut captured)?;
-        if let (Some(capture), Some(identity)) = (capture, identity) {
-            capture(identity);
-        }
-        return Ok(());
-    };
+    let temp = open_temp(&temp_path)?;
     let written = write_durably(temp, chunks, &target, file_path, &mut captured).and_then(|()| {
         match std::fs::hard_link(&temp_path, &target.path) {
             Ok(()) => Ok(()),
@@ -384,5 +385,32 @@ mod tests {
         let target = dir.path().join("new.jsonl");
         replace_file_atomically(&target, &[b"x\n".as_slice()], None).expect("replace");
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "x\n");
+    }
+
+    // senpi#8483: opening the original with `w` would destroy it before the first migration write.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_refuses_the_temp_file_leaves_the_original_byte_identical() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "original\n").expect("write");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+            .expect("chmod");
+        let refused = replace_file_atomically(&path, &[b"migrated\n".as_slice()], None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("restore");
+        let error = refused.expect_err("staging is refused");
+        assert!(is_staging_error(&error), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Cannot stage a session rewrite. Reopen after restoring directory write access."
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), b"original\n");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("dir").count(),
+            1,
+            "no temp file is left beside the original"
+        );
     }
 }
