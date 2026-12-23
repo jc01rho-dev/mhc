@@ -133,7 +133,10 @@ impl RpcProcessRunner {
                         && !descriptor.args.iter().any(|arg| arg == "--spawned-by")
                     {
                         return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
-                            "the child spawn command does not pass --spawned-by",
+                            descriptor
+                                .ancestry_refusal
+                                .as_deref()
+                                .unwrap_or("the child spawn command does not pass --spawned-by"),
                         )
                         .failure);
                     }
@@ -228,6 +231,22 @@ impl RpcProcessRunner {
         }
         (self.model_admission)(&spec)?;
         let descriptor = (self.build_spawn)(&spec)?;
+        // The child's engine, not the parent's, decides whether it can hold task.allowedProviders
+        // (omo#16617, c3c2ba7243): a launch whose readable target engine predates the provider
+        // refusal release is refused before spawning.
+        if spec.require_ancestry
+            && !crate::runners::engine_spawned_by::engine_refuses_provider_requests_at(
+                descriptor.engine_version.as_deref(),
+            )
+        {
+            let version = descriptor.engine_version.as_deref().unwrap_or("unknown");
+            let refusal = crate::provider_request_gate::engine_cannot_enforce_refusal(&format!(
+                "the child target {} runs engine version {version}, which cannot prove support for senpi {}",
+                descriptor.command,
+                crate::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION
+            ));
+            return Err(refusal.failure);
+        }
         let child = (self.spawn_child)(&descriptor);
         let protocol = Arc::new(RpcProtocolClient::new(
             child,
@@ -741,6 +760,7 @@ mod startup_tests {
                     args: vec!["-c".into(), script.clone()],
                     cwd: "/tmp".into(),
                     env: std::env::vars().collect(),
+                    ..RpcSpawnDescriptor::default()
                 })),
                 ..Default::default()
             });

@@ -19,6 +19,9 @@ pub struct ChildRetryOverride {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetryFallbackSettings {
     pub model_fallback: bool,
+    /// senpi `retry.modelConfigFallback`: a `400 unknown provider` hops to the next designated
+    /// model (#10832). Set only for a chained child, so a one-model child keeps the engine default.
+    pub model_config_fallback: bool,
     pub chains: BTreeMap<String, Vec<String>>,
     /// `retry.maxRetries`: `None` when the child sets no budget, so the engine default stands.
     pub max_retries: Option<u32>,
@@ -43,6 +46,7 @@ pub fn create_runtime_fallback_settings(
     // spreads `retryOverride` into `retry` regardless of `chained`).
     RetryFallbackSettings {
         model_fallback: !chains.is_empty(),
+        model_config_fallback: !chains.is_empty(),
         chains,
         max_retries: retry.and_then(|retry| retry.max_retries),
         base_delay_ms: retry.and_then(|retry| retry.base_delay_ms),

@@ -258,6 +258,7 @@ fn given_a_disposed_client_when_sending_then_it_rejects_because_the_process_is_g
         &child,
         TerminateOptions {
             sigkill_delay_ms: Some(200),
+            ..Default::default()
         },
     )
     .expect("terminate");

@@ -62,6 +62,7 @@ fn summary(
         created_at: "".into(),
         updated_at: "".into(),
         counts: Default::default(),
+        outstanding_stop: None,
     }
 }
 

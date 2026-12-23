@@ -185,6 +185,7 @@ fn native_child_settings_forward_retry_policy_without_disk_settings() {
     use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
     let retry = RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: true,
         chains: BTreeMap::from([(
             "provider/selected".into(),
             vec!["provider/fallback:low".into()],
@@ -201,6 +202,12 @@ fn native_child_settings_forward_retry_policy_without_disk_settings() {
         maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings::default());
 
     assert!(resolved.model_fallback);
+    assert_eq!(
+        settings
+            .get_value("retry")
+            .and_then(|retry| retry.get("modelConfigFallback")),
+        Some(&serde_json::json!(true))
+    );
     assert_eq!(
         resolved.chains["provider/selected"],
         ["provider/fallback:low"]
@@ -320,6 +327,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
     use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
     let both = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: false,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: Some(0),
         base_delay_ms: Some(250),
@@ -335,6 +343,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
 
     let max_only = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: Some(3),
         base_delay_ms: None,
@@ -356,6 +365,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
 
     let base_only = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: None,
         base_delay_ms: Some(0),
@@ -370,6 +380,43 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
         retry.get("maxRetries").is_none(),
         "an absent max retries is omitted, independently of baseDelayMs"
     );
+}
+
+#[test]
+fn only_the_running_native_executable_inherits_provider_refusal_support() {
+    let dir = tempfile::tempdir().expect("task state");
+    let current = std::fs::canonicalize(std::env::current_exe().expect("current executable"))
+        .expect("canonical executable");
+    let external = dir
+        .path()
+        .join(if cfg!(windows) { "other.exe" } else { "other" });
+    std::fs::write(&external, b"").expect("external target");
+    let spec = RpcRunnerSpec {
+        task_id: "child".into(),
+        parent_session_id: Some("parent".into()),
+        root_session_id: Some("root".into()),
+        state_dir: dir.path().to_string_lossy().into_owned(),
+        require_ancestry: true,
+        ..Default::default()
+    };
+    let native = native_rpc_options(current, "agent", BTreeMap::new(), Vec::new());
+    let native_spawn = native.build_spawn.expect("native builder")(&spec);
+    assert!(native_spawn.ancestry_refusal.is_none());
+    assert!(
+        native_spawn
+            .args
+            .iter()
+            .any(|argument| argument == "--spawned-by")
+    );
+    assert!(
+        senpi_task::runners::engine_spawned_by::engine_refuses_provider_requests_at(
+            native_spawn.engine_version.as_deref()
+        )
+    );
+
+    let other = native_rpc_options(external, "agent", BTreeMap::new(), Vec::new());
+    let other_spawn = other.build_spawn.expect("external builder")(&spec);
+    assert!(other_spawn.ancestry_refusal.is_some());
 }
 
 #[test]

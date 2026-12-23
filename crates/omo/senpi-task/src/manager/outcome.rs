@@ -71,7 +71,7 @@ pub trait OutcomeTrackerPorts: Send + Sync {
         None
     }
     /// Called once per tracked outcome after it was applied or ignored.
-    fn outcome_processed(&self);
+    fn outcome_processed(&self, task_id: &str, epoch: i64, generation: u64);
 }
 
 pub fn owns_outcome(
@@ -128,6 +128,21 @@ fn spawn_watcher(watcher: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Reports a watcher's outcome as processed on every exit, a panic included.
+struct OutcomeProcessed<'a> {
+    ports: &'a dyn OutcomeTrackerPorts,
+    task_id: &'a str,
+    epoch: i64,
+    generation: u64,
+}
+
+impl Drop for OutcomeProcessed<'_> {
+    fn drop(&mut self) {
+        self.ports
+            .outcome_processed(self.task_id, self.epoch, self.generation);
+    }
+}
+
 pub fn track_outcome(
     ports: Arc<dyn OutcomeTrackerPorts>,
     task_id: String,
@@ -139,6 +154,12 @@ pub fn track_outcome(
     #[cfg(test)]
     test_barrier::track(Arc::as_ptr(&handle) as *const () as usize);
     spawn_watcher(move || {
+        let processed = OutcomeProcessed {
+            ports: ports.as_ref(),
+            task_id: &task_id,
+            epoch,
+            generation,
+        };
         let outcome = handle.wait_for_outcome();
         if ports.tracking_generation(&task_id) == generation {
             settle_outcome(
@@ -151,7 +172,7 @@ pub fn track_outcome(
                 outcome,
             );
         }
-        ports.outcome_processed();
+        drop(processed);
         #[cfg(test)]
         test_barrier::note_consume(Arc::as_ptr(&handle) as *const () as usize);
     });
@@ -167,6 +188,12 @@ pub fn track_exact_outcome(
 ) {
     let generation = ports.next_tracking_generation(&task_id);
     spawn_watcher(move || {
+        let _processed = OutcomeProcessed {
+            ports: ports.as_ref(),
+            task_id: &task_id,
+            epoch,
+            generation,
+        };
         let outcome = outcome();
         if ports.tracking_generation(&task_id) == generation {
             settle_outcome(
@@ -179,7 +206,6 @@ pub fn track_exact_outcome(
                 outcome,
             );
         }
-        ports.outcome_processed();
     });
 }
 

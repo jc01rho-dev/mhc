@@ -174,6 +174,7 @@ mod win32 {
 
     type Handle = *mut c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
 
@@ -233,6 +234,7 @@ mod win32 {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn CloseHandle(object: Handle) -> i32;
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
         fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
@@ -269,6 +271,41 @@ mod win32 {
         })
     }
 
+    /// Terminates `pid` only while its creation time is still `born`, so a pid that changed hands
+    /// is left alone (the Windows half of an owned parked descendant's end).
+    pub(super) fn terminate_matching(pid: u32, born: u64) -> bool {
+        // SAFETY: `OpenProcess` reads plain integer arguments; a null handle is checked first.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `handle` is live and the four out-pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        let matched = ok != 0 && creation.ticks() == born;
+        if matched {
+            // SAFETY: `handle` was opened with PROCESS_TERMINATE above.
+            unsafe {
+                TerminateProcess(handle, 1);
+            }
+        }
+        // SAFETY: `handle` was opened above and is closed once here.
+        unsafe {
+            CloseHandle(handle);
+        }
+        matched
+    }
+
     /// Every live process's parent pid from one toolhelp snapshot, or `None` when it cannot be taken.
     pub(super) fn parent_pids() -> Option<BTreeMap<u32, u32>> {
         // SAFETY: `CreateToolhelp32Snapshot` takes plain integer arguments; an invalid handle is
@@ -292,6 +329,72 @@ mod win32 {
             CloseHandle(snapshot);
         }
         Some(parents)
+    }
+
+    pub(super) struct WindowsExitObserver {
+        handle: Handle,
+        closed: bool,
+    }
+
+    impl WindowsExitObserver {
+        pub(super) fn after_exit(&self) -> Option<u64> {
+            if self.closed {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            // SAFETY: `handle` is a live process handle and all four out-pointers are valid stack locals.
+            let ok = unsafe {
+                GetProcessTimes(
+                    self.handle,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            // `lpExitTime` is left as zero while the process is still running, so a non-zero
+            // exit time is the proof it has exited; a zero one must not be reported as an exit.
+            (ok != 0).then(|| exit.ticks()).filter(|ticks| *ticks != 0)
+        }
+
+        pub(super) fn close(&mut self) {
+            if !self.closed {
+                // SAFETY: `handle` was opened above and is closed once here.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.closed = true;
+            }
+        }
+    }
+
+    pub(super) fn observe_windows_exit(pid: u32, expected: u64) -> Option<WindowsExitObserver> {
+        // SAFETY: `OpenProcess` reads plain integer arguments; null return is checked before use.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `handle` is live and the four out-pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if ok == 0 || creation.ticks() != expected {
+            // SAFETY: `handle` was opened above and is closed once here.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(WindowsExitObserver {
+            handle,
+            closed: false,
+        })
     }
 }
 
@@ -338,6 +441,75 @@ pub fn read_process_start_time(pid: u32) -> Option<u64> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        None
+    }
+}
+
+/// Ends one owned parked descendant when its start time still names the same process.
+pub fn end_windows_descendant(pid: u32, born: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::terminate_matching(pid, born)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, born);
+        false
+    }
+}
+
+/// Retained handle to a Windows process whose exit time is observed across a late rescan
+/// (`observeWindowsExit`). On non-Windows platforms this is an inert placeholder.
+pub struct WindowsExitObserver {
+    #[cfg(target_os = "windows")]
+    inner: win32::WindowsExitObserver,
+}
+
+// SAFETY: a Windows process handle is an owned kernel object handle; closing it from another
+// thread is permitted, and this wrapper gives no shared access to the raw value.
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsExitObserver {}
+
+impl WindowsExitObserver {
+    /// The process's exit time once it has exited, or `None` while it is still running
+    /// (or when the platform cannot observe it).
+    pub fn after_exit(&self) -> Option<u64> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.after_exit()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Release the retained handle. Safe to call more than once.
+    pub fn close(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.close();
+        }
+    }
+}
+
+impl Drop for WindowsExitObserver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Retain a handle to `pid` and verify its creation time is still `expected`, so a late
+/// process-table rescan can bound children by the root's exit time. Returns `None` when the
+/// platform cannot prove ownership (including all non-Windows platforms).
+pub fn observe_windows_exit(pid: u32, expected: u64) -> Option<WindowsExitObserver> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::observe_windows_exit(pid, expected).map(|inner| WindowsExitObserver { inner })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, expected);
         None
     }
 }

@@ -19,6 +19,7 @@ mod reconcile_startup;
 mod residency;
 mod shutdown;
 mod single_writer_audit;
+mod suspended_expiry_ledger;
 mod ttl;
 
 use std::collections::{BTreeMap, HashSet};
@@ -218,6 +219,13 @@ impl ResidentHandle for FakeHandle {
     fn terminate(&self) -> Result<(), HostError> {
         self.step("terminate");
         Ok(())
+    }
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("terminate_parked");
+        self.terminate()
     }
 }
 

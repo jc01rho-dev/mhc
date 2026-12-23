@@ -396,6 +396,61 @@ fn crashed_sweep_tombstone_is_finished_idempotently() {
 }
 
 #[test]
+fn an_expunged_record_frees_only_its_own_name() {
+    let temp = temp_store();
+    persisted(&temp, "st_00000027", Completed, TTL + 1000);
+    persisted(&temp, "st_00000028", Completed, TTL + 1000);
+    // The second record's sweep crashed after its tombstone was written.
+    let record = record_path(&temp.store, "st_00000028");
+    std::fs::rename(&record, format!("{}.expunging", record.display())).expect("tombstone");
+    persisted(&temp, "st_00000029", Completed, TTL + 1000);
+    let registry = crate::manager::names::names_for_state_dir(temp.store.state_dir());
+    {
+        let mut names = registry.lock().expect("names");
+        for (name, owner) in [
+            ("st_00000027", "st_00000027"),
+            ("st_00000028", "st_00000028"),
+            // Another task holds this name now, so the expired record must leave it alone.
+            ("st_00000029", "st_0000002a"),
+        ] {
+            names.register("parent-1", Some(name), None);
+            names.bind("parent-1", name, owner);
+        }
+    }
+
+    let result = cleanup(deps(temp.store.clone(), Arc::default()));
+
+    for id in ["st_00000027", "st_00000028", "st_00000029"] {
+        assert!(has(&result.deleted, id), "{id}");
+    }
+    let names = registry.lock().expect("names");
+    assert!(names.is_available("parent-1", "st_00000027"));
+    assert!(names.is_available("parent-1", "st_00000028"));
+    assert!(!names.is_available("parent-1", "st_00000029"));
+}
+
+#[test]
+fn an_unreadable_tombstone_does_not_block_recovery_of_other_expired_records() {
+    let temp = temp_store();
+    persisted(&temp, "st_00000025", Completed, TTL + 1000);
+    let record = record_path(&temp.store, "st_00000025");
+    let tombstone = PathBuf::from(format!("{}.expunging", record.display()));
+    std::fs::rename(&record, &tombstone).expect("tombstone");
+    std::fs::write(&tombstone, b"not valid json").expect("damage tombstone");
+    persisted(&temp, "st_00000026", Completed, TTL + 1000);
+    let lifecycle = create_task_lifecycle(deps(temp.store.clone(), Arc::default()));
+
+    let result = lifecycle
+        .cleanup_expired_records()
+        .expect("recover tombstone");
+
+    assert!(has(&result.deleted, "st_00000025"));
+    assert!(has(&result.deleted, "st_00000026"));
+    assert!(!tombstone.exists());
+    assert!(temp.store.load("st_00000026").expect("load").is_none());
+}
+
+#[test]
 fn live_orphan_is_destroyed_before_artifacts_are_deleted() {
     let temp = temp_store();
     simple(

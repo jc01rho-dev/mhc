@@ -23,8 +23,9 @@ pub struct SettleIsolationInput<'a> {
     pub state_dir: &'a Path,
     pub task_id: &'a str,
     pub isolation: &'a TaskIsolationSpec,
-    /// Only a completed child earns a merge; every other terminal keeps artifacts and touches nothing.
-    pub merge: bool,
+    /// Claim the right to change the parent after delta capture. Without a claim, only save
+    /// artifacts: only a completed child whose run is still live and uncancelled earns a merge.
+    pub claim_apply: Option<&'a dyn Fn() -> bool>,
     pub reason: Option<&'a str>,
     pub baseline: Option<&'a WorktreeBaseline>,
     pub handle: Option<&'a IsolationHandle>,
@@ -79,7 +80,7 @@ pub fn settle_isolation(input: &SettleIsolationInput<'_>) -> IsolationMergeResul
         lock_hook: None,
         commit_message: None,
         mode: input.isolation.mode.into(),
-        apply: input.merge && input.isolation.apply,
+        apply: input.isolation.apply && input.claim_apply.is_some_and(|claim| claim()),
         repo_root: baseline.root.repo_root.clone(),
         isolation_dir: PathBuf::from(&input.isolation.merged_dir),
         baseline: baseline.into_owned(),
@@ -96,8 +97,15 @@ pub fn settle_isolation(input: &SettleIsolationInput<'_>) -> IsolationMergeResul
         }
     };
 
-    let result = project(&core, elapsed(crate::state::system_now_ms()), input.reason);
-    dispose_workspace(input, &result);
+    let mut result = project(&core, elapsed(crate::state::system_now_ms()), input.reason);
+    if let Err(error) = dispose_workspace(input, &result) {
+        // The merge already finished. A busy workspace cannot undo changes in the parent.
+        let warning = format!("Workspace disposal failed: {error}");
+        result.error = Some(match result.error.filter(|existing| !existing.is_empty()) {
+            Some(existing) => format!("{existing}\n{warning}"),
+            None => warning,
+        });
+    }
     result
 }
 
@@ -127,13 +135,22 @@ fn project(
 /// A clone whose changes could not land is renamed aside instead of deleted. Without a handle (a
 /// crash salvaged by a later process) nothing is touched: the startup sweep owns reclamation once
 /// the dead owner is proven.
-fn dispose_workspace(input: &SettleIsolationInput<'_>, result: &IsolationMergeResult) {
+fn dispose_workspace(
+    input: &SettleIsolationInput<'_>,
+    result: &IsolationMergeResult,
+) -> Result<(), String> {
     let Some(handle) = input.handle else {
-        return;
+        return Ok(());
     };
     if retaining_kind(result.kind) {
-        let _ = input.runtime.retain(handle, result.kind.as_str());
-        return;
+        input
+            .runtime
+            .retain(handle, result.kind.as_str())
+            .map_err(|error| error.to_string())?;
+        return Ok(());
     }
-    input.runtime.cleanup(handle);
+    input
+        .runtime
+        .cleanup(handle)
+        .map_err(|error| error.to_string())
 }

@@ -17,6 +17,12 @@ pub struct RpcSpawnDescriptor {
     pub args: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    /// The engine version the child will run on, when readable from its launcher manifest
+    /// (omo#16617); `None` for mhc's own engine or an unreadable target.
+    pub engine_version: Option<String>,
+    /// Why a launch demanding ancestry must be refused before spawning, naming the target engine
+    /// (omo#10378). `None` when the launcher records ancestry or none was demanded.
+    pub ancestry_refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +138,21 @@ impl RpcChildProcess {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Whether the child's stdin pipe is still open and can be closed for EOF parking.
+    pub fn stdin_is_open(&self) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Close the child's input (EOF): a parked stdio RPC host can then dispose its session and
+    /// exit before the tree is killed. `false` when the pipe was already closed.
+    pub fn end_stdin(&self) -> bool {
+        let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+        stdin.take().is_some()
     }
 
     /// Write one newline-terminated line to the child's stdin.

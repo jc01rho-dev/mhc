@@ -30,6 +30,18 @@ pub trait DestructionPort: Send + Sync {
                     .into(),
         })
     }
+    /// Fenced destruction: a port that cannot tell whether `handle` is still the resident must not
+    /// destroy anything, so a detach never tears down a replacement run. Override to forward to a
+    /// lifecycle that supports fenced destruction.
+    fn destroy_resident_task_if_current(
+        &self,
+        task_id: &str,
+        _cause: DestroyCause,
+        handle: &Arc<dyn ManagedChildHandle>,
+    ) -> Result<(), HostError> {
+        let _ = (task_id, handle);
+        Ok(())
+    }
 }
 
 pub type RunStatsSnapshotFn = dyn Fn(&str) -> Option<TaskRunStats> + Send + Sync;

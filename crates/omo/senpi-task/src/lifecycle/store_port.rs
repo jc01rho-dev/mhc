@@ -43,6 +43,11 @@ pub trait LifecycleStore: Send + Sync {
     ) -> Result<TombstoneResult, StoreError>;
     fn complete_expunge(&self, task_id: &str) -> Result<(), StoreError>;
     fn list_expunging(&self) -> Result<Vec<String>, StoreError>;
+    /// The tombstoned record an interrupted expunge left behind; wrappers without tombstone
+    /// visibility report none.
+    fn load_tombstone(&self, _task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        Ok(None)
+    }
 }
 
 impl LifecycleStore for TaskRecordStore {
@@ -103,5 +108,9 @@ impl LifecycleStore for TaskRecordStore {
 
     fn list_expunging(&self) -> Result<Vec<String>, StoreError> {
         TaskRecordStore::list_expunging(self)
+    }
+
+    fn load_tombstone(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        TaskRecordStore::load_tombstone(self, task_id)
     }
 }

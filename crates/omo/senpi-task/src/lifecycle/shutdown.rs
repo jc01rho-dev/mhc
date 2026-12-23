@@ -184,7 +184,12 @@ pub(crate) fn suspend_handle_owned(
         best_effort(handle.task_id(), "abort", handle.abort(), "suspend");
     }
     if handle.kind() == ResidentKind::Rpc && !hosted {
-        best_effort(handle.task_id(), "terminate", handle.terminate(), "suspend");
+        best_effort(
+            handle.task_id(),
+            "terminate",
+            handle.terminate_parked(),
+            "suspend",
+        );
     }
     handle.dispose()?;
     if !owns() {

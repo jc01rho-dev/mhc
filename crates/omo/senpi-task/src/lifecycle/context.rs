@@ -161,6 +161,8 @@ pub struct LifecycleContext {
     pub host_retry_wait: RetryWaitFn,
     /// Sessions whose deferred retries were stopped (TS `deferred-revival.ts` WeakMaps).
     pub scoped_retries: Arc<ScopedRetries>,
+    /// Stop retries are shared by this lifecycle's recovery scans and released with its context.
+    pub(crate) stop_retries: Arc<super::suspended_expiry::StopRetryLedger>,
     /// Legacy owner retries in flight (TS `deferred-owner-reconcile.ts` `retrying`).
     pub deferred_owner_retries: Arc<DeferredOwnerRetries>,
     pub host_endpoint: Arc<dyn HostEndpointPort>,
@@ -254,6 +256,7 @@ pub fn resolve_context(deps: LifecycleDeps) -> LifecycleContext {
             .unwrap_or_else(default_host_session_retry_policy),
         host_retry_wait,
         scoped_retries,
+        stop_retries: Arc::default(),
         deferred_owner_retries: Arc::default(),
         host_endpoint: deps
             .host_endpoint

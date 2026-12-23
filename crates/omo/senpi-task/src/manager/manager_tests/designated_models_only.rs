@@ -187,6 +187,59 @@ fn given_a_designated_second_model_that_works_when_the_first_hits_its_usage_limi
 }
 
 #[test]
+fn given_the_only_designated_model_is_missing_when_it_fails_then_the_task_fails_typed_and_the_parent_never_runs()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(Vec::new(), &runner);
+    let task_id = start_with_parent(&harness);
+    let handle = launched(&runner, &task_id, 1);
+
+    handle.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "The model `vendor-a/primary-model` does not exist",
+    );
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Error);
+    assert_eq!(
+        terminal.failure_kind.as_deref(),
+        Some(MODEL_CHAIN_EXHAUSTED)
+    );
+    let message = terminal.error_message.unwrap_or_default();
+    assert!(
+        message.contains("- vendor-a/primary-model: model not found"),
+        "{message}"
+    );
+    assert_eq!(models_run(&runner), vec!["vendor-a/primary-model"]);
+}
+
+#[test]
+fn given_a_designated_model_is_missing_when_it_fails_then_the_same_provider_sibling_runs() {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(
+        vec![category_record("vendor-a", "secondary-model")],
+        &runner,
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let second = launched(&runner, &task_id, 2);
+
+    second.complete("done on the second model");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(terminal.failure_kind, None);
+    assert_eq!(
+        models_run(&runner),
+        vec!["vendor-a/primary-model", "vendor-a/secondary-model"]
+    );
+}
+
+#[test]
 fn given_an_unrecognized_failure_when_the_only_model_fails_then_the_task_fails_without_a_typed_chain_exhaustion()
  {
     let runner = FakeRunner::new();

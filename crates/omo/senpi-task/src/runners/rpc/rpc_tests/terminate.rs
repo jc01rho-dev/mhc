@@ -1,18 +1,13 @@
 //! `runners/rpc/terminate.test.ts`.
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
-#[cfg(unix)]
 use std::io::{BufRead, BufReader};
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
-use super::fake_child::spawn_fake_child;
+use super::fake_child::{ChildGuard, fake_command, spawn_fake_child};
 #[cfg(unix)]
-use super::fake_child::{ChildGuard, fake_command, is_running, wait_for};
-#[cfg(unix)]
+use super::fake_child::{is_running, wait_for};
 use crate::runners::rpc::process::RpcChildProcess;
 use crate::runners::rpc::terminate::terminate_rpc_child;
 use crate::runners::types::TerminateOptions;
@@ -20,10 +15,10 @@ use crate::runners::types::TerminateOptions;
 fn delay(ms: u64) -> TerminateOptions {
     TerminateOptions {
         sigkill_delay_ms: Some(ms),
+        ..Default::default()
     }
 }
 
-#[cfg(unix)]
 fn read_line_ending_with(child: &RpcChildProcess, marker: &str) -> String {
     let stdout = child.take_stdout().expect("piped stdout");
     let mut reader = BufReader::new(stdout);
@@ -41,7 +36,6 @@ fn read_line_ending_with(child: &RpcChildProcess, marker: &str) -> String {
     }
 }
 
-#[cfg(unix)]
 fn spawn_mode(mode: &str, own_group: bool) -> Arc<RpcChildProcess> {
     Arc::new(RpcChildProcess::spawn_command(fake_command(
         mode,
@@ -116,4 +110,47 @@ fn given_a_child_with_a_term_ignoring_descendant_when_terminating_then_the_whole
         reaped.is_ok(),
         "descendant {descendant} survived tree termination"
     );
+}
+
+#[test]
+fn given_an_open_child_when_its_input_is_closed_then_it_exits_on_its_own() {
+    let child = spawn_fake_child(&[]);
+    let _guard = ChildGuard(Arc::clone(&child));
+    assert!(child.stdin_is_open());
+    assert!(child.end_stdin());
+    assert!(!child.stdin_is_open());
+    assert!(!child.end_stdin());
+    let exit = child
+        .wait_exit_timeout(Duration::from_secs(20))
+        .expect("the child ends on EOF");
+    assert_eq!(exit.code, Some(0));
+}
+
+#[cfg(windows)]
+fn park() -> TerminateOptions {
+    TerminateOptions {
+        park: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn given_a_cooperating_child_when_parking_then_it_ends_on_eof_before_the_tree_kill() {
+    let child = spawn_fake_child(&[]);
+    let _guard = ChildGuard(Arc::clone(&child));
+    read_line_ending_with(&child, "fake_boot");
+    terminate_rpc_child(&child, park()).expect("terminate");
+    assert_eq!(child.wait_exit().code, Some(0));
+}
+
+#[test]
+#[cfg(windows)]
+fn given_a_child_that_ignores_eof_when_parking_then_the_tree_kill_ends_it() {
+    let child = spawn_mode("descendant", true);
+    let _guard = ChildGuard(Arc::clone(&child));
+    read_line_ending_with(&child, "READY");
+    terminate_rpc_child(&child, park()).expect("terminate");
+    assert!(!child.stdin_is_open());
+    assert_ne!(child.wait_exit().code, Some(0));
 }

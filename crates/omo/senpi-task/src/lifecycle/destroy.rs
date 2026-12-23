@@ -33,6 +33,15 @@ pub fn evict_managed_if_current(
 ) -> Result<(), LifecycleError> {
     destroy_current(context, task_id, DestroyCause::Evict, None, Some(expected))
 }
+/// Recovery detach that fences disposal and queue removal against the exact resident that refused.
+pub fn destroy_resident_task_if_current(
+    context: &LifecycleContext,
+    task_id: &str,
+    cause: DestroyCause,
+    expected: &Arc<dyn crate::manager::ManagedChildHandle>,
+) -> Result<(), LifecycleError> {
+    destroy_current(context, task_id, cause, None, Some(expected))
+}
 
 /// Cleans up a child whose start failed before it could become a registered resident.
 pub fn destroy_unregistered(
@@ -61,6 +70,30 @@ fn destroy_current(
     expected: Option<&Arc<dyn crate::manager::ManagedChildHandle>>,
 ) -> Result<(), LifecycleError> {
     let _guard = DestroyGuard::acquire(context, task_id);
+    if cause == DestroyCause::RecoveryDetach {
+        let resident = context.registry.get(task_id);
+        if let Some(expected) = expected {
+            let Some(resident_ref) = resident.as_ref() else {
+                return Ok(());
+            };
+            let matches = resident_ref.is_same_managed(expected).unwrap_or(false);
+            if !matches {
+                return Ok(());
+            }
+        }
+        if let Some(handle) = resident.as_ref() {
+            best_effort(handle.task_id(), "dispose", handle.dispose(), "teardown");
+        }
+        // Only the destruction that consumed a confirmed end may clear it: a detach that found no
+        // resident (or a replaced one) leaves a newer run's end in place.
+        let forgot = resident
+            .as_ref()
+            .is_some_and(|resident| context.registry.forget_if_current(task_id, resident));
+        if forgot || (expected.is_none() && resident.is_none()) {
+            clear_host_session_end(context, task_id);
+        }
+        return Ok(());
+    }
     let resident = context.registry.get(task_id);
     if let Some(expected) = expected {
         let Some(resident) = resident.as_ref() else {

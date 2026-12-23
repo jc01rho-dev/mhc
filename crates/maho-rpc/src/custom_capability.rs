@@ -8,6 +8,8 @@ pub const MEDIA_PLACEHOLDERS_CAPABILITY: &str = "media_placeholders";
 pub const QUESTION_CAPABILITY: &str = "question";
 pub const RETAIN_ON_DISCONNECT_CAPABILITY: &str = "retain_on_disconnect";
 pub const SESSION_CONTEXT_CAPABILITY: &str = "session_context";
+/// Host records child ancestry and stops provider requests refused by extension handlers.
+pub const TASK_PROVIDER_REFUSAL_CAPABILITY: &str = "task_provider_refusal_v1";
 pub const SESSION_KIND_CAPABILITY: &str = "session_kind";
 pub const AUTO_TITLE_PER_SESSION_CAPABILITY: &str = "auto_title_per_session";
 pub const DURABLE_SESSION_ID_CAPABILITY: &str = "durable_session_id";

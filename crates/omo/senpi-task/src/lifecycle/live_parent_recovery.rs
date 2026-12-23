@@ -41,11 +41,17 @@ fn eligible_fields(context: &LifecycleContext, record: &TaskRecord) -> bool {
 impl LiveParentRecovery {
     pub fn scan(&self, context: &LifecycleContext) -> Result<(), LifecycleError> {
         let mut episodes = self.episodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let ledger = super::suspended_expiry::stop_retry_ledger(context);
+        let tracked = ledger.tracked();
+        let mut observed_retries: Vec<TaskRecord> = Vec::new();
         // PERF-DIVERGENCE(senpi live-parent-recovery.ts): upstream lists every record each tick and skips the
         // ineligible ones; this filters inside the store so only eligible records are cloned. Same records.
         let eligible_records = context
             .store
             .list_matching(&mut |record| {
+                if !tracked.is_empty() && tracked.contains_key(&record.task_id) {
+                    observed_retries.push(record.clone());
+                }
                 let keep = eligible_fields(context, record);
                 if !keep {
                     episodes.remove(&record.task_id);
@@ -53,6 +59,7 @@ impl LiveParentRecovery {
                 keep
             })?
             .records;
+        ledger.release_obsolete_since(context, &tracked, &observed_retries);
         for record in eligible_records {
             if !eligible(context, &record) {
                 episodes.remove(&record.task_id);
@@ -160,12 +167,21 @@ impl LiveParentRecovery {
         }
         Ok(())
     }
+
+    pub fn dispose(&self, context: &LifecycleContext) {
+        self.episodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        super::suspended_expiry::dispose_stop_retries(context);
+    }
 }
 
 pub struct RecoverySubscription {
     stop: std::sync::mpsc::Sender<bool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     unsubscribe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    context: LifecycleContext,
 }
 
 impl RecoverySubscription {
@@ -193,6 +209,7 @@ impl RecoverySubscription {
         {
             let _ = worker.join();
         }
+        super::suspended_expiry::dispose_stop_retries(&self.context);
     }
 }
 
@@ -229,6 +246,7 @@ pub fn start_live_parent_recovery_with(
             stop,
             worker: Mutex::new(None),
             unsubscribe: Mutex::new(None),
+            context,
         });
     };
     let scanning = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -241,6 +259,7 @@ pub fn start_live_parent_recovery_with(
             }
         }))
     });
+    let subscription_context = context.clone();
     let worker = std::thread::spawn(move || {
         let recovery = LiveParentRecovery::default();
         loop {
@@ -258,10 +277,12 @@ pub fn start_live_parent_recovery_with(
                 }
             }
         }
+        recovery.dispose(&context);
     });
     Arc::new(RecoverySubscription {
         stop,
         worker: Mutex::new(Some(worker)),
         unsubscribe: Mutex::new(unsubscribe),
+        context: subscription_context,
     })
 }

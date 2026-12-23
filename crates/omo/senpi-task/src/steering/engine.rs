@@ -20,7 +20,9 @@ use crate::host::HostError;
 use crate::lifecycle::{DestroyCause, is_host_session_record};
 use crate::manager::ManagedChildHandle;
 use crate::manager::child_handle::InputIdentity;
-use crate::runners::rpc_host::session_wire::is_host_session_unresponsive;
+use crate::runners::rpc_host::session_wire::{
+    is_host_session_detached, is_host_session_unresponsive,
+};
 use crate::shared::iso_from_ms;
 use crate::state::{
     CancelRequest, DeliverAs, Messageability, PendingSteeringEntry, ResidencyState,
@@ -77,6 +79,10 @@ fn not_found(id_or_name: &str) -> SendOutcome {
         reason: format!("No task found for \"{id_or_name}\"."),
         suggestion: NOT_FOUND_SUGGESTION.to_string(),
     }
+}
+
+fn run_moved(record: &TaskRecord, expected_run_epoch: Option<i64>) -> bool {
+    expected_run_epoch.is_some_and(|expected| record.notification.run_epoch != expected)
 }
 
 fn stale_send(record: &TaskRecord) -> SendOutcome {
@@ -251,7 +257,7 @@ impl SteeringEngine {
             }
         }
         if record.status == TaskStatus::Pending {
-            return self.enqueue_pending(&record, &input.message, deliver_as);
+            return self.enqueue_pending(&record, input, deliver_as, None);
         }
         // An accepted cancel is final: nothing may revive or steer the child it is stopping (omo#9403).
         if record.status == TaskStatus::Running && record.cancel_requested.is_some() {
@@ -303,7 +309,7 @@ impl SteeringEngine {
         }
         if let Some(liveness) = handle.liveness().filter(|liveness| !liveness.is_running()) {
             if record.status == TaskStatus::Running {
-                return self.enqueue_pending(&record, &input.message, deliver_as);
+                return self.enqueue_pending(&record, input, deliver_as, None);
             }
             // Terminal-pending never returns to running: it ends killed and a later send revives
             // it cold (#11347).
@@ -330,7 +336,27 @@ impl SteeringEngine {
         if mode == Messageability::Steer {
             match deliver(handle.as_ref(), deliver_as, &input.message) {
                 Err(error) if is_host_session_unresponsive(&error) => {
-                    return self.enqueue_pending(&record, &input.message, deliver_as);
+                    return self.enqueue_pending(&record, input, deliver_as, None);
+                }
+                Err(error) if is_host_session_detached(&error) => {
+                    let queued = self.enqueue_pending(
+                        &record,
+                        input,
+                        deliver_as,
+                        Some(crate::state::SuspensionReason::DaemonUnavailable),
+                    )?;
+                    if matches!(queued, SendOutcome::Queued { .. })
+                        && (self.port.live_handle)(&record.task_id)
+                            .as_ref()
+                            .is_some_and(|live| Arc::ptr_eq(live, &handle))
+                    {
+                        let _ = self.port.destruction.destroy_resident_task_if_current(
+                            &record.task_id,
+                            DestroyCause::RecoveryDetach,
+                            &handle,
+                        );
+                    }
+                    return Ok(queued);
                 }
                 delivered => delivered?,
             }
@@ -421,12 +447,24 @@ impl SteeringEngine {
     fn enqueue_pending(
         &self,
         record: &TaskRecord,
-        message: &str,
+        input: &SendInput,
         deliver_as: DeliverAs,
+        detach_reason: Option<crate::state::SuspensionReason>,
     ) -> Result<SendOutcome, SteeringError> {
         let mut position = 0;
+        let mut stale: Option<SendOutcome> = None;
+        let message = &input.message;
         let now = (self.port.now)();
         let updated = self.port.store.mutate(&record.task_id, |fresh| {
+            // A send may survive reattachment within a run, but only the refusing epoch can be
+            // parked: check the run again inside the mutation (6526fd466c).
+            if run_moved(fresh, input.expected_run_epoch)
+                || (detach_reason.is_some()
+                    && fresh.notification.run_epoch != record.notification.run_epoch)
+            {
+                stale = Some(stale_send(fresh));
+                return fresh.clone();
+            }
             if !matches!(fresh.status, TaskStatus::Pending | TaskStatus::Running)
                 || fresh.killed == Some(true)
                 || fresh.cancel_requested.is_some()
@@ -441,11 +479,21 @@ impl SteeringEngine {
                 workpool: None,
             });
             position = queue.len();
-            TaskRecord {
+            let mut next = TaskRecord {
                 pending_steering: Some(queue),
                 ..fresh.clone()
+            };
+            if let Some(reason) = detach_reason {
+                next.residency_state = crate::state::ResidencyState::RpcDetached;
+                next.suspension_reason = Some(reason);
             }
+            next
         })?;
+        // The run moved under the record lock: the refusal belongs to the replaced run, so
+        // nothing was parked (6526fd466c).
+        if let Some(stale) = stale {
+            return Ok(stale);
+        }
         let Some(updated) = updated else {
             return Ok(not_found(&record.task_id));
         };

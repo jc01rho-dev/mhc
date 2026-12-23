@@ -137,6 +137,7 @@ fn given_the_list_set_when_spawn_cannot_record_ancestry_then_start_fails_before_
                 args: vec!["--mode".to_string(), "rpc".to_string()],
                 cwd: spec.cwd.clone(),
                 env: Default::default(),
+                ..Default::default()
             }
         })),
         spawn_child: Some(Arc::new(move |_| {

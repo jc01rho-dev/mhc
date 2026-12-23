@@ -20,6 +20,7 @@ pub enum DestroyCause {
     Ttl,
     ReconcileLost,
     FallbackHandoff,
+    RecoveryDetach,
 }
 
 impl DestroyCause {
@@ -31,6 +32,7 @@ impl DestroyCause {
             Self::Ttl => "ttl",
             Self::ReconcileLost => "reconcile_lost",
             Self::FallbackHandoff => "fallback_handoff",
+            Self::RecoveryDetach => "recovery_detach",
         }
     }
 }
@@ -48,11 +50,19 @@ pub trait ResidentHandle: Send + Sync {
     fn is_same_managed(&self, _handle: &Arc<dyn ManagedChildHandle>) -> Option<bool> {
         None
     }
+    fn managed_handle(&self) -> Option<Arc<dyn ManagedChildHandle>> {
+        None
+    }
     fn kind(&self) -> ResidentKind;
     fn pid(&self) -> Option<i64>;
     fn abort(&self) -> Result<(), HostError>;
     fn dispose(&self) -> Result<(), HostError>;
     fn terminate(&self) -> Result<(), HostError>;
+    /// Suspend-time termination: a parked RPC child closes its input (EOF) so its host can finish
+    /// its last write and exit before the tree kill (#16856). Other residents end as usual.
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        self.terminate()
+    }
     fn mark_stopping(&self) {}
     fn is_host_session(&self) -> bool {
         false
@@ -72,6 +82,24 @@ pub trait ResidencyRegistry: Send + Sync {
     fn get(&self, task_id: &str) -> Option<Arc<dyn ResidentHandle>>;
     fn entries(&self) -> Vec<Arc<dyn ResidentHandle>>;
     fn forget(&self, task_id: &str);
+    /// Forget the resident while preserving any queued steering messages (a parked/recovery detach).
+    fn forget_parked(&self, task_id: &str) {
+        self.forget(task_id);
+    }
+    /// Forget only when the registered resident is the exact one named; returns whether it was forgotten.
+    fn forget_if_current(&self, task_id: &str, resident: &Arc<dyn ResidentHandle>) -> bool {
+        let current = self.get(task_id);
+        let same = current
+            .as_ref()
+            .map(|current| Arc::ptr_eq(current, resident))
+            .unwrap_or(false);
+        if same {
+            self.forget_parked(task_id);
+            true
+        } else {
+            false
+        }
+    }
     fn has_pending_sends(&self, task_id: &str) -> bool;
     fn try_begin_send(&self, _task_id: &str) -> bool {
         true

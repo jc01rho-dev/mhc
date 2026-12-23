@@ -2,7 +2,9 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -21,6 +23,9 @@ use crate::types::{BoulderWorkInput, CompleteBoulderInput, WorkOwner};
 
 const GITIGNORE_CONTENT: &str = "*\n!/rules/\n!/rules/**\n";
 
+/// Temp names to try before giving up on leftovers from reused pids.
+const TEMPORARY_NAME_ATTEMPTS: u64 = 16;
+
 pub fn try_write_boulder_state(directory: &Path, state: &BoulderState) -> bool {
     write_boulder_state(directory, state).is_ok()
 }
@@ -32,6 +37,9 @@ pub fn try_clear_boulder_state(directory: &Path) -> bool {
 /// Persist `state` as `JSON.stringify(state, null, 2)`, first syncing the active work
 /// entry from the root mirror. Creating `.omo/` also writes its self-ignoring
 /// `.gitignore`.
+///
+/// The document is replaced through a temp file and a rename, so a failed write (a full
+/// disk) leaves the previous `boulder.json` byte for byte.
 pub fn write_boulder_state(
     directory: &Path,
     state: &BoulderState,
@@ -70,7 +78,144 @@ pub fn write_boulder_state(
         }
     }
 
-    std::fs::write(&path, state_to_write.stringify_pretty()).map_err(write_error(&path))
+    write_state_atomically(&path, state_to_write.stringify_pretty().as_bytes())
+        .map_err(write_error(&path))
+}
+
+/// Writes through a temp file and a rename, so a failed write never leaves a truncated
+/// `boulder.json`: the previous file survives byte for byte.
+fn write_state_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_state_atomically_with(path, bytes, &write_temp_file, &remove_temp_file)
+}
+
+/// The production temp-file write: every byte, then flushed to the filesystem, so the
+/// rename publishes a complete document or nothing at all.
+fn write_temp_file(file: &mut std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn remove_temp_file(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+/// [`write_state_atomically`] with the two fallible steps supplied, so a test can fail the
+/// write part-way (a full disk) or the cleanup the way the real filesystem would.
+fn write_state_atomically_with(
+    path: &Path,
+    bytes: &[u8],
+    write_temp: &dyn Fn(&mut std::fs::File, &[u8]) -> io::Result<()>,
+    remove_temp: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let (temporary, mut file) = create_temporary(path)?;
+    let written = write_temp(&mut file, bytes);
+    drop(file);
+    match written.and_then(|()| replace_file(&temporary, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(cleanup_after_failure(error, &temporary, remove_temp)),
+    }
+}
+
+/// Removes the temp file this attempt created, keeping the write error as the failure and
+/// folding in the cleanup failure when the file could not be removed, so a leftover is
+/// never reported as success. A temp file that is already gone is not a cleanup failure.
+fn cleanup_after_failure(
+    error: io::Error,
+    temporary: &Path,
+    remove_temp: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Error {
+    match remove_temp(temporary) {
+        Ok(()) => error,
+        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error,
+        // `kind()` is preserved so a full disk still reads as a full disk.
+        Err(cleanup) => io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; the temporary file {} could not be removed: {cleanup}",
+                temporary.display()
+            ),
+        ),
+    }
+}
+
+/// Creates the temp file for one replace, exclusively.
+///
+/// `create_new` is `O_CREAT | O_EXCL`: a path that already exists — a leftover of a reused
+/// pid, or a symlink someone planted — is never opened, so it can neither be truncated nor
+/// followed. A taken name moves on to the next one instead of reusing it.
+fn create_temporary(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    let file_name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut last_error = None;
+    for _ in 0..TEMPORARY_NAME_ATTEMPTS {
+        match create_temporary_at(path, &file_name, next_temporary_nonce()) {
+            Ok(created) => return Ok(created),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free temporary file name beside the boulder state",
+        )
+    }))
+}
+
+/// `<file>.<pid>.<nonce>.tmp`, beside the destination so the rename stays inside one
+/// filesystem.
+fn create_temporary_at(
+    path: &Path,
+    file_name: &str,
+    nonce: u64,
+) -> io::Result<(PathBuf, std::fs::File)> {
+    let temporary = path.with_file_name(format!("{file_name}.{}.{nonce}.tmp", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    Ok((temporary, file))
+}
+
+fn next_temporary_nonce() -> u64 {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Replaces `to` with `from`.
+///
+/// `std::fs::rename` is `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on Windows, where it
+/// fails while another process still holds the destination open without `FILE_SHARE_DELETE`
+/// (editors, antivirus, `tail`) or while a delete of it is still pending. Those are
+/// transient, so retry briefly. The destination is never removed first, because a failed
+/// rename after a delete would leave no state file at all.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    // The retry budget is zero on every platform but Windows, where the destination may be
+    // held open by another process for a moment.
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut attempt: u32 = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                let retryable = cfg!(windows)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+                    );
+                if !retryable || attempt >= attempts {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            }
+        }
+    }
 }
 
 fn sync_work_from_mirror(state: &JsObj, mut work: JsObj) -> Option<JsObj> {
@@ -353,4 +498,59 @@ pub fn complete_boulder(
     }
     let state = BoulderState::from_doc(doc);
     Ok(try_write_boulder_state(directory, &state).then_some(state))
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use std::io;
+
+    use crate::error::BoulderStateError;
+
+    use super::{remove_temp_file, write_state_atomically_with};
+
+    #[test]
+    fn partial_temp_write_keeps_previous_state_and_removes_temporary_file() {
+        // given
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("boulder.json");
+        let previous = b"previous state, unchanged";
+        std::fs::write(&path, previous).expect("seed previous state");
+
+        // when
+        let error = write_state_atomically_with(
+            &path,
+            b"replacement state",
+            &|file, bytes| {
+                std::io::Write::write_all(file, &bytes[..bytes.len() / 2])?;
+                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
+            },
+            &remove_temp_file,
+        )
+        .expect_err("injected partial write must fail");
+
+        // then
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).expect("read previous state"), previous);
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(leftovers, ["boulder.json"]);
+        let reported = BoulderStateError::Write {
+            path: path.clone(),
+            source: error,
+        };
+        assert!(
+            reported
+                .to_string()
+                .contains("Free disk space, then retry."),
+            "{reported}"
+        );
+    }
 }

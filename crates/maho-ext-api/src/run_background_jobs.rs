@@ -22,6 +22,8 @@ pub enum RunBackgroundJobKind {
     Bash,
     /// A detached eval cell (senpi#7984); `senpi-codemode` records one when the cell outlives its turn.
     EvalCell,
+    /// A delegated background task; `maho-task` exposes it through [`crate::stop_background_jobs`].
+    Task,
 }
 
 impl RunBackgroundJobKind {
@@ -29,6 +31,7 @@ impl RunBackgroundJobKind {
         match self {
             Self::Bash => "bash",
             Self::EvalCell => "eval_cell",
+            Self::Task => "task",
         }
     }
 }

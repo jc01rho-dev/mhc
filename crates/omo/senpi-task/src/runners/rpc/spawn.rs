@@ -298,16 +298,21 @@ pub fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
         .unwrap_or(false)
 }
 
-/// `--no-extensions`, then each threaded `--extension`, then `--model`, then `--thinking`.
-pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
-    let mut args = vec!["--no-extensions".to_string()];
+/// The extension list a spawned child actually receives: a dag-owned child drops the launcher
+/// extension the omo parent prepends ahead of user/provider entries.
+fn resolve_effective_extensions(spec: &RpcRunnerSpec) -> &[String] {
     let extensions = spec.extensions.as_deref().unwrap_or_default();
-    let extensions = if is_dag_owned_child(spec) {
+    if is_dag_owned_child(spec) {
         extensions.get(1..).unwrap_or_default()
     } else {
         extensions
-    };
-    push_extensions(&mut args, extensions);
+    }
+}
+
+/// `--no-extensions`, then each threaded `--extension`, then `--model`, then `--thinking`.
+pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
+    let mut args = vec!["--no-extensions".to_string()];
+    push_extensions(&mut args, resolve_effective_extensions(spec));
     if let Some(model) = spec.model.as_deref().filter(|model| !model.is_empty()) {
         args.extend(["--model".to_string(), model.to_string()]);
     }
@@ -327,7 +332,7 @@ pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
 
 pub fn build_model_catalog_args(spec: &RpcRunnerSpec) -> Vec<String> {
     let mut args = vec!["--no-extensions".to_string()];
-    push_extensions(&mut args, spec.extensions.as_deref().unwrap_or_default());
+    push_extensions(&mut args, resolve_effective_extensions(spec));
     args.extend(
         [
             "--no-skills",
@@ -456,15 +461,33 @@ fn build_rpc_spawn_impl(
     // The host path logs its drop; this one names the launch target so a dropped ancestry is
     // diagnosable (#11352, 234e7d30b6). A Windows npm shim launches Node with the Senpi CLI as
     // its first prefix arg: name the CLI, whose version this is (07f062a8a2).
+    let target_name = match &target.launcher {
+        Some(launcher) => launcher
+            .prefix_args
+            .first()
+            .cloned()
+            .unwrap_or_else(|| launcher.command.clone()),
+        None => (runtime.resolve_rpc_entry)(),
+    };
+    let engine_version = target.engine_version.clone();
+    // A launch requiring ancestry must not start if the target cannot prove it records the
+    // field, including when its version is unreadable (omo#10378).
+    let ancestry_refusal = if spec.require_ancestry {
+        if spawned_by.is_none() {
+            Some("the child has no parent session to record".to_string())
+        } else if !accepts {
+            Some(format!(
+                "{} (engine version {}) does not accept --spawned-by",
+                target_name,
+                engine_version.as_deref().unwrap_or("unknown")
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if !accepts && spawned_by.is_some() {
-        let target_name = match &target.launcher {
-            Some(launcher) => launcher
-                .prefix_args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| launcher.command.clone()),
-            None => (runtime.resolve_rpc_entry)(),
-        };
         let warning = format!(
             "senpi-task: launching {} without --spawned-by: its engine version ({}) does not accept it",
             target_name,
@@ -490,6 +513,8 @@ fn build_rpc_spawn_impl(
             args,
             cwd: spec.cwd.clone(),
             env,
+            engine_version,
+            ancestry_refusal,
         });
     }
     let mut args = vec![(runtime.resolve_rpc_entry)()];
@@ -500,6 +525,8 @@ fn build_rpc_spawn_impl(
         args,
         cwd: spec.cwd.clone(),
         env,
+        engine_version,
+        ancestry_refusal,
     })
 }
 
@@ -517,6 +544,7 @@ pub fn build_rpc_model_catalog_spawn(
             args,
             cwd: spec.cwd.clone(),
             env,
+            ..RpcSpawnDescriptor::default()
         };
     }
     let entry = (runtime.resolve_rpc_entry)();
@@ -531,5 +559,6 @@ pub fn build_rpc_model_catalog_spawn(
         args,
         cwd: spec.cwd.clone(),
         env,
+        ..RpcSpawnDescriptor::default()
     }
 }

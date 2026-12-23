@@ -13,7 +13,10 @@ use super::host_command_dispatch::HostRpcClient;
 use super::session_wire::host_session_detached_error;
 use crate::host::HostError;
 use crate::runners::child_ancestry::rpc_child_ancestry;
-use crate::runners::engine_spawned_by::engine_accepts_spawned_by;
+use crate::runners::engine_spawned_by::{
+    PROVIDER_REFUSAL_MIN_ENGINE_VERSION, engine_accepts_spawned_by,
+    engine_refuses_provider_requests_at,
+};
 use crate::runners::types::RpcRunnerSpec;
 
 /// `SessionOpeningPorts.bindClient`: an open hands the connection it has just dialed to its owner.
@@ -26,19 +29,19 @@ pub fn released_while_dialing() -> HostError {
     host_session_detached_error("open_session")
 }
 
-/// Adds the child's ancestry to an `open_session` request. No capability names `spawnedBy`, so the
-/// host's engine version decides; an unproven host opens the child without ancestry (logged).
+/// Adds ancestry when the host proves support by version or its native capability.
 /// Returns whether the field was sent.
 pub fn with_spawned_by(
     request: &mut Value,
     spec: &RpcRunnerSpec,
     host_engine_version: Option<&str>,
+    native_provider_refusal: bool,
     socket: &str,
 ) -> bool {
     let Some(spawned_by) = rpc_child_ancestry(spec) else {
         return false;
     };
-    if !engine_accepts_spawned_by(host_engine_version) {
+    if !native_provider_refusal && !engine_accepts_spawned_by(host_engine_version) {
         utils::logger::log(
             "senpi-task host engine does not accept spawnedBy; opening the child without ancestry",
             Some(&serde_json::json!({"socket": socket, "engineVersion": host_engine_version})),
@@ -49,16 +52,27 @@ pub fn with_spawned_by(
     true
 }
 
-/// Like [`with_spawned_by`], failing closed with [`crate::provider_request_gate::ancestry_unrecorded_refusal`]
-/// when `spec.require_ancestry` is set and ancestry could not be recorded on `open_session` (omo#16403).
+/// Like [`with_spawned_by`], failing closed when `spec.require_ancestry` is set and the host cannot record
+/// ancestry (omo#16403), or cannot prove by engine version or native capability that it enforces provider
+/// refusals (omo#10378, #16617).
 pub fn require_spawned_by(
     request: &mut Value,
     spec: &RpcRunnerSpec,
     host_engine_version: Option<&str>,
+    native_provider_refusal: bool,
     socket: &str,
 ) -> Result<bool, crate::runners::in_process::runner_error::RunnerError> {
-    let sent = with_spawned_by(request, spec, host_engine_version, socket);
-    if spec.require_ancestry && !sent {
+    let sent = with_spawned_by(
+        request,
+        spec,
+        host_engine_version,
+        native_provider_refusal,
+        socket,
+    );
+    if !spec.require_ancestry {
+        return Ok(sent);
+    }
+    if !sent {
         let detail = if rpc_child_ancestry(spec).is_none() {
             "this launch has no parent or root session ID to record as spawnedBy".to_string()
         } else {
@@ -69,6 +83,14 @@ pub fn require_spawned_by(
         };
         return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
             &detail,
+        ));
+    }
+    if !native_provider_refusal && !engine_refuses_provider_requests_at(host_engine_version) {
+        return Err(crate::provider_request_gate::engine_cannot_enforce_refusal(
+            &format!(
+                "the task host engine ({}) cannot prove support for senpi {PROVIDER_REFUSAL_MIN_ENGINE_VERSION}",
+                host_engine_version.unwrap_or("unknown")
+            ),
         ));
     }
     Ok(sent)
@@ -134,6 +156,7 @@ mod tests {
             &mut accepted,
             &spec,
             Some("2026.10.25-2"),
+            false,
             "sock"
         ));
         assert_eq!(
@@ -142,7 +165,13 @@ mod tests {
         );
         for version in [Some("2026.10.24-3"), Some("dev-build"), None] {
             let mut dropped = json!({"sessionPath": "p", "cwd": "/w"});
-            assert!(!with_spawned_by(&mut dropped, &spec, version, "sock"));
+            assert!(!with_spawned_by(
+                &mut dropped,
+                &spec,
+                version,
+                false,
+                "sock"
+            ));
             assert!(dropped.get("spawnedBy").is_none());
         }
         let orphan = RpcRunnerSpec::default();
@@ -151,34 +180,53 @@ mod tests {
             &mut none,
             &orphan,
             Some("2026.10.25-2"),
+            false,
             "sock"
         ));
     }
 
+    // open-session.ts requireSpawnedBy (omo#10378, #16403, #16617).
     #[test]
-    fn require_spawned_by_refuses_when_ancestry_is_required_and_cannot_be_recorded() {
-        let mut required = RpcRunnerSpec {
+    fn require_spawned_by_refuses_a_host_that_cannot_record_or_enforce_ancestry() {
+        let mut spec = RpcRunnerSpec {
             task_id: "worker-task".into(),
             parent_session_id: Some("nested-parent".into()),
             root_session_id: Some("tree-root".into()),
             require_ancestry: true,
             ..RpcRunnerSpec::default()
         };
-        let mut ok_req = json!({"sessionPath": "p", "cwd": "/w"});
-        assert!(
-            require_spawned_by(&mut ok_req, &required, Some("2026.10.25-2"), "sock")
-                .expect("accepted")
-        );
-        let mut old_req = json!({"sessionPath": "p", "cwd": "/w"});
-        let err = require_spawned_by(&mut old_req, &required, Some("2026.10.24-3"), "sock")
-            .expect_err("older host refused");
-        assert!(err.failure.message.contains("does not accept spawnedBy"));
+        let open = |spec: &RpcRunnerSpec, version: Option<&str>, native: bool| {
+            let mut request = json!({"sessionPath": "p", "cwd": "/w"});
+            require_spawned_by(&mut request, spec, version, native, "sock")
+                .map(|sent| (sent, request))
+                .map_err(|error| error.failure.message)
+        };
+        let ancestry = json!({"parentSessionId": "nested-parent", "rootSessionId": "tree-root", "taskId": "worker-task"});
 
-        required.parent_session_id = None;
-        required.root_session_id = None;
-        let mut orphan_req = json!({"sessionPath": "p", "cwd": "/w"});
-        let err = require_spawned_by(&mut orphan_req, &required, Some("2026.10.25-2"), "sock")
-            .expect_err("missing ancestry refused");
-        assert!(err.failure.message.contains("no parent or root session ID"));
+        let (sent, request) = open(&spec, Some("2026.12.16-9"), false).expect("accepted");
+        assert!(sent);
+        assert_eq!(request["spawnedBy"], ancestry);
+        for version in [Some("2026.10.24-3"), Some("dev-build"), None] {
+            let message = open(&spec, version, false).expect_err("cannot record ancestry");
+            assert!(message.contains("does not accept spawnedBy"), "{message}");
+        }
+        let message = open(&spec, Some("2026.12.16-8"), false).expect_err("cannot enforce");
+        assert!(message.contains("cannot prove support"), "{message}");
+        // The native capability proves both, whatever version string the host reports.
+        for version in [None, Some("dev-build"), Some("2026.12.17-omomeow2")] {
+            let (sent, request) = open(&spec, version, true).expect("native host");
+            assert!(sent);
+            assert_eq!(request["spawnedBy"], ancestry);
+        }
+
+        spec.parent_session_id = None;
+        spec.root_session_id = None;
+        let message = open(&spec, Some("2026.12.16-9"), true).expect_err("no ancestry");
+        assert!(
+            message.contains("no parent or root session ID"),
+            "{message}"
+        );
+        spec.require_ancestry = false;
+        assert!(!open(&spec, None, false).expect("not demanded").0);
     }
 }

@@ -17,13 +17,14 @@ use crate::dag::graph::{
     DagCompileError, DagCompileOptions, DagDefinition, DagNodeInput, compile_dag,
 };
 use crate::dag::journal::{DagJournalCheckpoint, DagJournalOptions, create_dag_journal};
+use crate::dag::node_control_context::{DagActiveNode, active_nodes_of};
 use crate::dag::skills::{DagSkillManifest, read_dag_skill_manifest, write_dag_skill_manifest};
 use crate::dag::store::{DagEventPage, DagEventReadOptions, DagFileStore, DagStoreError};
 use crate::dag::types::{
     AmendRecord, DAG_SETTINGS_DEFAULTS, DagBottleneck, DagDiagnostic, DagEdge, DagEventLane,
-    DagNode, DagNodeCounts, DagNodeId, DagNodeState, DagNodeTarget, DagRoute, DagRunEvent,
-    DagRunEventPayload, DagRunEventType, DagRunId, DagRunSnapshot, DagRunStatus, DagSettings,
-    DagWave, SchemaVersion1,
+    DagNode, DagNodeCounts, DagNodeId, DagNodeState, DagNodeTarget, DagOutstandingStop, DagRoute,
+    DagRunEvent, DagRunEventPayload, DagRunEventType, DagRunId, DagRunSnapshot, DagRunStatus,
+    DagSettings, DagWave, SchemaVersion1,
 };
 
 const LIST_DEFAULT_LIMIT: usize = 100;
@@ -278,6 +279,8 @@ pub struct DagRunSummary {
     pub created_at: String,
     pub updated_at: String,
     pub counts: DagNodeCounts,
+    /// The children a settled run still owns that no active node of it runs: the stop it owes.
+    pub outstanding_stop: Option<DagOutstandingStop>,
 }
 
 #[derive(Clone)]
@@ -286,6 +289,7 @@ struct CachedRunSummary {
     size: u64,
     modified: std::time::SystemTime,
     summary: DagRunSummary,
+    active_nodes: Vec<DagActiveNode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,11 +385,17 @@ struct DagManagerInner {
     summary_cache: std::sync::Mutex<HashMap<DagRunId, CachedRunSummary>>,
     state_dir: PathBuf,
     outstanding_stop: std::sync::Mutex<Option<DagOutstandingStopSource>>,
+    list_outstanding_stop: std::sync::Mutex<Option<DagListOutstandingStopSource>>,
 }
 
 /// Reads the stop a settled run owes from the task records the DAG layer does not own.
 pub type DagOutstandingStopSource =
-    Arc<dyn Fn(&DagRunRecordV1) -> Option<crate::dag::types::DagOutstandingStop> + Send + Sync>;
+    Arc<dyn Fn(&DagRunRecordV1) -> Option<DagOutstandingStop> + Send + Sync>;
+
+/// Reads the stop a run listing owes from the cached summary identity and active node references
+/// only; live child ownership is still read fresh from the task records on every listing.
+pub type DagListOutstandingStopSource =
+    Arc<dyn Fn(&DagRunSummary, &[DagActiveNode]) -> Option<DagOutstandingStop> + Send + Sync>;
 
 impl DagManagerInner {
     /// The snapshot of `record`, with the stop its run owes when a source for it is installed.
@@ -469,6 +479,7 @@ pub fn create_dag_manager(options: DagManagerOptions) -> DagManager {
             summary_cache: std::sync::Mutex::new(HashMap::new()),
             state_dir,
             outstanding_stop: std::sync::Mutex::new(None),
+            list_outstanding_stop: std::sync::Mutex::new(None),
         }),
     }
 }
@@ -533,6 +544,16 @@ impl DagManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 
+    /// Installs the reader of the stop a settled run owes into run listings. A listing hands it the
+    /// cached summary and active node references, so it never re-reads a checkpoint to derive it.
+    pub fn set_list_outstanding_stop_source(&self, source: DagListOutstandingStopSource) {
+        *self
+            .inner
+            .list_outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
     pub fn record(
         &self,
         run_id: &DagRunId,
@@ -547,7 +568,7 @@ impl DagManager {
         limit: Option<usize>,
     ) -> Result<Vec<DagRunSummary>, DagManagerError> {
         let limit = resolve_limit(limit, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT)?;
-        let mut summaries: Vec<DagRunSummary> = Vec::new();
+        let mut summaries: Vec<CachedRunSummary> = Vec::new();
         // TS readDagDirectory: a runs directory that does not exist yet lists as empty.
         let entries = match fs::read_dir(&self.inner.store.paths.runs) {
             Ok(entries) => entries,
@@ -568,10 +589,18 @@ impl DagManager {
             };
             let run_id = stem.to_string();
             present.insert(run_id.clone());
-            // TS runSummary statSync(throwIfNoEntry: false): a run pruned mid-list is skipped.
+            // TS runSummary statSync(throwIfNoEntry: false): a run pruned mid-list is skipped and
+            // its cached summary is dropped.
             let metadata = match fs::metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.inner
+                        .summary_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&run_id);
+                    continue;
+                }
                 Err(error) => return Err(DagManagerError::from(DagStoreError::from(error))),
             };
             let modified = metadata
@@ -579,53 +608,54 @@ impl DagManager {
                 .map_err(DagStoreError::from)
                 .map_err(DagManagerError::from)?;
             let inode = file_inode(&metadata);
-            let mut cache = self
-                .inner
-                .summary_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let summary = if let Some(cached) = cache.get(&run_id).filter(|cached| {
-                cached.inode == inode
-                    && cached.size == metadata.len()
-                    && cached.modified == modified
-            }) {
-                cached.summary.clone()
-            } else {
-                let Some(record) = self
+            let entry = {
+                let mut cache = self
                     .inner
-                    .store
-                    .read_checkpoint::<DagRunRecordV1>(&run_id)
-                    .map_err(DagManagerError::from)?
-                else {
-                    cache.remove(&run_id);
-                    continue;
-                };
-                let summary = DagRunSummary {
-                    run_id: record.run_id,
-                    run_key: record.run_key,
-                    name: record.name,
-                    parent_session_id: record.parent_session_id,
-                    status: record.status,
-                    created_at: record.created_at,
-                    updated_at: record.updated_at,
-                    counts: count_nodes(&record.nodes),
-                };
-                cache.insert(
-                    run_id.clone(),
-                    CachedRunSummary {
+                    .summary_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = cache.get(&run_id).filter(|cached| {
+                    cached.inode == inode
+                        && cached.size == metadata.len()
+                        && cached.modified == modified
+                }) {
+                    cached.clone()
+                } else {
+                    let Some(record) = self
+                        .inner
+                        .store
+                        .read_checkpoint::<DagRunRecordV1>(&run_id)
+                        .map_err(DagManagerError::from)?
+                    else {
+                        cache.remove(&run_id);
+                        continue;
+                    };
+                    let active_nodes = active_nodes_of(&record.nodes);
+                    let entry = CachedRunSummary {
                         inode,
                         size: metadata.len(),
                         modified,
-                        summary: summary.clone(),
-                    },
-                );
-                summary
+                        summary: DagRunSummary {
+                            run_id: record.run_id,
+                            run_key: record.run_key,
+                            name: record.name,
+                            parent_session_id: record.parent_session_id,
+                            status: record.status,
+                            created_at: record.created_at,
+                            updated_at: record.updated_at,
+                            counts: count_nodes(&record.nodes),
+                            outstanding_stop: None,
+                        },
+                        active_nodes,
+                    };
+                    cache.insert(run_id.clone(), entry.clone());
+                    entry
+                }
             };
-            drop(cache);
-            if summary.parent_session_id != parent_session_id {
+            if entry.summary.parent_session_id != parent_session_id {
                 continue;
             }
-            summaries.push(summary);
+            summaries.push(entry);
         }
         self.inner
             .summary_cache
@@ -633,14 +663,31 @@ impl DagManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|run_id, _| present.contains(run_id));
         summaries.sort_by(|a, b| {
-            let by_updated = parse_date_ms(&b.updated_at).cmp(&parse_date_ms(&a.updated_at));
+            let by_updated =
+                parse_date_ms(&b.summary.updated_at).cmp(&parse_date_ms(&a.summary.updated_at));
             if by_updated != std::cmp::Ordering::Equal {
                 return by_updated;
             }
-            a.run_id.cmp(&b.run_id)
+            a.summary.run_id.cmp(&b.summary.run_id)
         });
         summaries.truncate(limit);
-        Ok(summaries)
+        let source = self
+            .inner
+            .list_outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(summaries
+            .into_iter()
+            .map(|entry| {
+                let mut summary = entry.summary;
+                let outstanding_stop = source
+                    .as_ref()
+                    .and_then(|source| source(&summary, &entry.active_nodes));
+                summary.outstanding_stop = outstanding_stop;
+                summary
+            })
+            .collect())
     }
 
     pub fn amend(&self, params: DagAmendParams) -> Result<DagRunRecordV1, DagManagerError> {

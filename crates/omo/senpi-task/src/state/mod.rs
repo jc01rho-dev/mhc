@@ -20,8 +20,8 @@ pub use isolation::{
 };
 pub use record::create_task_record;
 pub use run_fence::{
-    LEGACY_RUN_START_EPOCH, accepted_stop_owns_run, burn_undone_run, current_run_start_epoch,
-    next_run_epoch,
+    LEGACY_RUN_START_EPOCH, RunFence, accepted_stop_owns_run, burn_undone_run,
+    current_run_start_epoch, fence_run, next_run_epoch,
 };
 pub use transitions::{
     LostReason, mark_record_lost_for_reconciliation, messageability, messageability_with_runner,

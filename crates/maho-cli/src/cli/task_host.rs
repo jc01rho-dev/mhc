@@ -255,6 +255,8 @@ impl HostAssembly {
     ) -> Result<(), senpi_task::runners::RunnerFailure> {
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
         if allowed.is_some() {
+            // A host child held to task.allowedProviders must have its spawn ancestry recorded
+            // (omo#10378): opening refuses a host that cannot record or enforce it.
             spec.require_ancestry = true;
         }
         senpi_task::refuse_launch_outside_allowed_providers(
@@ -479,11 +481,20 @@ impl HostAssembly {
                     spec.model=Some(decorators.base);spec.reasoning=spec.reasoning.or(spec.variant.clone()).or(decorators.thinking_level);
                 }
                 let mut request=json!({"sessionPath":path,"cwd":spec.cwd,"kind":context.kind,"context":context.context,"retainOnDisconnect":true,"autoTitle":false});
-                if let Err(refusal) = session_client_opening::require_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket) {
+                let native_provider_refusal = info["data"]["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter().any(|cap| {
+                        cap.as_str()
+                            == Some(maho_rpc::custom_capability::TASK_PROVIDER_REFUSAL_CAPABILITY)
+                    })
+                });
+                if spec.require_ancestry {
+                    request["requireSpawnedBy"]=true.into();
+                }
+                if let Err(refusal) = session_client_opening::require_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), native_provider_refusal, &socket) {
                     bind_client(None);
                     client.stop().await;
                     return Err(HostSessionOpenError::Refused {
-                        code: "ancestry_unrecorded".into(),
+                        code: "capability".into(),
                         session_path: path,
                         retry_after_ms: None,
                         message: refusal.failure.message,

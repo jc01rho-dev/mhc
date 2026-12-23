@@ -5,10 +5,8 @@
 //! sandbox. The fake implements the port with canned values and records the calls it received,
 //! mirroring packages/senpi-task/src/manager/__fixtures__/isolation-fakes.ts.
 //!
-//! NOTE: the producer's IsolationHandle has PRIVATE stop/relocate fields, so a fake cannot construct
-//! one. The fake therefore refuses `ensure`; handle-dependent consumer tests (a real prepared
-//! sandbox, retain/cleanup of a real handle) belong to integration and are recorded in the receipt,
-//! not faked here. Everything below needs no IsolationHandle.
+//! The producer owns the private fields of `IsolationHandle`; handle-dependent tests obtain one
+//! through the producer's test backend instead of constructing a fake handle.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +34,7 @@ struct FakeRuntime {
     repo_root: Option<PathBuf>,
     baseline_fails: bool,
     merge_fails: bool,
+    cleanup_fails: bool,
     calls: Mutex<Vec<String>>,
     roots: Vec<PathBuf>,
 }
@@ -121,8 +120,12 @@ impl IsolationRuntime for FakeRuntime {
         })
     }
 
-    fn cleanup(&self, _handle: &IsolationHandle) {
+    fn cleanup(&self, _handle: &IsolationHandle) -> Result<(), IsolationError> {
         self.recording("cleanup");
+        if self.cleanup_fails {
+            return Err(IsolationError::other("workspace busy"));
+        }
+        Ok(())
     }
 
     fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError> {
@@ -233,7 +236,7 @@ fn settle_merges_a_completed_child_and_projects_the_result() {
         state_dir: dir.path(),
         task_id: "st_00000001",
         isolation: &isolation,
-        merge: true,
+        claim_apply: Some(&|| true),
         reason: None,
         baseline: Some(&baseline),
         handle: None,
@@ -241,6 +244,42 @@ fn settle_merges_a_completed_child_and_projects_the_result() {
     assert_eq!(result.kind, MergeKind::Applied);
     assert!(result.changes_applied);
     assert!(runtime.calls().contains(&"merge".to_string()));
+}
+
+#[test]
+fn cleanup_failure_preserves_the_applied_result_and_reports_a_warning() {
+    let fixture = isolation_core::test_support::fixture();
+    let handle = isolation_core::ensure_isolation(isolation_core::EnsureIsolationOptions {
+        repo_root: fixture.repo_root.clone(),
+        id: "st_00000001".into(),
+        preferred: Some(BackendKind::Rcopy),
+        backends: vec![isolation_core::test_support::backend()],
+        platform: None,
+        home_dir: Some(fixture.home_dir.clone()),
+        owner: None,
+        max_copy_bytes: None,
+    })
+    .expect("isolation handle");
+    let runtime = FakeRuntime {
+        cleanup_fails: true,
+        ..FakeRuntime::default()
+    };
+    let isolation = spec();
+    let baseline = baseline(&fixture.repo_root);
+    let result = settle_isolation(&SettleIsolationInput {
+        runtime: &runtime,
+        state_dir: &fixture.root,
+        task_id: "st_00000001",
+        isolation: &isolation,
+        claim_apply: Some(&|| true),
+        reason: None,
+        baseline: Some(&baseline),
+        handle: Some(&handle),
+    });
+    assert_eq!(result.kind, MergeKind::Applied);
+    assert!(result.changes_applied);
+    assert!(result.error.is_some());
+    assert!(runtime.calls().contains(&"cleanup".to_string()));
 }
 
 #[test]
@@ -257,7 +296,7 @@ fn settle_retains_when_the_merge_fails() {
         state_dir: dir.path(),
         task_id: "st_00000001",
         isolation: &isolation,
-        merge: true,
+        claim_apply: Some(&|| true),
         reason: Some("host_crashed"),
         baseline: Some(&baseline),
         handle: None,

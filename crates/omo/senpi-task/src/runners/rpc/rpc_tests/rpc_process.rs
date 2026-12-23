@@ -122,6 +122,8 @@ fn given_the_default_rpc_child_spawner_when_started_then_windows_hides_the_child
         args: vec!["-c".to_string(), "exit 0".to_string()],
         cwd: "/".to_string(),
         env: std::collections::BTreeMap::new(),
+
+        ..RpcSpawnDescriptor::default()
     });
     assert!(default_spawn.spawn_error().is_none());
     assert_eq!(default_spawn.wait_exit().code, Some(0));

@@ -96,6 +96,7 @@ impl Drop for Processes {
                 child,
                 TerminateOptions {
                     sigkill_delay_ms: Some(100),
+                    ..Default::default()
                 },
             ) {
                 eprintln!("native proof cleanup failed: {error}");
@@ -171,6 +172,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into(),
         cwd: home.clone(),
         env: env.clone(),
+
+        ..RpcSpawnDescriptor::default()
     };
     let admission = create_rpc_model_admission(RpcModelAdmissionOptions {
         build_spawn: Some(Arc::new(move |_| catalog.clone())),
@@ -192,6 +195,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         cwd: home.clone(),
         env,
+
+        ..RpcSpawnDescriptor::default()
     };
     let processes = Arc::new(Mutex::new(Vec::new()));
     let captured = processes.clone();

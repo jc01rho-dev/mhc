@@ -16,6 +16,9 @@ impl ResidentHandle for ManagedResident {
     fn is_same_managed(&self, handle: &Arc<dyn ManagedChildHandle>) -> Option<bool> {
         Some(Arc::ptr_eq(&self.0, handle))
     }
+    fn managed_handle(&self) -> Option<Arc<dyn ManagedChildHandle>> {
+        Some(self.0.clone())
+    }
     fn kind(&self) -> ResidentKind {
         if self.0.pid().is_some() || (self.0.has_terminate() && !self.0.is_host_session()) {
             ResidentKind::Rpc
@@ -52,6 +55,21 @@ impl ResidentHandle for ManagedResident {
         }
         self.0.terminate()
     }
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        if self.kind() == ResidentKind::InProcess {
+            return Ok(());
+        }
+        if !self.0.has_terminate() {
+            return Err(HostError {
+                message: format!("rpc resident {} has no terminate port", self.0.task_id()),
+            });
+        }
+        self.0
+            .terminate_with_options(senpi_task::runners::types::TerminateOptions {
+                park: true,
+                ..Default::default()
+            })
+    }
 }
 impl ResidencyRegistry for ManagerResidencyRegistry {
     fn get(&self, task_id: &str) -> Option<Arc<dyn ResidentHandle>> {
@@ -68,6 +86,16 @@ impl ResidencyRegistry for ManagerResidencyRegistry {
     }
     fn forget(&self, task_id: &str) {
         (self.get_manager)().forget(task_id);
+    }
+    fn forget_if_current(&self, task_id: &str, resident: &Arc<dyn ResidentHandle>) -> bool {
+        if let Some(handle) = resident.managed_handle() {
+            (self.get_manager)().forget_if_current_handle(task_id, &handle, false)
+        } else {
+            false
+        }
+    }
+    fn forget_parked(&self, task_id: &str) {
+        (self.get_manager)().forget_parked(task_id);
     }
     fn has_pending_sends(&self, task_id: &str) -> bool {
         (self.get_manager)().has_pending_sends(task_id)
@@ -88,10 +116,12 @@ mod tests {
     use super::*;
     use senpi_task::{
         manager::child_handle::{ManagedChildListener, Unsubscribe},
-        runners::RunnerOutcome,
+        runners::{RunnerOutcome, types::TerminateOptions},
     };
+    use std::sync::Mutex;
 
     struct FakeHandle {
+        terminations: Arc<Mutex<Vec<TerminateOptions>>>,
         pid: Option<i64>,
         has_terminate: bool,
         host_session: bool,
@@ -132,10 +162,39 @@ mod tests {
             self.host_session
         }
         fn terminate(&self) -> Result<(), HostError> {
+            self.terminate_with_options(TerminateOptions::default())
+        }
+        fn terminate_with_options(&self, options: TerminateOptions) -> Result<(), HostError> {
+            self.terminations
+                .lock()
+                .expect("terminations")
+                .push(options);
             Ok(())
         }
         fn dispose(&self) -> Result<(), HostError> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_parked_termination_asks_only_an_rpc_child_to_park() {
+        for (pid, expected) in [(Some(123), vec![false, true]), (None, Vec::new())] {
+            let terminations = Arc::new(Mutex::new(Vec::new()));
+            let handle = ManagedResident(Arc::new(FakeHandle {
+                terminations: Arc::clone(&terminations),
+                pid,
+                has_terminate: pid.is_some(),
+                host_session: false,
+            }));
+            handle.terminate().expect("terminate");
+            handle.terminate_parked().expect("terminate parked");
+            let parks: Vec<bool> = terminations
+                .lock()
+                .expect("terminations")
+                .iter()
+                .map(|options| options.park)
+                .collect();
+            assert_eq!(parks, expected, "{pid:?}");
         }
     }
 
@@ -148,6 +207,7 @@ mod tests {
             (Some(123), true, false, ResidentKind::Rpc),
         ] {
             let handle = ManagedResident(Arc::new(FakeHandle {
+                terminations: Arc::default(),
                 pid,
                 has_terminate,
                 host_session,

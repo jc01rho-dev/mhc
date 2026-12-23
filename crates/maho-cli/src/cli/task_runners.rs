@@ -427,6 +427,10 @@ pub fn native_child_settings(
         serde_json::Value::Bool(retry.model_fallback),
     );
     retry_block.insert("fallbackChains".into(), serde_json::json!(retry.chains));
+    // A chained child hops past a `400 unknown provider` to its next designated model (#10832).
+    if retry.model_config_fallback {
+        retry_block.insert("modelConfigFallback".into(), serde_json::Value::Bool(true));
+    }
     // `maxRetries` and `baseDelayMs` are INDEPENDENT optionals: each is written only when the child
     // set it, and `Some(0)` is preserved (0 is a real budget, not "absent").
     if let Some(max_retries) = retry.max_retries {
@@ -677,6 +681,12 @@ pub fn native_rpc_options(
     // Upstream extensions write process.env (Orca deletes the consumed prefill and publishes the
     // status owner pid), so later children inherit those writes.
     maho_ext_api::process_env::apply(&mut parent_env);
+    let native_compatibility = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .zip(std::fs::canonicalize(&executable).ok())
+        .is_some_and(|(running, target)| running == target)
+        .then_some(senpi_task::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION);
     let executable = executable.to_string_lossy().into_owned();
     let native = executable.clone();
     let runtime = RpcSpawnRuntime {
@@ -694,20 +704,14 @@ pub fn native_rpc_options(
         on_warning: None,
     };
     let catalog = runtime.clone();
-    let native_engine_version = {
-        let current = maho_core::engine_build_identity::engine_version();
-        if senpi_task::runners::engine_spawned_by::engine_accepts_spawned_by(Some(current)) {
-            current
-        } else {
-            senpi_task::runners::engine_spawned_by::SPAWNED_BY_MIN_ENGINE_VERSION
-        }
-    };
     RpcProcessRunnerOptions {
         build_spawn: Some(Arc::new(move |spec| {
+            // Only the running executable inherits the native implementation's compatibility;
+            // another target must prove support using its own manifest.
             native_profile(build_rpc_spawn_for_engine(
                 spec,
                 &runtime,
-                Some(native_engine_version),
+                native_compatibility,
             ))
         })),
         model_admission: Some(create_rpc_model_admission(RpcModelAdmissionOptions {

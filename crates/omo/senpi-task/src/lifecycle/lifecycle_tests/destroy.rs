@@ -327,3 +327,138 @@ fn host_session_orphan_is_closed_through_the_close_writer_never_signalled() {
     );
     assert!(read_events(&temp.store, "st_0000001a").contains(&"host_session_closed".to_string()));
 }
+
+/// A registry whose resident still looks current to `get`/`forget_if_current` but whose
+/// `forget_if_current` refuses: the resident was replaced between the fence check and the forget.
+struct StaleForgetRegistry {
+    inner: FakeRegistry,
+    forgets: Mutex<usize>,
+}
+
+impl ResidencyRegistry for StaleForgetRegistry {
+    fn get(&self, task_id: &str) -> Option<Arc<dyn ResidentHandle>> {
+        self.inner.get(task_id)
+    }
+    fn entries(&self) -> Vec<Arc<dyn ResidentHandle>> {
+        self.inner.entries()
+    }
+    fn forget(&self, task_id: &str) {
+        self.inner.forget(task_id)
+    }
+    fn forget_if_current(&self, _task_id: &str, _resident: &Arc<dyn ResidentHandle>) -> bool {
+        *self.forgets.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        false
+    }
+    fn has_pending_sends(&self, task_id: &str) -> bool {
+        self.inner.has_pending_sends(task_id)
+    }
+}
+
+struct TestManagedHandle {
+    task_id: String,
+}
+
+impl crate::manager::ManagedChildHandle for TestManagedHandle {
+    fn task_id(&self) -> &str {
+        &self.task_id
+    }
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+    fn pid(&self) -> Option<i64> {
+        None
+    }
+    fn steer(&self, _text: &str) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn follow_up(&self, _text: &str) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn abort(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn subscribe(
+        &self,
+        _listener: crate::manager::ManagedChildListener,
+    ) -> crate::manager::Unsubscribe {
+        Box::new(|| {})
+    }
+    fn wait_for_outcome(&self) -> crate::runners::RunnerOutcome {
+        crate::runners::RunnerOutcome::Cancelled
+    }
+    fn last_assistant_text(&self) -> Option<String> {
+        None
+    }
+    fn dispose(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn recovery_detach_that_did_not_forget_the_resident_keeps_the_confirmed_host_session_end() {
+    let temp = temp_store();
+    let record = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000001b",
+            status: Some(Interrupted),
+            residency_state: Some(Resident),
+            execution_mode: Some("process"),
+            runner_kind: Some(RunnerKind::HostSession),
+            host_session: Some(host_identity("/tmp/host.jsonl")),
+            ..Seed::default()
+        },
+    );
+    let expected: Arc<dyn crate::manager::ManagedChildHandle> = Arc::new(TestManagedHandle {
+        task_id: "st_0000001b".to_string(),
+    });
+    let registry = Arc::new(StaleForgetRegistry {
+        inner: FakeRegistry::default(),
+        forgets: Mutex::new(0),
+    });
+    registry
+        .inner
+        .add(Arc::new(ManagedResident(Arc::clone(&expected))));
+    let closes = Arc::new(Mutex::new(0usize));
+    let closer: HostSessionCloser = {
+        let closes = Arc::clone(&closes);
+        Arc::new(move |_request: &HostSessionCloseRequest| {
+            *closes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            Ok(())
+        })
+    };
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry.clone(), default_settings());
+    deps.host_session_probe = Some(Arc::new(FakeHostSessionProbe { live: true }));
+    deps.host_session_close = Some(closer);
+    let context = crate::lifecycle::resolve_context(deps);
+
+    let confirmed = crate::lifecycle::end_host_session_child(&context, &record);
+    assert_eq!(
+        confirmed,
+        crate::lifecycle::HostSessionEnd::Ended(crate::lifecycle::HostSessionEndVia::CloseSession)
+    );
+    assert_eq!(*closes.lock().unwrap_or_else(PoisonError::into_inner), 1);
+
+    crate::lifecycle::destroy::destroy_resident_task_if_current(
+        &context,
+        "st_0000001b",
+        DestroyCause::RecoveryDetach,
+        &expected,
+    )
+    .expect("detach");
+    assert_eq!(
+        *registry
+            .forgets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        1
+    );
+
+    // The forget was refused, so the detach did not consume the confirmed end: another detach or
+    // cancel still answers from the same flight instead of opening a new close.
+    assert_eq!(
+        crate::lifecycle::end_host_session_child(&context, &record),
+        confirmed
+    );
+    assert_eq!(*closes.lock().unwrap_or_else(PoisonError::into_inner), 1);
+}

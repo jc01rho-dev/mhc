@@ -636,6 +636,7 @@ fn given_an_explicit_child_fallback_chain_when_settings_are_created_then_only_th
         None,
     );
     assert!(settings.model_fallback);
+    assert!(settings.model_config_fallback);
     assert_eq!(settings.chains.len(), 1);
     assert_eq!(
         settings.chains["vendor/primary"],
@@ -844,6 +845,7 @@ fn given_a_builtin_category_resolving_to_a_chain_rung_when_the_child_session_is_
     assert_eq!(selected_model, "chatgpt-subscription/gpt-6-luna-fast");
     let settings = retry_settings_for_spec(Some(&selected_model), spec.fallback_models.clone());
     assert!(settings.model_fallback);
+    assert!(settings.model_config_fallback);
     assert_eq!(
         settings.chains[&selected_model],
         strings(&["opencode-go/minimax-m3"])

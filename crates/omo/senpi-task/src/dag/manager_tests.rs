@@ -1712,3 +1712,398 @@ fn given_a_settled_run_that_owes_a_stop_when_amended_then_it_is_refused_until_th
     })
     .expect("amend works once nothing is owed");
 }
+
+/// A listing derives a settled run's owed stop from the summary identity and the active node
+/// references cached with it, so live child ownership is read fresh on every call (omo cde4b04c87).
+fn list_source_over(tasks: &crate::manager::TaskManager) -> DagListOutstandingStopSource {
+    let tasks = tasks.clone();
+    Arc::new(
+        move |summary: &DagRunSummary,
+              active_nodes: &[crate::dag::node_control_context::DagActiveNode]| {
+            crate::dag::node_control_context::outstanding_stop_from_active_nodes(
+                &tasks,
+                &summary.run_id,
+                summary.status,
+                active_nodes,
+            )
+        },
+    )
+}
+
+fn start_owned_child(tasks: &crate::manager::TaskManager, run_id: &str, node_id: &str) -> String {
+    let crate::manager::types::OwnedStartResult::Started { task, .. } = tasks.start_owned(
+        &crate::manager::manager_tests::fakes::base_spec(),
+        &crate::dag::owner::DagTaskOwner {
+            kind: crate::dag::owner::DagOwnerKind::Dag,
+            run_id: run_id.to_string(),
+            node_id: node_id.to_string(),
+            fingerprint: "fingerprint".to_string(),
+        },
+    ) else {
+        panic!("the owned child did not start");
+    };
+    task.task_id
+}
+
+fn settle_child(store: &crate::store::TaskRecordStore, task_id: &str) {
+    let mut record = store.load(task_id).expect("load").expect("record");
+    record.status = crate::state::TaskStatus::Cancelled;
+    store.replace(&record).expect("replace");
+}
+
+#[test]
+fn given_a_settled_run_that_owns_a_live_child_no_node_runs_when_listed_then_the_summary_carries_the_owed_stop()
+ {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let harness = crate::manager::manager_tests::fakes::make_manager(
+        crate::manager::manager_tests::fakes::HarnessOptions::default(),
+    );
+    dag.set_list_outstanding_stop_source(list_source_over(&harness.manager));
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let child = start_owned_child(&harness.manager, &run_id, "A");
+    let mut settled = complete_diamond(&store, &run_id);
+    settled.status = DagRunStatus::Failed;
+    store
+        .write_checkpoint(&run_id, &settled)
+        .expect("settled checkpoint");
+
+    let listed = dag.list(PARENT_SESSION_ID, None).expect("list");
+
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0]
+            .outstanding_stop
+            .as_ref()
+            .map(|owed| owed.live_task_ids.clone()),
+        Some(vec![child])
+    );
+}
+
+#[test]
+fn given_a_live_child_that_a_node_of_the_run_runs_when_listed_then_nothing_is_owed() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let harness = crate::manager::manager_tests::fakes::make_manager(
+        crate::manager::manager_tests::fakes::HarnessOptions::default(),
+    );
+    dag.set_list_outstanding_stop_source(list_source_over(&harness.manager));
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let child = start_owned_child(&harness.manager, &run_id, "B");
+    let mut settled = complete_diamond(&store, &run_id);
+    settled.status = DagRunStatus::Failed;
+    let revived = settled
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == "B")
+        .expect("B");
+    revived.state = DagNodeState::Running;
+    revived.task_id = Some(child);
+    store
+        .write_checkpoint(&run_id, &settled)
+        .expect("settled checkpoint");
+
+    let listed = dag.list(PARENT_SESSION_ID, None).expect("list");
+
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].outstanding_stop, None);
+}
+
+#[test]
+fn given_the_same_run_listed_again_after_its_child_settled_when_listed_then_the_owed_stop_is_read_fresh()
+ {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let harness = crate::manager::manager_tests::fakes::make_manager(
+        crate::manager::manager_tests::fakes::HarnessOptions::default(),
+    );
+    dag.set_list_outstanding_stop_source(list_source_over(&harness.manager));
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let child = start_owned_child(&harness.manager, &run_id, "A");
+    let mut settled = complete_diamond(&store, &run_id);
+    settled.status = DagRunStatus::Failed;
+    store
+        .write_checkpoint(&run_id, &settled)
+        .expect("settled checkpoint");
+    let first = dag.list(PARENT_SESSION_ID, None).expect("first list");
+    assert!(
+        first[0].outstanding_stop.is_some(),
+        "the settled child is owed before it stops"
+    );
+
+    settle_child(&harness.store, &child);
+    let second = dag.list(PARENT_SESSION_ID, None).expect("second list");
+
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].outstanding_stop, None);
+}
+
+#[test]
+fn given_more_owed_runs_than_the_requested_limit_when_listed_then_only_the_returned_page_asks_for_a_stop()
+ {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let harness = crate::manager::manager_tests::fakes::make_manager(
+        crate::manager::manager_tests::fakes::HarnessOptions::default(),
+    );
+    let asks = Arc::new(AtomicUsize::new(0));
+    let tasks = harness.manager.clone();
+    let counted = Arc::clone(&asks);
+    dag.set_list_outstanding_stop_source(Arc::new(
+        move |summary: &DagRunSummary,
+              active_nodes: &[crate::dag::node_control_context::DagActiveNode]| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            crate::dag::node_control_context::outstanding_stop_from_active_nodes(
+                &tasks,
+                &summary.run_id,
+                summary.status,
+                active_nodes,
+            )
+        },
+    ));
+    for index in 0..2 {
+        let mut definition = diamond("build b", vec![]);
+        definition.key = format!("owed-{index}");
+        let started = dag
+            .start(DagStartParams {
+                parent_model: None,
+                definition,
+                parent_session_id: PARENT_SESSION_ID.into(),
+                root_session_id: ROOT_SESSION_ID.into(),
+            })
+            .expect("start");
+        let run_id = started.snapshot.run_id.clone();
+        start_owned_child(&harness.manager, &run_id, "A");
+        let mut settled = complete_diamond(&store, &run_id);
+        settled.status = DagRunStatus::Failed;
+        store
+            .write_checkpoint(&run_id, &settled)
+            .expect("settled checkpoint");
+    }
+
+    let page = dag.list(PARENT_SESSION_ID, Some(1)).expect("list");
+
+    assert_eq!(page.len(), 1);
+    assert!(page[0].outstanding_stop.is_some());
+    assert_eq!(asks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn given_expired_checkpoints_when_listed_repeatedly_then_listing_keeps_them_on_disk() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let expired_now = chrono::DateTime::parse_from_rfc3339("2027-12-31T00:00:00.000Z")
+        .expect("parse")
+        .timestamp_millis();
+    let dag = create_dag_manager(DagManagerOptions {
+        store: Arc::clone(&store),
+        new_run_id: Some(counter_run_ids()),
+        now: Some(Arc::new(move || expired_now)),
+        materialize_skills: None,
+        settings: None,
+    });
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let mut settled = complete_diamond(&store, &run_id);
+    settled.status = DagRunStatus::Completed;
+    store
+        .write_checkpoint(&run_id, &settled)
+        .expect("settled checkpoint");
+
+    for _ in 0..3 {
+        assert_eq!(dag.list(PARENT_SESSION_ID, None).expect("list").len(), 1);
+    }
+
+    assert!(
+        store.paths.run(&run_id).exists(),
+        "listing must not reclaim a checkpoint; retention owns that"
+    );
+    assert_eq!(
+        store.prune_expired(Some(expired_now)).expect("prune"),
+        vec![run_id]
+    );
+    assert_eq!(dag.list(PARENT_SESSION_ID, None).expect("list").len(), 0);
+}
+
+#[test]
+fn listing_refreshes_cached_status_and_active_nodes_after_checkpoint_changes_and_errors() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let harness = crate::manager::manager_tests::fakes::make_manager(
+        crate::manager::manager_tests::fakes::HarnessOptions::default(),
+    );
+    dag.set_list_outstanding_stop_source(list_source_over(&harness.manager));
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id;
+    let child = start_owned_child(&harness.manager, &run_id, "A");
+    let mut record = store
+        .read_checkpoint::<DagRunRecordV1>(&run_id)
+        .expect("read")
+        .expect("checkpoint");
+    record.status = DagRunStatus::Running;
+    record.nodes[0].state = DagNodeState::Scheduled;
+    record.nodes[0].task_id = Some(child.clone());
+    store.write_checkpoint(&run_id, &record).expect("scheduled");
+    let first = dag.list(PARENT_SESSION_ID, None).expect("list");
+    assert_eq!(first[0].status, DagRunStatus::Running);
+    assert_eq!(first[0].outstanding_stop, None);
+
+    record.status = DagRunStatus::Failed;
+    record.nodes[0].state = DagNodeState::Running;
+    store
+        .write_checkpoint(&run_id, &record)
+        .expect("running child");
+    let second = dag.list(PARENT_SESSION_ID, None).expect("list");
+    assert_eq!(second[0].status, DagRunStatus::Failed);
+    assert_eq!(second[0].outstanding_stop, None);
+
+    record.nodes[0].state = DagNodeState::Completed;
+    store
+        .write_checkpoint(&run_id, &record)
+        .expect("completed node");
+    let third = dag.list(PARENT_SESSION_ID, None).expect("list");
+    assert_eq!(
+        third[0]
+            .outstanding_stop
+            .as_ref()
+            .map(|stop| &stop.live_task_ids),
+        Some(&vec![child.clone()])
+    );
+
+    // A failed read must not return the old cached summary; a subsequent reconciliation
+    // publishes a fresh checkpoint that is visible on the next listing.
+    let path = store.paths.run(&run_id);
+    let broken = path.with_extension("broken");
+    std::fs::write(&broken, "{").expect("write corrupt checkpoint");
+    std::fs::rename(&broken, &path).expect("publish corrupt checkpoint");
+    assert!(dag.list(PARENT_SESSION_ID, None).is_err());
+    record.status = DagRunStatus::Completed;
+    record.nodes[0].state = DagNodeState::Scheduled;
+    store
+        .write_checkpoint(&run_id, &record)
+        .expect("reconciled checkpoint");
+    let reconciled = dag
+        .list(PARENT_SESSION_ID, None)
+        .expect("list after reconciliation");
+    assert_eq!(reconciled[0].status, DagRunStatus::Completed);
+    assert_eq!(reconciled[0].outstanding_stop, None);
+    record.nodes[0].state = DagNodeState::Failed;
+    store
+        .write_checkpoint(&run_id, &record)
+        .expect("failed node");
+    let failed = dag
+        .list(PARENT_SESSION_ID, None)
+        .expect("list after failure");
+    assert_eq!(
+        failed[0]
+            .outstanding_stop
+            .as_ref()
+            .map(|stop| &stop.live_task_ids),
+        Some(&vec![child])
+    );
+}
+
+#[test]
+fn given_a_cached_summary_whose_checkpoint_changed_in_place_when_listed_then_the_cached_summary_is_served()
+ {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let first = dag.list(PARENT_SESSION_ID, None).expect("first list");
+    assert_eq!(first[0].name, "diamond");
+
+    // Same inode, size, and mtime: the cache's identity key cannot tell the bytes apart, so the
+    // cached parse must be served instead of re-reading the checkpoint.
+    let path = store.paths.run(&run_id);
+    let metadata = std::fs::metadata(&path).expect("metadata");
+    let modified = metadata.modified().expect("mtime");
+    let on_disk = std::fs::read_to_string(&path).expect("read checkpoint");
+    let mut value: serde_json::Value = serde_json::from_str(&on_disk).expect("decode checkpoint");
+    value["name"] = serde_json::Value::String("changed".to_string());
+    let bytes = value.to_string();
+    assert_eq!(
+        bytes.len(),
+        metadata.len() as usize,
+        "an equal-length in-place rewrite keeps the cache key identical"
+    );
+    std::fs::write(&path, &bytes).expect("rewrite");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(modified)
+        .expect("restore mtime");
+    // The fixture must really hold the cache's key, or the assertion below would test nothing.
+    let restored = std::fs::metadata(&path).expect("metadata");
+    assert_eq!(restored.len(), metadata.len(), "size must stay identical");
+    assert_eq!(
+        restored.modified().expect("mtime"),
+        modified,
+        "mtime must be restored exactly"
+    );
+    assert_eq!(
+        store
+            .read_checkpoint::<DagRunRecordV1>(&run_id)
+            .expect("re-read")
+            .expect("still a checkpoint")
+            .name,
+        "changed"
+    );
+
+    let second = dag.list(PARENT_SESSION_ID, None).expect("second list");
+
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].name, "diamond");
+}

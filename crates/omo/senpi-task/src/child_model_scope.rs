@@ -313,6 +313,23 @@ pub fn allowed_providers_from_config(config: &Value) -> Option<Vec<String>> {
     )
 }
 
+/// The stricter of the list a session started with and the one it reads now (omo:544c3915b2):
+/// both set -> the intersection; only one set -> that one; neither -> `None`.
+pub fn stricter_allowed_providers(
+    kept: Option<Vec<String>>,
+    live: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (kept, live) {
+        (Some(kept), Some(live)) => Some(
+            kept.into_iter()
+                .filter(|provider| live.contains(provider))
+                .collect(),
+        ),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -486,6 +503,31 @@ mod tests {
         };
         scope_rpc_spec(&mut unset, None, Vec::new).expect("no allowlist");
         assert_eq!(unset.scoped_models, None);
+    }
+
+    #[test]
+    fn the_stricter_list_never_widens_either_side() {
+        let list = |providers: &[&str]| {
+            Some(
+                providers
+                    .iter()
+                    .map(|provider| (*provider).to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (kept, live, expected) in [
+            (list(&["a", "b"]), list(&["b", "c"]), list(&["b"])),
+            (list(&["a"]), list(&["b"]), list(&[])),
+            (list(&["a"]), None, list(&["a"])),
+            (None, list(&["b"]), list(&["b"])),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                stricter_allowed_providers(kept.clone(), live.clone()),
+                expected,
+                "{kept:?} with {live:?}"
+            );
+        }
     }
 
     #[test]

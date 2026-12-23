@@ -10,9 +10,12 @@ use super::fakes::{
     named, started,
 };
 use crate::manager::execution_mode::ExecutionMode;
-use crate::manager::types::{ManagerStartSpec, StartResult, TaskManagerOptions};
+use crate::manager::types::{
+    ManagedRunnerError, ManagerStartSpec, StartResult, TaskManagerOptions,
+};
 use crate::state::{
-    TaskRecord, TaskRecordInput, TaskStatus, bump_task_id, create_task_record, parse_task_id,
+    DeliverAs, PendingSteeringEntry, ResidencyState, TaskRecord, TaskRecordInput, TaskStatus,
+    bump_task_id, create_task_record, parse_task_id,
 };
 use crate::store::{StoreError, TaskRecordSaver, TaskRecordStore};
 use crate::team::normalize::normalize_senpi_team_spec;
@@ -177,6 +180,42 @@ fn given_background_spec_when_started_then_manager_tracks_it_as_background() {
     }));
 
     assert!(harness.manager.was_background(&task.task_id));
+}
+
+/// omo 12cacfca56: a launch the session's shutdown parks is revived by the next session, so the input
+/// queued for it stays on the record.
+#[test]
+fn given_launch_parked_by_shutdown_when_it_ends_then_its_queued_input_is_kept() {
+    let harness = make_manager(HarnessOptions::default());
+    let queued = PendingSteeringEntry::new("msg-1".into(), "later".into(), DeliverAs::FollowUp);
+    let (manager, store, entry) = (
+        harness.manager.clone(),
+        harness.store.clone(),
+        queued.clone(),
+    );
+    *lock(&harness.in_process.hook) = Some(Arc::new(move |spec, _| {
+        store
+            .mutate(&spec.task_id, |fresh| TaskRecord {
+                pending_steering: Some(vec![entry.clone()]),
+                ..fresh.clone()
+            })
+            .expect("queue input");
+        manager.begin_shutdown(true);
+        Some(Err(ManagedRunnerError::Other("session retired".into())))
+    }));
+
+    let task = started(harness.manager.start(&ManagerStartSpec {
+        run_in_background: true,
+        ..base_spec()
+    }));
+
+    let record = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(record.residency_state, ResidencyState::PersistedOnly);
+    assert_eq!(record.pending_steering, Some(vec![queued]));
 }
 
 #[test]
@@ -455,4 +494,50 @@ fn an_isolation_refusal_frees_the_requested_name_once_its_record_is_terminal() {
     );
     let retried = started(harness.manager.start(&named("todo11")));
     assert_eq!(retried.name, "todo11");
+}
+
+#[test]
+fn a_late_spawn_refusal_does_not_release_a_name_reclaimed_by_another_task() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let harness = make_manager(HarnessOptions::default());
+    let registry = crate::manager::names::names_for_state_dir(harness.store.state_dir());
+    let phase = Arc::new(AtomicU8::new(0));
+    let reclaimed = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&reclaimed);
+    let manager = harness.manager.clone();
+    harness
+        .store
+        .set_write_listener(Some(Arc::new(move |record, previous| {
+            if previous.is_none()
+                && phase
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                // The ID-derived fallback becomes unavailable after the claim but before registration.
+                lock(&registry).register(&record.parent_session_id, Some(&record.task_id), None);
+            } else if previous == Some(TaskStatus::Pending)
+                && record.status == TaskStatus::Running
+                && phase
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                // The refused spawn released its renamed reservation; another task now takes it.
+                let name = format!("{}-2", record.task_id);
+                *lock(&captured) = Some(manager.start(&named(&name)));
+            }
+        })));
+
+    let refused = harness.manager.start(&ManagerStartSpec {
+        isolated: Some(true),
+        ..base_spec()
+    });
+    harness.store.set_write_listener(None);
+    let StartResult::StartFailed(failure) = refused else {
+        panic!("expected isolation refusal, got {refused:?}");
+    };
+    let other = started(lock(&reclaimed).take().expect("reclaim occurred"));
+    assert_eq!(other.name, failure.name);
+    let retry = started(harness.manager.start(&named(&failure.name)));
+    assert_eq!(retry.name, format!("{}-2", failure.name));
 }

@@ -74,7 +74,12 @@ pub fn prepare_isolation(input: &PrepareIsolationInput<'_>) -> IsolationPreparat
     };
 
     if let Err(error) = write_baseline(input.state_dir, input.task_id, &baseline) {
-        input.runtime.cleanup(&handle);
+        if let Err(cleanup) = input.runtime.cleanup(&handle) {
+            utils::logger::log(
+                "senpi-task isolation cleanup failed",
+                Some(&serde_json::json!({ "taskId": input.task_id, "error": cleanup.to_string() })),
+            );
+        }
         return IsolationPreparation::Refused {
             reason: format!("baseline could not be persisted: {error}"),
         };

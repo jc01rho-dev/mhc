@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::manager::credential_failure::{
-    is_credential_failure, runtime_fallback_candidates, terminal_failure_message, usage_limit_scope,
+    is_credential_failure, is_model_not_found, runtime_fallback_candidates,
+    terminal_failure_message, usage_limit_scope,
 };
 use crate::manager::parent_model_fallback::base_selector;
 use crate::state::{ModelRefusal, ModelRefusalReason, ParentModelFallbackReason, TaskRecord};
@@ -30,6 +31,7 @@ fn reason_label(reason: ModelRefusalReason) -> &'static str {
     match reason {
         ModelRefusalReason::UsageLimit => "usage limit",
         ModelRefusalReason::NotSignedIn => "not signed in",
+        ModelRefusalReason::ModelNotFound => "model not found",
         ModelRefusalReason::Refused => "refused",
         ModelRefusalReason::Unavailable => "overloaded or unavailable",
         ModelRefusalReason::Error => "failed",
@@ -37,7 +39,9 @@ fn reason_label(reason: ModelRefusalReason) -> &'static str {
 }
 
 pub fn reason_of_failure(message: &str, model_id: Option<&str>) -> ModelRefusalReason {
-    if usage_limit_scope(message).is_some() {
+    if is_model_not_found(message) {
+        ModelRefusalReason::ModelNotFound
+    } else if usage_limit_scope(message).is_some() {
         ModelRefusalReason::UsageLimit
     } else if is_credential_failure(message, model_id) {
         ModelRefusalReason::NotSignedIn
@@ -207,6 +211,14 @@ mod tests {
                 ModelRefusalReason::UsageLimit,
             ),
             ("401 unauthorized", ModelRefusalReason::NotSignedIn),
+            (
+                "The model `x` does not exist",
+                ModelRefusalReason::ModelNotFound,
+            ),
+            (
+                "model_not_found: You have hit your weekly limit",
+                ModelRefusalReason::ModelNotFound,
+            ),
             (
                 "Your request was flagged by our content policy",
                 ModelRefusalReason::Refused,

@@ -7,6 +7,8 @@ pub mod command;
 pub mod containment;
 #[path = "default_runtime.rs"]
 pub mod default_runtime;
+#[path = "directives.rs"]
+pub mod directives;
 #[path = "evidence_retention.rs"]
 pub mod evidence_retention;
 #[path = "faux_session.rs"]

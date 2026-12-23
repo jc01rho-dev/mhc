@@ -279,6 +279,18 @@ impl crate::dag_status_ui::DagStatusUiManager for DagManager {
 
 /// TS `createDagRetentionSweep` logger seam over the component logger.
 struct RetentionLogger(Option<Arc<dyn ComponentLogger>>);
+
+/// The children a run still owns, read from the checkpoint the retention scan already parsed: a
+/// run with any live task of its own is never reclaimed.
+fn live_run_children(
+    manager: &senpi_task::manager::TaskManager,
+    checkpoint: &serde_json::Value,
+) -> bool {
+    let Some(run_id) = checkpoint.get("runId").and_then(serde_json::Value::as_str) else {
+        return true;
+    };
+    !manager.live_owned_tasks(run_id).is_empty()
+}
 impl crate::dag_retention_sweep::DagRetentionSweepLogger for RetentionLogger {
     fn info(&self, message: &str) {
         match &self.0 {
@@ -417,6 +429,7 @@ impl TaskDagEngine {
             retention_days,
             max_prompt_bytes
         );
+        let live_children_manager = Arc::clone(&engine.manager);
         let store = Arc::new(senpi_task::dag::store::create_dag_file_store(
             &senpi_task::dag::store::DagStoreConfig {
                 project_dir: engine
@@ -439,12 +452,18 @@ impl TaskDagEngine {
                     }),
                 }),
             },
-            Default::default(),
+            senpi_task::dag::store::DagStoreOptions {
+                has_live_children: Some(Arc::new(move |checkpoint: &serde_json::Value| {
+                    live_run_children(&live_children_manager, checkpoint)
+                })),
+                ..Default::default()
+            },
         )?);
         let retention_sweep = crate::dag_retention_sweep::schedule_dag_retention_sweep(
             store.clone(),
             crate::dag_retention_sweep::DagRetentionSweepOptions {
                 schedule: scheduling.retention_sweep.clone(),
+                repeat: None,
                 logger: Arc::new(RetentionLogger(scheduling.logger.clone())),
             },
         );
@@ -465,6 +484,18 @@ impl TaskDagEngine {
         manager.set_outstanding_stop_source(Arc::new(move |record: &DagRunRecordV1| {
             senpi_task::dag::node_control_context::outstanding_stop_of(&stop_tasks, record)
         }));
+        let list_stop_tasks = engine.manager.clone();
+        manager.set_list_outstanding_stop_source(Arc::new(
+            move |summary: &senpi_task::dag::manager::DagRunSummary,
+                  active_nodes: &[senpi_task::dag::node_control_context::DagActiveNode]| {
+                senpi_task::dag::node_control_context::outstanding_stop_from_active_nodes(
+                    &list_stop_tasks,
+                    &summary.run_id,
+                    summary.status,
+                    active_nodes,
+                )
+            },
+        ));
         let held = schedulers.clone();
         let stopped = stopped_admissions.clone();
         let stop_schedulers = schedulers.clone();

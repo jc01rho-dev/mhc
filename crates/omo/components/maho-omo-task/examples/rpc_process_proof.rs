@@ -17,6 +17,7 @@ impl Drop for ProcessCleanup {
             &self.0,
             TerminateOptions {
                 sigkill_delay_ms: Some(100),
+                ..Default::default()
             },
         ) {
             eprintln!("RPC proof cleanup failed: {error}");
@@ -48,6 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]),
+
+        ..RpcSpawnDescriptor::default()
     };
     let child = Arc::new(RpcChildProcess::spawn(&descriptor));
     let cleanup = ProcessCleanup(child.clone());
