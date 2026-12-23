@@ -2580,8 +2580,8 @@ impl SessionManager {
                     ),
                 )
             };
-            let _lock = crate::session_file_lock::lock_transcript(&session_file)
-                .map_err(still_deferred)?;
+            let _lock =
+                crate::session_file_lock::lock_transcript(&session_file).map_err(still_deferred)?;
             let on_disk = hash_file_raw_bytes(&session_file)?;
             if on_disk != expected {
                 return Err(std::io::Error::other(
