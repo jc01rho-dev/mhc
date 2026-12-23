@@ -60,7 +60,7 @@ mod tests {
                     account_failover_reason(reason)
                 )
             );
-            assert!(!notice.ends_with(": it failed."), "{notice}");
+            assert!(!notice.ends_with(": it failed."));
             assert_ne!(account_failover_reason(reason), "it failed");
         }
     }
