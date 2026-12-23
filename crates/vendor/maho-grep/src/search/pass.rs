@@ -6,6 +6,7 @@ use crate::matcher;
 use crate::walk::{self, Candidate};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
 use rayon::prelude::*;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const SEARCH_CHUNK: usize = 256;
@@ -90,6 +91,18 @@ pub fn search_guarded(
     cancel: &CancelToken,
     identities: &[String],
     excluded_directories: &[String],
+) -> Result<GrepResult, GrepError> {
+    let identities: Vec<PathBuf> = identities.iter().map(PathBuf::from).collect();
+    let directories: Vec<PathBuf> = excluded_directories.iter().map(PathBuf::from).collect();
+    search_filtered(options, cancel, &identities, &directories)
+}
+
+/// `search_guarded` for paths that need not be UTF-8.
+pub fn search_filtered(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[PathBuf],
+    excluded_directories: &[PathBuf],
 ) -> Result<GrepResult, GrepError> {
     let start = Instant::now();
     if cancel.is_aborted() {

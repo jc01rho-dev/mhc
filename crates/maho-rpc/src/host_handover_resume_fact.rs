@@ -2,7 +2,6 @@
 //! decided from the records already on disk and without opening the session: the tail of its session file, its loop
 //! sidecar and the scheduled prompts. Whatever those records cannot prove idle counts as work: the failure direction
 //! is one wasted open, never a lost turn.
-use maho_core::host_restart_continuation::HOST_DRAIN_HOLD_KEY;
 use maho_core::lifecycle_record::read_lifecycle_record;
 use maho_core::schedule::store::{list_scheduled_jobs, schedule_dir};
 use serde_json::Value;
@@ -91,11 +90,12 @@ pub fn lifecycle_needs_resume(facts: &ResumeFacts) -> bool {
     {
         return true;
     }
-    if facts.tail.holds.contains_key(HOST_DRAIN_HOLD_KEY) || facts.tail.unconsumed_notices > 0 {
+    // A handoff drain holds every open session (senpi#8551), so its hold is no work by itself: a wake it held is a notice.
+    if facts.tail.unconsumed_notices > 0 {
         return true;
     }
-    // The window can miss an older hold: a `held` it does not explain is doubt. Every unattended-kind key but the
-    // drain's (an unattended open, a close) explains it.
+    // The window can miss an older hold: a `held` it does not explain is doubt. Every unattended-kind key (an
+    // unattended open, a close, a drain) explains it.
     if record["state"] == "held" && !facts.tail.holds.values().any(|kind| kind == "unattended") {
         return true;
     }

@@ -2,7 +2,8 @@
 //!
 //! Mirrors upstream omo 5.1.35 ChildSpec:
 //! taskId: facts-<runId>
-//! cwd/sessionDir: runDir
+//! cwd: the identity's stable child work dir; run artifacts stay in runDir
+//! ephemeralSession: true (an in-memory session; no persisted transcript, senpi#8850)
 //! toolAllowlist: [record_fact] (or [record_fact, record_agreement])
 //! memberScopedTools: [record_fact tool] (and [record_agreement tool])
 //! depth: 1
@@ -150,9 +151,12 @@ impl FactsChildSessionSpawner for CliFactsChildSpawner {
                     };
                 let settings_manager = super::task_runners::native_child_settings(&retry_settings);
 
-                let session_dir = input.run_dir.to_string_lossy().into_owned();
+                // One stable, pre-created cwd and no persisted session: a background run leaves no
+                // session record or new folder-trust decision in any harness (senpi#8850). Run
+                // artifacts still live in the run dir.
+                let work_dir = input.work_dir.to_string_lossy().into_owned();
                 let options = maho_core::sdk::CreateAgentSessionOptions {
-                    cwd: Some(session_dir.clone()),
+                    cwd: Some(work_dir.clone()),
                     agent_dir: Some(self.agent_dir.clone()),
                     model: Some(native_model),
                     thinking_selection,
@@ -160,10 +164,8 @@ impl FactsChildSessionSpawner for CliFactsChildSpawner {
                     custom_tools: input.custom_tools.clone(),
                     system_prompt: Some(input.persona.clone()),
                     settings_manager: Some(settings_manager),
-                    session_manager: Some(maho_core::session_manager::SessionManager::create(
-                        &session_dir,
-                        Some(&session_dir),
-                        None,
+                    session_manager: Some(maho_core::session_manager::SessionManager::in_memory(
+                        &work_dir, None, None,
                     )),
                     minimal_resources: true,
                     ..Default::default()

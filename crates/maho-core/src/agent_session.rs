@@ -428,7 +428,7 @@ pub struct ClearedQueue {
     pub ordered: Vec<QueuedInput>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct QueuedInputOptions {
     /// Audio and video attachments carried alongside input-handler images.
     pub media: Vec<maho_ai::types::ContentBlock>,
@@ -437,6 +437,12 @@ pub struct QueuedInputOptions {
     /// source says a person started it (`person_started_input`).
     pub person_started: bool,
     pub enqueue_order: Option<u64>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
+    pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
+    pub on_queue_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub source: Option<InputSource>,
     /// Internal: the input already went through `prompt()`, so a held session was already released for it.
     pub from_prompt: bool,
@@ -539,7 +545,11 @@ pub struct PromptOptions {
     /// means the start won, and an abandonment arriving afterwards finds nothing to cut short. The caller that
     /// abandons and the session that starts therefore never both act on one prompt.
     pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub enqueue_order: Option<u64>,
     pub prompt_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
+    pub on_queued_input:
+        Option<Arc<dyn Fn(crate::client_message_identity::PreparedClientInput) + Send + Sync>>,
+    pub client_turn_id: Option<String>,
     pub session_title_prompt: Option<SessionTitlePrompt>,
     /// Internal: the caller already reported this input to `on_human_input_admitted`.
     pub human_input_reported: bool,
@@ -622,11 +632,26 @@ pub struct ModelCycleResult {
     pub system_prompt_change: Option<SystemPromptChangeEvent>,
 }
 
+#[derive(Default)]
+struct HandOver {
+    reopened_drained: bool,
+    input_restored: bool,
+    ran: bool,
+}
+
+/// senpi#8536: whether the RPC prompt path journals queued input through `ClientAdmissions::admit`.
+/// Until wired, a draining host refuses person input on a settled session instead of losing it at park.
+#[inline]
+fn handover_journal_wired() -> bool {
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingModelSwitch {
     pub model: Model,
     pub budget: maho_ext_api::ModelBudget,
     pub persist_default: bool,
+    pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
     pub switch_token_scale: f64,
     /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
@@ -1071,6 +1096,8 @@ struct AgentSessionState {
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
+    /// senpi `_runLimitResets` / `_runLimitFailure` / `_runFallbackExhausted`.
+    run_limit: crate::retry_fallback::run_limit::RunLimit,
     compaction_abort_controller: Option<crate::compaction::lifecycle::CompactionAbortController>,
     /// senpi `_autoCompactionAbortController`: the active controller belongs to post-turn auto compaction.
     auto_compaction_owned: bool,
@@ -1742,6 +1769,8 @@ pub struct AgentSessionInner {
     lifecycle_human_pending: std::sync::atomic::AtomicBool,
     lifecycle_restart_continues: std::sync::atomic::AtomicBool,
     restart_continued: std::sync::atomic::AtomicBool,
+    draining_here: std::sync::atomic::AtomicBool,
+    hand_over: Mutex<HandOver>,
     continued_start: std::sync::atomic::AtomicBool,
     /// Mirrors `state.disposed` for the lifecycle write gate: lifecycle records are written while the
     /// caller may hold the state lock (the AgentStart arm), so the gate must not lock state again.
@@ -1754,6 +1783,7 @@ pub struct AgentSessionInner {
     last_usage_limit_refusal:
         Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
+    provider_wait_timing: Mutex<crate::delivery_timing::ProviderWait>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
     /// senpi `RunStopFacts` of the run whose agent_end was bound, and the run restored from disk, which keeps exactly
@@ -2400,6 +2430,9 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
             Ok(())
         })
     }
+    fn catalog_refresh_supported(&self) -> bool {
+        true
+    }
     fn refresh<'a>(
         &'a self,
         options: maho_ai::models::ModelsRefreshOptions,
@@ -2471,6 +2504,15 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        let inner = self.session.upgrade()?;
+        AgentSession { inner }
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn build_context_messages(&self) -> Option<Vec<Value>> {
         self.session.upgrade().map(|inner| {
             AgentSession { inner }
@@ -2486,6 +2528,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
         self.session.upgrade().map_or_else(initial, |inner| {
             AgentSession { inner }
                 .with_session_manager(|manager| manager.reduce_history_keyed(key, initial, add))
+        })
+    }
+    fn reduce_branch_history_memoized(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> Value,
+        add: fn(&mut Value, &Value),
+    ) -> Value {
+        self.session.upgrade().map_or_else(initial, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.reduce_branch_history_keyed(key, tip, initial, add)
+            })
         })
     }
     fn for_each_entry(&self, visit: &mut dyn FnMut(maho_ext_api::SessionEntry)) {
@@ -2551,6 +2606,12 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                     .collect()
             })
         })
+    }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        let inner = self.session.upgrade()?;
+        AgentSession { inner }
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
     }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         if let Some(inner) = self.session.upgrade() {
@@ -2666,16 +2727,39 @@ struct PendingCompactionAdmission {
 
 struct PromptStartGuard<'a>(&'a AgentSession);
 
+/// Serializes preflight abandonment with `work_barrier.begin()` so neither `input_hold` nor
+/// `work_barrier` refreshes lifecycle state while the other is still active (senpi#8514).
+#[derive(Default)]
+struct PreflightAbortState {
+    aborted: bool,
+    work: Option<std::sync::Weak<SessionWorkRelease>>,
+}
+
+struct PreflightLifecycle {
+    input_hold: Arc<crate::external_admission::InputHold>,
+    abort: Arc<std::sync::Mutex<PreflightAbortState>>,
+}
+
 /// The prompt's own work-barrier guard, releasable from its abandonment listener as well as its own path
 /// (senpi#8061, senpi `5b0570bf50` `releaseStart`): whichever takes the guard releases it, once.
 struct SessionWorkRelease {
     guard: std::sync::Mutex<Option<crate::session_work_barrier::SessionWorkGuard>>,
+    input_hold: Option<Arc<crate::external_admission::InputHold>>,
+    admission: crate::external_admission::ExternalAdmission,
 }
 
 impl SessionWorkRelease {
     fn release(&self) {
-        if let Some(guard) = lock(&self.guard).take() {
-            guard.finish();
+        let Some(guard) = lock(&self.guard).take() else {
+            return;
+        };
+        let inputs_settled = self
+            .input_hold
+            .as_ref()
+            .is_some_and(|hold| hold.end_quietly());
+        guard.finish();
+        if inputs_settled {
+            self.admission.notify_inputs_settled();
         }
     }
 }
@@ -3087,7 +3171,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             };
             let session = AgentSession { inner };
             session.human_input_admitted(HumanInputKind::Answer);
-            {
+            if !session.draining_here.load(Ordering::SeqCst) {
                 let mut hold = lock(&session.engine_turn_hold);
                 lock(&session.engine_turn_input).begin(&mut hold);
             }
@@ -3667,6 +3751,25 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             if session.is_streaming() {
                 return reject_before_execution("Compaction did not apply: session busy");
             }
+            // senpi#5510: the revision was checked before the admission lock, so another caller on
+            // another thread may have appended a compaction before this apply took the lock. Re-check it.
+            if options
+                .expected_revision
+                .is_some_and(|revision| revision != session.message_revision())
+            {
+                return Ok(maho_ext_api::ApplyCompactionResult::Stale);
+            }
+            // senpi#5510: a feedback controller may enter execution once; a second caller sharing an
+            // executing operation must not append too.
+            let executing = matches!(
+                session.compaction_state(),
+                crate::compaction::lifecycle::CompactionLifecycleState::Running(operation)
+                    if operation.stage
+                        == crate::compaction::lifecycle::CompactionStage::Execution
+            );
+            if executing {
+                return Ok(maho_ext_api::ApplyCompactionResult::Rejected);
+            }
             let _work = session.work_barrier.begin();
             let model = session.model();
             let (request_id, owns_controller) = {
@@ -4128,6 +4231,7 @@ impl SessionExtensionActions {
                     },
                     &mut readiness,
                     &mut disposition_reported,
+                    None,
                 )
                 .await;
             session.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -4147,6 +4251,7 @@ impl SessionExtensionActions {
                         mode,
                         None,
                         Some(InputSource::Extension),
+                        None,
                         None,
                         options.details.clone(),
                         options.ahead,
@@ -4847,6 +4952,19 @@ impl maho_ext_api::SessionManager for SessionContextManager {
             .map(session_entry_from_value)
             .collect()
     }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
+    }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        self.session
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn get_leaf_id(&self) -> Option<String> {
         self.session
             .with_session_manager(|manager| manager.leaf_id().map(str::to_owned))
@@ -5275,6 +5393,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
         client_message_id: user.client_message_id.clone(),
+        client_turn_id: user.client_turn_id.clone(),
         details: user.details.clone(),
     })
     .into()
@@ -5626,7 +5745,16 @@ impl AgentSession {
                     } => serde_json::json!({
                         "type": "session_resumed", "pauseSeq": pause_seq, "cause": cause.as_str(), "at": at }),
                 };
-                session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                // senpi#8949: a cancelled child must not propagate a resume to its own dependants.
+                if !matches!(
+                    event,
+                    crate::engine_turn_hold::SessionHoldEvent::SessionResumed {
+                        cause: crate::engine_turn_hold::HoldReleaseCause::RunCancelled,
+                        ..
+                    }
+                ) {
+                    session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                }
                 let session_event = match &event {
                     crate::engine_turn_hold::SessionHoldEvent::SessionNotice { .. } => return,
                     crate::engine_turn_hold::SessionHoldEvent::SessionPaused {
@@ -5780,6 +5908,7 @@ impl AgentSession {
             fallback_unavailable_emitted: false,
             run_fallback_exhausted: false,
             spent_accounts: Default::default(),
+            run_limit: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
             compaction_signal_bridge: None,
@@ -5859,11 +5988,14 @@ impl AgentSession {
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
                 restart_continued: std::sync::atomic::AtomicBool::new(false),
+                draining_here: std::sync::atomic::AtomicBool::new(false),
+                hand_over: Mutex::new(HandOver::default()),
                 continued_start: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
                 last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
+                provider_wait_timing: Default::default(),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
                 lifecycle_stop_facts: Mutex::new((None, restored_run_id)),
@@ -6253,6 +6385,7 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
                     state.queued_input_ages.note_run_started();
                     *lock(&self.stop_interrupt) = None;
@@ -6400,6 +6533,12 @@ impl AgentSession {
             && let Some(assistant) = message.as_assistant()
         {
             self.emit_server_fallback_aborted(assistant);
+            // senpi agent-session.ts:4847: a provider error records its limit reset and marks a limited run.
+            if assistant.stop_reason == StopReason::Error && !Self::is_local_failure(assistant) {
+                self.state()
+                    .run_limit
+                    .observe_provider_error(assistant, maho_ai::utils::diagnostics::now_ms());
+            }
             // senpi agent-session.ts:4086: billing/quota exhaustion and account limits make the entry (or the
             // whole account) unusable for this session, whether or not the chain has a candidate left.
             let error_message = assistant.error_message.as_deref();
@@ -6636,7 +6775,9 @@ impl AgentSession {
                 self.emit(AgentSessionEvent::ContinuationError { error_message });
             }
 
-            lock(&self.lifecycle).run_active = false;
+            if !boundary.will_retry {
+                lock(&self.lifecycle).run_active = false;
+            }
             lock(&self.lifecycle_activity).clear();
             self.hold_lifecycle_for_tool_call_work();
             let last = boundary
@@ -6651,10 +6792,27 @@ impl AgentSession {
             } else {
                 "completed"
             };
-            if lock(&self.lifecycle_turn_facts).is_none() {
-                *lock(&self.lifecycle_turn_facts) = Some(
-                    json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
-                );
+            {
+                let mut facts = lock(&self.lifecycle_turn_facts);
+                match facts.as_mut() {
+                    None => {
+                        *facts = Some(
+                            json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
+                        );
+                    }
+                    Some(existing)
+                        if boundary.will_retry
+                            && ended_by == "provider-error"
+                            && existing["willRetry"] == true =>
+                    {
+                        // senpi 3c42a45228: turn_end_liveness keeps endedBy="unknown-abort" on the
+                        // wire while willRetry is true; record the underlying provider-error
+                        // locally so a cancelled or failed retry settles as provider_error once
+                        // the run ends.
+                        existing["endedBy"] = json!("provider-error");
+                    }
+                    Some(_) => {}
+                }
             }
             if !boundary.will_retry {
                 self.clear_tool_barrier();
@@ -7086,15 +7244,9 @@ impl AgentSession {
     /// because of it. A directory outside any repository records nothing, as before.
     async fn record_repository_identity(&self) {
         fn has_recorded_identity(manager: &SessionManager) -> bool {
-            let mut found = false;
-            manager.for_each_entry(
-                &|entry| entry["customType"] == "repository-identity",
-                &mut |entry| {
-                    found |= crate::session_move::bundle::parse_repository_identity(&entry["data"])
-                        .is_some();
-                },
-            );
-            found
+            manager
+                .reduce_history(&crate::repository_identity::LATEST_RECORDED_IDENTITY)
+                .is_some()
         }
         let (session_id, cwd, recorded) = self.with_session_manager(|manager| {
             (
@@ -7222,6 +7374,7 @@ impl AgentSession {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
+            self.draining_here.load(Ordering::SeqCst),
         );
         let hold = &self.engine_turn_hold;
         let admitted = self.external_admission.admit_with_position(
@@ -8076,6 +8229,21 @@ impl AgentSession {
         Ok(result)
     }
 
+    /// Retire a cancelled run's inherited hold without starting a turn or delivering pending notices (senpi#8949).
+    pub async fn cancel_for_run(
+        &self,
+        parent: &str,
+        pause_seq: u64,
+        run_ref: &crate::run_holds::RunRef,
+    ) -> Result<crate::run_holds::CancelInheritedResult, String> {
+        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+            .cancel_inherited(parent, pause_seq, run_ref)?;
+        if matches!(result, crate::run_holds::CancelInheritedResult::Released) {
+            self.refresh_lifecycle();
+        }
+        Ok(result)
+    }
+
     pub fn release_run_hold(
         &self,
         parent: &str,
@@ -8210,9 +8378,43 @@ impl AgentSession {
     }
 
     fn human_input_admitted(&self, kind: HumanInputKind) {
-        self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+        self.human_input_admitted_pending(kind, None);
+    }
+
+    fn human_input_admitted_pending(
+        &self,
+        kind: HumanInputKind,
+        pending: Option<&crate::pending_human_input::HumanInputOutcome>,
+    ) {
         let now = chrono::Utc::now().to_rfc3339();
-        lock(&self.lifecycle).human_input(&now, |record| self.persist_lifecycle_record(record));
+        match pending {
+            None => {
+                self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                lock(&self.lifecycle)
+                    .human_input(&now, |record| self.persist_lifecycle_record(record));
+            }
+            Some(pending) => {
+                let mut ledger = lock(&self.lifecycle);
+                if ledger.writes_human_input_at_once() {
+                    self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                    ledger.human_input(&now, |record| self.persist_lifecycle_record(record));
+                } else {
+                    drop(ledger);
+                    let weak = Arc::downgrade(&self.inner);
+                    pending.on_settled(move |kept| {
+                        if let (true, Some(inner)) = (kept, weak.upgrade()) {
+                            let session = AgentSession { inner };
+                            session
+                                .lifecycle_human_pending
+                                .store(true, Ordering::SeqCst);
+                            lock(&session.lifecycle).human_input(&now, |record| {
+                                session.persist_lifecycle_record(record)
+                            });
+                        }
+                    });
+                }
+            }
+        }
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
@@ -8948,12 +9150,95 @@ impl AgentSession {
                 .holds()
                 .iter()
                 .any(|h| h.kind == crate::engine_turn_hold::HoldKind::RunFence);
+        let origin = options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source));
+        let has_inherited_hold = self
+            .holds()
+            .iter()
+            .any(|h| h.kind == crate::engine_turn_hold::HoldKind::InheritedHold);
+        if origin == InputOrigin::Person && !has_inherited_hold && self.drain_holds_next_turn() {
+            let command = if !handover_journal_wired() || options.client_message_id.is_none() {
+                false
+            } else {
+                match text.strip_prefix('/') {
+                    Some(command_text) => {
+                        let name = command_text
+                            .split_once(' ')
+                            .map_or(command_text, |(name, _)| name);
+                        self.extension_runner
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|runner| runner.get_command(name).is_some())
+                    }
+                    None => false,
+                }
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+        }
+        // senpi `4a883c8089` (`releaseStart(false)`): a preflight abandoned before this prompt
+        // began records no pending human input, starts no input hold and settles no disposition.
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let input_hold = Arc::new(self.external_admission.begin_input(
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
         ));
-        if is_human_input(options.source) && !options.human_input_reported {
-            self.human_input_admitted(prompt_kind(&options));
+        let preflight_abort_state = Arc::new(std::sync::Mutex::new(PreflightAbortState::default()));
+        let reported_human = is_human_input(options.source) && !options.human_input_reported;
+        let outcome = (reported_human && options.preflight_abort.is_some())
+            .then(|| Arc::new(crate::pending_human_input::HumanInputOutcome::default()));
+        if reported_human {
+            self.human_input_admitted_pending(prompt_kind(&options), outcome.as_deref());
+        }
+        if let Some(signal) = options.preflight_abort.as_ref() {
+            let withdrawn = outcome.as_ref().map(Arc::downgrade);
+            let abort_hold = Arc::downgrade(&input_hold);
+            let abort_state = Arc::clone(&preflight_abort_state);
+            let weak = Arc::downgrade(&self.inner);
+            let _ = signal.add_abort_listener(move |_| {
+                if let Some(outcome) = withdrawn.as_ref().and_then(std::sync::Weak::upgrade) {
+                    outcome.settle(false);
+                }
+                let inputs_settled = abort_hold.upgrade().is_some_and(|hold| hold.end_quietly());
+                let work = {
+                    let mut state = lock(&abort_state);
+                    state.aborted = true;
+                    state.work.as_ref().and_then(std::sync::Weak::upgrade)
+                };
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.state().prompt_start_pending = false;
+                }
+                if let Some(work) = work {
+                    work.release();
+                }
+                if inputs_settled && let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }
+                        .external_admission
+                        .notify_inputs_settled();
+                }
+            });
+            // An already-aborted signal never fires a listener added after it: give the input back
+            // here instead of falling through into a prompt whose preflight is already abandoned.
+            if signal.aborted() {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                lock(&preflight_abort_state).aborted = true;
+                input_hold.end();
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
         }
         options.human_input_reported = true;
         if options
@@ -8986,6 +9271,73 @@ impl AgentSession {
                 .map(|h| h.key)
                 .collect::<Vec<_>>();
             hold.release(&keys, crate::engine_turn_hold::HoldReleaseCause::Input)?;
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
+            return Ok(PromptDisposition::Queued);
+        }
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+            && self.drain_holds_next_turn()
+        {
+            let command = match text.strip_prefix('/') {
+                Some(command_text) => {
+                    let name = command_text
+                        .split_once(' ')
+                        .map_or(command_text, |(name, _)| name);
+                    self.extension_runner
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|runner| runner.get_command(name).is_some())
+                }
+                None => false,
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+            self.begin_person_input();
+            if let Err(error) = heap_future(|| {
+                self.queue_user_input(
+                    text,
+                    options.images.take(),
+                    options
+                        .streaming_behavior
+                        .unwrap_or(StreamingBehavior::FollowUp),
+                    QueuedInputOptions {
+                        source: options.source,
+                        client_message_id: options.client_message_id.clone(),
+                        person_started: options.person_started,
+                        from_prompt: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(error);
+            }
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
+            input_hold.accepted();
+            if let Some(admitted) = options.prompt_admitted.take() {
+                admitted(PromptDisposition::Queued);
+            }
+            input_hold.end();
             return Ok(PromptDisposition::Queued);
         }
         // Preparation runs before prompt admission locks; a held command may itself submit input.
@@ -9011,6 +9363,7 @@ impl AgentSession {
         }
         let admission = self.engine_admission_hook(options.prompt_admitted.take());
         let accepted_hold = input_hold.clone();
+        let accepted_outcome = outcome.clone();
         let queued_held_messages = options.held_messages.clone();
         let queued_held_ids = options.held_input_ids.clone();
         let queued_session = self.clone();
@@ -9023,15 +9376,30 @@ impl AgentSession {
                     queued_session.agent.steer(message.clone());
                 }
             }
+            if let Some(outcome) = &accepted_outcome {
+                outcome.settle(true);
+            }
             accepted_hold.accepted();
             admission(disposition);
         }));
         let admitted = options.prompt_admitted.clone();
         let mut reported = false;
         let mut readiness = None;
+        let preflight_lifecycle = PreflightLifecycle {
+            input_hold: Arc::clone(&input_hold),
+            abort: preflight_abort_state,
+        };
         let result = {
             let (readiness, reported) = (&mut readiness, &mut reported);
-            heap_future(move || self.prompt_with_readiness(text, options, readiness, reported))
+            heap_future(move || {
+                self.prompt_with_readiness(
+                    text,
+                    options,
+                    readiness,
+                    reported,
+                    Some(preflight_lifecycle),
+                )
+            })
         }
         .await;
         if !reported
@@ -9043,6 +9411,10 @@ impl AgentSession {
         self.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
         // No await unless a release is pending: settling must not delay a prompt's completion.
         self.settle_input_release().await;
+        if let Some(outcome) = &outcome {
+            let kept = !matches!(&result, Err(error) if error == PREFLIGHT_ABANDONED_REFUSAL);
+            outcome.settle(kept);
+        }
         input_hold.end();
         result
     }
@@ -9096,14 +9468,74 @@ impl AgentSession {
             tracker.clear_hold();
         }
         self.engine_resume_window.store(false, Ordering::SeqCst);
-        let mut hold = lock(&self.engine_turn_hold);
-        lock(&self.engine_turn_input).begin(&mut hold);
+        if !self.draining_here.load(Ordering::SeqCst) {
+            let mut hold = lock(&self.engine_turn_hold);
+            lock(&self.engine_turn_input).begin(&mut hold);
+        }
+    }
+
+    /// Whether a draining generation holds this session in this process (senpi#8533).
+    pub fn drain_held(&self) -> bool {
+        self.draining_here.load(Ordering::SeqCst)
+            && lock(&self.engine_turn_hold)
+                .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+    }
+
+    /// Whether a draining generation holds this session with no active run input could join (senpi#8533).
+    fn drain_holds_next_turn(&self) -> bool {
+        self.drain_held() && !self.agent_run_active.load(Ordering::SeqCst)
+    }
+
+    /// Called by the RPC admission ledger once its queued input is restored into this session (senpi#8533).
+    pub fn queued_input_restored(&self) {
+        lock(&self.hand_over).input_restored = true;
+        self.run_handed_over_input();
+    }
+
+    /// senpi#8536: starts handed-over input once both extension binding finished on a session
+    /// reopened under the drain hold and the ledger restored the queued input, in either order.
+    fn run_handed_over_input(&self) {
+        {
+            let mut hand_over = lock(&self.hand_over);
+            if !hand_over.input_restored
+                || !hand_over.reopened_drained
+                || hand_over.ran
+                || self.draining_here.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            hand_over.ran = true;
+        }
+        if self.is_streaming() || self.pending_message_count() == 0 {
+            return;
+        }
+        let released = {
+            let mut hold = lock(&self.engine_turn_hold);
+            hold.get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+                && hold
+                    .release(
+                        &[crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY.to_owned()],
+                        crate::engine_turn_hold::HoldReleaseCause::Input,
+                    )
+                    .is_ok()
+        };
+        if released {
+            self.refresh_lifecycle();
+        }
+        if self.agent.has_queued_messages() {
+            self.run_kept_queue();
+        }
     }
 
     /// Every input release settles here, once nothing could still admit it: no prompt in flight and no run
     /// active. Called from every prompt's end, from run settlement, and after an answer is dispatched.
     pub(crate) async fn settle_input_release(&self) {
-        if !lock(&self.engine_turn_input).has_pending() {
+        // A replacement can dispose this session while its command still unwinds: a released hold is never
+        // restored through the retired session (senpi#4670).
+        let disposed = self.state().disposed;
+        if disposed || !lock(&self.engine_turn_input).has_pending() {
             return;
         }
         if self.prompts_in_flight.load(Ordering::SeqCst) > 0
@@ -9502,6 +9934,7 @@ impl AgentSession {
     }
 
     pub fn hold_automatic_turns(&self) {
+        self.draining_here.store(true, Ordering::SeqCst);
         lock(&self.engine_turn_hold).add_hold(
             crate::engine_turn_hold::HoldKind::Unattended,
             Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
@@ -9707,6 +10140,7 @@ impl AgentSession {
         options: PromptOptions,
         readiness: &mut Option<tokio::sync::oneshot::Sender<()>>,
         disposition_reported: &mut bool,
+        preflight: Option<PreflightLifecycle>,
     ) -> Result<PromptDisposition, String> {
         // senpi `prompt()`'s `text`: captured before input handlers rewrite it, because
         // `_rejectUnknownCommand`'s leading-whitespace check looks at what the caller submitted.
@@ -9742,6 +10176,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
             );
@@ -9870,27 +10305,41 @@ impl AgentSession {
             }
             let mode = options.streaming_behavior.ok_or_else(||
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned())?;
-            heap_future(|| {
+            let queued_disposition = heap_future(|| {
                 self.queue_user_input(
                     text,
                     options.images,
                     mode,
                     QueuedInputOptions {
                         source: options.source,
+                        enqueue_order: options.enqueue_order,
                         from_prompt: true,
                         media: options.media,
                         client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                        on_queued_input: options.on_queued_input.clone(),
+                        preflight_abort: options.preflight_abort.clone(),
+                        preflight_claim: options.preflight_claim.clone(),
+                        on_queue_admitted: options.prompt_admitted.clone().map(|admitted| {
+                            Arc::new(move || admitted(PromptDisposition::Queued))
+                                as Arc<dyn Fn() + Send + Sync>
+                        }),
                         details: options.details.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
                         ahead: options.ahead,
-                        ..Default::default()
                     },
                 )
             })
             .await?;
+            if queued_disposition == PromptDisposition::Handled {
+                return Ok(PromptDisposition::Handled);
+            }
+            if options.prompt_admitted.is_some() {
+                *disposition_reported = true;
+            }
             // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
             // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
@@ -9984,7 +10433,6 @@ impl AgentSession {
                 }
             }))
         });
-        let _work = self.work_barrier.begin();
         {
             let mut state = self.state();
             state.user_aborted = false;
@@ -9994,28 +10442,57 @@ impl AgentSession {
         // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
         // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
         // listener takes the guard, and the prompt's own path releases it when it unwinds.
-        let session_work = Arc::new(SessionWorkRelease {
-            guard: std::sync::Mutex::new(Some(_work)),
-        });
-        if let Some(signal) = options.preflight_abort.as_ref() {
-            let abandoned_work = Arc::downgrade(&session_work);
-            let weak = Arc::downgrade(&self.inner);
-            let _ = signal.add_abort_listener(move |_| {
-                if let Some(work) = abandoned_work.upgrade() {
-                    work.release();
-                }
-                // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
-                if let Some(inner) = weak.upgrade() {
-                    AgentSession { inner }.state().prompt_start_pending = false;
-                }
-            });
-            // An already-aborted signal never fires a listener added after it: fail here instead.
-            if signal.aborted() {
-                session_work.release();
+        let (preflight_hold, preflight_abort_state) = match preflight {
+            Some(preflight) => (Some(preflight.input_hold), Some(preflight.abort)),
+            None => (None, None),
+        };
+        let session_work = if let Some(abort_state) = preflight_abort_state {
+            let mut state = lock(&abort_state);
+            if state.aborted
+                || options
+                    .preflight_abort
+                    .as_ref()
+                    .is_some_and(|signal| signal.aborted())
+            {
+                state.aborted = true;
+                drop(state);
                 self.state().prompt_start_pending = false;
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
-        }
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            state.work = Some(Arc::downgrade(&work));
+            work
+        } else {
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            if let Some(signal) = options.preflight_abort.as_ref() {
+                let abandoned_work = Arc::downgrade(&work);
+                let weak = Arc::downgrade(&self.inner);
+                let _ = signal.add_abort_listener(move |_| {
+                    if let Some(work) = abandoned_work.upgrade() {
+                        work.release();
+                    }
+                    // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
+                    if let Some(inner) = weak.upgrade() {
+                        AgentSession { inner }.state().prompt_start_pending = false;
+                    }
+                });
+                // An already-aborted signal never fires a listener added after it: fail here instead.
+                if signal.aborted() {
+                    work.release();
+                    self.state().prompt_start_pending = false;
+                    return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+                }
+            }
+            work
+        };
         // senpi `prompt()` turn boundary: restore the primary model if the fallback cooldown expired.
         if !self.is_streaming()
             && race_prep_abort(&prep_signal, self.restore_fallback_primary())
@@ -10088,15 +10565,47 @@ impl AgentSession {
             // a response callback there is nothing to order against, so the update goes out with the queue change
             // itself. With one, the guard flushes it after the answer and still emits it when this future is dropped
             // in between: the queue has changed either way.
+            if !preflight_claimed() {
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
+            let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+                if options.ahead {
+                    self.order_ahead_of_queued()
+                } else {
+                    self.reserve_queued_input_order()
+                }
+            });
+            if let Some(on_queued_input) = &options.on_queued_input {
+                on_queued_input(crate::client_message_identity::PreparedClientInput {
+                    identity: crate::client_message_identity::ClientMessageIdentity {
+                        client_message_id: options.client_message_id.clone(),
+                        client_turn_id: options.client_turn_id.clone(),
+                    },
+                    text: text.clone(),
+                    images: images.clone(),
+                    media: options.media.clone(),
+                    mode: match mode {
+                        StreamingBehavior::Steer => {
+                            crate::client_message_identity::QueueMode::Steer
+                        }
+                        StreamingBehavior::FollowUp => {
+                            crate::client_message_identity::QueueMode::FollowUp
+                        }
+                    },
+                    enqueue_order,
+                    source: options.source,
+                });
+            }
             let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             let queued_id = self.queue_expanded_input_with_announce(
                 text,
                 images,
                 options.media,
                 mode,
-                None,
+                Some(enqueue_order),
                 options.source,
                 options.client_message_id.clone(),
+                options.client_turn_id.clone(),
                 options.details.clone(),
                 options.ahead,
                 admitted.is_none(),
@@ -10262,6 +10771,7 @@ impl AgentSession {
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             let landing_effect_id = pending.effect_id.clone();
             self.state().pending_model_switch = None;
+            let requested_thinking_level = pending.requested_thinking_level;
             if let Err(error) = self.assert_model_usable_for_switch(&pending.model, admitted) {
                 self.emit(AgentSessionEvent::ModelChangeCancelled {
                     effect_id: landing_effect_id,
@@ -10273,11 +10783,13 @@ impl AgentSession {
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
-                    self.set_model_internal(
+                    self.switch_model_with_thinking(
                         pending.model,
                         pending.persist_default,
                         maho_ext_api::ModelSelectSource::Set,
                         false,
+                        None,
+                        requested_thinking_level.map(|level| (Some(level), None)),
                         landing_effect_id.as_deref(),
                     )
                 }),
@@ -10361,6 +10873,7 @@ impl AgentSession {
             &text,
             images,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.media,
         );
@@ -10892,7 +11405,7 @@ impl AgentSession {
         images: Option<Vec<ImageContent>>,
         mode: StreamingBehavior,
         options: QueuedInputOptions,
-    ) -> Result<(), String> {
+    ) -> Result<PromptDisposition, String> {
         let origin = input_origin_of(options.source);
         if origin == InputOrigin::Person
             && !options.from_prompt
@@ -10913,7 +11426,7 @@ impl AgentSession {
                 },
             ))
             .await?;
-            return Ok(());
+            return Ok(PromptDisposition::Queued);
         }
         if origin == InputOrigin::Person && !options.from_prompt {
             self.begin_person_input();
@@ -10941,7 +11454,7 @@ impl AgentSession {
             )
             .await?
         else {
-            return Ok(());
+            return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
         let expand = options.expand_prompt_templates.unwrap_or(true);
@@ -10970,18 +11483,70 @@ impl AgentSession {
             .await;
             return Err(rejection.to_string());
         }
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
+        if options
+            .preflight_claim
+            .as_ref()
+            .is_some_and(|claim| !claim())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let text = expanded;
-        let queued_id = self.queue_expanded_input(
+        let enqueue_order = options.enqueue_order.unwrap_or_else(|| {
+            if options.ahead {
+                self.order_ahead_of_queued()
+            } else {
+                self.reserve_queued_input_order()
+            }
+        });
+        if let Some(on_queued_input) = &options.on_queued_input {
+            on_queued_input(crate::client_message_identity::PreparedClientInput {
+                identity: crate::client_message_identity::ClientMessageIdentity {
+                    client_message_id: options.client_message_id.clone(),
+                    client_turn_id: options.client_turn_id.clone(),
+                },
+                text: text.clone(),
+                images: images.clone(),
+                media: options.media.clone(),
+                mode: match mode {
+                    StreamingBehavior::Steer => crate::client_message_identity::QueueMode::Steer,
+                    StreamingBehavior::FollowUp => {
+                        crate::client_message_identity::QueueMode::FollowUp
+                    }
+                },
+                enqueue_order,
+                source: options.source,
+            });
+        }
+        let update = options
+            .on_queue_admitted
+            .as_ref()
+            .map(|_| QueueUpdateOnDrop::armed(self));
+        let queued_id = self.queue_expanded_input_with_announce(
             text,
             images,
             options.media,
             mode,
-            options.enqueue_order,
+            Some(enqueue_order),
             options.source,
             options.client_message_id.clone(),
+            options.client_turn_id.clone(),
             options.details.clone(),
             options.ahead,
+            update.is_none(),
         );
+        if let Some(admitted) = &options.on_queue_admitted {
+            admitted();
+        }
+        if let Some(update) = update {
+            update.flush();
+        }
         if person_started_input(options.source, options.person_started) {
             self.state().person_queued_ids.insert(queued_id);
         }
@@ -10990,7 +11555,7 @@ impl AgentSession {
             disposition: maho_ext_api::InputDisposition::Queued,
         })
         .await;
-        Ok(())
+        Ok(PromptDisposition::Queued)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11003,6 +11568,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
     ) -> String {
@@ -11014,6 +11580,7 @@ impl AgentSession {
             enqueue_order,
             source,
             client_message_id,
+            client_turn_id,
             details,
             ahead,
             true,
@@ -11032,6 +11599,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        client_turn_id: Option<String>,
         details: Option<Value>,
         ahead: bool,
         announce: bool,
@@ -11039,8 +11607,14 @@ impl AgentSession {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
-        let message =
-            make_user_message_with_media(&text, images, client_message_id, details, media);
+        let message = make_user_message_with_media(
+            &text,
+            images,
+            client_message_id,
+            client_turn_id,
+            details,
+            media,
+        );
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
@@ -11103,6 +11677,45 @@ impl AgentSession {
         queued_id
     }
 
+    /// Restore already-prepared input without running input handlers or template expansion again.
+    pub fn restore_prepared_input(
+        &self,
+        input: crate::client_message_identity::PreparedClientInput,
+    ) {
+        let mode = match input.mode {
+            crate::client_message_identity::QueueMode::Steer => StreamingBehavior::Steer,
+            crate::client_message_identity::QueueMode::FollowUp => StreamingBehavior::FollowUp,
+        };
+        self.queue_expanded_input(
+            input.text,
+            input.images,
+            input.media,
+            mode,
+            Some(input.enqueue_order),
+            input.source,
+            input.identity.client_message_id,
+            input.identity.client_turn_id,
+            None,
+            false,
+        );
+    }
+
+    pub async fn queue_rpc_input(
+        &self,
+        text: &str,
+        images: Option<Vec<ImageContent>>,
+        mode: StreamingBehavior,
+        options: QueuedInputOptions,
+    ) -> Result<PromptDisposition, String> {
+        if is_human_input(options.source) {
+            self.human_input_admitted(match mode {
+                StreamingBehavior::Steer => HumanInputKind::Steer,
+                StreamingBehavior::FollowUp => HumanInputKind::FollowUp,
+            });
+        }
+        Box::pin(self.queue_user_input(text, images, mode, options)).await
+    }
+
     pub async fn steer(
         &self,
         text: &str,
@@ -11112,7 +11725,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::Steer);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::Steer, options))
+            .await
+            .map(|_| ())
     }
 
     pub async fn follow_up(
@@ -11124,7 +11739,9 @@ impl AgentSession {
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::FollowUp);
         }
-        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options)).await
+        Box::pin(self.queue_user_input(text, images, StreamingBehavior::FollowUp, options))
+            .await
+            .map(|_| ())
     }
 
     pub fn fence_run(&self, run_ref: Value) -> Result<(), String> {
@@ -11594,8 +12211,23 @@ impl AgentSession {
     }
 
     pub async fn abort(&self) {
-        if let Some(pending) = self.begin_user_abort(false) {
-            self.finish_user_abort(pending).await;
+        self.abort_with_cause(None).await;
+    }
+
+    /// senpi `abort({ cause })`: a host shutdown carries `host_shutdown` attribution so an
+    /// interrupted compaction or queued follow-up emits a system `session_abort` that goal/loop
+    /// extensions do not treat as a user Stop.
+    pub async fn abort_with_cause(&self, cause: Option<maho_ext_api::HostShutdownCause>) {
+        let system = cause.is_some();
+        // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
+        // between turns emit session_abort. senpi `abortForHostShutdown`; the fork's system streaming
+        // abort is the deadline abort path.
+        if system && self.is_streaming() {
+            self.abort_for_deadline().await;
+            return;
+        }
+        if let Some(pending) = self.begin_abort(false, system) {
+            self.finish_abort(pending, cause).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
             // handler that holds the run is still released after the grace, without abort() waiting for it.
@@ -11683,9 +12315,22 @@ impl AgentSession {
     }
 
     fn begin_user_abort(&self, keep_queued: bool) -> Option<bool> {
-        *lock(&self.stop_interrupt) = Some(
-            json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
-        );
+        self.begin_abort(keep_queued, false)
+    }
+
+    /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
+    /// and no user-Stop pause-seq or `user_aborted` marker.
+    fn begin_abort(&self, keep_queued: bool, system: bool) -> Option<bool> {
+        let source = if system {
+            maho_ext_api::AbortSource::System
+        } else {
+            maho_ext_api::AbortSource::User
+        };
+        if !system {
+            *lock(&self.stop_interrupt) = Some(
+                json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
+            );
+        }
         // senpi abort(): streaming aborts are carried by agent_end provenance; only gaps need session_abort.
         let streaming = self.is_streaming();
         let had_retry_backoff = self.state().retry_abort_controller.is_some();
@@ -11707,8 +12352,10 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
-        self.state().user_aborted = true;
-        self.state().abort_source = Some(maho_ext_api::AbortSource::User);
+        if !system {
+            self.state().user_aborted = true;
+        }
+        self.state().abort_source = Some(source);
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
             signal.abort();
         }
@@ -11738,7 +12385,7 @@ impl AgentSession {
             && self
                 .state()
                 .abort_provenance
-                .join_open_boundary(maho_ext_api::AbortSource::User)
+                .join_open_boundary(source)
                 .is_some()
         {
             // senpi#4054 (ce3cc093a4): signal the raw subscriber holding the core's finalization at
@@ -11749,19 +12396,14 @@ impl AgentSession {
             return None;
         }
         if in_flight.is_some() {
-            let joined = self
-                .state()
-                .abort_provenance
-                .join(maho_ext_api::AbortSource::User, streaming);
+            let joined = self.state().abort_provenance.join(source, streaming);
             if joined.abort_current_agent {
                 self.agent.abort(None);
             }
             return Some(should_emit_abort);
         }
         if streaming {
-            self.state()
-                .abort_provenance
-                .begin(maho_ext_api::AbortSource::User);
+            self.state().abort_provenance.begin(source);
         }
         if !keep_queued {
             self.agent.suppress_queued_message_drain();
@@ -11776,6 +12418,16 @@ impl AgentSession {
     }
 
     async fn finish_user_abort(&self, should_emit_abort: bool) {
+        self.finish_abort(should_emit_abort, None).await;
+    }
+
+    /// `cause` is `Some` for a host shutdown; the emitted `session_abort` then carries system
+    /// provenance and the host-shutdown cause (senpi#6194).
+    async fn finish_abort(
+        &self,
+        should_emit_abort: bool,
+        cause: Option<maho_ext_api::HostShutdownCause>,
+    ) {
         let wait = lock(&self.user_abort_wait).clone();
         if let Some(wait) = wait {
             wait.clone().await;
@@ -11788,9 +12440,19 @@ impl AgentSession {
             }
         }
         if should_emit_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            let (abort_source, abort_cause) = match cause {
+                Some(cause) => (Some(maho_ext_api::AbortSource::System), Some(cause)),
+                None => (None, None),
+            };
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            });
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
         self.note_stopped_run_ended();
@@ -12209,6 +12871,9 @@ impl AgentSession {
             reason: compact_reason,
             request_id: Some(request_id.clone()),
         });
+        let _compact = crate::delivery_timing::begin_delivery_operation(
+            crate::delivery_timing::DeliveryOperation::Compact,
+        );
         let revision = self.message_revision();
         let request_id = self.state().compaction_lifecycle.begin(
             crate::compaction::lifecycle::BeginCompactionOperation {
@@ -12656,9 +13321,16 @@ impl AgentSession {
             .cloned()
             .unwrap_or(Value::Null);
         let simulated_id = format!("simulated-{}", uuid::Uuid::new_v4());
-        branch.push(serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
+        let mut simulated = serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
             "timestamp":"1970-01-01T00:00:00.000Z","summary":result.summary,
-            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details}));
+            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details});
+        // The appended entry pins the session's first user message (oh-my-openagent#9570), so the overflow check counts it.
+        if let Some(pin) = self.with_session_manager(|manager| {
+            manager.brief_before_kept_window(&result.first_kept_entry_id)
+        }) {
+            simulated["firstUserMessage"] = pin;
+        }
+        branch.push(simulated);
         let context = crate::session_manager::build_session_context(&branch, Some(&simulated_id));
         let tokens = context
             .messages
@@ -14635,6 +15307,7 @@ impl AgentSession {
                             .map(|state| state.original_selector.clone());
                     }
                     if !switched && let Some(chain_key) = controller.exhausted_chain_key.clone() {
+                        self.state().run_limit.fallback_exhausted = true;
                         self.emit(AgentSessionEvent::RetryFallbackExhausted {
                             chain_key,
                             last_error: error.clone(),
@@ -14983,6 +15656,7 @@ impl AgentSession {
                         content: maho_ai::types::UserContent::Text("OK".to_owned()),
                         timestamp: session.fallback_now() as i64,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     })],
                     tools: None,
@@ -15400,6 +16074,25 @@ impl AgentSession {
         .await
     }
 
+    /// Session-only model selection with an optional requested reasoning effort (senpi#8700).
+    pub async fn set_session_model_with_thinking(
+        &self,
+        model: Model,
+        requested_thinking_level: Option<ModelThinkingLevel>,
+    ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        self.cancel_probe_back();
+        self.switch_model_with_thinking(
+            model,
+            false,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            None,
+            requested_thinking_level.map(|level| (Some(level), None)),
+            None,
+        )
+        .await
+    }
+
     fn reduce_for_switch_target(
         &self,
         model: &Model,
@@ -15467,78 +16160,71 @@ impl AgentSession {
             };
             summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
         }
-        let mut target = model.context_window.saturating_sub(overhead);
-        let mut last_cut = None;
-        while target >= 1_024 {
-            let cut = crate::compaction::compaction::find_cut_point(
-                &entries,
-                start,
-                entries.len(),
-                target as i64,
-            )
-            .first_kept_entry_index;
-            if last_cut != Some(cut) {
-                last_cut = Some(cut);
-                if let Some(id) = entries
-                    .get(cut)
-                    .and_then(|entry| entry["id"].as_str())
-                    .map(str::to_owned)
-                {
-                    let id = id.as_str();
-                    // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
-                    let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
-                        "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
-                    if let Some(pin) = crate::session_brief::pin_before_kept_window(&entries, id) {
-                        preview["firstUserMessage"] = pin;
-                    }
-                    entries.push(preview);
-                    let preview_messages = crate::session_manager::build_session_context(
-                        &entries,
-                        Some("__senpi_resume_slice_preview__"),
-                    )
-                    .messages;
-                    let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
-                    entries.pop();
-                    if after.saturating_add(overhead) <= model.context_window {
-                        // The restored context this slice replaces is the agent's, so its user turns name the reply
-                        // language (omo#11527).
-                        let restored: Vec<Value> = self
-                            .messages()
-                            .iter()
-                            .filter_map(|message| session_message_to_value(message).ok())
-                            .collect();
-                        let reply_language =
-                            crate::compaction_reply_language::compaction_reply_language_fields(
-                                &restored,
-                            );
-                        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
-                            crate::session_manager::CompactionEntryExtras {
-                                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
-                                reply_language: Some(reply_language),
-                                ..Default::default()
-                            }));
-                        let context =
-                            self.with_session_manager(|manager| manager.current_context());
-                        self.agent.set_messages(
-                            context
-                                .messages
-                                .into_iter()
-                                .map(session_message_from_value)
-                                .collect::<Result<_, _>>()
-                                .map_err(|error| error.to_string())?,
-                        );
-                        self.state().message_revision += 1;
-                        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-                            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-                        return Ok(charged(after));
-                    }
-                }
+        // `(cut, first kept entry id, tokens left)` when the slice that keeps `branch[cut..]` fits
+        // the target's window.
+        let fit = |branch: &mut Vec<Value>, cut: usize| -> Option<(usize, String, u64)> {
+            let id = branch
+                .get(cut)
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)?;
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
+            let parent_id = branch.last().map(|entry| entry["id"].clone());
+            let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
+                "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+            if let Some(pin) = crate::session_brief::pin_before_kept_window(branch.as_slice(), &id)
+            {
+                preview["firstUserMessage"] = pin;
             }
-            target /= 2;
-        }
-        Ok(charged(measured))
+            branch.push(preview);
+            let preview_messages = crate::session_manager::build_session_context(
+                branch.as_slice(),
+                Some("__senpi_resume_slice_preview__"),
+            )
+            .messages;
+            let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
+            branch.pop();
+            (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
+        };
+        let keep_budget = model.context_window.saturating_sub(overhead);
+        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
+            &mut entries,
+            start,
+            keep_budget as f64,
+            1.0,
+            fit,
+        ) else {
+            return Ok(charged(measured));
+        };
+        let id = id.as_str();
+        // The restored context this slice replaces is the agent's, so its user turns name the reply
+        // language (omo#11527).
+        let restored: Vec<Value> = self
+            .messages()
+            .iter()
+            .filter_map(|message| session_message_to_value(message).ok())
+            .collect();
+        let reply_language =
+            crate::compaction_reply_language::compaction_reply_language_fields(&restored);
+        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
+            crate::session_manager::CompactionEntryExtras {
+                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
+                reply_language: Some(reply_language),
+                ..Default::default()
+            }));
+        let context = self.with_session_manager(|manager| manager.current_context());
+        self.agent.set_messages(
+            context
+                .messages
+                .into_iter()
+                .map(session_message_from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        self.state().message_revision += 1;
+        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
+            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        Ok(charged(after))
     }
 
     /// Charges a transcript at a stored admission ratio (senpi#3447): summary tokens count at
@@ -15666,6 +16352,7 @@ impl AgentSession {
         {
             return Err(refusal);
         }
+        let requested_thinking_level = favorite_thinking.as_ref().and_then(|(level, _)| *level);
         let previous = self.model();
         let context_changed = !models_are_equal(Some(&previous), Some(&model))
             || previous.context_window != model.context_window
@@ -15706,6 +16393,7 @@ impl AgentSession {
                     model: model.clone(),
                     budget: budget.clone(),
                     persist_default,
+                    requested_thinking_level,
                     notice: notice.clone(),
                     switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                     effect_id: effect_id.map(str::to_owned),
@@ -15841,6 +16529,7 @@ impl AgentSession {
                             model: model.clone(),
                             budget: post_hook_budget.clone(),
                             persist_default,
+                            requested_thinking_level,
                             notice: notice.clone(),
                             switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                             effect_id: effect_id.map(str::to_owned),
@@ -16068,6 +16757,7 @@ impl AgentSession {
                         model: model.clone(),
                         budget: budget.clone(),
                         persist_default: true,
+                        requested_thinking_level: None,
                         notice: notice.clone(),
                         switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                         effect_id: None,
@@ -16345,6 +17035,7 @@ impl AgentSession {
                     model,
                     budget,
                     persist_default: false,
+                    requested_thinking_level: None,
                     notice: "Resume compaction required before the first provider request".into(),
                     switch_token_scale: 1.0,
                     effect_id: None,
@@ -18061,10 +18752,37 @@ impl AgentSession {
         exclude_from_context: bool,
         id: Option<String>,
     ) -> Result<maho_tools::bash_executor::BashResult, String> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, false)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// senpi connection-handler `bash` (senpi#8554): [`Self::execute_user_bash`] for an RPC client. A retained
+    /// session can outlive its worktree, so its cwd is checked first and refused typed (`missing_cwd` or
+    /// `not_directory`); operations an extension supplied may run remotely and skip the check.
+    pub async fn execute_user_bash_in_session_cwd(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, true)
+            .await
+    }
+
+    async fn run_user_bash(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+        check_cwd: bool,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
         // A session the host marked restrictive (a role policy that withholds bash) runs no terminal
         // command, client-submitted user bash included. Plain tool exclusions restrict only the model.
         if self.state().user_bash_denied {
-            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".to_owned());
+            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".into());
         }
         match self.user_bash_hook(command, exclude_from_context).await? {
             maho_ext_api::EventResult::UserBash {
@@ -18075,15 +18793,36 @@ impl AgentSession {
                 Ok(result)
             }
             maho_ext_api::EventResult::UserBash {
-                operations,
+                operations: Some(operations),
                 result: None,
-            } => {
-                self.execute_bash(command, on_chunk, exclude_from_context, id, operations)
-                    .await
-            }
+            } => self
+                .execute_bash(
+                    command,
+                    on_chunk,
+                    exclude_from_context,
+                    id,
+                    Some(operations),
+                )
+                .await
+                .map_err(SessionSwitchFailure::from),
             _ => {
+                if check_cwd {
+                    let (session_cwd, session_file) = self.with_session_manager(|manager| {
+                        (
+                            manager.cwd().to_owned(),
+                            manager.session_file().map(str::to_owned),
+                        )
+                    });
+                    crate::session_cwd::assert_session_cwd_exists_async(
+                        &session_cwd,
+                        session_file.as_deref(),
+                        &self.cwd(),
+                    )
+                    .await?;
+                }
                 self.execute_bash(command, on_chunk, exclude_from_context, id, None)
                     .await
+                    .map_err(SessionSwitchFailure::from)
             }
         }
     }
@@ -20127,6 +20866,17 @@ impl AgentSession {
         self.agent.is_streaming()
     }
 
+    pub fn streaming_client_message_id(&self) -> Option<String> {
+        self.agent
+            .state()
+            .streaming_message
+            .as_ref()
+            .and_then(|message| match message.try_as_llm() {
+                Some(maho_ai::types::Message::User(user)) => user.client_message_id.clone(),
+                _ => None,
+            })
+    }
+
     pub fn is_idle(&self) -> bool {
         !self.agent.is_streaming_or_has_pending_tool_calls()
             && !self.work_barrier.has_active_work()
@@ -20529,6 +21279,7 @@ impl AgentSession {
             }))
         });
         let mut options = ToolDispatcherOptions::new(runtime);
+        options.cwd = Some(cwd.to_owned());
         let notify_logger = session_logger.clone();
         options.notify = Some(Arc::new(move |event, data| {
             notify_logger.info(event, data.as_ref());
@@ -23391,8 +24142,25 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        let _ = self
+            .state()
+            .run_limit
+            .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
         // senpi `_takeRunFallbackExhaustion`: the run's fallback-exhausted report belongs to that run only.
         self.state().run_fallback_exhausted = false;
+        let ended_lifecycle_run = {
+            let mut ledger = lock(&self.lifecycle);
+            if ledger.run_active {
+                ledger.run_active = false;
+                true
+            } else {
+                false
+            }
+        };
+        if ended_lifecycle_run {
+            self.clear_tool_barrier();
+            self.refresh_lifecycle();
+        }
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -23411,9 +24179,15 @@ impl AgentSession {
         // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
         let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
         if late_user_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
         let batch =
             lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
@@ -23502,9 +24276,15 @@ impl AgentSession {
     async fn emit_late_user_abort(&self) {
         let joined = self.state().abort_provenance.take_late_user_join();
         if joined {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
     }
 
@@ -23993,13 +24773,18 @@ impl AgentSession {
         self.record_repository_identity().await;
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(event))
             .await;
-        if let Some(file) = self
-            .with_session_manager(|manager| manager.session_file().map(std::path::PathBuf::from))
-        {
+        let (restore_file, malformed_move_id) = self.with_session_manager(|manager| {
+            (
+                manager.session_file().map(std::path::PathBuf::from),
+                manager.malformed_move_id_at_load(),
+            )
+        });
+        if let Some(file) = restore_file {
             let session = self.clone();
             if let Err(error_message) =
                 crate::session_move::extension_state::restore_moved_state_with_mark(
                     &file,
+                    Some(malformed_move_id),
                     move |delivery| async move {
                         session
                             .emit_session_move(
@@ -24060,9 +24845,16 @@ impl AgentSession {
                 Ok(()) | Err(_) => {}
             }
         }
+        let reopened_drained = lock(&self.engine_turn_hold)
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_some();
         let continue_restart: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
             Box::pin(self.continue_after_host_restart());
         continue_restart.await;
+        if reopened_drained {
+            lock(&self.hand_over).reopened_drained = true;
+            self.run_handed_over_input();
+        }
     }
 
     /// Whether the first extension lifecycle dispatch has completed.
@@ -24936,6 +25728,7 @@ impl AgentSession {
                 crate::peer_delivery_hold::holds_keeping_peer_delivery(
                     &hold.holds(),
                     self.requires_human_continuation(),
+                    self.draining_here.load(Ordering::SeqCst),
                 )
             } else {
                 Vec::new()
@@ -25311,12 +26104,25 @@ impl AgentSession {
         user_abort_generation: u64,
         released: Option<ReleasedWakeAdmit>,
     ) -> Result<bool, String> {
+        use crate::delivery_timing::{
+            DeliveryGate, DeliveryPhase, begin_delivery_phase, delivery_gate,
+        };
         let (held_messages, held_ids) = Box::pin(self.take_held_input_messages()).await?;
         let _held_reservation = HeldInputReservation {
             session: self.clone(),
             ids: held_ids.clone(),
         };
-        let _admission = self.prompt_admission.lock().await;
+        // senpi deliveryIdOf: only validated session-control metadata proves delivery.
+        let delivery = message.role == "custom" && custom_delivery_id(&message).is_some();
+        let _admission = match self.prompt_admission.try_lock() {
+            Ok(admission) => admission,
+            Err(_) => {
+                let _settled = delivery
+                    .then(|| begin_delivery_phase(DeliveryPhase::ExistingWork))
+                    .flatten();
+                self.prompt_admission.lock().await
+            }
+        };
         let _work = self.work_barrier.begin();
         let app_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
             message.clone(),
@@ -25361,7 +26167,12 @@ impl AgentSession {
         messages.push(app_message.clone());
         self.state().trigger_turn_admission_abort_generation = Some(user_abort_generation);
         let admitted: Result<bool, String> = async {
-            self.revalidate_continuation_admission(false).await?;
+            delivery_gate(
+                delivery,
+                DeliveryGate::PrePrompt,
+                Box::pin(self.revalidate_continuation_admission(false)),
+            )
+            .await?;
             let prompt = match &message.content {
                 maho_agent::harness::messages::CustomMessageContent::Text(text) => text.clone(),
                 maho_agent::harness::messages::CustomMessageContent::Blocks(blocks) => blocks
@@ -25374,7 +26185,7 @@ impl AgentSession {
             };
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
-            let before = {
+            let before_agent_start = Box::pin(async {
                 let mut runner = self.extension_runner.lock().await.clone();
                 match runner.as_mut() {
                     Some(runner) => runner
@@ -25382,36 +26193,27 @@ impl AgentSession {
                             prompt,
                             images: None,
                             system_prompt: base_system_prompt,
-                            // senpi deliveryIdOf: only validated session-control metadata proves delivery.
-                            trigger: if message.role == "custom"
-                                && message.custom_type == "session_control_delivery"
-                                && message.details.as_ref().is_some_and(|details| {
-                                    details.get("delivery_id").is_some_and(Value::is_string)
-                                        && details.get("source").and_then(Value::as_str)
-                                            == Some("session_control")
-                                        && matches!(
-                                            details.get("deliverAs").and_then(Value::as_str),
-                                            Some("steer" | "followUp")
-                                        )
-                                }) {
-                                "delivery"
-                            } else {
-                                "extension"
-                            }
-                            .into(),
+                            trigger: if delivery { "delivery" } else { "extension" }.into(),
                             preview: false,
                             system_prompt_options: self.extension_system_prompt_options(),
                         })
                         .await
-                        .map_err(|error| error.to_string())?,
-                    None => None,
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
                 }
-            };
+            });
+            let before =
+                delivery_gate(delivery, DeliveryGate::BeforeAgentStart, before_agent_start).await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
                 return Ok(false);
             }
             self.apply_before_agent_start_result(&mut messages, before, prompt_index)?;
-            self.enforce_final_provider_admission(&messages).await?;
+            delivery_gate(
+                delivery,
+                DeliveryGate::Final,
+                Box::pin(self.enforce_final_provider_admission(&messages)),
+            )
+            .await?;
             Ok::<bool, String>(
                 user_abort_generation == self.user_abort_generation.load(Ordering::SeqCst),
             )
@@ -25547,6 +26349,7 @@ impl AgentSession {
                 maho_ai::utils::diagnostics::now_ms(),
             );
         }
+        lock(&self.inner.provider_wait_timing).observe(&event);
         let carrier = match &event {
             AgentSessionEvent::Agent(event) => self.observe_recovery(event),
             _ => None,
@@ -28707,13 +29510,14 @@ fn make_user_message(
     client_message_id: Option<String>,
     details: Option<Value>,
 ) -> AgentMessage {
-    make_user_message_with_media(text, images, client_message_id, details, Vec::new())
+    make_user_message_with_media(text, images, client_message_id, None, details, Vec::new())
 }
 
 fn make_user_message_with_media(
     text: &str,
     images: Option<Vec<ImageContent>>,
     client_message_id: Option<String>,
+    client_turn_id: Option<String>,
     details: Option<Value>,
     media: Vec<maho_ai::types::ContentBlock>,
 ) -> AgentMessage {
@@ -28734,6 +29538,7 @@ fn make_user_message_with_media(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),
         client_message_id,
+        client_turn_id,
         details,
     })
     .into()

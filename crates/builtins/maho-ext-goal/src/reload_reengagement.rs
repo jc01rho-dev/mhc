@@ -17,7 +17,7 @@ pub async fn reengage_goal_after_reload<E>(
     notify_suppressed: impl FnOnce(u64) -> Result<(), E>,
     queue_continuation: impl AsyncFnOnce() -> Result<(), E>,
 ) -> Result<ReloadReengagementOutcome, E> {
-    if goal.status != GoalStatus::Active {
+    if goal.status != GoalStatus::Active || goal.continuation_stopped_at.is_some() {
         return Ok(ReloadReengagementOutcome::SkippedInactive);
     }
     if has_active_wake_sources() {
@@ -47,6 +47,22 @@ mod tests {
             || panic!("inactive history read"),
             |_| panic!("inactive notice"),
             async || panic!("inactive queue"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, ReloadReengagementOutcome::SkippedInactive);
+    }
+    #[tokio::test]
+    async fn stopped_active_goal_never_reads_channels_or_queues() {
+        let mut stopped = goal(GoalStatus::Active);
+        stopped.continuation_stopped_at = Some(1);
+        let result = reengage_goal_after_reload::<()>(
+            &stopped,
+            || panic!("stopped channel read"),
+            |_| panic!("stopped rearm"),
+            || panic!("stopped history read"),
+            |_| panic!("stopped notice"),
+            async || panic!("stopped queue"),
         )
         .await
         .unwrap();

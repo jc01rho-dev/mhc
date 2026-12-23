@@ -1,14 +1,16 @@
 use super::args::Args;
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
 pub struct InitialMessageResult {
     pub initial_message: Option<String>,
     pub initial_images: Option<Vec<ImageContent>>,
+    pub initial_content: Option<Vec<ContentBlock>>,
     pub initial_title_prompt: Option<String>,
 }
 pub fn build_initial_message(
     parsed: &mut Args,
     file_text: Option<&str>,
     file_images: Option<Vec<ImageContent>>,
+    file_content: Option<Vec<ContentBlock>>,
     stdin_content: Option<&str>,
 ) -> InitialMessageResult {
     let mut parts = Vec::new();
@@ -34,6 +36,7 @@ pub fn build_initial_message(
     InitialMessageResult {
         initial_message: (!parts.is_empty()).then(|| parts.join("")),
         initial_images: file_images.filter(|images| !images.is_empty()),
+        initial_content: file_content.filter(|content| !content.is_empty()),
         initial_title_prompt: title,
     }
 }

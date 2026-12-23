@@ -33,18 +33,8 @@ impl IdentityGuard {
         Ok(Self { dirs, files })
     }
 
-    pub fn dir_strings(&self) -> Vec<String> {
-        self.dirs
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    pub fn file_strings(&self) -> Vec<String> {
-        self.files
-            .paths()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect()
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.files.paths().map(Path::to_path_buf).collect()
     }
 
     /// Whether a canonical candidate, whose metadata is `info`, lies in an identity directory or is an identity file, by

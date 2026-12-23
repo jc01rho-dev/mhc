@@ -24,6 +24,55 @@ impl SenpiModelRegistry for NativeMemoryModelRegistry {
             .find(provider, id)
             .and_then(|model| serde_json::to_value(model).ok())
     }
+    fn catalog_refresh_supported(&self) -> bool {
+        self.0.catalog_refresh_supported()
+    }
+    fn refresh_catalog_blocking(
+        &self,
+        options: senpi_task::host::CatalogRefreshOptions,
+    ) -> Result<senpi_task::host::CatalogRefreshReport, senpi_task::host::HostError> {
+        let registry = std::sync::Arc::clone(&self.0);
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(
+                    move || -> Result<maho_ext_api::ModelsRefreshResult, String> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())?;
+                        runtime.block_on(async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(15_000),
+                                registry.refresh(maho_ext_api::ModelsRefreshOptions {
+                                    allow_network: Some(options.allow_network),
+                                    force: Some(options.force),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "model catalog refresh timed out after 15000ms".to_string()
+                            })?
+                            .map_err(|failure| failure.message)
+                        })
+                    },
+                )
+                .join()
+        });
+        match joined {
+            Ok(Ok(result)) => Ok(senpi_task::host::CatalogRefreshReport {
+                errors: result
+                    .errors
+                    .into_iter()
+                    .map(|(provider, error)| (provider, error.message))
+                    .collect(),
+            }),
+            Ok(Err(message)) => Err(senpi_task::host::HostError { message }),
+            Err(_) => Err(senpi_task::host::HostError {
+                message: "catalog refresh worker panicked".to_string(),
+            }),
+        }
+    }
 }
 pub fn resolve_native_memory_model_registry(
     context: &maho_ext_api::ExtensionContext,

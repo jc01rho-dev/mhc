@@ -350,24 +350,34 @@ pub fn read_drain_watch(file: &Path) -> Option<u32> {
         .filter(|pid| *pid > 0)?;
     u32::try_from(pid).ok()
 }
-/// The relay file a SUPERVISED host child polls, derived from what its supervisor told it at spawn (daemon
-/// directory + instance id). A host started bare has no supervisor to relay anything.
-pub fn host_child_drain_request_file(
+/// Where the supervisor's relay goes when its generation directory cannot take it (senpi#7044): `supervisor_dir` is the
+/// private directory only that supervisor writes, which its host child is told at spawn.
+pub fn supervisor_drain_relay_file(supervisor_dir: &Path) -> PathBuf {
+    supervisor_dir.join("host-drain-request.json")
+}
+
+/// The generation a supervised host child belongs to: its relay file, and the drain request its supervisor reads.
+pub fn host_child_generation(
     env: &std::collections::HashMap<String, String>,
-) -> Option<PathBuf> {
+) -> Option<crate::host_daemon_paths::HostGenerationPaths> {
     let daemon_dir = env
         .get(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
         .filter(|value| !value.is_empty())?;
     let instance_id = env
         .get(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
         .filter(|value| !value.is_empty())?;
-    Some(
-        crate::host_daemon_paths::generation_paths(
-            &crate::host_daemon_paths::host_daemon_directory_paths(Path::new(daemon_dir)),
-            instance_id,
-        )
-        .child_drain_request_file,
-    )
+    Some(crate::host_daemon_paths::generation_paths(
+        &crate::host_daemon_paths::host_daemon_directory_paths(Path::new(daemon_dir)),
+        instance_id,
+    ))
+}
+
+/// The relay file a SUPERVISED host child polls, derived from what its supervisor told it at spawn (daemon
+/// directory + instance id). A host started bare has no supervisor to relay anything.
+pub fn host_child_drain_request_file(
+    env: &std::collections::HashMap<String, String>,
+) -> Option<PathBuf> {
+    host_child_generation(env).map(|generation| generation.child_drain_request_file)
 }
 
 #[cfg(test)]

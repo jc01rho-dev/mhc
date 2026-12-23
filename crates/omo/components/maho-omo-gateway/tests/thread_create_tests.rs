@@ -60,6 +60,8 @@ fn host_session(route: &str, durable: &str, name: Option<&str>, cwd: &str) -> Th
         status: Some(HostSessionStatus::Open),
         kind: None,
         archived: false,
+        dormant: false,
+        busy_turn: false,
         activity: None,
         error_code: None,
         turn_id: None,

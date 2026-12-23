@@ -19,8 +19,8 @@ use crate::runners::in_process::child_loader::{
     ChildResourceLoaderOptions, create_child_resource_loader,
 };
 use crate::runners::in_process::child_options::{
-    ChildSessionOptions, HostHandle, build_child_session_options, require_child_session_dir,
-    resolve_member_scoped_tool_names,
+    ChildSessionOptions, HostHandle, build_child_session_options, create_child_session_manager,
+    require_child_session_dir, resolve_member_scoped_tool_names,
 };
 use crate::runners::in_process::runner_error::RunnerError;
 use crate::runners::in_process::runtime_fallback_settings::ChildRetryOverride;
@@ -49,6 +49,10 @@ pub struct ChildSpec {
     pub workpool_state_dir: Option<String>,
     /// Mandatory in practice; `None` models a legacy persisted spec.
     pub session_dir: Option<String>,
+    /// A background child that keeps no transcript (senpi#8850): it runs on an in-memory session,
+    /// so it leaves no session record of its own. Such a child is never revived. `false` keeps the
+    /// persisted session every existing caller uses (`ChildSpec.ephemeralSession`).
+    pub ephemeral_session: bool,
     pub agent_dir: Option<String>,
     pub auth_storage: Option<HostHandle>,
     pub model_registry: Option<HostHandle>,
@@ -203,9 +207,8 @@ impl InProcessRunner {
             root_session_id: spec.root_session_id.clone(),
             task_id: spec.task_id.clone(),
         };
-        let mut session_manager =
-            ChildSessionManager::create_with_spawned_by(&spec.cwd, session_dir, Some(spawned_by))
-                .map_err(|error| {
+        let mut session_manager = create_child_session_manager(spec, session_dir, Some(spawned_by))
+            .map_err(|error| {
                 create_failed(HostError {
                     message: error.to_string(),
                 })

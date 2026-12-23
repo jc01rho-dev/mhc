@@ -1053,6 +1053,9 @@ fn prompt_options_to_wire(options: &maho_core::agent_session::PromptOptions) -> 
     if let Some(images) = &options.images {
         value["images"] = serde_json::to_value(images).unwrap_or(serde_json::Value::Null);
     }
+    if !options.media.is_empty() {
+        value["content"] = serde_json::to_value(&options.media).unwrap_or(serde_json::Value::Null);
+    }
     if let Some(behavior) = options.streaming_behavior {
         value["streamingBehavior"] = match behavior {
             maho_ext_api::StreamingBehavior::Steer => "steer",

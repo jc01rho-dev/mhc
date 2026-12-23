@@ -26,6 +26,10 @@ pub mod select_list_tests;
 #[cfg(target_os = "linux")]
 #[path = "terminal_pty.rs"]
 pub mod terminal_pty;
+#[path = "terminal_title_frame.rs"]
+pub mod terminal_title_frame;
+#[path = "text_box_reuse_tests.rs"]
+pub mod text_box_reuse_tests;
 #[path = "tui_lifecycle_tests.rs"]
 pub mod tui_lifecycle_tests;
 #[path = "tui_main_screen_mouse.rs"]

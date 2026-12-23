@@ -247,6 +247,7 @@ impl WorkerSessionRegistry {
                     retain_on_disconnect: false,
                     reservation_key: profile.session_path.clone(),
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,
@@ -538,6 +539,7 @@ impl WorkerSessionRegistry {
                         retain_on_disconnect: retain,
                         reservation_key: None,
                         writing: true,
+                        close_cause: None,
                     },
                     identity: crate::session_registry::session_identity(&stored),
                     cwd: profile.runtime.cwd.clone(),
@@ -752,12 +754,24 @@ impl WorkerSessionRegistry {
             output: Box::new(move |record, connection| (output_routes.output)(record, connection)),
             request_close: Box::new(move || (close_routes.request_close)()),
             failure: Box::new(move |error| {
-                if let Some(state) = failure.upgrade() {
+                let closing = if let Some(state) = failure.upgrade() {
                     let mut state = lock(&state);
+                    let closing = state
+                        .entries
+                        .get(&failure_handle)
+                        .is_some_and(|entry| entry.close.state == RpcSessionState::Closing);
                     if let Some(entry) = state.entries.get_mut(&failure_handle) {
                         entry.failure = Some(error.to_owned());
                     }
-                    set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    if !closing {
+                        set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    }
+                    closing
+                } else {
+                    false
+                };
+                if closing {
+                    return;
                 }
                 eprintln!("senpi rpc session {failure_handle} quarantined: {error}");
                 (failure_routes.failure)(error);
@@ -772,7 +786,11 @@ impl WorkerSessionRegistry {
                     {
                         hook(state.entries.len());
                     }
-                    entry.and_then(|entry| entry.failure)
+                    entry.and_then(|entry| {
+                        (entry.close.state != RpcSessionState::Closing)
+                            .then_some(entry.failure)
+                            .flatten()
+                    })
                 });
                 if let Some(error) = failure {
                     (exit_routes.terminal_failure)(&error);
@@ -818,17 +836,17 @@ impl WorkerSessionRegistry {
     }
     /// Asks the worker to leave and waits for its actual exit; the grace deadline quarantines it.
     pub async fn close_marked(&self, handle: &str) -> Result<(), RpcSessionRegistryError> {
-        let worker = {
+        let close = {
             let state = lock(&self.state);
             state
                 .entries
                 .get(handle)
                 .filter(|entry| entry.close.state == RpcSessionState::Closing)
-                .map(|entry| Arc::clone(&entry.worker))
+                .map(|entry| (Arc::clone(&entry.worker), entry.close.close_cause))
         };
-        let worker =
-            worker.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
-        worker.close(self.close_grace_ms).await;
+        let (worker, cause) =
+            close.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+        worker.close(self.close_grace_ms, cause).await;
         Ok(())
     }
     pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
@@ -951,6 +969,7 @@ mod tests {
                     retain_on_disconnect: true,
                     reservation_key: None,
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,
@@ -1190,5 +1209,44 @@ mod tests {
                 .assert_durable_id_available("dup-id", Some("rpc-2"))
                 .is_ok()
         );
+    }
+
+    // A worker that fails while its session is closing dies as part of that close: it is not quarantined and no client
+    // hears a failure. The same failure of an open session is both.
+    #[test]
+    fn a_worker_failure_is_reported_only_when_its_session_is_not_closing() {
+        for (state, after, reported) in [
+            (RpcSessionState::Closing, RpcSessionState::Closing, false),
+            (RpcSessionState::Open, RpcSessionState::Quarantined, true),
+        ] {
+            let registry = registry_with_entry(state, 1);
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let (failed, ended) = (Arc::clone(&heard), Arc::clone(&heard));
+            let callbacks = registry.callbacks(
+                "rpc-1",
+                WorkerRoutes {
+                    output: Box::new(|_, _| {}),
+                    request_close: Box::new(|| {}),
+                    failure: Box::new(move |error| {
+                        lock(&failed).push(format!("failure: {error}"));
+                    }),
+                    terminal_failure: Box::new(move |error| {
+                        lock(&ended).push(format!("terminal: {error}"));
+                    }),
+                    security: None,
+                    presenters: None,
+                },
+            );
+            (callbacks.failure)("boom");
+            assert_eq!(lock(&registry.state).entries["rpc-1"].close.state, after);
+            (callbacks.exit)();
+            assert_eq!(registry.size(), 0);
+            let expected: &[&str] = if reported {
+                &["failure: boom", "terminal: boom"]
+            } else {
+                &[]
+            };
+            assert_eq!(*lock(&heard), expected);
+        }
     }
 }

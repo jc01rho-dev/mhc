@@ -91,6 +91,8 @@ pub struct Lexer {
     pub state: State,
     pub inline_queue: Vec<InlineEntry>,
     pub inline_prefix: super::markdown_lexer_inline::InlinePrefixState,
+    /// Whether the setext-heading rule may match; see [`Lexer::lex_with_options`].
+    setext_underline_possible: bool,
 }
 
 impl Default for Lexer {
@@ -509,10 +511,22 @@ impl Lexer {
             },
             inline_queue: Vec::new(),
             inline_prefix: super::markdown_lexer_inline::InlinePrefixState::default(),
+            setext_underline_possible: true,
         }
     }
 
     pub fn lex(&mut self, source: &str) -> Vec<Token> {
+        self.lex_with_options(source, true)
+    }
+
+    /// `setext_underline_possible` false skips the setext-heading rule, for a source whose lines
+    /// cannot hold an underline (senpi `MarkdownLexOptions.setextUnderlinePossible`).
+    pub fn lex_with_options(
+        &mut self,
+        source: &str,
+        setext_underline_possible: bool,
+    ) -> Vec<Token> {
+        self.setext_underline_possible = setext_underline_possible;
         let mut src = String::new();
         let mut chars = source.chars().peekable();
         while let Some(character) = chars.next() {
@@ -696,7 +710,9 @@ impl Lexer {
                 continue;
             }
 
-            if let Some(token) = self.tokenizer_lheading(src) {
+            if self.setext_underline_possible
+                && let Some(token) = self.tokenizer_lheading(src)
+            {
                 src = advance(src, token.raw());
                 tokens.push(token);
                 continue;

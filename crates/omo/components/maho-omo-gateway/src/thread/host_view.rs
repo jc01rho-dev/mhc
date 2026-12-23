@@ -28,6 +28,11 @@ pub struct ThreadHostSession {
     pub kind: Option<String>,
     /// The session file's archived flag; an engine from before `set_session_archived` lists none.
     pub archived: bool,
+    /// A parked session the endpoint keeps only a wake handle for (`session_dormant.rs`): not a live
+    /// engine session, and read from its file instead (#16767).
+    pub dormant: bool,
+    /// Whether a turn is in flight on the session (`busyTurn` on the listing, or a live TUI heartbeat).
+    pub busy_turn: bool,
     /// What the session is doing (senpi#6688); an older engine lists only `running` | `idle`, or none.
     pub activity: Option<String>,
     pub error_code: Option<String>,
@@ -76,6 +81,8 @@ impl ThreadHostSession {
                 .get("archived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            dormant: value.get("dormant").and_then(Value::as_bool) == Some(true),
+            busy_turn: value.get("busyTurn").and_then(Value::as_bool) == Some(true),
             activity: text("activity"),
             error_code: text("error_code"),
             turn_id: text("turn_id"),

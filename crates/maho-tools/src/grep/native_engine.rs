@@ -13,11 +13,21 @@ pub async fn search(
         ));
     }
     let guard = super::roots::IdentityGuard::load().await?;
-    let (identities, excluded_directories) = (guard.file_strings(), guard.dir_strings());
+    let (identities, mut excluded_directories) = (guard.file_paths(), guard.dirs);
     let cancel = maho_grep::CancelToken::new(request.timeout_ms);
     let aborted = std::sync::Arc::clone(&cancel.aborted);
+    for path in &request.paths {
+        let policy = maho_machine_ops::identity_walk(std::path::Path::new(path))
+            .await
+            .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?;
+        for dir in policy.dirs {
+            if !excluded_directories.contains(&dir) {
+                excluded_directories.push(dir);
+            }
+        }
+    }
     let mut operation = tokio::task::spawn_blocking(move || {
-        maho_grep::search_guarded(&request, &cancel, &identities, &excluded_directories)
+        maho_grep::search_filtered(&request, &cancel, &identities, &excluded_directories)
     });
     tokio::select! {
         result = &mut operation => result.map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))?,

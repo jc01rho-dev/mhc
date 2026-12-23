@@ -136,6 +136,9 @@ fn compose_task_engine_parts(
     now: Option<senpi_task::lifecycle::context::NowFn>,
     resolve_config: Option<crate::planner::ResolveOmoConfig>,
 ) -> TaskEngine {
+    // Cloned before `deps.resolve_registry` moves into the planner; the spawn-plan catalog recheck
+    // (#16731) reads the same live registry through its refreshable runtime.
+    let model_catalog_registry = deps.resolve_registry.clone();
     let settings = deps
         .config
         .get("task")
@@ -305,6 +308,13 @@ fn compose_task_engine_parts(
     options.isolation_settings = isolation_settings;
     // Fork policy gate for omo #12010/#12761: absent or `true` keeps the parent-model rung.
     options.parent_model_fallback = settings["parent_model_fallback"].as_bool() != Some(false);
+    // omo #16731: a spawn planned as model_unavailable is confirmed against one live catalog
+    // refresh before the refusal stands. Registries without a refreshable runtime yield `None`,
+    // which leaves planning unchanged.
+    options.model_catalog = Some(Arc::new(move || {
+        let registry = model_catalog_registry()?;
+        senpi_task::senpi::refreshable_model_catalog(&registry)
+    }));
     let cloud_offload =
         senpi_task::manager::cloud_router::CloudOffloadConfig::from_config(&settings);
     let cloud_backend = Arc::new(

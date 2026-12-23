@@ -5,6 +5,7 @@
 
 pub mod alt_screen_search; // todo 7
 pub mod autocomplete; // todo 8
+pub mod bounded_cache; // senpi bounded-cache.ts (render caches under one shared budget)
 pub mod clipboard; // senpi clipboard.ts OSC 52 transport
 pub mod colors; // ledger sync-5152
 pub mod components; // todo 7-9

@@ -262,6 +262,31 @@ async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn native_grep_skips_a_hard_link_to_a_non_utf8_identity_rotation() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (_directory, root, service, _identity) = identity_root();
+    let rotation = service.join(std::ffi::OsString::from_vec(
+        b"device-identity.json.tmp.\xff".to_vec(),
+    ));
+    std::fs::write(&rotation, "device secret\n").expect("write rotation");
+    std::fs::hard_link(&rotation, root.join("rotation-alias.txt")).expect("link rotation");
+    std::fs::write(root.join("plain.txt"), "device visible\n").expect("write plain");
+    let grep = create_grep_tool_definition(root, GrepToolOptions::default());
+    let outcome = with_device_identity_directory(
+        Some(service),
+        run(&grep, json!({"pattern": "device", "path": "."})),
+    )
+    .await
+    .expect("search visible files");
+    let text = serde_json::to_string(&outcome.content).expect("json");
+    assert!(text.contains("plain.txt"), "{text}");
+    assert!(!text.contains("rotation-alias.txt"), "{text}");
+    assert!(!text.contains("device secret"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
     // Given: svc/ holds the identity and a notes file, alias.txt hard-links the identity, and plain files sort around it
     let (_directory, root, service, _identity) = identity_root();

@@ -38,6 +38,8 @@ pub struct RegisterRpcMonitorOptions {
     pub timeout_ms: Option<u64>,
     pub expires_at: Option<f64>,
     pub monitor_id: Option<String>,
+    /// Upstream `deliveryPaused`: a restored watch starts muted so nothing leaves before rearm.
+    pub delivery_paused: bool,
     pub agent_dir: std::path::PathBuf,
     /// Endpoint discovery override (tests); defaults to the endpoints registered under `agent_dir`.
     pub endpoints: Option<EndpointLister>,
@@ -322,7 +324,7 @@ impl RpcMonitorSource {
                     id: id.clone(),
                     monitor_id: Some(monitor_id.clone()),
                     description: options.description,
-                    paused: false,
+                    paused: options.delivery_paused,
                     started_at_ms: now,
                     command: None,
                     filter: filter_text,
@@ -425,6 +427,7 @@ mod tests {
             timeout_ms: Some(60_000),
             expires_at: None,
             monitor_id: Some("mon_RPC0000000000001".into()),
+            delivery_paused: false,
             agent_dir: "/tmp".into(),
             endpoints: Some(Arc::new(|| -> BoxFuture<Vec<String>> {
                 Box::pin(async { vec!["/tmp/h.sock".to_owned()] })

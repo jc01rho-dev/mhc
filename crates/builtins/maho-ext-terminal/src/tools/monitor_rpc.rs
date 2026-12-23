@@ -267,6 +267,7 @@ pub async fn create_rpc_monitor(
             timeout_ms,
             expires_at: persistent.then_some(ctx.now_ms + DURABLE_MONITOR_EXPIRY_MS as f64),
             monitor_id: None,
+            delivery_paused: false,
             agent_dir: ctx.agent_dir,
             endpoints: ctx.endpoints,
             opener: ctx.opener,

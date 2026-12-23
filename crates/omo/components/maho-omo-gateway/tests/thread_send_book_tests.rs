@@ -69,6 +69,7 @@ fn world() -> World {
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
         installed_engine_version: None,
+        on_read_failure: None,
         on_unexpected: None,
     }));
     let sdk = ThreadSdk::new(ThreadSdkOptions {
@@ -119,7 +120,10 @@ impl World {
     }
 
     fn rows(&self, thread: &str) -> usize {
-        self.store.list(Some(thread), None).expect("list").len()
+        self.store
+            .list(Some(thread), None, None)
+            .expect("list")
+            .len()
     }
 }
 

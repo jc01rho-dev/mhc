@@ -64,13 +64,12 @@ pub fn runaway_pause_summary(bash_id: &str, lines_per_minute: usize, minutes: us
 /// pagers, color libs) skip spinners and colors at the source, `GIT_EDITOR=true` makes an editor-less
 /// `git commit` abort instead of parking the PTY in an editor, and `GIT_TERMINAL_PROMPT=0` makes git
 /// fail fast instead of prompting for credentials nobody can type. Background sessions keep the
-/// user's real TERM and git settings for interactive apps.
+/// user's TERM, git editor and prompt settings. Both modes default unset PAGER and GIT_PAGER in the
+/// bash spawn context (`tools::bash::UNSET_PAGER_DEFAULTS`).
 pub const FOREGROUND_ENV_OVERRIDES: &[(&str, &str)] = &[
     ("NO_COLOR", "1"),
     ("TERM", "dumb"),
     ("COLORTERM", ""),
-    ("PAGER", "cat"),
-    ("GIT_PAGER", "cat"),
     ("GH_PAGER", "cat"),
     ("GIT_EDITOR", "true"),
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -234,10 +233,8 @@ mod tests {
                 ("COLORTERM", ""),
                 ("GH_PAGER", "cat"),
                 ("GIT_EDITOR", "true"),
-                ("GIT_PAGER", "cat"),
                 ("GIT_TERMINAL_PROMPT", "0"),
                 ("NO_COLOR", "1"),
-                ("PAGER", "cat"),
                 ("TERM", "dumb"),
             ])
         );

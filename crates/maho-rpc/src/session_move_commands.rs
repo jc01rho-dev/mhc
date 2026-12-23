@@ -30,7 +30,9 @@ fn status_wire(status: MoveStatus) -> Value {
         MoveStatus::AcceptedRevoked => json!({"state":"accepted","revoked":true}),
         MoveStatus::Accepted => json!({"state":"accepted"}),
         MoveStatus::Declined { reason } => json!({"state":"declined","reason":reason.as_str()}),
-        MoveStatus::Failed { reason } => json!({"state":"failed","reason":reason.as_str()}),
+        MoveStatus::Failed { reason } => {
+            json!({"state":"failed","reason":reason.as_str(),"final":true})
+        }
     }
 }
 
@@ -1143,6 +1145,17 @@ mod tests {
         assert_eq!(revoke["errorData"]["holders"]["self"], 1);
         assert_eq!(revoke["errorData"]["holders"]["other"], 0);
         assert_eq!(revoke["errorData"]["sessionId"], "sid-1");
+    }
+
+    #[test]
+    fn a_failed_move_record_is_answered_final_on_the_wire() {
+        let failed = MoveStatus::Failed {
+            reason: maho_core::session_move::move_ledger::FailReason::ImportFailed,
+        };
+        let expected = json!({"state": "failed", "reason": "import_failed", "final": true});
+        assert_eq!(status_wire(failed.clone()), expected);
+        assert_eq!(wire(MoveRecord::Status(failed)), expected);
+        assert!(status_wire(MoveStatus::Receiving).get("final").is_none());
     }
 
     #[test]

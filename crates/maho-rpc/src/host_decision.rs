@@ -7,6 +7,33 @@ use serde::Serialize;
 
 pub const HOST_PROTOCOL_VERSION: u32 = 1;
 pub const GENERATION_HANDOFF_CAPABILITY: &str = "generation_handoff";
+/// HOST capability (senpi#7044): this host can be handed off, and it grants every handoff itself: it drains only for
+/// `drain_for_handoff` presenting the grant `admit_handoff` issued on the same connection
+/// (`host_handoff_admission`), and ignores a bare SIGUSR1. It replaces `generation_handoff` on such a host, so a client
+/// from before the admission, which acts only on that name, never hands it off.
+pub const HANDOFF_ADMISSION_CAPABILITY: &str = "handoff_admission";
+
+/// How a host can be handed off: `Admitted` asks it for a grant and presents it back, `Legacy` (a host from before the
+/// admission) drains on SIGUSR1, and `None` is a host that cannot be handed off at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffSupport {
+    Admitted,
+    Legacy,
+}
+
+/// How a host can be handed off, by what it advertises (senpi `handoffSupport`).
+pub fn handoff_support(capabilities: &[String]) -> Option<HandoffSupport> {
+    if capabilities
+        .iter()
+        .any(|capability| capability == HANDOFF_ADMISSION_CAPABILITY)
+    {
+        return Some(HandoffSupport::Admitted);
+    }
+    capabilities
+        .iter()
+        .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY)
+        .then_some(HandoffSupport::Legacy)
+}
 pub const REQUIRED_HOST_CAPABILITIES: [&str; 4] = [
     "multi_session",
     "extension_events",
@@ -76,6 +103,9 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    /// Its supervisor answers `lifecycle: "unresponsive"` (oh-my-openagent#14659).
+    #[serde(rename = "host_unresponsive")]
+    HostUnresponsive,
     /// The running host discovers extensions and this client requires a host that does not (senpi#8586).
     #[serde(rename = "profile_isolation_unmet")]
     ProfileIsolationUnmet,
@@ -111,6 +141,9 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    HostUnresponsive,
+    /// The unresponsive generation recorded no launch profile, so its isolation is unknown (senpi#8586).
+    LaunchProfileUnknown,
     ProfileIsolationUnmet,
 }
 impl HostRefusalReason {
@@ -123,6 +156,8 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::HostUnresponsive => "host_unresponsive",
+            Self::LaunchProfileUnknown => "launch_profile_unknown",
             Self::ProfileIsolationUnmet => "profile_isolation_unmet",
         }
     }
@@ -154,6 +189,8 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::HostUnresponsive => "its supervisor answers, but the host behind it stopped answering new connections; new work is refused there, and the turns it holds keep running until a successor takes the socket".into(),
+            HostRefusalReason::LaunchProfileUnknown => "its supervisor answers that the host stopped answering, but it recorded no launch profile, so whether its sessions ran without extension discovery is unknown; it is not replaced - stop it explicitly and ensure again".into(),
             HostRefusalReason::ProfileIsolationUnmet => "this ensure asks for a host without extension discovery (core.no_extensions) and the running host discovers extensions; it is neither attached to nor replaced - hand it off, use another socket, or ask again without the flag".into(),
         };
         Self {
@@ -210,14 +247,24 @@ fn profile_warning(
     if candidate.profile_id == running.profile_id {
         return None;
     }
+    if loosens_isolation(Some(candidate), Some(running)) {
+        return Some(HostDecisionWarning::ProfileMismatchAttached);
+    }
     Some(if covers(Some(candidate), Some(running)) {
         HostDecisionWarning::ProfileMismatchAttached
     } else {
         HostDecisionWarning::ProfileNarrowerAttached
     })
 }
-/// Whether the running host's own launch profile, as it answered `get_protocol_info`, runs without extension discovery
-/// (senpi#8586). A host that reports no profile core counts as discovering.
+/// The candidate would discover extensions the running host excludes.
+fn loosens_isolation(
+    candidate: Option<&RpcLaunchProfile>,
+    running: Option<&RpcLaunchProfile>,
+) -> bool {
+    running.is_some_and(|running| running.core.no_extensions)
+        && !candidate.is_some_and(|candidate| candidate.core.no_extensions)
+}
+/// Whether the running host reports that it runs without extension discovery.
 fn runs_without_extensions(host: &HostProtocolInfo) -> bool {
     host.launch_profile
         .as_ref()
@@ -269,6 +316,13 @@ pub fn decide_host_action(
             upgradeable: false,
         };
     }
+    // Never attached to: it refuses every request a new client sends (oh-my-openagent#14659).
+    if host.lifecycle == Some(HostLifecycle::Unresponsive) {
+        return HostDecision::Refuse {
+            reason: RefuseReason::HostUnresponsive,
+            upgradeable: false,
+        };
+    }
     if host
         .protocol_version
         .total_cmp(&f64::from(client.protocol_version))
@@ -304,11 +358,7 @@ pub fn decide_host_action(
             }
         };
     }
-    let upgradeable = client.platform != "win32"
-        && host
-            .capabilities
-            .iter()
-            .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY);
+    let upgradeable = client.platform != "win32" && handoff_support(&host.capabilities).is_some();
     if policy == HostDecisionPolicy::Fallback
         && host.engine_version.as_deref() != Some(&client.identity.text)
     {
@@ -333,6 +383,7 @@ pub fn decide_host_action(
         };
     }
     if policy == HostDecisionPolicy::Upgrade
+        && !loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref())
         && newer(client, host)
         && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref())
     {
@@ -363,6 +414,9 @@ fn replaces_gone_install(client: &HostDecisionClient, host: &HostProtocolInfo) -
         return false;
     };
     if !crate::host_install::install_gone_replaces(host.install_present) {
+        return false;
+    }
+    if loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref()) {
         return false;
     }
     let running = maho_core::engine_build_identity::engine_identity_of(
@@ -430,6 +484,7 @@ mod tests {
             install_path: None,
             install_present: None,
             runtime_build_id: None,
+            reclaim_reason: None,
         }
     }
     #[test]
@@ -909,7 +964,7 @@ mod tests {
             HostDecision::Reuse {
                 reason: ReuseReason::Compatible,
                 upgradeable: true,
-                warning: Some(HostDecisionWarning::ProfileNarrowerAttached),
+                warning: Some(HostDecisionWarning::ProfileMismatchAttached),
             }
         );
 

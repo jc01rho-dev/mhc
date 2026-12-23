@@ -575,31 +575,31 @@ pub const HELD_CODES: &[(&str, HeldCode)] = &[
     (
         "approval_route_locked",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); answering a dialog is attach's, held for P1a-s",
+            note: "The attach surface owns dialog responses. Thread controls do not lock approval routes.",
         },
     ),
     (
         "approval_unavailable",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); answering a dialog is attach's, held for P1a-s",
+            note: "The attach surface owns dialog responses. Thread controls do not answer approvals.",
         },
     ),
     (
         "orphaned",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only)",
+            note: "A thread without a live holder is inactive. A control that needs a holder reports not_resumable.",
         },
     ),
     (
         "no_active_turn",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); an idle interrupt answers ok with interrupted false",
+            note: "Interrupting an idle thread succeeds with interrupted false.",
         },
     ),
     (
         "transport_closed",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); a closed socket maps to device_unavailable",
+            note: "The device SDK reports transport_closed. A thread reports device_unavailable before dispatch or an uncertain outcome after dispatch.",
         },
     ),
     (

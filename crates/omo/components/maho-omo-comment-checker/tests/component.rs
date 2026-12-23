@@ -446,3 +446,86 @@ async fn non_mutation_tool_result_reports_no_live_status() -> Result<(), Box<dyn
     assert!(statuses.lock().expect("status").is_empty());
     Ok(())
 }
+
+// PERF-DIVERGENCE lat/comment-3 (up:f48f4fc): no session-start resolution; a turn start starts the
+// single attempt in the background and an edit result awaits that same attempt.
+#[tokio::test]
+async fn given_a_turn_start_then_the_binary_is_located_before_any_edit_and_an_edit_awaits_that_attempt()
+ {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let gate = Arc::new(Mutex::new(Some(gate_rx)));
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("checker", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let (counted, ran) = (Arc::clone(&calls), Arc::clone(&runs));
+    maho_omo_comment_checker::component::CommentCheckerComponent {
+        options: maho_omo_comment_checker::types::CommentCheckerComponentOptions {
+            resolve_binary: Some(Arc::new(|| None)),
+            download_binary: Some(Arc::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(started) = started.lock().expect("started").take() {
+                    started.send(()).expect("test awaits the start");
+                }
+                let gate = gate.lock().expect("gate").take();
+                Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.await.expect("gate opened");
+                    }
+                    Some(std::path::PathBuf::from("/checker"))
+                })
+            })),
+            run_comment_checker: Some(Arc::new(move |_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(comment_checker_core::CheckResult::default()) })
+            })),
+        },
+        ..Default::default()
+    }
+    .register(&mut api);
+    assert!(
+        !api.registered
+            .handlers
+            .contains_key(&EventKind::SessionStart)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let ctx = support::context();
+    let mut turn = ExtensionEvent::TurnStart {
+        turn_index: 1,
+        timestamp: 0,
+    };
+    api.registered.handlers[&EventKind::TurnStart][0](&mut turn, &ctx)
+        .await
+        .expect("turn start");
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("locate started in the background")
+        .expect("start signal");
+    let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+        tool_name: "write".into(),
+        tool_call_id: "id".into(),
+        parent_tool_call_id: None,
+        input: serde_json::json!({"path":"a.rs","content":"fn main() {}"}),
+        content: vec![],
+        details: None,
+        is_error: false,
+        usage: None,
+    });
+    let handler = Arc::clone(&api.registered.handlers[&EventKind::ToolResult][0]);
+    let (result, ()) = tokio::join!(handler(&mut event, &ctx), async {
+        gate_tx.send(()).expect("locate awaits the gate");
+    });
+    assert!(matches!(result.expect("dispatch"), EventResult::None));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}

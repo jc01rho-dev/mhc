@@ -37,6 +37,21 @@ fn recover_unpublished_worktree_tip(
     if !worktree.dir.exists() {
         return Ok(false);
     }
+    let kind = if ledger.value()["kind"].as_str() == Some("dream") {
+        "dream"
+    } else {
+        "reflection"
+    };
+    if let super::child_edits_commit::ChildEditsCommit::Failed(_) =
+        super::child_edits_commit::commit_reflection_child_edits(
+            &worktree,
+            run_dir,
+            &context.identity.id,
+            kind,
+        )?
+    {
+        return Ok(false);
+    }
     let base_sha = ledger.value()["baseSha"]
         .as_str()
         .ok_or("Missing baseSha")?;
@@ -155,6 +170,8 @@ pub fn fail_reservation_run(
             ),
             detail,
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
         false,
@@ -180,6 +197,8 @@ pub fn override_failed_reservation_run(
             reason: Some("spawn_failed".into()),
             detail: Some(detail),
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
         true,
@@ -411,6 +430,8 @@ fn checkpoint_reservation_failure(
                     reason: decision.reason.clone(),
                     detail: decision.detail.clone(),
                     integration_sha: None,
+                    dropped_count: decision.dropped_count,
+                    drop_reason: decision.drop_reason.clone(),
                     recovered_from_worktree: false,
                 };
                 settle_reservation_run(context, run_dir, &ledger, result).map(Some)

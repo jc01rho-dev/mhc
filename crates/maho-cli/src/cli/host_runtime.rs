@@ -702,6 +702,9 @@ pub struct CliRuntimeRequest {
     pub tool_runtime: Option<maho_core::tool_dispatch::tool_dispatcher::ToolRuntimeKind>,
     /// senpi#7944 `launchProfile.persona.grants`: the session's grant policy, in force before its resources load.
     pub session_grants: Option<Vec<String>>,
+    /// Host-internal: the open continues a session that was live on its predecessor (senpi#7020), so binding
+    /// releases the restart's holds instead of holding its turns (senpi#8551). Never set from the wire.
+    pub continued: bool,
 }
 
 /// The mounted session runtime plus the diagnostics senpi reports before the first turn.
@@ -734,6 +737,7 @@ pub async fn mount_agent_session_runtime(
     model_runtime: Option<ModelRuntime>,
     settings_manager: Option<SettingsManager>,
 ) -> Result<MountedRuntime, String> {
+    super::default_extensions::register_history_load_folds();
     let CliRuntimeRequest {
         cwd,
         session_manager,
@@ -755,6 +759,7 @@ pub async fn mount_agent_session_runtime(
         extension_ui,
         tool_runtime,
         session_grants,
+        continued,
     } = request;
     // Session-role policy (`memory_write`, `effect_tools`, `tools_exclude`): validated, unioned with
     // what this session recorded on earlier opens, and enforced at construction - excluded names
@@ -991,6 +996,11 @@ pub async fn mount_agent_session_runtime(
         );
         created.session.set_extension_command_gate(Some(gate));
         created.session.set_user_bash_denied(true);
+    }
+    // senpi#7020/senpi#8551: a successor reopens a session that was live on its predecessor, and a client's wake of
+    // a parked session, as a continued start: binding releases the restart's holds, the handoff drain's included.
+    if continued {
+        created.session.set_continued_start(true);
     }
     let mut bindings = extension_bindings
         .map(|factory| factory(&created.session))
@@ -1242,11 +1252,9 @@ pub fn create_host_core_refreshing_catalogs(
     let tool_runtime = config
         .tool_runtime
         .unwrap_or(super::tool_runtime::ToolRuntimeKind::InProcess);
-    let create_runtime = host_runtime_factory_with_mcp_registry(
-        config.clone(),
-        model_runtime,
-        Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default()),
-    );
+    let mcp_registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
+    let create_runtime =
+        host_runtime_factory_with_mcp_registry(config.clone(), model_runtime, mcp_registry.clone());
     // A socket host answers each connection through its own writer, so its fallback writer is a
     // sink; the stdio host answers on stdout (senpi `runSocketHost` vs `runStdioHost`).
     let writer = match listen {
@@ -1257,7 +1265,7 @@ pub fn create_host_core_refreshing_catalogs(
             tokio::io::sink(),
         )),
     };
-    Ok(std::sync::Arc::new(
+    let core = std::sync::Arc::new(
         maho_rpc::multi_session_host::HostCore::new(
             maho_rpc::multi_session_host::HostCoreOptions {
                 agent_dir: PathBuf::from(&config.agent_dir),
@@ -1276,7 +1284,17 @@ pub fn create_host_core_refreshing_catalogs(
             writer,
         )
         .with_tool_runtime(tool_runtime),
-    ))
+    );
+    let drain_registry = mcp_registry;
+    core.set_host_mcp_drainer(std::sync::Arc::new(move || {
+        let registry = drain_registry.clone();
+        Box::pin(async move {
+            if let Err(error) = registry.dispose().await {
+                eprintln!("senpi rpc host: could not drain the MCP registry: {error}");
+            }
+        })
+    }));
+    Ok(core)
 }
 
 /// senpi main.ts:1112-1154 with \`resolveSessionRuntime(parsed) === "worker"\`: the host passes its
@@ -1431,6 +1449,24 @@ pub fn host_runtime_factory(
     )
 }
 
+/// senpi `hostSessionContext(...).host_socket`: the context an extension load sees. A session opened on a socket
+/// host carries the endpoint it is reachable on, which is where the thread component reads its own `host_socket`
+/// from; a stdio host serves no socket, so its context stays exactly what the open named.
+fn hosted_session_context(
+    profile: &maho_rpc::session_registry::RpcSessionLaunchProfile,
+) -> BTreeMap<String, String> {
+    let mut context = profile.session_context.clone().unwrap_or_default();
+    if let Some(socket) = profile
+        .holder_endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.host_socket.as_deref())
+        .filter(|socket| !socket.is_empty())
+    {
+        context.insert("host_socket".to_owned(), socket.to_owned());
+    }
+    context
+}
+
 /// `host_runtime_factory` over the host's one `HostMcpRegistry` (senpi `createHostCore`
 /// `mcpRegistry: new HostMcpRegistry()`), injected into every session's `mcp` builtin.
 pub fn host_runtime_factory_with_mcp_registry(
@@ -1560,7 +1596,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                     session_profile: maho_ext_api::ExtensionSessionProfile {
                         shared_host_enabled: false,
                         session_kind: profile.session_kind.unwrap_or_default(),
-                        session_context: profile.session_context.clone().unwrap_or_default(),
+                        session_context: hosted_session_context(&profile),
                     },
                     mcp_registry: Some(mcp_registry),
                     tools: persona_tools.tools,
@@ -1587,6 +1623,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                         .persona
                         .as_ref()
                         .and_then(|persona| persona.grants.clone()),
+                    continued: profile.continued,
                     ..Default::default()
                 };
                 let missed_request = !is_continuing
@@ -1813,5 +1850,45 @@ mod requested_model_tests {
             Some(("ext", "m"))
         ));
         assert!(!mount_missed_requested_model(None, None));
+    }
+}
+
+#[cfg(test)]
+mod hosted_session_context_tests {
+    use super::hosted_session_context;
+    use maho_rpc::session_registry::RpcSessionLaunchProfile;
+
+    fn profile(host_socket: Option<&str>) -> RpcSessionLaunchProfile {
+        RpcSessionLaunchProfile {
+            session_context: Some(std::collections::BTreeMap::from([(
+                "lane".to_owned(),
+                "l1".to_owned(),
+            )])),
+            holder_endpoint: Some(maho_core::session_holders::SessionHolderEndpoint {
+                host_instance: Some("i".to_owned()),
+                host_socket: host_socket.map(str::to_owned),
+                host_daemon_dir: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_socket_hosted_session_names_the_endpoint_it_is_reachable_on() {
+        let context = hosted_session_context(&profile(Some("/run/host.sock")));
+        assert_eq!(
+            context.get("host_socket").map(String::as_str),
+            Some("/run/host.sock")
+        );
+        assert_eq!(context.get("lane").map(String::as_str), Some("l1"));
+    }
+
+    #[test]
+    fn a_stdio_session_leaves_the_context_the_open_named() {
+        for socket in [None, Some("")] {
+            let context = hosted_session_context(&profile(socket));
+            assert_eq!(context.get("host_socket"), None, "socket {socket:?}");
+            assert_eq!(context.get("lane").map(String::as_str), Some("l1"));
+        }
     }
 }

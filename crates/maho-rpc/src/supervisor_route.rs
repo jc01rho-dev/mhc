@@ -15,6 +15,10 @@ pub async fn dispatch_internal_supervisor(args: &[String]) -> bool {
     let Some(payload) = crate::host_lifecycle::find_internal_supervisor_args(args) else {
         return false;
     };
+    // A handoff asking which engine this binary runs (senpi#7044): it exits once the answer is written.
+    if crate::host_lifecycle_launch::report_engine_and_exit(payload) {
+        return true;
+    }
     let Some(launch) = crate::host_lifecycle::parse_supervisor_args(payload) else {
         return false;
     };

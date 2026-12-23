@@ -1348,7 +1348,7 @@ impl SessionWorkerClient {
         self.inner.settled.subscribe()
     }
     /// Deadline requests termination, but only the actual exit releases ownership.
-    pub async fn close(&self, grace_ms: u64) {
+    pub async fn close(&self, grace_ms: u64, cause: Option<maho_ext_api::HostShutdownCause>) {
         let mut exited = self.inner.exited.clone();
         let already = {
             let mut state = lock(&self.inner.state);
@@ -1358,7 +1358,7 @@ impl SessionWorkerClient {
         };
         if !already {
             self.inner
-                .send(&crate::session_worker_protocol::HostToSessionWorker::Close);
+                .send(&crate::session_worker_protocol::HostToSessionWorker::Close { cause });
         }
         if tokio::time::timeout(
             std::time::Duration::from_millis(grace_ms),

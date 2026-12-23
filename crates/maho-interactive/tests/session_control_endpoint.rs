@@ -356,6 +356,52 @@ async fn answers_commands_outside_the_allowlist_as_unsupported_data() {
 }
 
 #[tokio::test]
+async fn lists_last_appended_timestamp_without_loading_trimmed_history() {
+    let fixture = start_endpoint_with(None, true, None).await;
+    let empty = control_data(&fixture.socket, json!({"type": "list_sessions"})).await;
+    assert_eq!(
+        empty["sessions"][0]["updated_at"],
+        empty["sessions"][0]["created_at"]
+    );
+    let (session_file, kept_id) = fixture.session.with_session_manager_mut(|manager| {
+        manager.persist_header_now().expect("persist header");
+        manager.append_message(json!({"role": "user", "content": "old", "timestamp": 1}));
+        let kept =
+            manager.append_message(json!({"role": "user", "content": "kept", "timestamp": 2}));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        let parent = manager.leaf_id().expect("leaf").to_owned();
+        manager.append_entry_raw(json!({
+            "type": "custom",
+            "customType": "marker",
+            "id": "aaaaaaaa",
+            "parentId": parent,
+            "timestamp": "2025-12-31T23:59:00.000Z"
+        }));
+        (
+            manager.session_file().expect("session file").to_owned(),
+            kept_id,
+        )
+    });
+    std::fs::remove_file(session_file).expect("remove persisted history");
+
+    let listing = control_data(&fixture.socket, json!({"type": "list_sessions"})).await;
+    assert_eq!(
+        listing["sessions"][0]["updated_at"],
+        "2025-12-31T23:59:00.000Z"
+    );
+    fixture.session.with_session_manager_mut(|manager| {
+        manager.set_leaf(Some(&kept_id)).expect("move leaf");
+    });
+    let after_move = control_data(&fixture.socket, json!({"type": "list_sessions"})).await;
+    assert_eq!(
+        after_move["sessions"][0]["updated_at"],
+        listing["sessions"][0]["updated_at"]
+    );
+    fixture.endpoint.dispose().await;
+}
+
+#[tokio::test]
 async fn serves_one_session_row_and_the_extended_state() {
     let fixture = start_endpoint(None).await;
     let listing = control_data(&fixture.socket, json!({"type": "list_sessions"})).await;
@@ -795,6 +841,12 @@ async fn a_client_message_id_retry_replays_its_receipt_and_new_content_conflicts
     )
     .await;
     assert_eq!(unserved["errorCode"], "unsupported_field");
+    let media = control_request(
+        &fixture.socket,
+        json!({"type": "follow_up", "message": "x", "content": [{"type": "audio", "data": "AQID", "mimeType": "audio/wav"}]}),
+    )
+    .await;
+    assert_eq!(media["errorCode"], "unsupported_field");
     // senpi#5923: a hop count cannot travel through the text-only admission, so the terminal refuses it by name.
     let chain = control_request(
         &fixture.socket,

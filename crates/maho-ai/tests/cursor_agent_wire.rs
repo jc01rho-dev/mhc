@@ -263,6 +263,7 @@ fn hello_context() -> Context {
             content: UserContent::Text("hello".to_owned()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         })],
         tools: None,
@@ -1268,6 +1269,7 @@ async fn refreshes_the_map_and_mcp_catalog_without_losing_a_native_todo_when_dis
         content: UserContent::Text("check the issue".to_owned()),
         timestamp: 2,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let next = run_tool_map_turn(

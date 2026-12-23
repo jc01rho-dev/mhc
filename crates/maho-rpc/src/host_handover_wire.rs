@@ -251,6 +251,7 @@ pub async fn perform_idle_handover(
             command: request.launch.command.clone().into(),
             args: request.launch.args.clone(),
         }),
+        allow_downgrade: false,
     };
     let presenter = crate::mcp_presenter_bootstrap::PresenterLaunchOptions {
         bootstrap: std::sync::Mutex::new(presenter_bootstrap),

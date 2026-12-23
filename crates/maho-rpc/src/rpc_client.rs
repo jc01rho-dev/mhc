@@ -1242,6 +1242,30 @@ impl RpcClient {
         get_data(&response)
     }
 
+    /// senpi `attachSession` (senpi#8554): acquire a hold by identity without opening the session file or
+    /// revalidating its launch profile. Sets this client's routing session to the attached handle.
+    pub async fn attach_session(
+        &self,
+        session_id: &str,
+        durable_session_id: &str,
+    ) -> RpcClientResult<String> {
+        let data = self
+            .request_value(
+                serde_json::json!({"type": "attach_session", "sessionId": session_id, "durableSessionId": durable_session_id}),
+                false,
+            )
+            .await?;
+        let attached = data["sessionId"].as_str().unwrap_or_default().to_owned();
+        if !attached.is_empty() {
+            self.inner
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_id = Some(attached.clone());
+        }
+        Ok(attached)
+    }
+
     pub async fn close_session(&self, session_id: Option<&str>) -> RpcClientResult<()> {
         let session_id = session_id
             .map(str::to_owned)
@@ -1954,6 +1978,14 @@ impl RpcClient {
         run_ref: maho_core::run_holds::RunRef,
     ) -> RpcClientResult<Value> {
         self.request_value(serde_json::json!({"type":"pause_for_run","parentSessionId":parent_session_id,"parentPauseSeq":parent_pause_seq,"runRef":run_ref}),true).await
+    }
+    pub async fn cancel_for_run(
+        &self,
+        parent_session_id: &str,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    ) -> RpcClientResult<Value> {
+        self.request_value(serde_json::json!({"type":"cancel_for_run","parentSessionId":parent_session_id,"parentPauseSeq":parent_pause_seq,"runRef":run_ref}),true).await
     }
     pub async fn resume_for_run(
         &self,

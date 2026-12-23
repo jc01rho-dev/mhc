@@ -558,6 +558,109 @@ mod sgr_row_clear {
         render(&mut screen, &mut terminal);
         assert!(!cell_italic(&terminal.out, 20, 6, 1, 0));
     }
+
+    fn spinner_frame(step: usize) -> Vec<String> {
+        use maho_tui::tui::CURSOR_MARKER;
+        let words = [
+            "stream",
+            "\x1b[1mbold\x1b[22m",
+            "漢字",
+            "한글",
+            "🙂",
+            "text",
+        ];
+        let streamed: Vec<&str> = (0..=step / 2)
+            .map(|index| words[index % words.len()])
+            .collect();
+        let typed = "abcdefghij";
+        let cursor = step / 5 % typed.len();
+        let mut rows = vec![
+            "\x1b[48;2;52;61;70m ❯ prompt with a background\x1b[49m".to_string(),
+            "漢".repeat(10),
+            format!(
+                "\x1b]8;;https://example.com/dangling\x07link left open {}",
+                step / 8
+            ),
+            format!("\x1b[1;48;5;24mstyle left open {}", step / 4),
+        ];
+        for chunk in streamed.chunks(6) {
+            rows.push(chunk.join(" "));
+        }
+        rows.push(format!(
+            "\x1b[38;2;97;175;239m{} Working… ({}s)\x1b[39m",
+            ["⠋", "⠙", "⠹", "⠸"][step % 4],
+            step / 3
+        ));
+        rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(30)));
+        rows.push(format!(
+            "❯ {}{CURSOR_MARKER}{}",
+            &typed[..cursor],
+            &typed[cursor..]
+        ));
+        rows
+    }
+
+    /// Port of senpi `frame-write-equivalence.test.ts` (senpi 8f13d82d37) for the main screen:
+    /// after every frame the screen equals a from-scratch paint of the same rows, and a frame
+    /// that changes nothing writes nothing.
+    #[test]
+    fn main_screen_frame_writes_leave_the_screen_as_a_fresh_paint_would() {
+        let (columns, rows) = (60, 16);
+        let (mut main, mut terminal, content) = screen(columns, rows, spinner_frame(0));
+        render(&mut main, &mut terminal);
+        let mut unchanged_frames = 0;
+        for step in 1..60 {
+            let frame = if step % 11 == 4 {
+                content.borrow().clone()
+            } else {
+                spinner_frame(step)
+            };
+            let repeated = *content.borrow() == frame;
+            *content.borrow_mut() = frame.clone();
+            let before = terminal.out.len();
+            render(&mut main, &mut terminal);
+            if repeated {
+                unchanged_frames += 1;
+                assert_eq!(
+                    &terminal.out[before..],
+                    "",
+                    "step {step}: a frame that changes nothing writes nothing"
+                );
+            }
+            let (mut fresh_screen, mut fresh_terminal, _content) = screen(columns, rows, frame);
+            render(&mut fresh_screen, &mut fresh_terminal);
+            assert_eq!(
+                screen_json(&terminal.out, columns, rows),
+                screen_json(&fresh_terminal.out, columns, rows),
+                "step {step}: the screen differs from a from-scratch paint"
+            );
+        }
+        assert!(
+            unchanged_frames > 0,
+            "the scenario renders unchanged frames"
+        );
+    }
+
+    #[test]
+    fn main_screen_passes_over_unchanged_rows_inside_the_changed_range() {
+        let rows: Vec<String> = (0..6).map(|index| format!("row {index}")).collect();
+        let (mut main, mut terminal, content) = screen(40, 10, rows.clone());
+        render(&mut main, &mut terminal);
+        terminal.out.clear();
+
+        let mut changed = rows;
+        changed[1] = "row 1 changed".to_string();
+        changed[4] = "row 4 changed".to_string();
+        *content.borrow_mut() = changed;
+        render(&mut main, &mut terminal);
+        assert!(
+            terminal.out.contains("\x1b[2B\r\n"),
+            "the two unchanged rows are passed with one cursor move: {:?}",
+            terminal.out
+        );
+        assert!(!terminal.out.contains("row 2") && !terminal.out.contains("row 3"));
+        assert!(terminal.out.contains("row 1 changed") && terminal.out.contains("row 4 changed"));
+    }
 }
 
 /// Port of senpi `sgr-coalesce.test.ts`. The cell comparison uses the vt100-backed

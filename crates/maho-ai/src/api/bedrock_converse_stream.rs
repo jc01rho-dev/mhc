@@ -2194,6 +2194,7 @@ mod tests {
                     content: crate::types::UserContent::Text("  ".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
                     details: None,
                 }),
                 crate::types::Message::ToolResult(crate::types::ToolResultMessage {

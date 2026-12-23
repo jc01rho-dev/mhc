@@ -499,37 +499,27 @@ pub async fn authenticated_host_socket(
         Ok(info) => info,
         Err(error) => return Err(error.into()),
     };
-    // senpi#7055: a supervisor that could not get its engine to answer the challenge refuses it typed, with
-    // `errorData.retry_after_ms`, instead of letting this client's handshake deadline expire in silence.
-    if info["success"] == false
-        && (info["errorCode"] == socket_auth::RPC_HOST_OVERLOADED
-            || info["error"] == socket_auth::RPC_HOST_OVERLOADED)
-    {
-        return Err(Box::new(socket_auth::host_overloaded_error(
-            endpoint,
-            socket_auth::retry_after_ms(&info["errorData"]),
-        )));
-    }
-    // senpi#7388, omo#16510: host admission refuses the handshake of a draining or unserved host with
-    // `host_unavailable`; keep the wire code typed so the thread surface translates it to `device_unavailable`.
-    if info["success"] == false
-        && (info["errorCode"] == socket_auth::RPC_HOST_UNAVAILABLE
-            || info["error"] == socket_auth::RPC_HOST_UNAVAILABLE
-            || info["error"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("host_unavailable:")))
-    {
-        return Err(Box::new(socket_auth::host_unavailable_error(
-            endpoint,
-            info["error"]
-                .as_str()
-                .unwrap_or(socket_auth::RPC_HOST_UNAVAILABLE),
-        )));
-    }
-    if info["success"] == false
-        && (info["errorCode"] == "auth_required" || info["error"] == "auth_required")
-    {
-        return Err(Box::new(socket_auth::auth_required_error(endpoint)));
+    // senpi#7055/#16235: a host that refuses the challenge before admission says so typed (senpi-task
+    // `preAdmissionRefusal`): an overloaded supervisor, a busy internal hop (`host_busy`) or an unavailable host
+    // keeps the `errorData.retry_after_ms` it named instead of letting this client's handshake deadline expire in
+    // silence, and an auth filter's `auth_required` names the key record.
+    if let Some(code) = socket_auth::pre_admission_refusal(&info) {
+        return Err(Box::new(match code {
+            "auth_required" => socket_auth::auth_required_error(endpoint),
+            socket_auth::RPC_HOST_OVERLOADED => socket_auth::host_overloaded_error(
+                endpoint,
+                socket_auth::retry_after_ms(&info["errorData"]),
+            ),
+            socket_auth::RPC_HOST_UNAVAILABLE => socket_auth::host_unavailable_error(
+                endpoint,
+                info["error"].as_str().unwrap_or(code),
+            ),
+            _ => socket_auth::host_refusal_error(
+                code,
+                endpoint,
+                socket_auth::retry_after_ms(&info["errorData"]),
+            ),
+        }));
     }
     if let Some(auth) = info.get("data").and_then(|data| data.get("auth")) {
         let launch = auth["launch_id"]
@@ -718,6 +708,47 @@ pub(crate) mod tests {
     }
     #[cfg(unix)]
     pub(crate) const CHALLENGE_LAUNCH: &str = "0b0d3f4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+
+    /// omo 956dd7cd51 (`socket-auth-refusal.test.ts`): a challenge answered `host_busy` (a busy internal hop) is a
+    /// pre-admission refusal, not an identity failure, and keeps the `errorData.retry_after_ms` it named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_internal_hop_refuses_the_challenge_with_its_retry_delay() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("busy.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let answer = serde_json::json!({"id":request["id"],"type":"response","command":"get_protocol_info","success":false,"error":"host_busy: internal connection busy","errorCode":"host_busy","errorData":{"reason":"internal_connection_busy","retry_after_ms":250}});
+            socket
+                .get_mut()
+                .write_all(format!("{answer}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let refused = match authenticated_host_socket(
+            path.to_str().unwrap(),
+            &serde_json::json!({"type":"list_sessions"}),
+            2_000,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected a refusal"),
+            Err(error) => error,
+        };
+        let refusal = refused
+            .downcast::<crate::socket_auth::RpcIdentityError>()
+            .expect("typed refusal");
+        assert_eq!(refusal.code, "host_busy");
+        assert_eq!(refusal.retry_after_ms, Some(250));
+        serve.await.unwrap();
+    }
 
     /// senpi#7568: a host that challenges under a launch with no key record under the key root is refused
     /// `host_identity_unproven`, naming the record and `SENPI_RPC_KEY_ROOT`; nothing is sent after the challenge.

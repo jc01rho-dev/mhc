@@ -94,6 +94,23 @@ fn narrowed_last_match(
 }
 
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
+    target_is_protected_store_with(target, store, crate::external_dir::network_root(target))
+}
+/// A network root is never canonicalized (that would contact the host). It is compared by text, and one
+/// whose last component names the store's file counts as the store, since an administrative or loopback
+/// share can reach the local store (senpi#6509).
+fn target_is_protected_store_with(target: &str, store: &Path, network: bool) -> bool {
+    if network {
+        let store_text = store.to_string_lossy();
+        let name = |spelling: &str| {
+            spelling
+                .split(['\\', '/'])
+                .rfind(|part| !part.is_empty())
+                .map(str::to_lowercase)
+        };
+        return target.to_lowercase() == store_text.to_lowercase()
+            || name(target) == name(&store_text);
+    }
     let target = Path::new(target);
     fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
         == fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf())
@@ -138,7 +155,9 @@ impl PermissionService {
     /// re-checks the requests still pending (TS `dispatchDecision`). External paths are decided
     /// separately for the absolute lexical path, the physical-prefix spellings from the component
     /// walk and their proven on-disk case; the most restrictive decision wins (deny > ask > allow),
-    /// and more than 16 spellings or 40 hops asks instead (senpi#4351). Remembered approvals match
+    /// and more than 16 spellings asks instead (senpi#4351). A path the walk cannot resolve is still
+    /// decided by the rules on its own, so a name too long for any filesystem call cannot hide that
+    /// another path hit a loop; there the rules can deny but not allow (senpi#6509). Remembered approvals match
     /// only the resolved target, so they cannot override a deny from any spelling.
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         let decision = self.decide_inner(permission, pattern, options);
@@ -626,3 +645,7 @@ impl PermissionService {
         self.approved.borrow().clone()
     }
 }
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

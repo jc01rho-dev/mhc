@@ -28,6 +28,7 @@ pub use maho_tools::{
     ls::LsToolInput, read::ReadToolInput, write::WriteToolInput,
 };
 pub use maho_tui::autocomplete::AutocompleteItem;
+pub use maho_tui::program_status::{ProgramStatus, ProgramStatusKind, ProgramStatusState};
 pub use maho_tui::tui::Component;
 use std::{
     collections::BTreeMap,
@@ -1502,6 +1503,10 @@ pub trait ModelRegistry: Send + Sync {
             ))
         })
     }
+    /// omo #16731/#16732: whether this registry implements live model catalog refresh.
+    fn catalog_refresh_supported(&self) -> bool {
+        false
+    }
     /// Pinned `ModelRegistry.refresh` (`core/model-registry.ts`): reload the provider catalog and
     /// refresh the selected providers' models, returning the pinned `ModelsRefreshResult` (aborted
     /// flag plus per-provider errors) rather than rejecting. The llama.cpp `/llama` flow refreshes
@@ -1517,6 +1522,7 @@ pub trait ModelRegistry: Send + Sync {
         })
     }
 }
+pub use maho_ai::models::{ModelsRefreshOptions, ModelsRefreshResult};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEntry {
     pub id: String,
@@ -1553,6 +1559,9 @@ pub fn contains_resident_token(value: &JsonValue) -> bool {
 
 /// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
 pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
+/// Maps the `data` of a candidate `custom` entry to the value a lookup wants, or `None` to keep
+/// looking further back.
+pub type CustomDataPick<'a> = dyn FnMut(&JsonValue) -> Option<JsonValue> + 'a;
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1571,6 +1580,22 @@ pub trait SessionManager: ToolSessionManager {
             .into_iter()
             .filter(|entry| kinds.contains(&entry.kind.as_str()))
             .collect()
+    }
+    /// `pick` of the `data` of the newest `custom` entry of `custom_type` in
+    /// `get_entries_of_kinds(&["custom"])` for which `pick` returns `Some`. Hosts whose resident
+    /// history drops only messages answer it from there instead of re-reading the full history.
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        self.get_entries_of_kinds(&["custom"])
+            .into_iter()
+            .rev()
+            .filter(|entry| {
+                entry.data.get("customType").and_then(JsonValue::as_str) == Some(custom_type)
+            })
+            .find_map(|entry| pick(entry.data.get("data")?))
     }
     /// Visits the entries of `get_entries()` in order. Hosts materialize each entry only for its
     /// own visit, so a full scan never holds a copy of the whole history.
@@ -1627,6 +1652,21 @@ pub trait SessionManager: ToolSessionManager {
         self.for_each_entry(&mut |entry| add(&mut state, &entry.data));
         state
     }
+    /// Folds a keyed, memoized fold over the branch leading to `tip` (senpi `reduceHistory(reducer, { branch })`):
+    /// a host that folded the branch at the initial load answers without walking it. The default folds `get_branch()`.
+    fn reduce_branch_history_memoized(
+        &self,
+        _key: usize,
+        _tip: &str,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        let mut state = initial();
+        for entry in self.get_branch() {
+            add(&mut state, &entry.data);
+        }
+        state
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         None
     }
@@ -1663,6 +1703,14 @@ pub trait SessionManager: ToolSessionManager {
     ) -> Vec<SessionEntry> {
         let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
         tail.into_iter().filter(|entry| keep(&entry.data)).collect()
+    }
+    /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
+    /// materialize only that entry instead of copying the whole branch.
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        self.get_branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == kind)
     }
     /// Visits every entry on the current branch in root-to-leaf order without materializing large
     /// spilled string payloads. Callers that only inspect types, custom records, roles, timestamps
@@ -2868,6 +2916,9 @@ pub trait ExtensionUi: Send + Sync {
     fn set_header(&self, factory: Option<ComponentFactory>);
     fn set_footer(&self, factory: Option<ComponentFactory>);
     fn set_title(&self, title: &str);
+    /// senpi `setProgramStatus`: report the program's state to the terminal (OSC 7501); `None` clears
+    /// it. A host that owns no terminal (RPC, print, headless) reports nothing.
+    fn set_program_status(&self, _status: Option<ProgramStatus>) {}
     fn paste_to_editor(&self, text: &str);
     fn set_editor_text(&self, text: &str);
     fn get_editor_text(&self) -> String;
@@ -3991,7 +4042,12 @@ pub enum ExtensionEvent {
     /// `session_stop` (senpi#7084): every owner ends its work for good; the answers are the dispatch's
     /// outcome, not part of the event.
     SessionStop(SessionStopEvent),
-    SessionAbort,
+    /// An abort outside a running turn (retry backoff, compaction, queued continuation). A user
+    /// abort leaves `abort_source`/`abort_cause` absent; a host shutdown carries system provenance.
+    SessionAbort {
+        abort_source: Option<AbortSource>,
+        abort_cause: Option<HostShutdownCause>,
+    },
     SessionMoveExport {
         move_id: String,
         dir: PathBuf,
@@ -4177,7 +4233,7 @@ impl ExtensionEvent {
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
             Self::SessionStop(_) => EventKind::SessionStop,
-            Self::SessionAbort => EventKind::SessionAbort,
+            Self::SessionAbort { .. } => EventKind::SessionAbort,
             Self::SessionMoveExport { .. } => EventKind::SessionMoveExport,
             Self::SessionMoveImport { .. } => EventKind::SessionMoveImport,
             Self::SessionHoldChanged { .. } => EventKind::SessionHoldChanged,
@@ -4229,6 +4285,15 @@ pub enum AbortSource {
     User,
     System,
     Provider,
+}
+
+/// senpi `HostShutdownCause` (`{ kind: "host_shutdown" }`): the RPC host stopped between turns,
+/// interrupting idle compaction or queued work. Extensions use it to avoid marking the
+/// interruption as a user Stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostShutdownCause {
+    HostShutdown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPromptKind {
@@ -8038,7 +8103,10 @@ pub enum AgentSessionEvent {
     },
     AgentSettled,
     AgentIdle,
-    SessionAbort,
+    SessionAbort {
+        abort_source: Option<AbortSource>,
+        abort_cause: Option<HostShutdownCause>,
+    },
     ResumeCompactionRequired {
         projection: JsonValue,
         notice: String,

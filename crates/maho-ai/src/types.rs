@@ -1023,6 +1023,12 @@ pub struct UserMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub client_message_id: Option<String>,
+    #[serde(
+        rename = "clientTurnId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_turn_id: Option<String>,
     /// Optional JSON-serializable metadata, persisted with the session entry and forwarded on RPC
     /// (senpi#3888: an ask-user answer's origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]

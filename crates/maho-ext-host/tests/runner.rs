@@ -2374,6 +2374,7 @@ async fn context_clones_and_isolates_original_messages() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))];
     assert!(
@@ -2390,6 +2391,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }))
 }
@@ -2506,6 +2508,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             content: UserContent::Text(text.into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2518,6 +2521,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 content: UserContent::Text("changed".into()),
                 timestamp: 1,
                 client_message_id: None,
+                client_turn_id: None,
                 details: None,
             })),
             messages[1].clone(),
@@ -2564,6 +2568,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -2661,6 +2666,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     };
@@ -3645,6 +3651,7 @@ async fn message_end_chains_same_role_replacements() {
                         content: UserContent::Text(text.into()),
                         timestamp: 1,
                         client_message_id: None,
+                        client_turn_id: None,
                         details: None,
                     }))),
                 })
@@ -3655,6 +3662,7 @@ async fn message_end_chains_same_role_replacements() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let result = runner(vec![
@@ -3671,6 +3679,7 @@ async fn message_end_chains_same_role_replacements() {
             content: UserContent::Text("two".into()),
             timestamp: 1,
             client_message_id: None,
+            client_turn_id: None,
             details: None,
         }))
     );
@@ -3681,6 +3690,7 @@ async fn message_end_no_replacement_returns_none() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     assert!(
@@ -3697,6 +3707,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
         details: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {
@@ -6574,6 +6585,48 @@ async fn cached_context_adapter_does_not_retain_the_runner_through_a_cycle() {
     );
 }
 
+#[tokio::test]
+async fn cached_live_handlers_release_context_on_direct_runtime_invalidation() {
+    let loaded = extension("a", EventKind::Input, none());
+    let mut runner = runner(vec![loaded.clone()]);
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let manager = runner.create_context().unwrap().session_manager;
+    let observed = Arc::downgrade(&manager);
+    let mut late = ExtensionApi::new(
+        loaded,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runner.runtime.clone(),
+    );
+    late.on(
+        EventKind::Input,
+        Arc::new(move |_, _| {
+            let manager = Arc::clone(&manager);
+            Box::pin(async move {
+                drop(manager);
+                Ok(EventResult::None)
+            })
+        }),
+    );
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Continue
+    );
+    drop(late);
+
+    runner.runtime.invalidate("reloaded");
+    drop(runner);
+
+    assert!(observed.upgrade().is_none());
+}
+
 struct CommandActions(Mutex<Vec<String>>);
 impl ExtensionCommandContextActions for CommandActions {
     fn wait_for_idle(&self) -> ExtensionFuture<'_, ()> {
@@ -8048,6 +8101,10 @@ impl SessionManager for ForwardProbe {
         self.hit("get_entries_of_kinds");
         Vec::new()
     }
+    fn find_latest_custom_data(&self, _: &str, _: &mut CustomDataPick<'_>) -> Option<JsonValue> {
+        self.hit("find_latest_custom_data");
+        None
+    }
     fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
         self.hit("for_each_entry");
     }
@@ -8079,6 +8136,16 @@ impl SessionManager for ForwardProbe {
         self.hit("reduce_history_memoized");
         initial()
     }
+    fn reduce_branch_history_memoized(
+        &self,
+        _: usize,
+        _: &str,
+        initial: fn() -> JsonValue,
+        _: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.hit("reduce_branch_history_memoized");
+        initial()
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         self.hit("get_usage_totals");
         Some(JsonValue::Null)
@@ -8090,6 +8157,10 @@ impl SessionManager for ForwardProbe {
     ) -> (usize, Vec<SessionEntry>) {
         self.hit("get_branch_tail");
         (7, Vec::new())
+    }
+    fn get_latest_branch_entry_of_kind(&self, _: &str) -> Option<SessionEntry> {
+        self.hit("get_latest_branch_entry_of_kind");
+        None
     }
     fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
         self.hit("visit_branch_unmaterialized");
@@ -8146,6 +8217,11 @@ fn context_session_manager_forwards_every_overridable_read() {
     assert!(session.get_session_dir().is_none());
     assert!(!session.is_spawned_child());
     assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    assert!(
+        session
+            .find_latest_custom_data("x", &mut |_| None)
+            .is_none()
+    );
     session.for_each_entry(&mut |_| {});
     assert_eq!(session.build_context_messages(), Some(Vec::new()));
     assert!(session.has_entry("id"));
@@ -8157,8 +8233,17 @@ fn context_session_manager_forwards_every_overridable_read() {
         session.reduce_history_memoized(1, || JsonValue::Bool(true), |_, _| {}),
         JsonValue::Bool(true)
     );
+    assert_eq!(
+        session.reduce_branch_history_memoized(1, "tip", || JsonValue::Bool(true), |_, _| {}),
+        JsonValue::Bool(true)
+    );
     assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
     assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    assert!(
+        session
+            .get_latest_branch_entry_of_kind("compaction")
+            .is_none()
+    );
     session.visit_branch_unmaterialized(&mut |_| {});
     assert!(
         session
@@ -8178,13 +8263,16 @@ fn context_session_manager_forwards_every_overridable_read() {
             "get_session_dir",
             "is_spawned_child",
             "get_entries_of_kinds",
+            "find_latest_custom_data",
             "for_each_entry",
             "build_context_messages",
             "has_entry",
             "reduce_history",
             "reduce_history_memoized",
+            "reduce_branch_history_memoized",
             "get_usage_totals",
             "get_branch_tail",
+            "get_latest_branch_entry_of_kind",
             "visit_branch_unmaterialized",
             "get_context_agent_messages",
             "get_leaf_id",
@@ -8192,5 +8280,124 @@ fn context_session_manager_forwards_every_overridable_read() {
             "is_child_session",
             "fork_provenance",
         ]
+    );
+}
+
+#[tokio::test]
+async fn cached_input_handlers_include_late_registrations_once() {
+    let runtime = ExtensionRuntime::default();
+    let loaded = extension("omo", EventKind::Input, transform("A"));
+    let mut runner = ExtensionRunner::new(
+        vec![loaded.clone()],
+        runtime.clone(),
+        EventBus::default(),
+        context(),
+    );
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
+    );
+    let mut late = ExtensionApi::new(
+        loaded,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+
+    late.on(EventKind::Input, transform("B"));
+
+    for _ in 0..2 {
+        assert_eq!(
+            runner.emit_input(input()).await.unwrap(),
+            InputEventResult::Transform {
+                text: "XAB".into(),
+                images: None,
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_input_handlers_detect_replacement_at_the_same_position() {
+    let mut loaded = extension("omo", EventKind::Input, transform("A"));
+    loaded
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .push(transform("B"));
+    let mut runner = runner(vec![loaded]);
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAB".into(),
+            images: None,
+        }
+    );
+
+    Arc::make_mut(&mut runner.extensions)[0]
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")[1] = transform("C");
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAC".into(),
+            images: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn cached_input_handlers_detect_removal() {
+    let mut loaded = extension("omo", EventKind::Input, transform("A"));
+    loaded
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .push(transform("B"));
+    let mut runner = runner(vec![loaded]);
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XAB".into(),
+            images: None,
+        }
+    );
+
+    Arc::make_mut(&mut runner.extensions)[0]
+        .handlers
+        .get_mut(&EventKind::Input)
+        .expect("input handlers")
+        .truncate(1);
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn cached_empty_input_handlers_detect_a_new_extension() {
+    let mut runner = runner(Vec::new());
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Continue
+    );
+
+    Arc::make_mut(&mut runner.extensions).push(extension("omo", EventKind::Input, transform("A")));
+
+    assert_eq!(
+        runner.emit_input(input()).await.unwrap(),
+        InputEventResult::Transform {
+            text: "XA".into(),
+            images: None,
+        }
     );
 }

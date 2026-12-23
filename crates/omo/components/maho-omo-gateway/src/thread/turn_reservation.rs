@@ -19,6 +19,19 @@ pub const NOTE_TURN_ISSUED_SQL: &str = "INSERT INTO session_meta (durable_id, ne
   ON CONFLICT(durable_id) DO UPDATE SET turn_epoch_issued = excluded.turn_epoch_issued \
   WHERE COALESCE(turn_epoch_issued, 0) < excluded.turn_epoch_issued";
 
+/// The highest turn id this session reported issuing (`session_meta.turn_epoch_issued`), or 0 when the store has
+/// no session_meta row yet.
+pub(crate) fn turn_epoch_issued(
+    ctx: &StoreContext,
+    target_durable_id: &str,
+) -> Result<i64, StoreError> {
+    let row = ctx.one(
+        "SELECT COALESCE(turn_epoch_issued, 0) AS issued FROM session_meta WHERE durable_id = ?",
+        &[v_str(target_durable_id)],
+    )?;
+    Ok(row.as_ref().map_or(0, |row| row_i64(row, "issued")))
+}
+
 /// The next turn id a follow-up for `target_durable_id` is promised: one above the highest id the session reported
 /// issuing and the highest one already promised to any of its deliveries.
 pub fn reserve_turn(ctx: &StoreContext, target_durable_id: &str) -> Result<i64, StoreError> {
