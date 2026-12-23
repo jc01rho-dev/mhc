@@ -24,6 +24,34 @@ use maho_tui::tui::{Component, Container};
 use std::{cell::RefCell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
 type ImageSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ImageContent>)>;
+type MediaSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ContentBlock>)>;
+fn user_message_text_from_value(value: &serde_json::Value) -> String {
+    value["content"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            value["content"]
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| match part["type"].as_str() {
+                            Some("text") => {
+                                Some(part["text"].as_str().unwrap_or_default().to_owned())
+                            }
+                            Some("image") => None,
+                            Some(kind) => Some(format!(
+                                "[{kind}: {}]",
+                                part["mimeType"].as_str().unwrap_or_default()
+                            )),
+                            None => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        })
+}
 type CustomUiBuild = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<Box<dyn Component>, maho_ext_api::ExtensionFailure>>,
@@ -1108,6 +1136,8 @@ pub struct InteractiveMode {
     /// senpi's chrome-owned footer, built once from `chrome.createFooter`.
     chrome_footer: Option<Box<dyn crate::grok::chrome::InteractiveFooter>>,
     footer: Option<Box<dyn Component>>,
+    /// Provider/id selected via `/model --custom` whose context window was inferred from a base model (senpi#8700).
+    custom_window_estimate: Option<(String, String)>,
     built_in_footer: Option<crate::components::footer::FooterComponent>,
     working_shimmer: RefCell<crate::working_status::WorkingStatusShimmer>,
     footer_data: Arc<maho_core::footer_data_provider::FooterDataProvider>,
@@ -1216,6 +1246,7 @@ pub struct InteractiveMode {
     /// Copy-on-write: undo snapshots share the map by refcount; writers go through `Rc::make_mut`.
     pending_images: Rc<RefCell<Rc<BTreeMap<u64, maho_ai::types::ImageContent>>>>,
     submission_images: Rc<RefCell<ImageSubmissions>>,
+    submission_media: Rc<RefCell<MediaSubmissions>>,
     working_indicator: Option<maho_ext_api::WorkingIndicatorOptions>,
     custom_editor: Option<Box<dyn maho_tui::editor_component::EditorComponent>>,
     /// senpi `fdPath`: the managed `fd` binary for the `@` file search.
@@ -3084,6 +3115,7 @@ impl InteractiveMode {
             maho_ai::types::ImageContent,
         >::new())));
         let submission_images = Rc::new(RefCell::new(std::collections::VecDeque::new()));
+        let submission_media = Rc::new(RefCell::new(std::collections::VecDeque::new()));
         let images = pending_images.clone();
         editor.editor.on_image_markers_changed = Some(Box::new(move |order| {
             let previous = std::mem::take(&mut *images.borrow_mut());
@@ -3371,6 +3403,7 @@ impl InteractiveMode {
             managed_tool_status_started: false,
             pending_images,
             submission_images,
+            submission_media,
             session,
             events,
             _subscription: subscription,
@@ -3421,6 +3454,7 @@ impl InteractiveMode {
             chrome: options.chrome,
             chrome_footer: None,
             footer: None,
+            custom_window_estimate: None,
             built_in_footer: None,
             working_shimmer: RefCell::default(),
             widgets: Vec::new(),
@@ -4033,6 +4067,49 @@ impl InteractiveMode {
         );
     }
 
+    fn begin_custom_model_select(
+        &mut self,
+        selection: maho_core::custom_model::CustomModelSelection,
+    ) {
+        if self.session_host.is_some() {
+            self.show_error("Custom model IDs are unavailable on a remote session");
+            return;
+        }
+        let model = selection.model;
+        let thinking_level = selection.thinking_level;
+        let warning = selection.warning;
+        let window_inferred = selection.window_inferred;
+        self.show_status(format!("Model: {}", model.id));
+        if let Some(footer) = &mut self.footer {
+            footer.invalidate();
+        }
+        let session = self.session.clone();
+        let selected_model = model.clone();
+        self.park_action(
+            async move {
+                session
+                    .set_session_model_with_thinking(selected_model, thinking_level)
+                    .await
+                    .map(|change| change.and_then(|change| change.system_prompt_name))
+            },
+            move |mode, result| {
+                let ok = result.is_ok();
+                let provider = model.provider.clone();
+                let id = model.id.clone();
+                mode.finish_model_select(model, result);
+                if ok {
+                    mode.custom_window_estimate = window_inferred.then_some((provider, id));
+                    if let Some(footer) = &mut mode.footer {
+                        footer.invalidate();
+                    }
+                    if let Some(warning) = warning {
+                        mode.show_warning(&warning);
+                    }
+                }
+            },
+        );
+    }
+
     fn finish_model_select(
         &mut self,
         model: maho_ai::model::Model,
@@ -4040,6 +4117,7 @@ impl InteractiveMode {
     ) {
         match result {
             Ok(system_prompt_name) => {
+                self.custom_window_estimate = None;
                 if let Some(footer) = &mut self.footer {
                     footer.invalidate();
                 }
@@ -5412,6 +5490,7 @@ impl InteractiveMode {
                     streaming: None,
                 });
                 let value = serde_json::to_value(message).expect("user message");
+                // Only what was typed: the `[audio: ...]` labels the chat shows are not input to recall.
                 let text = value["content"]
                     .as_str()
                     .map(str::to_owned)
@@ -6204,12 +6283,13 @@ impl InteractiveMode {
 
     /// Pop the next queued editor submission (draining any pending tree copies first), paired with
     /// the pinned steer options. `None` when nothing is queued.
-    async fn next_submission(&mut self) -> Option<(String, PromptOptions)> {
+    async fn next_submission(&mut self) -> Result<Option<(String, PromptOptions)>, String> {
         if self.clipboard_blocks_submission || self.park_tree_copies() {
-            return None;
+            return Ok(None);
         }
-        let text = self.submissions.borrow_mut().pop_front();
-        let text = text?;
+        let Some(text) = self.submissions.borrow_mut().pop_front() else {
+            return Ok(None);
+        };
         // senpi releases a claimed ticket once the runtime took the input: the main loop takes it here.
         if !split_internal_command(&text).1
             && let Some(ticket) = self.submission_tickets.borrow_mut().pop_front()
@@ -6230,8 +6310,26 @@ impl InteractiveMode {
                 .and_then(|index| queued.remove(index))
                 .map(|(_, images)| images)
         };
+        let mut media = {
+            let mut queued = self.submission_media.borrow_mut();
+            queued
+                .iter()
+                .position(|(submitted, _)| submitted == &text)
+                .and_then(|index| queued.remove(index))
+                .map(|(_, media)| media)
+                .unwrap_or_default()
+        };
+        let is_initial = self.initial_submission.as_deref() == Some(text.as_str());
+        if !internal && !is_initial && self.attaches_mentioned_media(&text) {
+            let cwd = self.session.cwd();
+            media.extend(maho_tools::media_file::mentioned_media(
+                &text,
+                std::path::Path::new(&cwd),
+            )?);
+        }
         let mut options = PromptOptions {
             images,
+            media,
             streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
             // senpi `confirmsRefusedUnknownCommand`: the second submit of a refused text sends it
             // as a message instead of being refused again.
@@ -6249,13 +6347,24 @@ impl InteractiveMode {
                 None => maho_core::agent_session::SessionTitlePrompt::Disabled,
             });
         }
-        Some((text, options))
+        Ok(Some((text, options)))
+    }
+
+    /// senpi reads `@file` media only for the input its main loop starts a turn with: commands, shell input
+    /// and text queued behind a running turn or a compaction return from `onSubmit` before that.
+    fn attaches_mentioned_media(&self, text: &str) -> bool {
+        self.pending_turn.is_none()
+            && !self.host_is_streaming()
+            && !self.host_is_compacting()
+            && !text.starts_with('!')
+            && !is_builtin_command_submission(text)
+            && !self.is_extension_command(text)
     }
 
     /// senpi's `onSubmit` for direct callers: initiate the next queued submission and await the turn
     /// to completion. The production loop uses `dispatch_submission` instead.
     pub async fn submit_editor(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit(&text, options).await.map(Some)
@@ -6265,7 +6374,7 @@ impl InteractiveMode {
     /// without awaiting the turn. `poll_turn` advances the turn on later frames so rendering, input
     /// pumping and session-event consumption keep running while the turn is in flight.
     pub async fn dispatch_submission(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit_start(&text, options).await.map(Some)
@@ -6298,12 +6407,18 @@ impl InteractiveMode {
         &mut self,
         text: &str,
         images: Option<Vec<maho_ai::types::ImageContent>>,
+        media: Option<Vec<maho_ai::types::ContentBlock>>,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
         self.initial_submission = Some(trimmed.to_owned());
+        if let Some(media) = media.filter(|media| !media.is_empty()) {
+            self.submission_media
+                .borrow_mut()
+                .push_back((trimmed.to_owned(), media));
+        }
         self.enqueue_submission(text, images);
     }
 
@@ -7666,6 +7781,18 @@ impl InteractiveMode {
             // senpi `handleModelCommand`: an exact match switches, a miss opens the pre-filtered selector.
             // A cache miss paints the cached selector now; the 15s refresh is parked for a later frame.
             let search_term = search_term.trim().to_owned();
+            let models = self.session.model_registry().get_all();
+            if let Some(custom) = crate::custom_model_command::custom_model_command(
+                &search_term,
+                !self.host_scoped_models().is_empty(),
+                &models,
+            ) {
+                match custom {
+                    Err(error) => self.show_warning(&error),
+                    Ok(selection) => self.begin_custom_model_select(selection),
+                }
+                return Ok(PromptDisposition::Handled);
+            }
             if let Some(model) = self.cached_exact_model_match(&search_term) {
                 self.begin_model_select(model);
             } else if self.session_host.is_none() && self.host_scoped_models().is_empty() {
@@ -15295,6 +15422,10 @@ impl InteractiveMode {
                 },
             )
         };
+        let context_window_estimated = self
+            .custom_window_estimate
+            .as_ref()
+            .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
             home: std::env::var("HOME").ok(),
@@ -15307,6 +15438,7 @@ impl InteractiveMode {
             subagent_cost: self.footer_data.subagent_cost(),
             latest_cache_hit_rate,
             context_window: model.context_window as f64,
+            context_window_estimated,
             context_percent: usage.and_then(|usage| usage.percent),
             context_tokens: usage
                 .and_then(|usage| usage.tokens)
@@ -15414,21 +15546,7 @@ impl InteractiveMode {
                         errors.borrow_mut().new_turn();
                     }
                     let value = serde_json::to_value(message).expect("serializable agent message");
-                    let text = value["content"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            value["content"]
-                                .as_array()
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter_map(|part| part["text"].as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default()
-                        });
+                    let text = user_message_text_from_value(&value);
                     // senpi `addMessageToChat` user case: a non-empty transcript gets one blank row first.
                     if !text.is_empty() && !self.chat.children().is_empty() {
                         self.chat.add_child(crate::components::exploration_transcript_container::TranscriptChild::Other(Rc::new(RefCell::new(maho_tui::components::spacer::Spacer::new(1)))));

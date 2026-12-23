@@ -61,7 +61,7 @@ pub fn validate_pause_command(value: &Value) -> Option<&'static str> {
     if kind == "withdraw_held_input" && !non_empty(&value["inputId"]) {
         return Some("withdraw_held_input needs inputId.");
     }
-    if kind == "pause_for_run"
+    if (kind == "pause_for_run" || kind == "cancel_for_run")
         && (!non_empty(&value["parentSessionId"])
             || !seq(&value["parentPauseSeq"])
             || !matches!(
@@ -70,9 +70,11 @@ pub fn validate_pause_command(value: &Value) -> Option<&'static str> {
             )
             || !non_empty(&value["runRef"]["id"]))
     {
-        return Some(
-            "pause_for_run needs parentSessionId, a non-negative integer parentPauseSeq, and runRef { kind, id }.",
-        );
+        return Some(if kind == "cancel_for_run" {
+            "cancel_for_run needs parentSessionId, a non-negative integer parentPauseSeq, and runRef { kind, id }."
+        } else {
+            "pause_for_run needs parentSessionId, a non-negative integer parentPauseSeq, and runRef { kind, id }."
+        });
     }
     if kind == "resume_for_run"
         && (!non_empty(&value["parentSessionId"])
@@ -129,6 +131,8 @@ mod tests {
     #[test]
     fn validates_run_and_input_sequences() {
         assert!(validate_pause_command(&json!({"type":"pause_for_run","parentSessionId":"p","parentPauseSeq":0,"runRef":{"kind":"task","id":"t"}})).is_none());
+        assert!(validate_pause_command(&json!({"type":"cancel_for_run","parentSessionId":"p","parentPauseSeq":0,"runRef":{"kind":"task","id":"t"}})).is_none());
+        assert!(validate_pause_command(&json!({"type":"cancel_for_run","parentSessionId":"p","parentPauseSeq":0,"runRef":{"kind":"bad","id":"t"}})).is_some());
         for revision in [json!(-1), json!(0.5), json!(null)] {
             assert!(
                 validate_pause_command(

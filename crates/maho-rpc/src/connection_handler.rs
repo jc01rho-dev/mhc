@@ -1327,6 +1327,28 @@ fn prepared_admission(
         client_message_id: input.identity.client_message_id,
         client_turn_id: input.identity.client_turn_id,
         text: input.text,
+        content: (!input.media.is_empty()).then(|| {
+            input
+                .media
+                .into_iter()
+                .filter_map(|part| {
+                    let (kind, data, mime_type) = match part {
+                        maho_ai::types::ContentBlock::Audio(audio) => {
+                            ("audio", audio.data, audio.mime_type)
+                        }
+                        maho_ai::types::ContentBlock::Video(video) => {
+                            ("video", video.data, video.mime_type)
+                        }
+                        _ => return None,
+                    };
+                    Some(crate::client_admission_record::PreparedMedia {
+                        r#type: kind.into(),
+                        data,
+                        mime_type,
+                    })
+                })
+                .collect()
+        }),
         images: input.images.map(|images| {
             images
                 .into_iter()
@@ -1655,6 +1677,7 @@ async fn run_client_input_inner(
     }
     let RpcCommandBody::Prompt {
         message,
+        content,
         images,
         client_message_id,
         client_turn_id,
@@ -1672,6 +1695,41 @@ async fn run_client_input_inner(
             if thinking_level.is_some() && session.is_streaming() && streaming_behavior.is_some() {
                 return Err("Cannot set thinkingLevel on a queued prompt; set it after the current turn completes.".to_owned());
             }
+            if content.as_ref().is_some_and(|parts| {
+                parts.len() > crate::rpc_input_validation::MAX_PROMPT_MEDIA_PARTS
+            }) {
+                return Err(format!(
+                    "prompt content holds at most {} audio or video parts",
+                    crate::rpc_input_validation::MAX_PROMPT_MEDIA_PARTS
+                ));
+            }
+            let media = content
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|part| {
+                            if !maho_tools::media_file::is_valid_media_part(part) {
+                                return Err("prompt content must be audio or video parts with a matching mimeType".to_owned());
+                            }
+                            let mime_type = part["mimeType"].as_str().unwrap_or_default().to_owned();
+                            let data = part["data"].as_str().unwrap_or_default().to_owned();
+                            Ok(if part["type"] == "audio" {
+                                maho_ai::types::ContentBlock::Audio(maho_ai::types::AudioContent {
+                                    data,
+                                    mime_type,
+                                })
+                            } else {
+                                maho_ai::types::ContentBlock::Video(maho_ai::types::VideoContent {
+                                    data,
+                                    mime_type,
+                                })
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
             let images = images
                 .as_ref()
                 .map(|images| {
@@ -1702,6 +1760,7 @@ async fn run_client_input_inner(
             };
             Ok(maho_core::agent_session::PromptOptions {
                 images,
+                media,
                 thinking_level,
                 session_title_prompt,
                 client_message_id: client_message_id.clone(),
@@ -2047,10 +2106,10 @@ async fn handle_session_command_with_sink(
     last_abort_source: Option<&LastAbortSource>,
 ) -> Option<RpcResponse> {
     let (kind,result)=match &command.body{
-        RpcCommandBody::HoldInput{..}|RpcCommandBody::WithdrawHeldInput{..}|RpcCommandBody::PauseForRun{..}|RpcCommandBody::ResumeForRun{..}=>{
+        RpcCommandBody::HoldInput{..}|RpcCommandBody::WithdrawHeldInput{..}|RpcCommandBody::PauseForRun{..}|RpcCommandBody::CancelForRun{..}|RpcCommandBody::ResumeForRun{..}=>{
             let value=serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
-            let kind=match &command.body{RpcCommandBody::HoldInput{..}=>"hold_input",RpcCommandBody::WithdrawHeldInput{..}=>"withdraw_held_input",RpcCommandBody::PauseForRun{..}=>"pause_for_run",_=>"resume_for_run"};
-            let result=match kind{"hold_input"=>crate::held_input_commands::run_hold_input(session,&value,false,false),"pause_for_run"=>crate::run_hold_commands::run_pause_for_run(session,&value,false).await,"resume_for_run"=>crate::run_hold_commands::run_resume_for_run(session,&value,false).await,_=>Err("withdraw_held_input_requires_interactive_client".into())};
+            let kind=match &command.body{RpcCommandBody::HoldInput{..}=>"hold_input",RpcCommandBody::WithdrawHeldInput{..}=>"withdraw_held_input",RpcCommandBody::PauseForRun{..}=>"pause_for_run",RpcCommandBody::CancelForRun{..}=>"cancel_for_run",_=>"resume_for_run"};
+            let result=match kind{"hold_input"=>crate::held_input_commands::run_hold_input(session,&value,false,false),"pause_for_run"=>crate::run_hold_commands::run_pause_for_run(session,&value,false).await,"cancel_for_run"=>crate::run_hold_commands::run_cancel_for_run(session,&value,false).await,"resume_for_run"=>crate::run_hold_commands::run_resume_for_run(session,&value,false).await,_=>Err("withdraw_held_input_requires_interactive_client".into())};
             (kind,result.map(Some))
         },
         RpcCommandBody::HostResponse{..}=>("host_response",Err("unknown_host_request".into())),
@@ -4046,6 +4105,14 @@ impl RpcConnectionHandler {
                     }),
                     "pause_for_run" => Some(
                         crate::run_hold_commands::run_pause_for_run(
+                            &self.session,
+                            value,
+                            task_parent,
+                        )
+                        .await,
+                    ),
+                    "cancel_for_run" => Some(
+                        crate::run_hold_commands::run_cancel_for_run(
                             &self.session,
                             value,
                             task_parent,

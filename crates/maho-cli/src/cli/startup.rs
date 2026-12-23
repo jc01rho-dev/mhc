@@ -127,7 +127,13 @@ pub async fn prepare_initial_message(
     stdin_content: Option<&str>,
 ) -> Result<InitialMessageResult, String> {
     if parsed.file_args.is_empty() {
-        return Ok(build_initial_message(parsed, None, None, stdin_content));
+        return Ok(build_initial_message(
+            parsed,
+            None,
+            None,
+            None,
+            stdin_content,
+        ));
     }
     let files = super::file_processor::process_file_arguments(
         &parsed.file_args,
@@ -139,6 +145,7 @@ pub async fn prepare_initial_message(
         parsed,
         Some(&files.text),
         Some(files.images),
+        Some(files.content),
         stdin_content,
     ))
 }

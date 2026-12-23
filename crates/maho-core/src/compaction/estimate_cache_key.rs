@@ -13,9 +13,10 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The message's JSON text, or `None` when it cannot be serialized (such a message is never cached).
+/// The provider-visible message JSON, or `None` when it cannot be serialized.
 pub fn serialize_for_estimate<T: Serialize + ?Sized>(message: &T) -> Option<String> {
-    serde_json::to_string(message).ok()
+    let value = serde_json::to_value(message).ok()?;
+    Some(super::compaction::provider_visible_payload_text(&value))
 }
 
 /// The cache key for a serialized message: its byte length and a 128-bit digest of the text.
@@ -68,5 +69,17 @@ mod tests {
             serialize_for_estimate(&transient),
             serialize_for_estimate(&message)
         );
+    }
+
+    #[test]
+    fn non_wire_details_do_not_change_the_estimate_key() {
+        let mut message = json!({"role":"toolResult","toolName":"eval","content":[{"type":"text","text":"ok"}],"details":{"preview":"한글"}});
+        let before = serialize_for_estimate(&message).expect("serialize");
+        message["details"]["preview"] = json!("漢字");
+        let after = serialize_for_estimate(&message).expect("serialize");
+        assert_eq!(estimate_cache_key(&before), estimate_cache_key(&after));
+        message["content"][0]["text"] = json!("changed");
+        let changed = serialize_for_estimate(&message).expect("serialize");
+        assert_ne!(estimate_cache_key(&after), estimate_cache_key(&changed));
     }
 }

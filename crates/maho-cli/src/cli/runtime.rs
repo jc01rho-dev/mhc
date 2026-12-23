@@ -150,6 +150,7 @@ pub fn register_launch_engine_only_env() {
 
 pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    super::default_extensions::register_history_load_folds();
     maho_core::engine_build_identity::set_engine_version(
         crate::native_update::release::current_version(),
     );
@@ -1285,9 +1286,13 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent
                 // events) as JSON lines, fallback diagnostics and the text result all come from the
                 // shared native print runner.
-                let initial = initial
-                    .initial_message
-                    .map(|text| (text, initial.initial_images.unwrap_or_default()));
+                let initial = initial.initial_message.map(|text| {
+                    (
+                        text,
+                        initial.initial_images.unwrap_or_default(),
+                        initial.initial_content.unwrap_or_default(),
+                    )
+                });
                 maho_rpc::print_mode::run_print_session(
                     &session,
                     mode == AppMode::Json,

@@ -3,6 +3,7 @@ pub mod aborted_error_label;
 pub mod chat_viewport;
 pub mod compaction_queue_transfer;
 pub mod components;
+pub mod custom_model_command;
 pub mod editor_paste_transfer;
 pub mod extension_error_format;
 pub mod external_editor;

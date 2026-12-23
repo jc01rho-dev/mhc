@@ -97,6 +97,7 @@ pub struct OffloadOutcome {
 #[derive(Clone)]
 pub struct ToolDispatcherOptions {
     pub runtime: ToolRuntimeKind,
+    pub cwd: Option<String>,
     pub notify: Option<ToolDispatchNotify>,
     pub child_runner: Option<ToolChildRunner>,
     pub child_kind_runner: Option<ToolChildKindRunner>,
@@ -112,6 +113,7 @@ impl ToolDispatcherOptions {
     pub fn new(runtime: ToolRuntimeKind) -> Self {
         Self {
             runtime,
+            cwd: None,
             notify: None,
             child_runner: None,
             child_kind_runner: None,
@@ -144,6 +146,7 @@ pub trait ToolDispatcher: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct InProcessDispatchOptions {
+    pub cwd: Option<String>,
     pub host_calls: Option<HostCallHandler>,
     pub stuck_grace_ms: Option<u64>,
     pub on_module_stuck: Option<Arc<dyn Fn(StuckModuleNotice) + Send + Sync>>,
@@ -180,6 +183,7 @@ impl Drop for ExecutingGuard<'_> {
 /// What `BaseToolDispatcher` holds for every dispatcher kind.
 struct BaseToolDispatcher {
     kind: ToolRuntimeKind,
+    cwd: Option<String>,
     executing: AtomicUsize,
     observers: Arc<Mutex<Vec<(u64, ToolDispatchObserver)>>>,
     next_observer: AtomicU64,
@@ -188,15 +192,36 @@ struct BaseToolDispatcher {
 }
 
 impl BaseToolDispatcher {
-    fn new(kind: ToolRuntimeKind, notify: Option<ToolDispatchNotify>) -> Self {
+    fn new_with_cwd(
+        kind: ToolRuntimeKind,
+        notify: Option<ToolDispatchNotify>,
+        cwd: Option<String>,
+    ) -> Self {
         Self {
             kind,
+            cwd,
             executing: AtomicUsize::new(0),
             observers: Arc::default(),
             next_observer: AtomicU64::new(0),
             pin_notified: Mutex::default(),
             notify_sink: notify,
         }
+    }
+
+    async fn check_identity(&self, call: &ToolDispatchCall<'_>) -> Result<(), BoxError> {
+        let name = call.definition.name.as_str();
+        if name == "read" || name == "grep" {
+            let root = self
+                .cwd
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            super::identity_read::check_tool_identity_path(name, &call.params, &root)
+                .await
+                .map_err(|message| BoxError::from(ToolError::Message(message)))?;
+        }
+        Ok(())
     }
 
     fn executing(&self) -> usize {
@@ -293,7 +318,11 @@ pub struct InProcessToolDispatcher {
 impl InProcessToolDispatcher {
     pub fn new(notify: Option<ToolDispatchNotify>, options: InProcessDispatchOptions) -> Self {
         Self {
-            base: BaseToolDispatcher::new(ToolRuntimeKind::InProcess, notify),
+            base: BaseToolDispatcher::new_with_cwd(
+                ToolRuntimeKind::InProcess,
+                notify,
+                options.cwd.clone(),
+            ),
             options,
             live: Arc::default(),
             disposed: AtomicBool::new(false),
@@ -311,9 +340,14 @@ impl ToolDispatcher for InProcessToolDispatcher {
         self.base.executing()
     }
 
-    async fn run<'a>(&self, call: ToolDispatchCall<'a>) -> Result<ToolResult, BoxError> {
+    async fn run<'a>(&self, mut call: ToolDispatchCall<'a>) -> Result<ToolResult, BoxError> {
         let _executing = self.base.begin_executing();
-        self.base.run_on_server(call).await
+        self.base.check_identity(&call).await?;
+        call.on_update = super::identity_output::wrap_update_callback(call.on_update);
+        match self.base.run_on_server(call).await {
+            Ok(result) => Ok(super::identity_output::redact_identity_tool_result(result)),
+            Err(error) => Err(super::identity_output::redact_identity_error(error)),
+        }
     }
 
     fn bash_operations(&self, shell_path: Option<&str>) -> Arc<dyn BashOperations> {
@@ -378,11 +412,47 @@ impl ChildToolDispatcher {
         child_runner: Option<ToolChildRunner>,
         kind_runner: Option<ToolChildKindRunner>,
     ) -> Self {
+        Self::new_with_cwd(notify, child_runner, kind_runner, None)
+    }
+
+    pub fn new_with_cwd(
+        notify: Option<ToolDispatchNotify>,
+        child_runner: Option<ToolChildRunner>,
+        kind_runner: Option<ToolChildKindRunner>,
+        cwd: Option<String>,
+    ) -> Self {
         Self {
-            base: BaseToolDispatcher::new(ToolRuntimeKind::Child, notify),
+            base: BaseToolDispatcher::new_with_cwd(ToolRuntimeKind::Child, notify, cwd),
             child_runner,
             kind_runner,
         }
+    }
+
+    async fn dispatch_child<'a>(&self, call: ToolDispatchCall<'a>) -> Result<ToolResult, BoxError> {
+        if self.base.placement_for(&call.placement) == ToolPlacement::Server {
+            return self.base.run_on_server(call).await;
+        }
+        if let Some(child_job) = call.placement.child_job.clone() {
+            let location = match &child_job.placement {
+                Some(placement) => placement(&call.params),
+                None => ToolChildJobPlacement::Child,
+            };
+            if location == ToolChildJobPlacement::Server {
+                return self.base.run_on_server(call).await;
+            }
+            let Some(kind_runner) = self.kind_runner.clone() else {
+                return Ok(unavailable_tool_result(&call.placement.name));
+            };
+            if location == ToolChildJobPlacement::Both {
+                return self.run_on_both(&kind_runner, &child_job, call).await;
+            }
+            return self.run_kind(&kind_runner, &child_job, call).await;
+        }
+        let job = child_module_job(&call);
+        let (Some(job), Some(runner)) = (job, self.child_runner.clone()) else {
+            return Ok(unavailable_tool_result(&call.placement.name));
+        };
+        self.run_on_child(&runner, job, &call).await
     }
 
     /// The server's body first (its own state), then the child's job; the result carries both contents, the child's details.
@@ -548,32 +618,14 @@ impl ToolDispatcher for ChildToolDispatcher {
         self.base.executing()
     }
 
-    async fn run<'a>(&self, call: ToolDispatchCall<'a>) -> Result<ToolResult, BoxError> {
+    async fn run<'a>(&self, mut call: ToolDispatchCall<'a>) -> Result<ToolResult, BoxError> {
         let _executing = self.base.begin_executing();
-        if self.base.placement_for(&call.placement) == ToolPlacement::Server {
-            return self.base.run_on_server(call).await;
+        self.base.check_identity(&call).await?;
+        call.on_update = super::identity_output::wrap_update_callback(call.on_update);
+        match self.dispatch_child(call).await {
+            Ok(result) => Ok(super::identity_output::redact_identity_tool_result(result)),
+            Err(error) => Err(super::identity_output::redact_identity_error(error)),
         }
-        if let Some(child_job) = call.placement.child_job.clone() {
-            let location = match &child_job.placement {
-                Some(placement) => placement(&call.params),
-                None => ToolChildJobPlacement::Child,
-            };
-            if location == ToolChildJobPlacement::Server {
-                return self.base.run_on_server(call).await;
-            }
-            let Some(kind_runner) = self.kind_runner.clone() else {
-                return Ok(unavailable_tool_result(&call.placement.name));
-            };
-            if location == ToolChildJobPlacement::Both {
-                return self.run_on_both(&kind_runner, &child_job, call).await;
-            }
-            return self.run_kind(&kind_runner, &child_job, call).await;
-        }
-        let job = child_module_job(&call);
-        let (Some(job), Some(runner)) = (job, self.child_runner.clone()) else {
-            return Ok(unavailable_tool_result(&call.placement.name));
-        };
-        self.run_on_child(&runner, job, &call).await
     }
 
     fn bash_operations(&self, shell_path: Option<&str>) -> Arc<dyn BashOperations> {
@@ -618,14 +670,16 @@ impl ToolDispatcher for ChildToolDispatcher {
 
 pub fn create_tool_dispatcher(options: ToolDispatcherOptions) -> Arc<dyn ToolDispatcher> {
     match options.runtime {
-        ToolRuntimeKind::Child => Arc::new(ChildToolDispatcher::new(
+        ToolRuntimeKind::Child => Arc::new(ChildToolDispatcher::new_with_cwd(
             options.notify,
             options.child_runner,
             options.child_kind_runner,
+            options.cwd,
         )),
         ToolRuntimeKind::InProcess => Arc::new(InProcessToolDispatcher::new(
             options.notify,
             InProcessDispatchOptions {
+                cwd: options.cwd,
                 host_calls: options.host_calls,
                 stuck_grace_ms: options.stuck_grace_ms,
                 on_module_stuck: options.on_module_stuck,
@@ -955,5 +1009,143 @@ mod tests {
                 Some(&Value::String("observer exploded".into()))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_protected_read_and_grep_before_invoking_tool() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let secret_dir = temp.path().join("secret");
+        std::fs::create_dir_all(&secret_dir).expect("secret dir");
+        let identity = secret_dir.join("device-identity.json");
+        std::fs::write(&identity, "{}").expect("identity");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&identity, temp.path().join("notes")).expect("symlink");
+        #[cfg(not(unix))]
+        std::fs::copy(&identity, temp.path().join("notes")).expect("copy");
+
+        maho_machine_ops::with_device_identity_directory(Some(secret_dir.clone()), async {
+            let mut options = ToolDispatcherOptions::new(ToolRuntimeKind::InProcess);
+            options.cwd = Some(temp.path().to_string_lossy().into_owned());
+            let dispatcher = create_tool_dispatcher(options);
+            let called = Arc::new(AtomicUsize::new(0));
+            let make_def = |name: &str| {
+                let called = Arc::clone(&called);
+                maho_tools::ToolDefinition::new(
+                    name,
+                    name,
+                    json!({}),
+                    Arc::new(move |_| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(ToolResult::text("ok")) })
+                    }),
+                )
+            };
+            #[cfg(unix)]
+            for (name, params) in [
+                ("read", json!({ "path": "notes" })),
+                ("read", json!({ "path": "@notes" })),
+                ("grep", json!({ "path": "notes" })),
+            ] {
+                let def = make_def(name);
+                let err = dispatcher
+                    .run(ToolDispatchCall {
+                        params,
+                        ..call(&def, info(name), None)
+                    })
+                    .await
+                    .expect_err("must refuse identity path");
+                assert!(err.to_string().contains("IDENTITY_FILE_REFUSED"), "{err}");
+            }
+            let read_direct = make_def("read");
+            let err = dispatcher
+                .run(ToolDispatchCall {
+                    params: json!({ "path": identity.to_string_lossy().into_owned() }),
+                    ..call(&read_direct, info("read"), None)
+                })
+                .await
+                .expect_err("must refuse direct identity path");
+            assert!(err.to_string().contains("IDENTITY_FILE_REFUSED"), "{err}");
+            assert_eq!(called.load(Ordering::SeqCst), 0);
+
+            let ordinary = make_def("read");
+            dispatcher
+                .run(ToolDispatchCall {
+                    params: json!({ "path": "docs/device-identity.json" }),
+                    ..call(&ordinary, info("read"), None)
+                })
+                .await
+                .expect("ordinary read allowed");
+            assert_eq!(called.load(Ordering::SeqCst), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn redacts_identity_shaped_json_fields_in_final_and_update_frames() {
+        let token = "a".repeat(43);
+        let listing = json!({
+            "Key": "photos/2024/image.jpg",
+            "key": token,
+            "uuid": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "sha": "f".repeat(40)
+        });
+        let body = json!({
+            "signing": token,
+            "sealing": token,
+            "ek": token,
+            "sk": token,
+            "listing": listing
+        });
+        let clean = json!({
+            "signing": "[REDACTED]",
+            "sealing": "[REDACTED]",
+            "ek": token,
+            "sk": token,
+            "listing": listing
+        });
+        let body_clone = body.clone();
+        let def = maho_tools::ToolDefinition::new(
+            "probe",
+            "probe",
+            json!({}),
+            Arc::new(move |call| {
+                let body = body_clone.clone();
+                Box::pin(async move {
+                    let frame = ToolResult {
+                        content: vec![ToolContent::text(body.to_string())],
+                        details: Some(json!({ "body": body })),
+                        structured_content: None,
+                        is_error: None,
+                    };
+                    if let Some(update) = &call.on_update {
+                        let _ = update(frame.clone());
+                    }
+                    Ok(frame)
+                })
+            }),
+        );
+        let dispatcher =
+            create_tool_dispatcher(ToolDispatcherOptions::new(ToolRuntimeKind::InProcess));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let seen_updates = Arc::clone(&updates);
+        let result = dispatcher
+            .run(ToolDispatchCall {
+                params: json!({}),
+                on_update: Some(Arc::new(move |frame| {
+                    lock(&seen_updates).push(frame);
+                    Ok(())
+                })),
+                ..call(&def, info("probe"), None)
+            })
+            .await
+            .expect("probe");
+        let expected = ToolResult {
+            content: vec![ToolContent::text(clean.to_string())],
+            details: Some(json!({ "body": clean })),
+            structured_content: None,
+            is_error: None,
+        };
+        assert_eq!(result, expected);
+        assert_eq!(*lock(&updates), vec![expected]);
     }
 }

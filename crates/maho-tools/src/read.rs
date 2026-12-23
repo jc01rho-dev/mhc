@@ -591,6 +591,24 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                         async move { ops.read_checked(&path).await }
                     })
                     .await?;
+                if mime.is_none()
+                    && let Some(media_type) =
+                        crate::media_file::media_mime_type(&path.to_string_lossy())
+                {
+                    let part = crate::media_file::media_part(media_type, &buffer)
+                        .map_err(ToolError::Message)?;
+                    let note = format!(
+                        "Read {} file [{media_type}, {} bytes]",
+                        part.kind.as_str(),
+                        buffer.len()
+                    );
+                    return Ok(ToolResult {
+                        content: vec![ToolContent::text(note), part.into_tool_content()],
+                        details: None,
+                        structured_content: None,
+                        is_error: None,
+                    });
+                }
                 if let Some(mime) = mime {
                     let original_mime = mime.clone();
                     let resize = options.auto_resize_images.unwrap_or(true);
@@ -734,7 +752,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
     });
     let mut tool = ToolDefinition::new(
         "read",
-        "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+        "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images, audio and video are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
         json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]}),
         execute,
     );
