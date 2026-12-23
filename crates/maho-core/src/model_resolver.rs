@@ -906,49 +906,37 @@ pub fn resolve_cli_model(
             };
         }
     }
-    if let Some(id) = &selected
-        && let Some(base) = candidates.first()
-    {
-        let (model_id, level) = if thinking.is_none() {
-            model_pattern
-                .rsplit_once(':')
-                .and_then(|(prefix, suffix)| {
-                    ModelThinkingLevel::parse(suffix).map(|l| (prefix, Some(l)))
-                })
-                .unwrap_or((model_pattern, None))
-        } else {
-            (model_pattern, None)
-        };
-        let base = DEFAULT_MODEL_PER_PROVIDER
+    if let Some(id) = &selected {
+        let default_id = DEFAULT_MODEL_PER_PROVIDER
             .iter()
-            .find(|(p, _)| *p == id.as_str())
-            .and_then(|(_, default)| candidates.iter().find(|m| m.id == *default))
-            .unwrap_or(base);
-        let mut model = base.clone();
-        model.id = model_id.into();
-        model.name = model_id.into();
-        if thinking
-            .or(level)
-            .is_some_and(|l| l != ModelThinkingLevel::Off)
-        {
-            model.reasoning = true;
-        }
-        let not_found =
-            format!("Model \"{model_id}\" not found for provider \"{id}\". Using custom model id.");
-        let warning = Some(match warning {
-            Some(warning) => format!("{warning} {not_found}"),
-            None => not_found,
-        });
-        return ResolveCliModelResult {
-            parsed: ParsedModelResult {
-                model: Some(model),
-                thinking_level: level,
-                service_tier,
-                warning,
-                ..Default::default()
+            .find(|(provider, _)| *provider == id.as_str())
+            .map(|(_, default)| *default);
+        if let Some(custom) = crate::custom_model::resolve_custom_model(
+            &candidates,
+            model_pattern,
+            crate::custom_model::CustomModelOptions {
+                default_id,
+                cli_thinking: thinking,
+                context_window: None,
             },
-            error: None,
-        };
+        ) {
+            let warning = match (warning, custom.warning) {
+                (Some(existing), Some(custom_warning)) => {
+                    Some(format!("{existing} {custom_warning}"))
+                }
+                (existing, custom_warning) => custom_warning.or(existing),
+            };
+            return ResolveCliModelResult {
+                parsed: ParsedModelResult {
+                    model: Some(custom.model),
+                    thinking_level: custom.thinking_level,
+                    service_tier,
+                    warning,
+                    ..Default::default()
+                },
+                error: None,
+            };
+        }
     }
     let display = selected
         .as_ref()
@@ -1165,6 +1153,41 @@ mod tests {
             (model.provider.as_str(), model.id.as_str()),
             ("gw", "xprov/mimo")
         );
+    }
+    #[test]
+    fn cli_custom_model_reports_inferred_context_window_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"sampleproxy":{"api":"openai-completions","baseUrl":"http://localhost/v1","apiKey":"fixture-key","models":[{"id":"Team/base","contextWindow":272000,"reasoning":false}]}}}"#,
+        )
+        .expect("config");
+        let runtime = crate::model_runtime::ModelRuntime::create_sync(
+            crate::model_runtime::CreateModelRuntimeOptions {
+                models_path: Some(path),
+                providers: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        let resolved = resolve_cli_model(
+            None,
+            Some("sampleproxy/Team/gpt-6.3-astra:medium"),
+            None,
+            &runtime,
+        );
+        let model = resolved.parsed.model.expect("custom model");
+        assert_eq!(model.id, "Team/gpt-6.3-astra");
+        assert_eq!(model.context_window, 272_000);
+        assert!(model.reasoning);
+        assert_eq!(
+            resolved.parsed.thinking_level,
+            Some(ModelThinkingLevel::Medium)
+        );
+        let warning = resolved.parsed.warning.expect("warning");
+        assert!(warning.contains("272000"), "{warning}");
+        assert!(warning.contains("contextWindow"), "{warning}");
     }
     #[test]
     fn unknown_scope_is_retained_as_unresolved() {

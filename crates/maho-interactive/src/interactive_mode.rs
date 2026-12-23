@@ -1136,6 +1136,8 @@ pub struct InteractiveMode {
     /// senpi's chrome-owned footer, built once from `chrome.createFooter`.
     chrome_footer: Option<Box<dyn crate::grok::chrome::InteractiveFooter>>,
     footer: Option<Box<dyn Component>>,
+    /// Provider/id selected via `/model --custom` whose context window was inferred from a base model (senpi#8700).
+    custom_window_estimate: Option<(String, String)>,
     built_in_footer: Option<crate::components::footer::FooterComponent>,
     working_shimmer: RefCell<crate::working_status::WorkingStatusShimmer>,
     footer_data: Arc<maho_core::footer_data_provider::FooterDataProvider>,
@@ -3452,6 +3454,7 @@ impl InteractiveMode {
             chrome: options.chrome,
             chrome_footer: None,
             footer: None,
+            custom_window_estimate: None,
             built_in_footer: None,
             working_shimmer: RefCell::default(),
             widgets: Vec::new(),
@@ -4064,6 +4067,49 @@ impl InteractiveMode {
         );
     }
 
+    fn begin_custom_model_select(
+        &mut self,
+        selection: maho_core::custom_model::CustomModelSelection,
+    ) {
+        if self.session_host.is_some() {
+            self.show_error("Custom model IDs are unavailable on a remote session");
+            return;
+        }
+        let model = selection.model;
+        let thinking_level = selection.thinking_level;
+        let warning = selection.warning;
+        let window_inferred = selection.window_inferred;
+        self.show_status(format!("Model: {}", model.id));
+        if let Some(footer) = &mut self.footer {
+            footer.invalidate();
+        }
+        let session = self.session.clone();
+        let selected_model = model.clone();
+        self.park_action(
+            async move {
+                session
+                    .set_session_model_with_thinking(selected_model, thinking_level)
+                    .await
+                    .map(|change| change.and_then(|change| change.system_prompt_name))
+            },
+            move |mode, result| {
+                let ok = result.is_ok();
+                let provider = model.provider.clone();
+                let id = model.id.clone();
+                mode.finish_model_select(model, result);
+                if ok {
+                    mode.custom_window_estimate = window_inferred.then_some((provider, id));
+                    if let Some(footer) = &mut mode.footer {
+                        footer.invalidate();
+                    }
+                    if let Some(warning) = warning {
+                        mode.show_warning(&warning);
+                    }
+                }
+            },
+        );
+    }
+
     fn finish_model_select(
         &mut self,
         model: maho_ai::model::Model,
@@ -4071,6 +4117,7 @@ impl InteractiveMode {
     ) {
         match result {
             Ok(system_prompt_name) => {
+                self.custom_window_estimate = None;
                 if let Some(footer) = &mut self.footer {
                     footer.invalidate();
                 }
@@ -7734,6 +7781,18 @@ impl InteractiveMode {
             // senpi `handleModelCommand`: an exact match switches, a miss opens the pre-filtered selector.
             // A cache miss paints the cached selector now; the 15s refresh is parked for a later frame.
             let search_term = search_term.trim().to_owned();
+            let models = self.session.model_registry().get_all();
+            if let Some(custom) = crate::custom_model_command::custom_model_command(
+                &search_term,
+                !self.host_scoped_models().is_empty(),
+                &models,
+            ) {
+                match custom {
+                    Err(error) => self.show_warning(&error),
+                    Ok(selection) => self.begin_custom_model_select(selection),
+                }
+                return Ok(PromptDisposition::Handled);
+            }
             if let Some(model) = self.cached_exact_model_match(&search_term) {
                 self.begin_model_select(model);
             } else if self.session_host.is_none() && self.host_scoped_models().is_empty() {
@@ -15347,6 +15406,10 @@ impl InteractiveMode {
                 },
             )
         };
+        let context_window_estimated = self
+            .custom_window_estimate
+            .as_ref()
+            .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
             home: std::env::var("HOME").ok(),
@@ -15359,6 +15422,7 @@ impl InteractiveMode {
             subagent_cost: self.footer_data.subagent_cost(),
             latest_cache_hit_rate,
             context_window: model.context_window as f64,
+            context_window_estimated,
             context_percent: usage.and_then(|usage| usage.percent),
             context_tokens: usage
                 .and_then(|usage| usage.tokens)

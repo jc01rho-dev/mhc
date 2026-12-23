@@ -105,6 +105,11 @@ impl LifecycleLedger {
     pub fn release_restore_barrier(&mut self) {
         self.current["restoring"] = json!(false);
     }
+    /// Whether a human input is written at once (an open epoch) rather than carried by the next epoch's
+    /// opening record (senpi `writesHumanInputAtOnce`, senpi 60470a99d9).
+    pub fn writes_human_input_at_once(&self) -> bool {
+        self.run_active || !(self.sealed || self.current["epoch"] == 0)
+    }
     pub fn human_input(
         &mut self,
         at: &str,
@@ -122,7 +127,7 @@ impl LifecycleLedger {
         n["humanInputRevision"] = json!(n["humanInputRevision"].as_u64().unwrap_or(0) + 1);
         // Input that opens a new epoch is recorded by that epoch's opening record (senpi#3980). Input into an
         // open epoch is written at once: it must supersede a standing settle request durably.
-        if !self.run_active && (self.sealed || n["epoch"] == 0) {
+        if !self.writes_human_input_at_once() {
             self.current = n;
             self.unwritten = true;
             return true;
@@ -356,6 +361,10 @@ impl LifecycleLedger {
             return true;
         }
         if terminal && n["epoch"] == 0 {
+            // senpi#8949: a pre-turn pause was already durable; retire that snapshot without announcing completion.
+            if self.current["state"] == "paused" {
+                return self.write(n, append);
+            }
             self.current = n;
             return false;
         }

@@ -664,9 +664,15 @@ impl ModelSelectorComponent {
                 );
             }
         } else if self.filtered_models.is_empty() {
+            let hint = if self.scoped_models.is_empty() {
+                ". For an unlisted ID: /model --custom provider/id[:effort]"
+            } else {
+                ""
+            };
             lines.extend(
                 Text::with_padding(
-                    self.theme.fg(ThemeColor::Muted, "  No matching models"),
+                    self.theme
+                        .fg(ThemeColor::Muted, &format!("  No matching models{hint}")),
                     0,
                     0,
                 )

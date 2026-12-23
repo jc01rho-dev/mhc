@@ -1979,6 +1979,14 @@ impl RpcClient {
     ) -> RpcClientResult<Value> {
         self.request_value(serde_json::json!({"type":"pause_for_run","parentSessionId":parent_session_id,"parentPauseSeq":parent_pause_seq,"runRef":run_ref}),true).await
     }
+    pub async fn cancel_for_run(
+        &self,
+        parent_session_id: &str,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    ) -> RpcClientResult<Value> {
+        self.request_value(serde_json::json!({"type":"cancel_for_run","parentSessionId":parent_session_id,"parentPauseSeq":parent_pause_seq,"runRef":run_ref}),true).await
+    }
     pub async fn resume_for_run(
         &self,
         parent_session_id: &str,

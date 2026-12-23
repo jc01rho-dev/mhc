@@ -51,6 +51,17 @@ pub async fn run(
     deadline: Instant,
     signal: &AbortSignal,
 ) -> Result<Vec<u8>, GrepEngineError> {
+    run_with_descriptors(args, cwd, input, deadline, signal, &[]).await
+}
+
+pub async fn run_with_descriptors(
+    args: &[String],
+    cwd: &Path,
+    input: Option<Vec<u8>>,
+    deadline: Instant,
+    signal: &AbortSignal,
+    descriptors: &[i32],
+) -> Result<Vec<u8>, GrepEngineError> {
     if signal.is_aborted() {
         return Err(GrepEngineError::Aborted);
     }
@@ -77,12 +88,19 @@ pub async fn run(
     }
     let mut command = tokio::process::Command::new(executable);
     command
+        .arg("--no-config")
         .args(args)
         .current_dir(cwd)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    if !descriptors.is_empty() {
+        descriptors::attach(&mut command, descriptors);
+    }
+    #[cfg(not(unix))]
+    let _ = descriptors;
     let mut child = command
         .spawn()
         .map_err(|e| GrepEngineError::EngineUnavailable(format!("Failed to run ripgrep: {e}")))?;
@@ -212,5 +230,53 @@ mod tests {
             .await
             .expect("oversized stderr is drained");
         assert_eq!(stderr, vec![b'x'; MAX_STDERR_BYTES]);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) mod descriptors {
+    #![allow(unsafe_code)]
+
+    /// Clears `FD_CLOEXEC` on each already-open descriptor in the post-fork child so `rg` reads
+    /// `/dev/fd/<fd>` directly without `dup2` (which could clobber `Command::spawn`'s internal
+    /// exec-error pipe) and without doubling descriptor usage under tight `RLIMIT_NOFILE`.
+    pub(super) fn attach(command: &mut tokio::process::Command, fds: &[i32]) {
+        use std::os::unix::process::CommandExt;
+        let fds = fds.to_vec();
+        // SAFETY: runs post-fork pre-exec with a pre-allocated Vec and calls only async-signal-safe
+        // `fcntl(fd, F_SETFD, 0)` on caller-owned open descriptors kept alive until `spawn` returns;
+        // clearing `FD_CLOEXEC` in the child never mutates parent flags or `Command`'s exec pipe.
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                for &fd in &fds {
+                    let _ = nix::fcntl::fcntl(
+                        fd,
+                        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+                    )?;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// Caps descriptor batching within current `RLIMIT_NOFILE` headroom (e.g. macOS default 256).
+    pub(in crate::grep::rg) fn batch_limit(default_max: usize) -> usize {
+        // SAFETY: `libc::rlimit` is plain C integer fields and `getrlimit` writes into `limit`.
+        let (rc, limit) = unsafe {
+            let mut limit: nix::libc::rlimit = std::mem::zeroed();
+            let rc = nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut limit);
+            (rc, limit)
+        };
+        if rc != 0 || limit.rlim_cur == nix::libc::RLIM_INFINITY {
+            return default_max;
+        }
+        let Ok(soft) = usize::try_from(limit.rlim_cur) else {
+            return default_max;
+        };
+        if default_max == 0 {
+            return 0;
+        }
+        let headroom_cap = (soft / 2).min(soft.saturating_sub(48));
+        headroom_cap.clamp(1, default_max)
     }
 }

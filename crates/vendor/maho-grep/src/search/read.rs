@@ -74,6 +74,13 @@ fn open_candidate(path: &Path) -> io::Result<File> {
 /// an oversized single line into a search error instead of an OOM.
 pub(super) const SEARCH_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 
+fn identity_refused(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("IDENTITY_FILE_REFUSED {}", path.display()),
+    )
+}
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
@@ -84,19 +91,46 @@ fn search_file(
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
     let metadata = file.metadata()?;
+    // Compared again with what each identity path names now: one rotated in after the search began is refused too.
+    for path in identities.paths() {
+        match same_identity(&file, &metadata, path) {
+            Ok(true) => return Err(identity_refused(path)),
+            Ok(false) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::NotADirectory => {}
+            Err(error) => return Err(error),
+        }
+    }
     if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
     // The descriptor is what gets read, so it is what is checked: a candidate swapped for a hard link to an identity
     // after the walk is refused here, whatever its name (senpi#7528). The caller skips it with a warning.
     if let Some(identity) = identities.of_open_file(&file, &metadata)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("IDENTITY_FILE_REFUSED {}", identity.display()),
-        ));
+        return Err(identity_refused(identity));
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
+}
+
+#[cfg(unix)]
+fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let protected = std::fs::metadata(path)?;
+    Ok((protected.dev(), protected.ino()) == (info.dev(), info.ino()))
+}
+
+#[cfg(windows)]
+fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let protected = std::fs::File::options().access_mode(0).open(path)?;
+    Ok(same_file::Handle::from_file(protected)? == same_file::Handle::from_file(file.try_clone()?)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_identity(_: &std::fs::File, _: &std::fs::Metadata, _: &Path) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(super) fn search_one(

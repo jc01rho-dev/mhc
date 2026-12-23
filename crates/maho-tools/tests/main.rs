@@ -9,6 +9,8 @@ mod edit_parity;
 mod grep_parity;
 #[path = "identity_files.rs"]
 mod identity_files;
+#[path = "identity_tools.rs"]
+mod identity_tools;
 #[path = "policy.rs"]
 mod policy;
 #[path = "read_blocking.rs"]

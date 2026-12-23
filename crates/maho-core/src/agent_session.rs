@@ -632,11 +632,26 @@ pub struct ModelCycleResult {
     pub system_prompt_change: Option<SystemPromptChangeEvent>,
 }
 
+#[derive(Default)]
+struct HandOver {
+    reopened_drained: bool,
+    input_restored: bool,
+    ran: bool,
+}
+
+/// senpi#8536: whether the RPC prompt path journals queued input through `ClientAdmissions::admit`.
+/// Until wired, a draining host refuses person input on a settled session instead of losing it at park.
+#[inline]
+fn handover_journal_wired() -> bool {
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingModelSwitch {
     pub model: Model,
     pub budget: maho_ext_api::ModelBudget,
     pub persist_default: bool,
+    pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
     pub switch_token_scale: f64,
     /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
@@ -1081,6 +1096,8 @@ struct AgentSessionState {
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
+    /// senpi `_runLimitResets` / `_runLimitFailure` / `_runFallbackExhausted`.
+    run_limit: crate::retry_fallback::run_limit::RunLimit,
     compaction_abort_controller: Option<crate::compaction::lifecycle::CompactionAbortController>,
     /// senpi `_autoCompactionAbortController`: the active controller belongs to post-turn auto compaction.
     auto_compaction_owned: bool,
@@ -1752,6 +1769,8 @@ pub struct AgentSessionInner {
     lifecycle_human_pending: std::sync::atomic::AtomicBool,
     lifecycle_restart_continues: std::sync::atomic::AtomicBool,
     restart_continued: std::sync::atomic::AtomicBool,
+    draining_here: std::sync::atomic::AtomicBool,
+    hand_over: Mutex<HandOver>,
     continued_start: std::sync::atomic::AtomicBool,
     /// Mirrors `state.disposed` for the lifecycle write gate: lifecycle records are written while the
     /// caller may hold the state lock (the AgentStart arm), so the gate must not lock state again.
@@ -2708,16 +2727,39 @@ struct PendingCompactionAdmission {
 
 struct PromptStartGuard<'a>(&'a AgentSession);
 
+/// Serializes preflight abandonment with `work_barrier.begin()` so neither `input_hold` nor
+/// `work_barrier` refreshes lifecycle state while the other is still active (senpi#8514).
+#[derive(Default)]
+struct PreflightAbortState {
+    aborted: bool,
+    work: Option<std::sync::Weak<SessionWorkRelease>>,
+}
+
+struct PreflightLifecycle {
+    input_hold: Arc<crate::external_admission::InputHold>,
+    abort: Arc<std::sync::Mutex<PreflightAbortState>>,
+}
+
 /// The prompt's own work-barrier guard, releasable from its abandonment listener as well as its own path
 /// (senpi#8061, senpi `5b0570bf50` `releaseStart`): whichever takes the guard releases it, once.
 struct SessionWorkRelease {
     guard: std::sync::Mutex<Option<crate::session_work_barrier::SessionWorkGuard>>,
+    input_hold: Option<Arc<crate::external_admission::InputHold>>,
+    admission: crate::external_admission::ExternalAdmission,
 }
 
 impl SessionWorkRelease {
     fn release(&self) {
-        if let Some(guard) = lock(&self.guard).take() {
-            guard.finish();
+        let Some(guard) = lock(&self.guard).take() else {
+            return;
+        };
+        let inputs_settled = self
+            .input_hold
+            .as_ref()
+            .is_some_and(|hold| hold.end_quietly());
+        guard.finish();
+        if inputs_settled {
+            self.admission.notify_inputs_settled();
         }
     }
 }
@@ -3129,7 +3171,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             };
             let session = AgentSession { inner };
             session.human_input_admitted(HumanInputKind::Answer);
-            {
+            if !session.draining_here.load(Ordering::SeqCst) {
                 let mut hold = lock(&session.engine_turn_hold);
                 lock(&session.engine_turn_input).begin(&mut hold);
             }
@@ -4189,6 +4231,7 @@ impl SessionExtensionActions {
                     },
                     &mut readiness,
                     &mut disposition_reported,
+                    None,
                 )
                 .await;
             session.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -5702,7 +5745,16 @@ impl AgentSession {
                     } => serde_json::json!({
                         "type": "session_resumed", "pauseSeq": pause_seq, "cause": cause.as_str(), "at": at }),
                 };
-                session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                // senpi#8949: a cancelled child must not propagate a resume to its own dependants.
+                if !matches!(
+                    event,
+                    crate::engine_turn_hold::SessionHoldEvent::SessionResumed {
+                        cause: crate::engine_turn_hold::HoldReleaseCause::RunCancelled,
+                        ..
+                    }
+                ) {
+                    session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                }
                 let session_event = match &event {
                     crate::engine_turn_hold::SessionHoldEvent::SessionNotice { .. } => return,
                     crate::engine_turn_hold::SessionHoldEvent::SessionPaused {
@@ -5856,6 +5908,7 @@ impl AgentSession {
             fallback_unavailable_emitted: false,
             run_fallback_exhausted: false,
             spent_accounts: Default::default(),
+            run_limit: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
             compaction_signal_bridge: None,
@@ -5935,6 +5988,8 @@ impl AgentSession {
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
                 restart_continued: std::sync::atomic::AtomicBool::new(false),
+                draining_here: std::sync::atomic::AtomicBool::new(false),
+                hand_over: Mutex::new(HandOver::default()),
                 continued_start: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
@@ -6330,6 +6385,7 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
                     state.queued_input_ages.note_run_started();
                     *lock(&self.stop_interrupt) = None;
@@ -6477,6 +6533,12 @@ impl AgentSession {
             && let Some(assistant) = message.as_assistant()
         {
             self.emit_server_fallback_aborted(assistant);
+            // senpi agent-session.ts:4847: a provider error records its limit reset and marks a limited run.
+            if assistant.stop_reason == StopReason::Error && !Self::is_local_failure(assistant) {
+                self.state()
+                    .run_limit
+                    .observe_provider_error(assistant, maho_ai::utils::diagnostics::now_ms());
+            }
             // senpi agent-session.ts:4086: billing/quota exhaustion and account limits make the entry (or the
             // whole account) unusable for this session, whether or not the chain has a candidate left.
             let error_message = assistant.error_message.as_deref();
@@ -6713,7 +6775,9 @@ impl AgentSession {
                 self.emit(AgentSessionEvent::ContinuationError { error_message });
             }
 
-            lock(&self.lifecycle).run_active = false;
+            if !boundary.will_retry {
+                lock(&self.lifecycle).run_active = false;
+            }
             lock(&self.lifecycle_activity).clear();
             self.hold_lifecycle_for_tool_call_work();
             let last = boundary
@@ -6728,10 +6792,27 @@ impl AgentSession {
             } else {
                 "completed"
             };
-            if lock(&self.lifecycle_turn_facts).is_none() {
-                *lock(&self.lifecycle_turn_facts) = Some(
-                    json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
-                );
+            {
+                let mut facts = lock(&self.lifecycle_turn_facts);
+                match facts.as_mut() {
+                    None => {
+                        *facts = Some(
+                            json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
+                        );
+                    }
+                    Some(existing)
+                        if boundary.will_retry
+                            && ended_by == "provider-error"
+                            && existing["willRetry"] == true =>
+                    {
+                        // senpi 3c42a45228: turn_end_liveness keeps endedBy="unknown-abort" on the
+                        // wire while willRetry is true; record the underlying provider-error
+                        // locally so a cancelled or failed retry settles as provider_error once
+                        // the run ends.
+                        existing["endedBy"] = json!("provider-error");
+                    }
+                    Some(_) => {}
+                }
             }
             if !boundary.will_retry {
                 self.clear_tool_barrier();
@@ -7293,6 +7374,7 @@ impl AgentSession {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
+            self.draining_here.load(Ordering::SeqCst),
         );
         let hold = &self.engine_turn_hold;
         let admitted = self.external_admission.admit_with_position(
@@ -8147,6 +8229,21 @@ impl AgentSession {
         Ok(result)
     }
 
+    /// Retire a cancelled run's inherited hold without starting a turn or delivering pending notices (senpi#8949).
+    pub async fn cancel_for_run(
+        &self,
+        parent: &str,
+        pause_seq: u64,
+        run_ref: &crate::run_holds::RunRef,
+    ) -> Result<crate::run_holds::CancelInheritedResult, String> {
+        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+            .cancel_inherited(parent, pause_seq, run_ref)?;
+        if matches!(result, crate::run_holds::CancelInheritedResult::Released) {
+            self.refresh_lifecycle();
+        }
+        Ok(result)
+    }
+
     pub fn release_run_hold(
         &self,
         parent: &str,
@@ -8281,9 +8378,43 @@ impl AgentSession {
     }
 
     fn human_input_admitted(&self, kind: HumanInputKind) {
-        self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+        self.human_input_admitted_pending(kind, None);
+    }
+
+    fn human_input_admitted_pending(
+        &self,
+        kind: HumanInputKind,
+        pending: Option<&crate::pending_human_input::HumanInputOutcome>,
+    ) {
         let now = chrono::Utc::now().to_rfc3339();
-        lock(&self.lifecycle).human_input(&now, |record| self.persist_lifecycle_record(record));
+        match pending {
+            None => {
+                self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                lock(&self.lifecycle)
+                    .human_input(&now, |record| self.persist_lifecycle_record(record));
+            }
+            Some(pending) => {
+                let mut ledger = lock(&self.lifecycle);
+                if ledger.writes_human_input_at_once() {
+                    self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                    ledger.human_input(&now, |record| self.persist_lifecycle_record(record));
+                } else {
+                    drop(ledger);
+                    let weak = Arc::downgrade(&self.inner);
+                    pending.on_settled(move |kept| {
+                        if let (true, Some(inner)) = (kept, weak.upgrade()) {
+                            let session = AgentSession { inner };
+                            session
+                                .lifecycle_human_pending
+                                .store(true, Ordering::SeqCst);
+                            lock(&session.lifecycle).human_input(&now, |record| {
+                                session.persist_lifecycle_record(record)
+                            });
+                        }
+                    });
+                }
+            }
+        }
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
@@ -9019,12 +9150,95 @@ impl AgentSession {
                 .holds()
                 .iter()
                 .any(|h| h.kind == crate::engine_turn_hold::HoldKind::RunFence);
+        let origin = options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source));
+        let has_inherited_hold = self
+            .holds()
+            .iter()
+            .any(|h| h.kind == crate::engine_turn_hold::HoldKind::InheritedHold);
+        if origin == InputOrigin::Person && !has_inherited_hold && self.drain_holds_next_turn() {
+            let command = if !handover_journal_wired() || options.client_message_id.is_none() {
+                false
+            } else {
+                match text.strip_prefix('/') {
+                    Some(command_text) => {
+                        let name = command_text
+                            .split_once(' ')
+                            .map_or(command_text, |(name, _)| name);
+                        self.extension_runner
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|runner| runner.get_command(name).is_some())
+                    }
+                    None => false,
+                }
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+        }
+        // senpi `4a883c8089` (`releaseStart(false)`): a preflight abandoned before this prompt
+        // began records no pending human input, starts no input hold and settles no disposition.
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let input_hold = Arc::new(self.external_admission.begin_input(
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
         ));
-        if is_human_input(options.source) && !options.human_input_reported {
-            self.human_input_admitted(prompt_kind(&options));
+        let preflight_abort_state = Arc::new(std::sync::Mutex::new(PreflightAbortState::default()));
+        let reported_human = is_human_input(options.source) && !options.human_input_reported;
+        let outcome = (reported_human && options.preflight_abort.is_some())
+            .then(|| Arc::new(crate::pending_human_input::HumanInputOutcome::default()));
+        if reported_human {
+            self.human_input_admitted_pending(prompt_kind(&options), outcome.as_deref());
+        }
+        if let Some(signal) = options.preflight_abort.as_ref() {
+            let withdrawn = outcome.as_ref().map(Arc::downgrade);
+            let abort_hold = Arc::downgrade(&input_hold);
+            let abort_state = Arc::clone(&preflight_abort_state);
+            let weak = Arc::downgrade(&self.inner);
+            let _ = signal.add_abort_listener(move |_| {
+                if let Some(outcome) = withdrawn.as_ref().and_then(std::sync::Weak::upgrade) {
+                    outcome.settle(false);
+                }
+                let inputs_settled = abort_hold.upgrade().is_some_and(|hold| hold.end_quietly());
+                let work = {
+                    let mut state = lock(&abort_state);
+                    state.aborted = true;
+                    state.work.as_ref().and_then(std::sync::Weak::upgrade)
+                };
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.state().prompt_start_pending = false;
+                }
+                if let Some(work) = work {
+                    work.release();
+                }
+                if inputs_settled && let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }
+                        .external_admission
+                        .notify_inputs_settled();
+                }
+            });
+            // An already-aborted signal never fires a listener added after it: give the input back
+            // here instead of falling through into a prompt whose preflight is already abandoned.
+            if signal.aborted() {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                lock(&preflight_abort_state).aborted = true;
+                input_hold.end();
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
         }
         options.human_input_reported = true;
         if options
@@ -9057,6 +9271,73 @@ impl AgentSession {
                 .map(|h| h.key)
                 .collect::<Vec<_>>();
             hold.release(&keys, crate::engine_turn_hold::HoldReleaseCause::Input)?;
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
+            return Ok(PromptDisposition::Queued);
+        }
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+            && self.drain_holds_next_turn()
+        {
+            let command = match text.strip_prefix('/') {
+                Some(command_text) => {
+                    let name = command_text
+                        .split_once(' ')
+                        .map_or(command_text, |(name, _)| name);
+                    self.extension_runner
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|runner| runner.get_command(name).is_some())
+                }
+                None => false,
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+            self.begin_person_input();
+            if let Err(error) = heap_future(|| {
+                self.queue_user_input(
+                    text,
+                    options.images.take(),
+                    options
+                        .streaming_behavior
+                        .unwrap_or(StreamingBehavior::FollowUp),
+                    QueuedInputOptions {
+                        source: options.source,
+                        client_message_id: options.client_message_id.clone(),
+                        person_started: options.person_started,
+                        from_prompt: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(error);
+            }
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
+            input_hold.accepted();
+            if let Some(admitted) = options.prompt_admitted.take() {
+                admitted(PromptDisposition::Queued);
+            }
+            input_hold.end();
             return Ok(PromptDisposition::Queued);
         }
         // Preparation runs before prompt admission locks; a held command may itself submit input.
@@ -9082,6 +9363,7 @@ impl AgentSession {
         }
         let admission = self.engine_admission_hook(options.prompt_admitted.take());
         let accepted_hold = input_hold.clone();
+        let accepted_outcome = outcome.clone();
         let queued_held_messages = options.held_messages.clone();
         let queued_held_ids = options.held_input_ids.clone();
         let queued_session = self.clone();
@@ -9094,15 +9376,30 @@ impl AgentSession {
                     queued_session.agent.steer(message.clone());
                 }
             }
+            if let Some(outcome) = &accepted_outcome {
+                outcome.settle(true);
+            }
             accepted_hold.accepted();
             admission(disposition);
         }));
         let admitted = options.prompt_admitted.clone();
         let mut reported = false;
         let mut readiness = None;
+        let preflight_lifecycle = PreflightLifecycle {
+            input_hold: Arc::clone(&input_hold),
+            abort: preflight_abort_state,
+        };
         let result = {
             let (readiness, reported) = (&mut readiness, &mut reported);
-            heap_future(move || self.prompt_with_readiness(text, options, readiness, reported))
+            heap_future(move || {
+                self.prompt_with_readiness(
+                    text,
+                    options,
+                    readiness,
+                    reported,
+                    Some(preflight_lifecycle),
+                )
+            })
         }
         .await;
         if !reported
@@ -9114,6 +9411,10 @@ impl AgentSession {
         self.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
         // No await unless a release is pending: settling must not delay a prompt's completion.
         self.settle_input_release().await;
+        if let Some(outcome) = &outcome {
+            let kept = !matches!(&result, Err(error) if error == PREFLIGHT_ABANDONED_REFUSAL);
+            outcome.settle(kept);
+        }
         input_hold.end();
         result
     }
@@ -9167,14 +9468,74 @@ impl AgentSession {
             tracker.clear_hold();
         }
         self.engine_resume_window.store(false, Ordering::SeqCst);
-        let mut hold = lock(&self.engine_turn_hold);
-        lock(&self.engine_turn_input).begin(&mut hold);
+        if !self.draining_here.load(Ordering::SeqCst) {
+            let mut hold = lock(&self.engine_turn_hold);
+            lock(&self.engine_turn_input).begin(&mut hold);
+        }
+    }
+
+    /// Whether a draining generation holds this session in this process (senpi#8533).
+    pub fn drain_held(&self) -> bool {
+        self.draining_here.load(Ordering::SeqCst)
+            && lock(&self.engine_turn_hold)
+                .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+    }
+
+    /// Whether a draining generation holds this session with no active run input could join (senpi#8533).
+    fn drain_holds_next_turn(&self) -> bool {
+        self.drain_held() && !self.agent_run_active.load(Ordering::SeqCst)
+    }
+
+    /// Called by the RPC admission ledger once its queued input is restored into this session (senpi#8533).
+    pub fn queued_input_restored(&self) {
+        lock(&self.hand_over).input_restored = true;
+        self.run_handed_over_input();
+    }
+
+    /// senpi#8536: starts handed-over input once both extension binding finished on a session
+    /// reopened under the drain hold and the ledger restored the queued input, in either order.
+    fn run_handed_over_input(&self) {
+        {
+            let mut hand_over = lock(&self.hand_over);
+            if !hand_over.input_restored
+                || !hand_over.reopened_drained
+                || hand_over.ran
+                || self.draining_here.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            hand_over.ran = true;
+        }
+        if self.is_streaming() || self.pending_message_count() == 0 {
+            return;
+        }
+        let released = {
+            let mut hold = lock(&self.engine_turn_hold);
+            hold.get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+                && hold
+                    .release(
+                        &[crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY.to_owned()],
+                        crate::engine_turn_hold::HoldReleaseCause::Input,
+                    )
+                    .is_ok()
+        };
+        if released {
+            self.refresh_lifecycle();
+        }
+        if self.agent.has_queued_messages() {
+            self.run_kept_queue();
+        }
     }
 
     /// Every input release settles here, once nothing could still admit it: no prompt in flight and no run
     /// active. Called from every prompt's end, from run settlement, and after an answer is dispatched.
     pub(crate) async fn settle_input_release(&self) {
-        if !lock(&self.engine_turn_input).has_pending() {
+        // A replacement can dispose this session while its command still unwinds: a released hold is never
+        // restored through the retired session (senpi#4670).
+        let disposed = self.state().disposed;
+        if disposed || !lock(&self.engine_turn_input).has_pending() {
             return;
         }
         if self.prompts_in_flight.load(Ordering::SeqCst) > 0
@@ -9573,6 +9934,7 @@ impl AgentSession {
     }
 
     pub fn hold_automatic_turns(&self) {
+        self.draining_here.store(true, Ordering::SeqCst);
         lock(&self.engine_turn_hold).add_hold(
             crate::engine_turn_hold::HoldKind::Unattended,
             Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
@@ -9778,6 +10140,7 @@ impl AgentSession {
         options: PromptOptions,
         readiness: &mut Option<tokio::sync::oneshot::Sender<()>>,
         disposition_reported: &mut bool,
+        preflight: Option<PreflightLifecycle>,
     ) -> Result<PromptDisposition, String> {
         // senpi `prompt()`'s `text`: captured before input handlers rewrite it, because
         // `_rejectUnknownCommand`'s leading-whitespace check looks at what the caller submitted.
@@ -10070,7 +10433,6 @@ impl AgentSession {
                 }
             }))
         });
-        let _work = self.work_barrier.begin();
         {
             let mut state = self.state();
             state.user_aborted = false;
@@ -10080,28 +10442,57 @@ impl AgentSession {
         // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
         // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
         // listener takes the guard, and the prompt's own path releases it when it unwinds.
-        let session_work = Arc::new(SessionWorkRelease {
-            guard: std::sync::Mutex::new(Some(_work)),
-        });
-        if let Some(signal) = options.preflight_abort.as_ref() {
-            let abandoned_work = Arc::downgrade(&session_work);
-            let weak = Arc::downgrade(&self.inner);
-            let _ = signal.add_abort_listener(move |_| {
-                if let Some(work) = abandoned_work.upgrade() {
-                    work.release();
-                }
-                // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
-                if let Some(inner) = weak.upgrade() {
-                    AgentSession { inner }.state().prompt_start_pending = false;
-                }
-            });
-            // An already-aborted signal never fires a listener added after it: fail here instead.
-            if signal.aborted() {
-                session_work.release();
+        let (preflight_hold, preflight_abort_state) = match preflight {
+            Some(preflight) => (Some(preflight.input_hold), Some(preflight.abort)),
+            None => (None, None),
+        };
+        let session_work = if let Some(abort_state) = preflight_abort_state {
+            let mut state = lock(&abort_state);
+            if state.aborted
+                || options
+                    .preflight_abort
+                    .as_ref()
+                    .is_some_and(|signal| signal.aborted())
+            {
+                state.aborted = true;
+                drop(state);
                 self.state().prompt_start_pending = false;
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
-        }
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            state.work = Some(Arc::downgrade(&work));
+            work
+        } else {
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            if let Some(signal) = options.preflight_abort.as_ref() {
+                let abandoned_work = Arc::downgrade(&work);
+                let weak = Arc::downgrade(&self.inner);
+                let _ = signal.add_abort_listener(move |_| {
+                    if let Some(work) = abandoned_work.upgrade() {
+                        work.release();
+                    }
+                    // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
+                    if let Some(inner) = weak.upgrade() {
+                        AgentSession { inner }.state().prompt_start_pending = false;
+                    }
+                });
+                // An already-aborted signal never fires a listener added after it: fail here instead.
+                if signal.aborted() {
+                    work.release();
+                    self.state().prompt_start_pending = false;
+                    return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+                }
+            }
+            work
+        };
         // senpi `prompt()` turn boundary: restore the primary model if the fallback cooldown expired.
         if !self.is_streaming()
             && race_prep_abort(&prep_signal, self.restore_fallback_primary())
@@ -10380,6 +10771,7 @@ impl AgentSession {
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             let landing_effect_id = pending.effect_id.clone();
             self.state().pending_model_switch = None;
+            let requested_thinking_level = pending.requested_thinking_level;
             if let Err(error) = self.assert_model_usable_for_switch(&pending.model, admitted) {
                 self.emit(AgentSessionEvent::ModelChangeCancelled {
                     effect_id: landing_effect_id,
@@ -10391,11 +10783,13 @@ impl AgentSession {
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
-                    self.set_model_internal(
+                    self.switch_model_with_thinking(
                         pending.model,
                         pending.persist_default,
                         maho_ext_api::ModelSelectSource::Set,
                         false,
+                        None,
+                        requested_thinking_level.map(|level| (Some(level), None)),
                         landing_effect_id.as_deref(),
                     )
                 }),
@@ -14913,6 +15307,7 @@ impl AgentSession {
                             .map(|state| state.original_selector.clone());
                     }
                     if !switched && let Some(chain_key) = controller.exhausted_chain_key.clone() {
+                        self.state().run_limit.fallback_exhausted = true;
                         self.emit(AgentSessionEvent::RetryFallbackExhausted {
                             chain_key,
                             last_error: error.clone(),
@@ -15679,6 +16074,25 @@ impl AgentSession {
         .await
     }
 
+    /// Session-only model selection with an optional requested reasoning effort (senpi#8700).
+    pub async fn set_session_model_with_thinking(
+        &self,
+        model: Model,
+        requested_thinking_level: Option<ModelThinkingLevel>,
+    ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        self.cancel_probe_back();
+        self.switch_model_with_thinking(
+            model,
+            false,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            None,
+            requested_thinking_level.map(|level| (Some(level), None)),
+            None,
+        )
+        .await
+    }
+
     fn reduce_for_switch_target(
         &self,
         model: &Model,
@@ -15938,6 +16352,7 @@ impl AgentSession {
         {
             return Err(refusal);
         }
+        let requested_thinking_level = favorite_thinking.as_ref().and_then(|(level, _)| *level);
         let previous = self.model();
         let context_changed = !models_are_equal(Some(&previous), Some(&model))
             || previous.context_window != model.context_window
@@ -15978,6 +16393,7 @@ impl AgentSession {
                     model: model.clone(),
                     budget: budget.clone(),
                     persist_default,
+                    requested_thinking_level,
                     notice: notice.clone(),
                     switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                     effect_id: effect_id.map(str::to_owned),
@@ -16113,6 +16529,7 @@ impl AgentSession {
                             model: model.clone(),
                             budget: post_hook_budget.clone(),
                             persist_default,
+                            requested_thinking_level,
                             notice: notice.clone(),
                             switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                             effect_id: effect_id.map(str::to_owned),
@@ -16340,6 +16757,7 @@ impl AgentSession {
                         model: model.clone(),
                         budget: budget.clone(),
                         persist_default: true,
+                        requested_thinking_level: None,
                         notice: notice.clone(),
                         switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                         effect_id: None,
@@ -16617,6 +17035,7 @@ impl AgentSession {
                     model,
                     budget,
                     persist_default: false,
+                    requested_thinking_level: None,
                     notice: "Resume compaction required before the first provider request".into(),
                     switch_token_scale: 1.0,
                     effect_id: None,
@@ -20860,6 +21279,7 @@ impl AgentSession {
             }))
         });
         let mut options = ToolDispatcherOptions::new(runtime);
+        options.cwd = Some(cwd.to_owned());
         let notify_logger = session_logger.clone();
         options.notify = Some(Arc::new(move |event, data| {
             notify_logger.info(event, data.as_ref());
@@ -23722,8 +24142,25 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        let _ = self
+            .state()
+            .run_limit
+            .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
         // senpi `_takeRunFallbackExhaustion`: the run's fallback-exhausted report belongs to that run only.
         self.state().run_fallback_exhausted = false;
+        let ended_lifecycle_run = {
+            let mut ledger = lock(&self.lifecycle);
+            if ledger.run_active {
+                ledger.run_active = false;
+                true
+            } else {
+                false
+            }
+        };
+        if ended_lifecycle_run {
+            self.clear_tool_barrier();
+            self.refresh_lifecycle();
+        }
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -24336,13 +24773,18 @@ impl AgentSession {
         self.record_repository_identity().await;
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(event))
             .await;
-        if let Some(file) = self
-            .with_session_manager(|manager| manager.session_file().map(std::path::PathBuf::from))
-        {
+        let (restore_file, malformed_move_id) = self.with_session_manager(|manager| {
+            (
+                manager.session_file().map(std::path::PathBuf::from),
+                manager.malformed_move_id_at_load(),
+            )
+        });
+        if let Some(file) = restore_file {
             let session = self.clone();
             if let Err(error_message) =
                 crate::session_move::extension_state::restore_moved_state_with_mark(
                     &file,
+                    Some(malformed_move_id),
                     move |delivery| async move {
                         session
                             .emit_session_move(
@@ -24403,9 +24845,16 @@ impl AgentSession {
                 Ok(()) | Err(_) => {}
             }
         }
+        let reopened_drained = lock(&self.engine_turn_hold)
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_some();
         let continue_restart: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
             Box::pin(self.continue_after_host_restart());
         continue_restart.await;
+        if reopened_drained {
+            lock(&self.hand_over).reopened_drained = true;
+            self.run_handed_over_input();
+        }
     }
 
     /// Whether the first extension lifecycle dispatch has completed.
@@ -25279,6 +25728,7 @@ impl AgentSession {
                 crate::peer_delivery_hold::holds_keeping_peer_delivery(
                     &hold.holds(),
                     self.requires_human_continuation(),
+                    self.draining_here.load(Ordering::SeqCst),
                 )
             } else {
                 Vec::new()
