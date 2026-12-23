@@ -5595,9 +5595,9 @@ mod new_session_tests {
         let session = native.agent_session();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let started_tx = std::sync::Mutex::new(Some(started_tx));
-        // A bounded subscriber holds the run through `listener_waits`, so `release_held_extension_handlers`
-        // can free the run the deadline stop leaves running (an unbounded one only `abandon_run` frees).
-        let _held = session.agent().subscribe(Arc::new(move |event, _signal| {
+        // An unbounded subscriber is never dropped by the abort signal: the run stays held until the
+        // deadline force-settle path calls `abandon_run`, which is what marks the turn unsettled.
+        let _held = session.agent().subscribe_unbounded(Arc::new(move |event, _signal| {
             let holds = matches!(
                 &event,
                 AgentEvent::MessageStart { message, .. } if message.as_assistant().is_some()
