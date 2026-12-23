@@ -307,7 +307,7 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
             }
             "assistant" => converted.push(describe_replay_history_value(message)),
             "toolResult" => {
-                converted.push(crate::todo_model_result::project_todo_result(&message));
+                converted.push(crate::todo_model_result::project_todo_result(message));
             }
             _ => converted.push(message),
         }
@@ -675,6 +675,11 @@ pub fn convert_agent_messages_for_transport(
             maho_agent::harness::messages::convert_to_llm(filtered)
         }
     };
+    for message in &mut converted {
+        if let Message::ToolResult(result) = message {
+            crate::todo_model_result::project_typed_todo_result(result);
+        }
+    }
     converted.iter_mut().for_each(normalize_as_json_round_trip);
     if options.block_images {
         block_typed_images(&mut converted);
@@ -1650,6 +1655,25 @@ mod tests {
         let via_json = convert_agent_messages_via_json(transcript, &options);
         assert_eq!(typed, via_json);
         assert!(has_text_starting_with(&typed, &grouped_elision_prefix()));
+    }
+
+    #[test]
+    fn typed_transport_conversion_sends_a_todo_receipt_like_the_json_conversion() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        let receipt = crate::todo_model_result::todo_receipt("full list", "receipt".to_owned());
+        let result = |op: &str| {
+            agent_message(
+                json!({ "role": "toolResult", "toolCallId": "call_1", "toolName": "todo",
+                "content": [{ "type": "text", "text": "full list" }],
+                "details": { "op": op, "todoReceipt": receipt }, "isError": false, "timestamp": 1 }),
+            )
+        };
+        for (op, expected) in [("done", "receipt"), ("view", "full list")] {
+            let typed = convert_agent_messages_for_transport(vec![result(op)], &options);
+            let via_json = convert_agent_messages_via_json(vec![result(op)], &options);
+            assert_eq!(typed, via_json, "op: {op}");
+            assert!(has_text_starting_with(&typed, expected), "op: {op}");
+        }
     }
 
     #[test]

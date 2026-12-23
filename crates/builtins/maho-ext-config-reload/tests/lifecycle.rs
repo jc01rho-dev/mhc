@@ -356,7 +356,8 @@ async fn compacting_change_retries_and_completes_real_session_reload() {
 }
 
 /// A `models.json` edit on its own must re-read the catalog in place: the session keeps its
-/// runtime (no reload `session_start`, same session id) while the new provider model is live.
+/// runtime (no reload `session_start`, same session id) while the new provider model is live. A veto
+/// that lands after the watcher's own check reports nothing and leaves the change for the recheck.
 #[tokio::test]
 async fn models_only_change_reloads_catalog_without_replacing_session() {
     let _handoff = CLASSIC_HANDOFF.lock().await;
@@ -378,6 +379,25 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
                             let _ = sender.send(reason);
                         }
                         Ok(EventResult::None)
+                    })
+                }),
+            );
+        }
+    }
+    // Cancels only the second check: the one the catalog reload itself runs.
+    struct LateVeto(Arc<std::sync::atomic::AtomicUsize>);
+    impl Extension for LateVeto {
+        fn register(&self, api: &mut ExtensionApi) {
+            let checks = Arc::clone(&self.0);
+            api.on(
+                EventKind::SessionBeforeReload,
+                Arc::new(move |_, _| {
+                    let check = checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        Ok(EventResult::SessionBefore(SessionBeforeEventResult {
+                            cancel: Some(check == 1),
+                            ..Default::default()
+                        }))
                     })
                 }),
             );
@@ -427,6 +447,7 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
     let mut ctx = context(root.path());
     ctx.mode = ExtensionMode::Tui;
     ctx.session_manager = Arc::new(BoundSession(session.extension_context_actions()));
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (sender, mut reloaded) = tokio::sync::mpsc::unbounded_channel();
     let (start_sender, mut starts) = tokio::sync::mpsc::unbounded_channel::<SessionReason>();
     let (clock_sender, mut clock_armed) =
@@ -440,7 +461,7 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
     // The injected clock also drives the watcher debounce (default 200ms); release each debounce
     // deadline as soon as it is armed and hand only the reload rechecks to the test; the receiver
     // stays alive so a recheck can never close the driver.
-    let (recheck_sender, _rechecks) = tokio::sync::mpsc::unbounded_channel();
+    let (recheck_sender, mut rechecks) = tokio::sync::mpsc::unbounded_channel();
     let driver_clock = Arc::clone(&retry_clock);
     let driver = tokio::spawn(async move {
         while let Some((armed_at, deadline)) = clock_armed.recv().await {
@@ -454,9 +475,11 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
     let subscriptions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let retained = Arc::clone(&subscriptions);
     let factory_clock = Arc::clone(&retry_clock);
+    let factory_checks = Arc::clone(&checks);
     let factory: maho_ext_host::runner::RuntimeFactory = Arc::new(move |ctx| {
         let sender = sender.clone();
         let retained = Arc::clone(&retained);
+        let checks = Arc::clone(&factory_checks);
         let start_sender = start_sender.clone();
         let retry_clock = Arc::clone(&factory_clock);
         Box::pin(async move {
@@ -473,6 +496,11 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
                         path: "start-probe".into(),
                         source_info: Default::default(),
                         extension: Box::new(StartProbe(start_sender)),
+                    },
+                    NativeExtensionFactory {
+                        path: "late-veto".into(),
+                        source_info: Default::default(),
+                        extension: Box::new(LateVeto(checks)),
                     },
                 ],
                 &ctx.cwd,
@@ -537,6 +565,16 @@ async fn models_only_change_reloads_catalog_without_replacing_session() {
     .expect("reload fixture operation must succeed");
     let path = root.path().join("models.json");
     std::fs::rename(staged.path(), &path).expect("reload fixture operation must succeed");
+    let (_, recheck_at) = tokio::time::timeout(std::time::Duration::from_secs(5), rechecks.recv())
+        .await
+        .expect("the vetoed catalog reload is asked again")
+        .expect("reload fixture operation must succeed");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        reloaded.try_recv().is_err(),
+        "a vetoed catalog reload must not report the change as reloaded"
+    );
+    retry_clock.advance_to(recheck_at);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), reloaded.recv())
         .await
         .expect("models-only reload completed")

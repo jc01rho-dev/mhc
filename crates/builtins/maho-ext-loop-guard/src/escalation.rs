@@ -39,6 +39,7 @@ impl LoopEscalation {
     pub fn observe_attempt(&mut self, id: &str, record: ToolCallRecord) -> bool {
         self.block_attempts.remove(id);
         let mut armed: Option<(EscalatingKind, String)> = None;
+        let mut armed_blocks = 0;
         let mut pattern_changed = false;
         let kinds: Vec<EscalatingKind> = self.episodes.keys().cloned().collect();
         for kind in kinds {
@@ -54,8 +55,11 @@ impl LoopEscalation {
                     pattern_changed |= ep.hard_stop_announced;
                 }
             } else if episode.admitted_notice_count >= BLOCK_NOTICE_THRESHOLD
-                && (armed.is_none() || kind == EscalatingKind::Discovery)
+                && episode.blocked_call_count >= armed_blocks
             {
+                // The episode closest to its hard stop takes the block, so a second one arming never
+                // delays it; `Discovery` comes last and wins a tie.
+                armed_blocks = episode.blocked_call_count;
                 armed = Some((kind, episode.fingerprint.clone()));
             }
         }
@@ -223,6 +227,29 @@ mod tests {
             decisions[3],
             LoopEscalationDecision::HardStop {
                 announce: false,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn a_discovery_loop_arming_late_does_not_delay_the_hard_stop() {
+        let (mut escalation, record) = armed();
+        for id in ["first", "second"] {
+            escalation.observe_attempt(id, record.clone());
+            escalation.consume_tool_call(id);
+        }
+        let discovery = LoopGuardDetection::Discovery {
+            tool_name: record.tool_name.clone(),
+            count: 3,
+            fingerprint: record.signature.clone(),
+        };
+        escalation.observe_notice(&discovery);
+        escalation.observe_notice(&discovery);
+        escalation.observe_attempt("third", record);
+        assert!(matches!(
+            escalation.consume_tool_call("third"),
+            LoopEscalationDecision::HardStop {
+                blocked_call_count: 3,
                 ..
             }
         ));

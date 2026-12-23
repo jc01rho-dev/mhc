@@ -153,17 +153,17 @@ struct HookRun {
     event: ToolHookLifecycleEvent,
     state: Arc<std::sync::Mutex<(bool, String)>>,
 }
-struct ReloadRequest {
-    result: std::sync::Mutex<Option<Result<(), ExtensionFailure>>>,
+struct ReloadRequest<T> {
+    result: std::sync::Mutex<Option<Result<T, ExtensionFailure>>>,
     ready: tokio::sync::Notify,
 }
-type ReloadState = Arc<std::sync::Mutex<Option<Arc<ReloadRequest>>>>;
+type ReloadState<T = ()> = Arc<std::sync::Mutex<Option<Arc<ReloadRequest<T>>>>>;
 struct CommandActions {
     inner: Arc<dyn ExtensionCommandContextActions>,
     reload: ReloadState,
     /// The models-only slot: separate from `reload` so a catalog refresh never waits on (or is
     /// answered by) a full reload that rebuilds the runtime.
-    models_reload: ReloadState,
+    models_reload: ReloadState<bool>,
     runtime: ExtensionRuntime,
     replaced: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -277,25 +277,26 @@ impl ExtensionCommandContextActions for CommandActions {
             Ok(())
         })
     }
-    fn reload_models(&self) -> ExtensionFuture<'_, ()> {
+    fn reload_models(&self) -> ExtensionFuture<'_, bool> {
         let actions = self.inner.clone();
         Box::pin(async move {
             self.runtime.assert_active()?;
             // The runtime survives a catalog reload, so `replaced` stays clear: the command's own
             // runtime is still the live one and the caller keeps using it.
-            coalesced_reload(
+            let reread = coalesced_reload(
                 self.models_reload.clone(),
                 Box::pin(async move { actions.reload_models().await }),
             )
             .await?;
-            self.runtime.assert_active()
+            self.runtime.assert_active()?;
+            Ok(reread)
         })
     }
 }
-async fn coalesced_reload(
-    state: ReloadState,
-    mut operation: ExtensionFuture<'static, ()>,
-) -> Result<(), ExtensionFailure> {
+async fn coalesced_reload<T: Clone + Send + 'static>(
+    state: ReloadState<T>,
+    mut operation: ExtensionFuture<'static, T>,
+) -> Result<T, ExtensionFailure> {
     let scope = maho_ai::node::provider_scope::active_provider_scope();
     if scope
         .as_ref()
@@ -429,7 +430,7 @@ struct ContextSessionManager {
     actions: Arc<dyn ExtensionContextActions>,
     runtime: ExtensionRuntime,
     reload: ReloadState,
-    models_reload: ReloadState,
+    models_reload: ReloadState<bool>,
     provider_runner: Option<ExtensionRunner>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
@@ -825,16 +826,17 @@ impl ExtensionContextActions for ContextSessionManager {
             self.runtime.assert_active()
         })
     }
-    fn request_models_reload(&self) -> ExtensionFuture<'_, ()> {
+    fn request_models_reload(&self) -> ExtensionFuture<'_, bool> {
         let actions = self.actions.clone();
         Box::pin(async move {
             self.runtime.assert_active()?;
-            coalesced_reload(
+            let reread = coalesced_reload(
                 self.models_reload.clone(),
                 Box::pin(async move { actions.request_models_reload().await }),
             )
             .await?;
-            self.runtime.assert_active()
+            self.runtime.assert_active()?;
+            Ok(reread)
         })
     }
     fn is_compacting(&self) -> bool {
@@ -1206,7 +1208,7 @@ pub struct ExtensionRunner {
     reload: ReloadState,
     /// Shared by every clone, like `reload`; a recreated runner starts fresh (a models-only
     /// reload never recreates one).
-    models_reload: ReloadState,
+    models_reload: ReloadState<bool>,
     shutdown_budget: Option<Arc<dyn Fn() -> (u64, u64) + Send + Sync>>,
     /// Total wait across every `session_shutdown` handler of a quit that exits the process (senpi#3711); 0 disables.
     shutdown_quit_budget: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -4591,7 +4593,7 @@ mod stop_session_tests {
             actions: Arc::new(NoopActions),
             runtime: ExtensionRuntime::default(),
             reload: ReloadState::default(),
-            models_reload: ReloadState::default(),
+            models_reload: ReloadState::<bool>::default(),
             provider_runner: None,
             errors: Arc::new(|_| {}),
         };

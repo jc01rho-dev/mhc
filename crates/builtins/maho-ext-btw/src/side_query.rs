@@ -15,25 +15,18 @@ pub fn get_side_query_prompt_context_window(model: &maho_ai::types::Model) -> f6
 fn without_native_web_search_replay(message: Message) -> Option<Message> {
     match message {
         Message::Assistant(mut assistant) => {
-            let content: Vec<ContentBlock> = assistant
-                .content
-                .iter()
-                .filter(|block| {
-                    !matches!(
-                        block,
-                        ContentBlock::ProviderNative(native) if native.subtype == "web_search_call"
-                    )
-                })
-                .cloned()
-                .collect();
-            if content.len() == assistant.content.len() {
+            let is_replay = |block: &ContentBlock| {
+                matches!(
+                    block,
+                    ContentBlock::ProviderNative(native) if native.subtype == "web_search_call"
+                )
+            };
+            if !assistant.content.iter().any(is_replay) {
                 return Some(Message::Assistant(assistant));
             }
-            if content.is_empty() {
-                return None;
-            }
-            std::sync::Arc::make_mut(&mut assistant).content = content;
-            Some(Message::Assistant(assistant))
+            let content = &mut std::sync::Arc::make_mut(&mut assistant).content;
+            content.retain(|block| !is_replay(block));
+            (!content.is_empty()).then_some(Message::Assistant(assistant))
         }
         other => Some(other),
     }

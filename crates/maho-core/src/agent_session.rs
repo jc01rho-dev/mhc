@@ -1817,6 +1817,9 @@ pub struct AgentSessionInner {
         Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
     provider_wait_timing: Mutex<crate::delivery_timing::ProviderWait>,
+    /// The retry waits on their way to extensions, delivered one at a time so an end never overtakes its start.
+    retry_wait_events:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<maho_ext_api::ExtensionEvent>>>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
     /// senpi `RunStopFacts` of the run whose agent_end was bound, and the run restored from disk, which keeps exactly
@@ -3321,12 +3324,11 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
-    fn request_models_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+    fn request_models_reload(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
         Box::pin(async move {
             self.session()?
                 .reload_models()
                 .await
-                .map(|_| ())
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
@@ -4939,12 +4941,11 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
-    fn reload_models(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+    fn reload_models(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
         Box::pin(async move {
             self.session()?
                 .reload_models()
                 .await
-                .map(|_| ())
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
@@ -6055,6 +6056,7 @@ impl AgentSession {
                 last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
                 provider_wait_timing: Default::default(),
+                retry_wait_events: Mutex::new(None),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
                 lifecycle_stop_facts: Mutex::new((None, restored_run_id)),
@@ -19548,24 +19550,23 @@ impl AgentSession {
     /// rebuilds the whole session (and blocks the runtime) while a slash command is typed.
     ///
     /// Like [`Self::reload`] it probes `session_before_reload` and holds the reload admission, so a
-    /// veto and a concurrent full reload still serialize.
-    pub async fn reload_models(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+    /// veto and a concurrent full reload still serialize. Answers whether the catalog was re-read.
+    pub async fn reload_models(&self) -> Result<bool, String> {
         let _reload = self.reload_admission.lock().await;
         // Like `reload`: a catalog reload that waited for the admission on a session disposed
         // meanwhile has nothing left to veto or refresh.
         if self.state().disposed {
-            return Ok(maho_ext_api::ReloadVetoDecision::default());
+            return Ok(false);
         }
-        let veto = self.check_reload_veto().await?;
-        if veto.cancelled {
-            return Ok(veto);
+        if self.check_reload_veto().await?.cancelled {
+            return Ok(false);
         }
         // `modelRuntime.reloadConfig()` on a clone: the registry's runtime shares its config and
         // provider state, so the session's live catalog re-reads models.json.
         self.model_runtime().clone().reload_config().await;
         self.refresh_model_scope_from_settings().await?;
         self.refresh_current_model_from_registry();
-        Ok(veto)
+        Ok(true)
     }
 
     /// senpi `applyProjectTrustChange` (senpi#3420): loads or unloads the project's code after the
@@ -26733,30 +26734,46 @@ impl AgentSession {
         let Some(seen) = seen else {
             return;
         };
-        let accessor = self.weak_accessor();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let mut queue = lock(&self.inner.retry_wait_events);
+        // A queue whose reader went away with its runtime hands the event back for a new one.
+        let seen = match queue.as_ref() {
+            Some(sender) => match sender.send(seen) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            None => seen,
+        };
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        *queue = Some(sender);
+        let accessor = self.weak_accessor();
         runtime.spawn(async move {
-            let Some(session) = accessor() else {
-                return;
-            };
-            let kind = seen.kind();
-            let Some(mut runner) = session.extension_runner_for(kind).await else {
-                return;
-            };
-            if let Err(error) = Box::pin(runner.emit(seen)).await {
-                let mut data = serde_json::Map::new();
-                data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
-                data.insert(
-                    "error".to_owned(),
-                    serde_json::Value::from(
-                        error.class.clone().unwrap_or_else(|| "unknown".to_owned()),
-                    ),
-                );
-                session
-                    .session_logger
-                    .warn("retry_wait_extension_emit_failed", Some(&data));
+            let mut next = Some(seen);
+            while let Some(seen) = next {
+                let Some(session) = accessor() else {
+                    return;
+                };
+                let kind = seen.kind();
+                if let Some(mut runner) = session.extension_runner_for(kind).await
+                    && let Err(error) = Box::pin(runner.emit(seen)).await
+                {
+                    let mut data = serde_json::Map::new();
+                    data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
+                    data.insert(
+                        "error".to_owned(),
+                        serde_json::Value::from(
+                            error.class.clone().unwrap_or_else(|| "unknown".to_owned()),
+                        ),
+                    );
+                    session
+                        .session_logger
+                        .warn("retry_wait_extension_emit_failed", Some(&data));
+                }
+                // The queue ends with the session: hold no session while waiting for the next event.
+                drop(session);
+                next = events.recv().await;
             }
         });
     }

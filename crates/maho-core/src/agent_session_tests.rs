@@ -31690,8 +31690,14 @@ async fn an_extension_hears_the_retry_wait_and_its_end_without_the_providers_wor
             }),
             other => panic!("unexpected start event {other:?}"),
         };
-        observed.send(seen).expect("capture");
-        Box::pin(async { Ok(EventResult::None) })
+        Box::pin(async move {
+            // A handler still at work: an end emitted meanwhile must wait for it.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            observed.send(seen).expect("capture");
+            Ok(EventResult::None)
+        })
     });
     let end_handler: ExtensionHandler = Arc::new(move |event, _| {
         let observed = end_observed.clone();
@@ -31760,6 +31766,25 @@ async fn an_extension_hears_the_retry_wait_and_its_end_without_the_providers_wor
         json!({"type": "auto_retry_end", "success": true, "attempt": 2})
     );
     seen.push(ended);
+    session.emit(AgentSessionEvent::AutoRetryStart {
+        attempt: 3,
+        max_attempts: 3,
+        delay_ms: 7,
+        error_message: "overloaded_error secret-ish detail".into(),
+    });
+    session.emit(AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 3,
+        final_error: Some("secret-ish detail".into()),
+    });
+    for expected in ["auto_retry_start", "auto_retry_end"] {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+            .await
+            .expect("bounded retry event")
+            .expect("retry event");
+        assert_eq!(event["type"], expected);
+        seen.push(event);
+    }
     for event in &seen {
         assert!(event.get("errorMessage").is_none(), "{event}");
         assert!(event.get("finalError").is_none(), "{event}");

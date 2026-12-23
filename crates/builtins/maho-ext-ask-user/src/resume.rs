@@ -1,6 +1,6 @@
 use crate::{
     format::parse_ask_user_answer_frame,
-    schema::{AskUserVariant, DEFAULT_ASK_USER_TIMEOUT_MS, to_canonical},
+    schema::{AskUserVariant, DEFAULT_ASK_USER_TIMEOUT_MS, restore_canonical},
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -65,7 +65,7 @@ pub(crate) async fn resume_dangling_questions(
             Some(serde_json::json!({"toolCallId":dangling.tool_call_id})),
         )?;
         let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
-        let Ok(request) = to_canonical(
+        let Ok(request) = restore_canonical(
             dangling.variant,
             &dangling.args,
             dangling.tool_call_id.clone(),
@@ -214,7 +214,7 @@ pub fn find_dangling_questions(entries: &[Value]) -> Vec<DanglingQuestion> {
             }
             // Arguments that no longer form a valid question set still dangle: resume settles them
             // orphaned-after-restart instead of rendering them (omo #9268).
-            let wait = to_canonical(
+            let wait = restore_canonical(
                 variant,
                 &block["arguments"],
                 id.into(),
@@ -314,7 +314,7 @@ impl ResidentQuestionScan {
                 self.opaque = true;
                 continue;
             }
-            let wait = to_canonical(
+            let wait = restore_canonical(
                 variant,
                 &block["arguments"],
                 id.into(),
@@ -907,7 +907,7 @@ mod tests {
                 args,
             };
             assert!(
-                to_canonical(
+                restore_canonical(
                     dangling.variant,
                     &dangling.args,
                     "call".into(),

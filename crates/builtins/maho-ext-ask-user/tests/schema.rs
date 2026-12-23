@@ -218,3 +218,14 @@ fn canonical_variant_limits_and_option_metadata() {
         }
     }
 }
+#[test]
+fn a_stored_claude_question_without_options_is_restored_but_not_asked_anew() {
+    let claude = json!({"waitForAnswer":false,"questions":[{"header":"Choice","question":"Proceed?","multiSelect":false}]});
+    assert!(to_canonical(AskUserVariant::Claude, &claude, "r".into(), None).is_err());
+    let restored = restore_canonical(AskUserVariant::Claude, &claude, "r".into(), None)
+        .expect("a question stored before options were required");
+    assert_eq!(restored.questions[0].question, "Proceed?");
+    assert!(restored.questions[0].options.is_empty());
+    let codex = json!({"wait_for_answer":false,"questions":[{"id":"choice","header":"Choice","question":"Proceed?"}]});
+    assert!(restore_canonical(AskUserVariant::Codex, &codex, "r".into(), None).is_err());
+}

@@ -775,7 +775,7 @@ async fn flush(
     let result = if models_only {
         ctx.request_models_reload().await
     } else {
-        ctx.request_reload().await
+        ctx.request_reload().await.map(|()| false)
     };
     // The replacement runtime takes the handoff from its own `session_start`; the narrow path keeps
     // the runtime, so it takes the handoff here and finishes the bookkeeping itself.
@@ -784,21 +784,27 @@ async fn flush(
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-        if models_only && result.is_ok() {
+        if matches!(result, Ok(true)) {
             handoffs.take(&key)
         } else {
             handoffs.delete(&key);
             None
         }
     };
-    let events = {
+    let (current, events) = {
         let mut state = state
             .lock()
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-        if state.generation == generation {
+        let current = state.generation == generation;
+        if current {
             state.in_flight = false;
+            // This state survives the narrow reload, so the changes it consumed leave `pending` here;
+            // anything that arrived while the catalog reloaded stays for the next flush.
+            for change in handoff.iter().flat_map(|handoff| &handoff.changes) {
+                state.pending.remove(&change.registration_id, &change.paths);
+            }
         }
-        state.events.clone()
+        (current, state.events.clone())
     };
     if let Err(error) = &result {
         logger.log(
@@ -809,18 +815,23 @@ async fn flush(
             },
         );
     }
+    if !current {
+        return Ok(None);
+    }
     if let Some(handoff) = handoff {
-        // This state survives the narrow reload, so the changes it consumed leave `pending` here;
-        // anything that arrived while the catalog reloaded stays for the next flush.
-        {
-            let mut state = state
-                .lock()
-                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-            for change in &handoff.changes {
-                state.pending.remove(&change.registration_id, &change.paths);
-            }
+        complete_handoff(Arc::clone(&state), ctx, events, handoff).await?;
+        // This flush still owns the generation's flush slot, so `schedule_flush` does nothing here:
+        // run again for whatever joined `pending` while the catalog reloaded.
+        let state = state
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if state.generation == generation && !state.pending.is_empty() {
+            return Ok(Some(Duration::ZERO));
         }
-        complete_handoff(state, ctx, events, handoff).await?;
+    } else if models_only && result.is_ok() {
+        // A veto that landed after the check above left the catalog as it was: the change is still
+        // pending, so ask again like any other vetoed reload.
+        return Ok(Some(VETO_RECHECK));
     }
     Ok(None)
 }

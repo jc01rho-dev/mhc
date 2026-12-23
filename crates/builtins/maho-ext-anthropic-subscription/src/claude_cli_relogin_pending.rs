@@ -70,6 +70,7 @@ fn process_alive(pid: i64) -> bool {
     }
 }
 
+/// No liveness probe here: a marker a crashed re-login left keeps its dir until that account signs in again.
 #[cfg(not(unix))]
 fn process_alive(pid: i64) -> bool {
     let _ = pid;

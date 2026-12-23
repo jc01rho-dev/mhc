@@ -164,19 +164,17 @@ pub fn find_rule_candidates(
                 if override_found && OVERRIDDEN_SINGLE_FILES.contains(source) {
                     continue;
                 }
-                let existed = directory.join(source).is_file();
+                let path = directory.join(source);
+                override_found |= *source == "AGENTS.override.md" && path.is_file();
                 add_file(
                     &mut candidates,
                     cache,
-                    &directory.join(source),
+                    &path,
                     &root,
                     source,
                     distance,
                     false,
                 );
-                if existed && *source == "AGENTS.override.md" {
-                    override_found = true;
-                }
             }
         }
     }

@@ -457,7 +457,10 @@ async fn conduct_login(
                     let previous = accounts
                         .into_iter()
                         .find(|candidate| candidate.name == name);
-                    // Marked before this write publishes the slot that stops referencing the previous dir.
+                    let written = signed_in_slot(previous.as_ref(), name, dir_id, profile);
+                    let next = with_slot(base, &written)?;
+                    // Marked before this write publishes the slot that stops referencing the previous dir, and
+                    // after everything that can still fail: the rollback clears it only for a recorded write.
                     if let Some(previous_dir) = previous
                         .as_ref()
                         .filter(|candidate| candidate.is_claude_cli())
@@ -469,8 +472,6 @@ async fn conduct_login(
                         )
                         .await?;
                     }
-                    let written = signed_in_slot(previous.as_ref(), name, dir_id, profile);
-                    let next = with_slot(base, &written)?;
                     *write
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =

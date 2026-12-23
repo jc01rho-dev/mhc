@@ -2137,10 +2137,11 @@ pub trait ExtensionContextActions: Send + Sync {
         true
     }
     fn request_reload(&self) -> ExtensionFuture<'_, ()>;
-    /// Re-reads only the model catalog (`models.json`). The default falls back to a full
+    /// Re-reads only the model catalog (`models.json`) and answers whether it was re-read in place:
+    /// a veto or a disposed session leaves it as it was. The default falls back to a full
     /// [`Self::request_reload`], so a host that cannot reload the catalog alone stays correct.
-    fn request_models_reload(&self) -> ExtensionFuture<'_, ()> {
-        self.request_reload()
+    fn request_models_reload(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move { self.request_reload().await.map(|()| false) })
     }
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
@@ -3170,7 +3171,7 @@ impl ExtensionContext {
     pub async fn request_reload(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.request_reload().await
     }
-    pub async fn request_models_reload(&self) -> Result<(), ExtensionFailure> {
+    pub async fn request_models_reload(&self) -> Result<bool, ExtensionFailure> {
         self.actions()?.request_models_reload().await
     }
     pub async fn check_reload_veto(&self) -> Result<ReloadVetoDecision, ExtensionFailure> {
@@ -4693,9 +4694,10 @@ pub trait ExtensionCommandContextActions: Send + Sync {
         options: SwitchSessionOptions,
     ) -> ExtensionFuture<'a, SessionNavigationResult>;
     fn reload(&self) -> ExtensionFuture<'_, ()>;
-    /// Re-reads only the model catalog. The default falls back to a full [`Self::reload`].
-    fn reload_models(&self) -> ExtensionFuture<'_, ()> {
-        self.reload()
+    /// Re-reads only the model catalog and answers whether it was re-read in place. The default falls
+    /// back to a full [`Self::reload`].
+    fn reload_models(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move { self.reload().await.map(|()| false) })
     }
 }
 #[derive(Clone)]
@@ -4781,7 +4783,7 @@ impl ExtensionCommandContext {
         self.runtime.assert_active()?;
         self.actions.reload().await
     }
-    pub async fn reload_models(&self) -> Result<(), ExtensionFailure> {
+    pub async fn reload_models(&self) -> Result<bool, ExtensionFailure> {
         self.runtime.assert_active()?;
         self.actions.reload_models().await
     }
