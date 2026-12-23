@@ -771,8 +771,13 @@ pub const RESERVED_MEMORY_REPORT_KEYS: &[&str] = &[
     "main",
     "kernels",
     "residentStore",
+    "runtimeMessages",
+    "sessionIndex",
     "tuiRenderCache",
+    "tuiTranscript",
+    "tuiCaches",
     "tui",
+    "regions",
     "heapSnapshot",
     "heap",
     "reporterErrors",
@@ -8344,6 +8349,14 @@ pub enum AgentSessionEvent {
         deadline_ms: u64,
         files: Vec<String>,
         notice: String,
+    },
+    /// senpi `turn_deadline_stop` (senpi#8804): the turn's inactivity lease or max runtime fired and its stop
+    /// began, so a client stops showing the run as working; the run settles after it. `kind` is "inactivity" or
+    /// "max_runtime" (senpi `TurnDeadline.kind`).
+    TurnDeadlineStop {
+        kind: String,
+        limit_ms: u64,
+        elapsed_ms: u64,
     },
     BashExecutionUpdate {
         id: Option<String>,

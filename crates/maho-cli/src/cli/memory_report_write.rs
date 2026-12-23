@@ -36,8 +36,31 @@ pub struct MemoryReportOutcome {
     pub paths: Vec<PathBuf>,
 }
 
+/// One region reading per request: `vmmap -summary` on darwin, only with the regions flag. Elsewhere, or
+/// without it, nothing runs and no report carries `regions`.
+pub async fn read_regions_for_report(
+    has_sessions: bool,
+) -> Option<maho_core::memory_report::memory_report_regions::FootprintRegionsReading> {
+    if cfg!(target_os = "macos")
+        && has_sessions
+        && maho_core::memory_report::memory_report_registry::memory_report_regions_enabled(
+            &maho_core::config::current_env(),
+        )
+    {
+        Some(
+            maho_core::memory_report::memory_report_regions::read_footprint_regions(
+                std::process::id(),
+            )
+            .await,
+        )
+    } else {
+        None
+    }
+}
+
 pub fn write_memory_reports(
     sessions: &[maho_core::agent_session::AgentSession],
+    regions: Option<&maho_core::memory_report::memory_report_regions::FootprintRegionsReading>,
 ) -> MemoryReportOutcome {
     #[cfg(windows)]
     let mut outcome = MemoryReportOutcome::default();
@@ -54,7 +77,7 @@ pub fn write_memory_reports(
             let stamp = maho_ext_goal::format::iso_timestamp(elapsed.as_secs())
                 .ok_or("Invalid report time")?
                 .replace(".000Z", &format!(".{:03}Z", elapsed.subsec_millis()));
-            let report = super::memory_report_build::build_memory_report(session, &stamp)?;
+            let report = super::memory_report_build::build_memory_report(session, &stamp, regions)?;
             write_report(
                 &memory_report_dir(session.session_file().as_deref(), &session.session_id()),
                 &stamp,
@@ -93,7 +116,9 @@ pub fn install_memory_report_signal() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         tokio::spawn(async move {
             while signal.recv().await.is_some() {
-                write_memory_reports(&super::memory_report_registry::sessions());
+                let sessions = super::memory_report_registry::sessions();
+                let regions = read_regions_for_report(!sessions.is_empty()).await;
+                write_memory_reports(&sessions, regions.as_ref());
             }
         });
     }

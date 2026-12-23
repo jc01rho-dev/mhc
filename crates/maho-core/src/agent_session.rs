@@ -743,6 +743,9 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
+/// senpi `MAX_INVALIDATED_COMPACTION_RERUNS` (senpi#8804): bounds how often a required compaction reruns after
+/// state changes cancel it, so a flapping tool set cannot loop.
+const MAX_INVALIDATED_COMPACTION_RERUNS: usize = 2;
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
@@ -1050,6 +1053,12 @@ struct AgentSessionState {
     last_compaction_rejection_cause: Option<maho_ext_api::CompactionRejectionCause>,
     /// senpi `_compactionSkippedTooSmall`: the last overflow compaction found nothing to compact.
     compaction_skipped_too_small: bool,
+    /// senpi `_compactionInvalidated` (senpi#8804): the running compaction was cancelled by an internal state change
+    /// (the active tools, the model), not a request to stop, so a required compaction reruns against the new state.
+    compaction_invalidated: bool,
+    /// The user or the host explicitly stopped the running compaction (`abort_compaction`): an internal state
+    /// change arriving after that stop must not mark it for a rerun, and an attempt already marked does not rerun.
+    compaction_explicitly_aborted: bool,
     /// A compaction handoff is still running its `on_complete` callback: the transcript is already
     /// compacted, but the extension has not sent its resume yet. Reported by the extension-facing
     /// `is_compacting` so the config-reload gate cannot replace the runtime under that send.
@@ -5261,23 +5270,29 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
             .map_or(Ok(()), |session| session.record_deadline_stop(deadline))
     }
 
-    fn abort_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbort {
+    fn handler_turn_scope(&self) -> u64 {
+        self.session()
+            .map_or(0, |session| session.handler_turn_scope())
+    }
+
+    fn abort_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbort {
         match self.session() {
-            Some(session) => session.abort_turn_for_deadline(),
+            Some(session) => session.abort_turn_for_deadline(turn),
             None => Box::pin(async { Ok(()) }),
         }
     }
 
-    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+    fn abandon_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbandon {
         match self.session() {
-            Some(session) => session.abandon_turn_for_deadline(),
+            Some(session) => session.abandon_turn_for_deadline(turn),
             None => Box::pin(async {}),
         }
     }
 
-    fn release_held_extension_handlers(&self) -> usize {
-        self.session()
-            .map_or(0, |session| session.release_held_extension_handlers_now())
+    fn release_held_extension_handlers(&self, turn: u64) -> usize {
+        self.session().map_or(0, |session| {
+            session.release_held_extension_handlers_for(turn)
+        })
     }
 
     fn is_retry_in_flight(&self) -> bool {
@@ -5297,6 +5312,31 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
 }
 
 impl AgentSession {
+    /// The runtime messages' figures for the memory report (senpi `runtimeMessages` source).
+    pub fn runtime_message_figures(
+        &self,
+    ) -> crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+        self.agent.with_messages(|messages| {
+            let mut figures = crate::session_resident_store_size::StringFigures::default();
+            for message in messages {
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream walks the live message objects; the native
+                // transcript is typed, so each message's strings are measured through its JSON form, one message
+                // at a time. A resident token counts as the token, as it does upstream.
+                let Ok(value) = serde_json::to_value(message) else {
+                    continue;
+                };
+                let measured = crate::session_resident_store_size::measure_strings(&value);
+                figures.utf16_units += measured.utf16_units;
+                figures.representation_bytes += measured.representation_bytes;
+            }
+            crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+                count: messages.len(),
+                utf16_units: figures.utf16_units,
+                representation_bytes: figures.representation_bytes,
+            }
+        })
+    }
+
     /// senpi `currentDeadline`: the deadline that stopped the current turn, when the lease fired (senpi#3227).
     pub fn current_deadline(&self) -> Option<crate::turn_deadline::TurnDeadline> {
         self.deadline_tracker
@@ -5347,6 +5387,13 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         let at = chrono::Utc::now().timestamp_millis();
         // The lifecycle stop is captured before the write, so a refused write keeps it for this run (senpi#3864).
         self.lifecycle_deadline_stopped(deadline.kind, at);
+        // senpi `_lifecycleBinding.deadlineStopped` publishes `turn_deadline_stop`, so a client stops showing the run
+        // as working (senpi#8804).
+        self.emit(AgentSessionEvent::TurnDeadlineStop {
+            kind: deadline.kind.as_str().to_owned(),
+            limit_ms: deadline.limit_ms,
+            elapsed_ms: deadline.elapsed_ms,
+        });
         let data = json!({
             "kind": deadline.kind,
             "limitMs": deadline.limit_ms,
@@ -5371,18 +5418,28 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         Ok(())
     }
 
-    fn abort_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbort {
+    fn handler_turn_scope(&self) -> u64 {
+        self.handler_turn_scope.load(Ordering::SeqCst)
+    }
+
+    fn abort_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbort {
         let session = self.clone();
         Box::pin(async move {
-            session.abort_for_deadline().await;
+            session.abort_for_deadline_turn(turn).await;
             Ok(())
         })
     }
 
     /// senpi `abandonTurnForDeadline`: force-settle a stopped run no abort could end (senpi#8804).
-    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+    fn abandon_turn_for_deadline(&self, turn: u64) -> crate::turn_deadline::DeadlineAbandon {
         let agent = self.agent.clone();
+        let scope = self.handler_turn_scope.clone();
         Box::pin(async move {
+            // A turn admitted since the deadline stop owns its run now: force-settling it would cut
+            // short work the stop never targeted.
+            if scope.load(Ordering::SeqCst) != turn {
+                return;
+            }
             agent
                 .abandon_run(maho_ai::utils::abort::AbortReason::new(
                     "Error",
@@ -5392,8 +5449,8 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         })
     }
 
-    fn release_held_extension_handlers(&self) -> usize {
-        self.release_held_extension_handlers_now()
+    fn release_held_extension_handlers(&self, turn: u64) -> usize {
+        self.release_held_extension_handlers_for(turn)
     }
 
     fn is_retry_in_flight(&self) -> bool {
@@ -5548,12 +5605,24 @@ impl crate::memory_report::memory_report_registry::MemoryReportSessionSource
         self.0
             .upgrade()
             .map(|inner| {
-                let stats = AgentSession { inner }
-                    .with_session_manager(|manager| manager.resident_store_stats());
-                crate::session_resident_store_size::ResidentStoreSize {
-                    entries: stats.blob_count,
-                    approx_bytes: stats.blob_bytes,
-                }
+                AgentSession { inner }
+                    .with_session_manager(|manager| manager.resident_store().size())
+            })
+            .unwrap_or_default()
+    }
+    fn runtime_messages(
+        &self,
+    ) -> crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+        self.0
+            .upgrade()
+            .map(|inner| AgentSession { inner }.runtime_message_figures())
+            .unwrap_or_default()
+    }
+    fn session_index(&self) -> crate::memory_report::memory_report_registry::SessionIndexFigures {
+        self.0
+            .upgrade()
+            .map(|inner| {
+                AgentSession { inner }.with_session_manager(|manager| manager.index_figures())
             })
             .unwrap_or_default()
     }
@@ -5944,6 +6013,8 @@ impl AgentSession {
             overflow_recovery_rungs: 0,
             last_compaction_rejection_cause: None,
             compaction_skipped_too_small: false,
+            compaction_invalidated: false,
+            compaction_explicitly_aborted: false,
             compaction_handoff_pending: false,
             messages_awaiting_persistence: Vec::new(),
             steering_messages: Vec::new(),
@@ -11116,7 +11187,6 @@ impl AgentSession {
             }
             return Err(INTERRUPTED_RUN_REFUSAL.to_owned());
         }
-        self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
         lock(&self.transcript_write_failures).start_run();
         // Only a refused write can keep the transcript from being read here: `messages()`
         // re-materializes every spilled tool result on the interactive thread, and this runs on every
@@ -11147,8 +11217,10 @@ impl AgentSession {
             return prep_cancelled_result(&options.signal);
         }
         // senpi `_promptAgent`: a new turn admitted arms the inactivity lease and the hard max-runtime cap,
-        // and owns the held handler waits it starts.
+        // and owns the held handler waits it starts. The turn's scope is fixed first, here, so a preparation
+        // cancelled above never took a scope a stop could read as this turn's.
         if let Some(tracker) = self.deadline_tracker.get() {
+            self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
             tracker.arm();
         }
         drop(prep_guard);
@@ -12174,9 +12246,18 @@ impl AgentSession {
     /// shares its held-wait registry with the installed runner.
     fn release_held_extension_handlers_now(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
+        self.release_held_extension_handlers_for(scope)
+    }
+
+    /// Release the held extension handlers of the turn whose scope is `turn` only. A turn admitted
+    /// since then keeps its handlers: they are not what held the stopped one.
+    fn release_held_extension_handlers_for(&self, turn: u64) -> usize {
+        if self.handler_turn_scope.load(Ordering::SeqCst) != turn {
+            return 0;
+        }
         let handlers = self
             .extension_runner_snapshot()
-            .map_or(0, |runner| runner.release_held_handlers(scope));
+            .map_or(0, |runner| runner.release_held_handlers(turn));
         handlers + self.agent.release_held_listeners()
     }
 
@@ -12187,6 +12268,7 @@ impl AgentSession {
     /// the in-flight abort wait is stored on the session.
     fn wait_for_idle_after_abort(
         &self,
+        turn: u64,
     ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let agent = self.agent.clone();
         let session = Arc::downgrade(&self.inner);
@@ -12212,8 +12294,11 @@ impl AgentSession {
             let grace =
                 std::time::Duration::from_millis(crate::turn_deadline::TURN_DEADLINE_GRACE_MS);
             if tokio::time::timeout(grace, &mut settled).await.is_err() {
+                // A turn admitted since the abort keeps its handlers: they are not what held the stopped one.
+                // `turn` is the turn this abort stopped, fixed before the wait started, not whatever
+                // scope is current when the grace runs out.
                 if let Some(inner) = session.upgrade() {
-                    AgentSession { inner }.release_held_extension_handlers_now();
+                    AgentSession { inner }.release_held_extension_handlers_for(turn);
                 }
                 if tokio::time::timeout(grace, &mut settled).await.is_err() {
                     agent.wait_for_idle().await;
@@ -12373,7 +12458,8 @@ impl AgentSession {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
             // handler that holds the run is still released after the grace, without abort() waiting for it.
             // The run a person's Stop ended is over once it settles, so its kept input is told then (senpi#7985).
-            let settled = self.wait_for_idle_after_abort();
+            let turn = self.handler_turn_scope.load(Ordering::SeqCst);
+            let settled = self.wait_for_idle_after_abort(turn);
             let session = self.clone();
             tokio::spawn(async move {
                 settled.await;
@@ -12399,7 +12485,17 @@ impl AgentSession {
     /// senpi `abortTurnForDeadline`: end the turn through the normal system abort, then wait out the
     /// grace, releasing the turn's held extension handlers when the run does not settle in it.
     async fn abort_for_deadline(&self) {
+        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
+        self.abort_for_deadline_turn(turn).await;
+    }
+
+    /// The deadline stop's abort for the turn whose handler scope is `turn`. A turn admitted
+    /// since then (its scope moved on) is not this stop's to end.
+    async fn abort_for_deadline_turn(&self, turn: u64) {
         use maho_ext_api::AbortSource;
+        if self.handler_turn_scope.load(Ordering::SeqCst) != turn {
+            return;
+        }
         self.state().abort_source = Some(AbortSource::System);
         // senpi `_abortActiveAgentAndRetry("system")`.
         self.abort_retry();
@@ -12432,8 +12528,9 @@ impl AgentSession {
                     let _recorded = self.state().abort_provenance.begin(AbortSource::System);
                 }
                 self.agent.abort(None);
-                let wait = futures::FutureExt::shared(Box::pin(self.wait_for_idle_after_abort())
-                    as futures::future::BoxFuture<'static, ()>);
+                let wait =
+                    futures::FutureExt::shared(Box::pin(self.wait_for_idle_after_abort(turn))
+                        as futures::future::BoxFuture<'static, ()>);
                 *in_flight = Some(wait.clone());
                 Some(wait)
             }
@@ -12449,9 +12546,11 @@ impl AgentSession {
             }
         }
         // An abort that joined an open agent_end boundary returns at once; the run is still held until it
-        // settles.
-        if self.agent_run_active.load(Ordering::SeqCst) {
-            self.wait_for_idle_after_abort().await;
+        // settles. Input queued behind the stopped run may already run as the next turn, which this stop does not own.
+        if self.agent_run_active.load(Ordering::SeqCst)
+            && self.handler_turn_scope.load(Ordering::SeqCst) == turn
+        {
+            self.wait_for_idle_after_abort(turn).await;
         }
     }
 
@@ -12462,6 +12561,7 @@ impl AgentSession {
     /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
     /// and no user-Stop pause-seq or `user_aborted` marker.
     fn begin_abort(&self, keep_queued: bool, system: bool) -> Option<bool> {
+        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         let source = if system {
             maho_ext_api::AbortSource::System
         } else {
@@ -12559,7 +12659,7 @@ impl AgentSession {
         // senpi `_abortActiveAgentAndRetry`: the abort waits for idle through `_waitForIdleAfterAbort`, so a
         // run held by an extension handler is released after the grace.
         let wait: futures::future::BoxFuture<'static, ()> =
-            Box::pin(self.wait_for_idle_after_abort());
+            Box::pin(self.wait_for_idle_after_abort(turn));
         *in_flight = Some(futures::FutureExt::shared(wait));
         Some(should_emit_abort)
     }
@@ -12751,7 +12851,37 @@ impl AgentSession {
         self.state().compaction_lifecycle.state().clone()
     }
 
+    /// senpi `_noteCompactionInvalidated` (senpi#8804): the running compaction is about to be cancelled because the
+    /// state it was computed against changed (the active tools, the model), not because anyone asked to stop it, so
+    /// a required compaction reruns against the new state. Only marks it; the caller cancels it through
+    /// `abort_compaction()`.
+    fn note_compaction_invalidated(&self) {
+        // A stop the user (or the host) asked for ends any rerun an internal state change would ask
+        // for, so an invalidation after it never sets the mark again.
+        if self.is_compacting()
+            && !self.state().user_aborted
+            && !self.state().compaction_explicitly_aborted
+        {
+            self.state().compaction_invalidated = true;
+        }
+    }
+
+    /// Cancel the running compaction because the state it was computed against changed (active
+    /// tools, model), keeping the mark `note_compaction_invalidated` set so a required compaction
+    /// reruns against the new state.
+    fn invalidate_compaction(&self) {
+        self.note_compaction_invalidated();
+        self.abort_compaction_now();
+    }
+
+    /// The user's or the host's explicit stop: ends any rerun an internal state change asked for.
     pub fn abort_compaction(&self) {
+        self.state().compaction_explicitly_aborted = true;
+        self.state().compaction_invalidated = false;
+        self.abort_compaction_now();
+    }
+
+    fn abort_compaction_now(&self) {
         if let Some(pending) = self.state().pending_compaction_admission.as_ref() {
             pending.controller.abort();
         }
@@ -12890,7 +13020,62 @@ impl AgentSession {
         .await
     }
 
+    /// senpi `_runPrePromptCompaction` (senpi#8804): an attempt an internal state change cancelled runs again against
+    /// the new state, as a manual `/compact` would; only a cancel someone asked for (or a real failure) ends the
+    /// required compaction. Manual and extension compactions never rerun.
     async fn compact_for_model_with_retry(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        will_retry: bool,
+        allow_summary_only: bool,
+        keep_recent_tokens_override: Option<i64>,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        let mut invalidated_reruns: usize = 0;
+        loop {
+            self.state().compaction_invalidated = false;
+            self.state().compaction_explicitly_aborted = false;
+            // A rerun after an internal state change (a model switch among them) compacts against
+            // the session's current model, not the one the first attempt was admitted under.
+            let rerun_model = self.model();
+            let attempt_model = if invalidated_reruns == 0 {
+                budget_model
+            } else {
+                &rerun_model
+            };
+            let result = heap_future(|| {
+                self.compact_for_model_attempt(
+                    instructions,
+                    attempt_model,
+                    reason,
+                    will_retry,
+                    allow_summary_only,
+                    keep_recent_tokens_override,
+                )
+            })
+            .await;
+            let invalidated = std::mem::take(&mut self.state().compaction_invalidated);
+            let required = !matches!(reason, "manual" | "extension");
+            if result.is_ok()
+                || !required
+                || !invalidated
+                || self.state().user_aborted
+                || self.state().compaction_explicitly_aborted
+                || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
+            {
+                return result;
+            }
+            let mut data = Map::new();
+            data.insert("reason".to_owned(), Value::from(reason));
+            data.insert("rerun".to_owned(), Value::from(invalidated_reruns + 1));
+            self.session_logger
+                .info("compaction_rerun_after_invalidation", Some(&data));
+            invalidated_reruns += 1;
+        }
+    }
+
+    async fn compact_for_model_attempt(
         &self,
         instructions: Option<&str>,
         budget_model: &Model,
@@ -14865,9 +15050,14 @@ impl AgentSession {
                 .rev()
                 .find_map(AgentMessage::as_assistant)
                 .cloned();
+            // senpi `deadlineStopReleasesQueue` (senpi#8804): a deadline-stopped run, settled or force-settled, never
+            // runs the input queued behind it on its own, whatever its transcript ends on: a delivery that arrived
+            // while it was stopping starts the next turn here instead of waiting forever.
+            let deadline_stop_releases_queue = self.current_deadline().is_some();
             let allows_queued_continuation = !self.state().user_aborted
                 && self.agent.has_queued_messages()
-                && (retry_cancelled
+                && (deadline_stop_releases_queue
+                    || retry_cancelled
                     || tail.as_ref().is_some_and(|tail| {
                         matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
                             && !(tail.stop_reason == StopReason::Error
@@ -14888,10 +15078,41 @@ impl AgentSession {
                 self.clear_tool_barrier();
                 return Ok(());
             }
+            // The lease may have moved while the usage hold awaited: a run that took the agent owns the
+            // queue now and this continuation must not arm over it.
+            if self.agent.signal().is_some() {
+                self.clear_tool_barrier();
+                return Ok(());
+            }
+            // The queued input is a new turn with its own deadline and handler waits: the stop it waited behind must
+            // neither end it, release its handlers, nor be reported on its agent_end.
+            let armed = if deadline_stop_releases_queue
+                && let Some(tracker) = self.deadline_tracker.get()
+            {
+                // The new turn's scope is fixed before the tracker arms, so a stop still waiting out
+                // its graces reads this scope and leaves the new turn alone.
+                let armed = self.handler_turn_scope.fetch_add(1, Ordering::SeqCst) + 1;
+                tracker.arm();
+                Some(armed)
+            } else {
+                None
+            };
+            // Every caller of `finish_provider_turn` holds `prompt_admission` until it returns, so no other
+            // admission can start a run between the checks above and the lease armed here.
             self.flush_model_switch_markers();
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
+                // The turn was refused before it ran: the lease armed for it must not outlive it, and a
+                // stop that already moved on to another turn owns its own tracker. A run that took the
+                // agent meanwhile has its own deadline; disarming would clear it under that run.
+                if armed
+                    .is_some_and(|armed| self.handler_turn_scope.load(Ordering::SeqCst) == armed)
+                    && self.agent.signal().is_none()
+                    && let Some(tracker) = self.deadline_tracker.get()
+                {
+                    tracker.disarm();
+                }
                 self.settle_refused_continuation(error);
                 return Ok(());
             }
@@ -16711,7 +16932,7 @@ impl AgentSession {
             return Ok(None);
         }
         if context_changed {
-            self.abort_compaction();
+            self.invalidate_compaction();
             self.abort_branch_summary();
             self.state().delegated_compaction_key = None;
             self.state().message_revision += 1;
@@ -22124,7 +22345,7 @@ impl AgentSession {
         drop(state);
         self.rebuild_system_prompt();
         if changed && lock(&self.binding_readiness).is_none() {
-            self.abort_compaction();
+            self.invalidate_compaction();
             self.state().message_revision += 1;
         }
     }
@@ -26728,11 +26949,12 @@ impl AgentSession {
             self.record_engine_turn_start(&message.custom_type);
         }
         // senpi `_promptAgent`: a new turn admitted arms the inactivity lease and the hard max-runtime cap,
-        // and owns the held handler waits it starts.
+        // and owns the held handler waits it starts. The turn's handler scope is fixed first so the armed
+        // stop reads the scope of this turn, not the previous one.
+        self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
         if let Some(tracker) = self.deadline_tracker.get() {
             tracker.arm();
         }
-        self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
         self.agent_run_active.store(true, Ordering::SeqCst);
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent

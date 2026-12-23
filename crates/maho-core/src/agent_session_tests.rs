@@ -11441,7 +11441,10 @@ async fn the_deadline_release_also_releases_a_held_raw_agent_subscriber() {
 
     let release = async {
         entered.await.expect("the raw subscriber holds agent_start");
-        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(&session)
+        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(
+            &session,
+            crate::turn_deadline::DeadlineSessionOwner::handler_turn_scope(&session),
+        )
     };
     // Without the agent release the held subscriber keeps the run until the 60 s listener budget.
     let (prompted, released) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -11769,6 +11772,699 @@ async fn the_turn_deadline_force_settles_an_unabortable_run_and_marks_it_unsettl
     assert!(!session.current_deadline_unsettled());
     assert_eq!(session.current_deadline(), None);
     session.dispose().await;
+}
+
+/// senpi#8804: a delivery that arrives while a deadline-stopped run is still settling starts the next turn instead
+/// of staying parked, and that turn is not reported as stopped by the deadline it waited behind.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_queued_behind_a_deadline_stopped_run_starts_its_own_turn() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message(
+                "answered the early peer",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(1_000)),
+        ]))
+    });
+    // The first assistant response is held by a subscriber no abort reaches; the next turn is not.
+    let holds = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _unbounded = session
+        .agent
+        .subscribe_unbounded(Arc::new(move |event, _signal| {
+            let hold = matches!(
+                &event,
+                maho_agent::types::AgentEvent::MessageStart { message, .. }
+                    if message.as_assistant().is_some()
+            ) && holds.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+    let agent = session.agent.clone();
+    let weak = session.weak_accessor();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| match event {
+        AgentSessionEvent::TurnDeadlineStop { .. } => {
+            agent.follow_up(make_user_message("still there?", None, None, None));
+        }
+        AgentSessionEvent::AgentEnd { .. } => {
+            let session = weak().expect("live session");
+            lock(&captured).push((
+                session.current_deadline().is_some(),
+                session.current_deadline_unsettled(),
+            ));
+        }
+        _ => {}
+    }));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("the stopped run settles and its queue runs")
+    .ok();
+
+    assert!(!session.agent.has_queued_messages());
+    assert!(
+        assistant_texts(&session)
+            .iter()
+            .any(|text| text == "answered the early peer"),
+        "{:?}",
+        assistant_texts(&session)
+    );
+    let ends = lock(&ends).clone();
+    assert_eq!(ends.first(), Some(&(true, true)), "{ends:?}");
+    assert_eq!(ends.last(), Some(&(false, false)), "{ends:?}");
+    assert_eq!(session.current_deadline(), None);
+    session.dispose().await;
+}
+
+/// senpi#8804: the stop waits out its graces for the turn it stopped only. A handler the next turn holds longer than
+/// that, such as an approval, is not released by it.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_stop_does_not_release_the_handlers_of_the_turn_queued_behind_it() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+        ],
+        0,
+    );
+    handler_budget_settings(&session, 0, 0);
+    let max_runtime = |session: &AgentSession, ms: u64| {
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([
+                ("turn_inactivity_ms".to_owned(), json!(0)),
+                ("turn_max_runtime_ms".to_owned(), json!(ms)),
+            ]))
+        });
+    };
+    max_runtime(&session, 1_000);
+    let errors = collect_extension_errors(&session);
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (count, done) = (turns.clone(), finished.clone());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::TurnStart,
+        vec![Arc::new(move |_, _| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let done = done.clone();
+            Box::pin(async move {
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                // Longer than both graces of the first turn's stop; the paused clock runs it out without waiting.
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    4 * crate::turn_deadline::TURN_DEADLINE_GRACE_MS,
+                ))
+                .await;
+                done.store(true, Ordering::SeqCst);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let weak = session.weak_accessor();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::TurnDeadlineStop { .. }) {
+            let session = weak().expect("live session");
+            // Only the first turn has a deadline.
+            max_runtime(&session, 0);
+            session
+                .agent
+                .follow_up(make_user_message("next", None, None, None));
+        }
+    }));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("both turns settle")
+    .ok();
+
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "the second turn's handler ran to its end"
+    );
+    let errors: Vec<String> = lock(&errors)
+        .iter()
+        .map(|error| error.error.clone())
+        .collect();
+    assert_eq!(errors, ["handler released by the turn deadline"]);
+    session.dispose().await;
+}
+
+/// Runs a required compaction whose `session_before_compact` calls `interrupt` on the session on every attempt
+/// it returns true for, and returns its outcome with how often the hook ran and the `aborted` flag of every
+/// `compaction_end`. `reason` is the compaction reason the attempt is admitted under.
+async fn compaction_interrupted_by(
+    interrupt: impl Fn(&AgentSession) -> bool + Send + Sync + 'static,
+    reason: &'static str,
+) -> (Result<(), String>, usize, Vec<bool>) {
+    let (session, _provider) = faux_compaction_session().await;
+    for name in ["kept", "late"] {
+        session.register_tool_definition(
+            test_definition(name),
+            empty_source_info(),
+            test_tool(name),
+        );
+    }
+    session.set_active_tools_by_name(vec!["kept".into(), "late".into()]);
+    let hooks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ran = hooks.clone();
+    let weak = session.weak_accessor();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:interrupted-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            if interrupt(&weak().expect("live session")) {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { aborted, .. } = event {
+            lock(&captured).push(*aborted);
+        }
+    }));
+    let model = session.model();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.compact_for_model_with_retry(None, &model, reason, false, false, None),
+    )
+    .await
+    .expect("bounded compaction")
+    .map(|_| ());
+    session.dispose().await;
+    let ends = lock(&ends).clone();
+    (outcome, hooks.load(Ordering::SeqCst), ends)
+}
+
+/// A required compaction cancelled because the active tools changed under it runs again, at most
+/// `MAX_INVALIDATED_COMPACTION_RERUNS` reruns; the attempt after the last one is not rerun.
+#[tokio::test]
+async fn a_required_compaction_reruns_after_a_tool_change_up_to_the_rerun_bound() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            // Every attempt changes the active tools again, so every rerun is invalidated in
+            // turn and the loop ends on the rerun bound, not on a compaction that completes.
+            let next = if session.get_active_tool_names().len() > 1 {
+                vec!["kept".into()]
+            } else {
+                vec!["kept".into(), "late".into()]
+            };
+            session.set_active_tools_by_name(next);
+            true
+        },
+        "threshold",
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(hooks, 1 + super::MAX_INVALIDATED_COMPACTION_RERUNS);
+    assert_eq!(ends, [true, true, true]);
+}
+
+#[tokio::test]
+async fn a_manual_compaction_cancelled_by_a_tool_change_does_not_rerun() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            session.set_active_tools_by_name(vec!["kept".into()]);
+            true
+        },
+        "manual",
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(hooks, 1);
+    assert_eq!(ends, [true]);
+}
+
+#[tokio::test]
+async fn an_extension_compaction_cancelled_by_a_tool_change_does_not_rerun() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            session.set_active_tools_by_name(vec!["kept".into()]);
+            true
+        },
+        "extension",
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(hooks, 1);
+    assert_eq!(ends, [true]);
+}
+
+/// A model switch that invalidates a running required compaction makes it rerun, and the rerun
+/// compacts against the model the session has now.
+#[tokio::test]
+async fn a_model_switch_invalidates_a_running_compaction_and_reruns_against_the_new_model() {
+    use crate::provider_composer::ProviderConfigInput;
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "faux-1".to_owned(),
+                ..Default::default()
+            },
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "summary".to_owned(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("digest", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("prefix digest", Default::default())
+            .into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    for name in ["kept", "late"] {
+        session.register_tool_definition(
+            test_definition(name),
+            empty_source_info(),
+            test_tool(name),
+        );
+    }
+    session.set_active_tools_by_name(vec!["kept".into(), "late".into()]);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens":1,"model":"faux/summary"}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager
+            .append_message(serde_json::json!({"role":"user","content":"old task","timestamp":0}))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"recent task","timestamp":1}),
+        )
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "recent answer",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        )
+    });
+    let hooks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ran = hooks.clone();
+    let weak = session.weak_accessor();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:model-switch-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            if ran.fetch_add(1, Ordering::SeqCst) == 0 {
+                let live = weak().expect("live session");
+                let model = live
+                    .model_runtime()
+                    .get_model("faux", "summary")
+                    .expect("summary model");
+                let switching = live.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name("compaction-model-switch".into())
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build();
+                        let result = match runtime {
+                            Ok(runtime) => runtime.block_on(switching.set_model(model)).map(|_| ()),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = tx.send(result);
+                    });
+                assert!(spawned.is_ok(), "spawn model switch thread");
+                let switched = rx.recv_timeout(std::time::Duration::from_secs(2));
+                assert!(
+                    matches!(switched, Ok(Ok(()))),
+                    "model switch from the hook: {switched:?}"
+                );
+                assert_eq!(live.model().id, "summary", "session model after switch");
+            }
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { aborted, .. } = event {
+            lock(&captured).push(*aborted);
+        }
+    }));
+    let model = session.model();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.compact_for_model_with_retry(None, &model, "threshold", false, false, None),
+    )
+    .await
+    .expect("bounded compaction")
+    .map(|_| ());
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(hooks.load(Ordering::SeqCst), 2);
+    assert_eq!(lock(&ends).clone(), [true, false]);
+    assert_eq!(session.model().id, "summary");
+    session.dispose().await;
+}
+
+/// senpi#8804: a required compaction cancelled because the active tools changed under it runs again against the new
+/// tools instead of refusing the prompt.
+#[tokio::test]
+async fn a_required_compaction_reruns_after_a_tool_change_cancels_it() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            session.set_active_tools_by_name(vec!["kept".into()]);
+            true
+        },
+        "threshold",
+    )
+    .await;
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(hooks, 2);
+    assert_eq!(ends, [true, false]);
+}
+
+#[tokio::test]
+async fn a_required_compaction_someone_cancelled_does_not_rerun() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            session.abort_compaction();
+            true
+        },
+        "threshold",
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(hooks, 1);
+    assert_eq!(ends, [true]);
+}
+
+/// A stop the host asked for ends any rerun an internal state change would ask for: a tool change
+/// arriving after `abort_compaction()` while the cancelled compaction is still finishing never
+/// marks it for a rerun.
+#[tokio::test]
+async fn an_explicit_stop_is_not_rerun_by_a_later_state_change() {
+    let (outcome, hooks, ends) = compaction_interrupted_by(
+        |session| {
+            session.abort_compaction();
+            session.set_active_tools_by_name(vec!["kept".into()]);
+            true
+        },
+        "threshold",
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(hooks, 1);
+    assert_eq!(ends, [true]);
+}
+
+/// The memory report reads a live session's figures: how many runtime messages it holds and how
+/// much of the session mirror its index maps.
+#[tokio::test]
+async fn memory_report_figures_count_runtime_messages_and_indexed_entries() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("hello", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let before = session.runtime_message_figures();
+    assert_eq!(before.count, 0);
+    assert_eq!(before.utf16_units, 0);
+    assert_eq!(before.representation_bytes, 0);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    let after = session.runtime_message_figures();
+    assert!(after.count >= 1, "runtime messages: {after:?}");
+    assert!(after.utf16_units > 0, "utf16 units: {after:?}");
+    assert!(
+        after.representation_bytes > 0,
+        "representation bytes: {after:?}"
+    );
+    session.dispose().await;
+}
+
+#[test]
+fn index_figures_count_file_entries_and_ids_the_index_maps() {
+    let session = test_session();
+    let before = session.with_session_manager(|manager| manager.index_figures());
+    // The session header is a file entry the index skips, so the index is one shorter.
+    assert_eq!(before.file_entries, before.indexed_entries + 1);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role":"user","content":"one","timestamp":1}));
+        manager.append_message(json!({"role":"user","content":"two","timestamp":2}));
+        manager.append_custom("note", Some(json!({"text":"kept"})));
+    });
+    let after = session.with_session_manager(|manager| manager.index_figures());
+    assert!(
+        after.file_entries >= before.file_entries + 3,
+        "{before:?} -> {after:?}"
+    );
+    assert!(
+        after.indexed_entries >= before.indexed_entries + 3,
+        "{before:?} -> {after:?}"
+    );
+    assert!(after.indexed_entries <= after.file_entries, "{after:?}");
+}
+
+/// A turn the deadline force-settled is released only while it is still the current turn: a stale
+/// stop whose scope has moved on to a newer turn never abandons that turn's run.
+#[tokio::test]
+async fn a_stale_deadline_abandon_leaves_a_newer_turn_running() {
+    use crate::turn_deadline::DeadlineSessionOwner;
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    // A bounded subscriber holds the run through `listener_waits`, so `release_held_extension_handlers`
+    // can free the run the stale abandon leaves running (an unbounded one only `abandon_run` frees).
+    let _held = session.agent.subscribe(Arc::new(move |event, _signal| {
+        let holds = matches!(
+            &event,
+            maho_agent::types::AgentEvent::MessageStart { message, .. }
+                if message.as_assistant().is_some()
+        );
+        let sender = holds.then(|| lock(&started_tx).take()).flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+    let mut prompted = Box::pin(session.prompt("start", Default::default()));
+    let entered = async {
+        started_rx.await.expect("held subscriber entered");
+    };
+    tokio::select! {
+        () = entered => {}
+        result = &mut prompted => panic!("prompt ended before the run was held: {result:?}"),
+    }
+    let current = DeadlineSessionOwner::handler_turn_scope(&session);
+    session
+        .abandon_turn_for_deadline(current.wrapping_sub(1))
+        .await;
+    assert!(
+        session.agent_run_active.load(Ordering::SeqCst),
+        "a stale abandon must leave the newer turn's run alive"
+    );
+    assert!(!session.current_deadline_unsettled());
+    let released = session.release_held_extension_handlers().await;
+    assert!(released >= 1, "released {released} held handlers");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), &mut prompted)
+        .await
+        .expect("released run settles");
+    assert!(outcome.is_ok(), "prompt after release: {outcome:?}");
+    session.dispose().await;
+}
+
+/// senpi#8804: recording the deadline stop publishes `turn_deadline_stop` for clients, so a client takes its
+/// running indicator down while the stopped run settles.
+#[tokio::test]
+async fn recording_a_deadline_stop_publishes_the_stop_for_clients() {
+    use crate::turn_deadline::DeadlineSessionOwner;
+    let session = test_session();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let _subscription =
+        session.subscribe(Arc::new(move |event| lock(&captured).push(event.clone())));
+    session
+        .record_deadline_stop(&crate::turn_deadline::TurnDeadline {
+            kind: crate::turn_deadline::TurnDeadlineKind::MaxRuntime,
+            limit_ms: 1_000,
+            elapsed_ms: 1_200,
+        })
+        .expect("deadline stop records");
+    let events = lock(&events);
+    let stop = events
+        .iter()
+        .find_map(|event| match event {
+            AgentSessionEvent::TurnDeadlineStop {
+                kind,
+                limit_ms,
+                elapsed_ms,
+            } => Some((kind.clone(), *limit_ms, *elapsed_ms)),
+            _ => None,
+        })
+        .expect("turn_deadline_stop published");
+    assert_eq!(stop, ("max_runtime".to_owned(), 1_000, 1_200));
 }
 
 #[tokio::test]
