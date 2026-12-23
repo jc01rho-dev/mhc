@@ -7,6 +7,8 @@
 use std::fs::File;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// The file a persisted base was read from. A rewrite through rename, or any other file at that path, differs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,87 @@ fn identity_of(_file: &File, _path: &str) -> Option<FileIdentity> {
 pub fn same_file(file: &File, identity: &FileIdentity) -> bool {
     identity_of(file, &identity.path)
         .is_some_and(|current| current.dev == identity.dev && current.ino == identity.ino)
+}
+
+fn entry_field<'a>(entry: &'a Value, key: &str) -> &'a str {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("undefined")
+}
+
+/// One entry's part of `id_fingerprint`; the recovery base scan hashes the same (senpi#8951).
+pub fn fingerprint_line(entry: &Value) -> String {
+    format!(
+        "{}\u{0}{}\n",
+        entry_field(entry, "type"),
+        entry_field(entry, "id")
+    )
+}
+
+/// The loaded/written entries described now; the owning descriptor supplies their identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedBase {
+    pub count: usize,
+    pub id_fingerprint: String,
+    pub history: usize,
+}
+
+/// Feeds the id fingerprint and history count of every entry the loader keeps, during the read.
+/// PERF-DIVERGENCE(senpi session-file-identity.ts): upstream batches the lines in a pending string; a
+/// `Sha256::update` on a short slice is a memcpy here, so each entry is hashed as it is read.
+#[derive(Default)]
+struct EntryHash {
+    hash: Sha256,
+    history: usize,
+}
+
+impl EntryHash {
+    fn add(&mut self, entry: &Value) {
+        self.hash.update(fingerprint_line(entry));
+        if entry.get("type").and_then(Value::as_str) != Some("session") {
+            self.history += 1;
+        }
+    }
+
+    fn finish(self, count: usize) -> CapturedBase {
+        CapturedBase {
+            count,
+            id_fingerprint: hex::encode(self.hash.finalize()),
+            history: self.history,
+        }
+    }
+}
+
+/// Fed with each entry a load keeps, in the same read. PERF-DIVERGENCE(senpi session-file-identity.ts): the
+/// fork has no content fingerprint (`BaseContentHash`), so this holds the id hash only; a non-string type or
+/// id hashes as `undefined`, as `entry_field` always did.
+#[derive(Default)]
+pub struct LoadedBaseHash {
+    ids: EntryHash,
+}
+
+impl LoadedBaseHash {
+    pub fn add(&mut self, entry: &Value) {
+        self.ids.add(entry);
+    }
+
+    pub fn finish(self, count: usize) -> CapturedBase {
+        self.ids.finish(count)
+    }
+}
+
+/// Reuses the loader's digest only for the array that loader produced, while it still has its count;
+/// otherwise walks `entries`.
+pub fn capture_transcript_base(entries: &[Value], loaded: Option<CapturedBase>) -> CapturedBase {
+    if let Some(loaded) = loaded.filter(|loaded| loaded.count == entries.len()) {
+        return loaded;
+    }
+    let mut ids = EntryHash::default();
+    for entry in entries {
+        ids.add(entry);
+    }
+    ids.finish(entries.len())
 }
 
 #[cfg(all(test, any(unix, windows)))]

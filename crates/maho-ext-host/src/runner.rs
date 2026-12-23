@@ -780,6 +780,12 @@ impl ExtensionContextActions for ContextSessionManager {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()
     }
+    fn agent_settled_delivery_done(&self) -> ExtensionFuture<'static, ()> {
+        if let Err(error) = self.runtime.assert_active() {
+            return Box::pin(async move { Err(error) });
+        }
+        self.actions.agent_settled_delivery_done()
+    }
     /// senpi `ctx.resolveSecretForFill`: the session's own hook, resolved through the runtime's resolvers
     /// (senpi#7945). The session scrub already holds the value when this returns. A retired generation's ctx
     /// resolves nothing: it must not reach the current generation's resolvers.
@@ -1365,6 +1371,7 @@ pub struct ExtensionRunner {
     handler_turn_scope: Option<handler_budget::HandlerTurnScope>,
     reported_invalid_handler_budget: Arc<std::sync::atomic::AtomicBool>,
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
+    settled_window: Option<u64>,
     /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
     pub tool_call_work: crate::tool_call_work::ToolCallWork,
     /// Bindings a `provider_login_start` dispatch reads, shared with the hook the runtime holds so a
@@ -1514,6 +1521,7 @@ impl ExtensionRunner {
             handler_turn_scope: None,
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
+            settled_window: None,
             tool_call_work: crate::tool_call_work::ToolCallWork::default(),
             shared_login,
             login_start_guard: Arc::new(std::sync::Mutex::new(Some(login_hook))),
@@ -2211,6 +2219,12 @@ impl ExtensionRunner {
     /// senpi `releaseHeldHandlers`: stops waiting on the given turn's handlers that are still running.
     pub fn release_held_handlers(&self, turn: u64) -> usize {
         self.held_handler_waits.release(turn)
+    }
+    pub fn set_settled_window(&mut self, window: u64) {
+        self.settled_window = Some(window);
+    }
+    pub fn yield_settled_handlers(&self, window: u64) -> usize {
+        self.held_handler_waits.yield_settled(window)
     }
     /// Resolved once per emission, before any handler starts. An invalid setting is reported once and the
     /// shipped defaults apply.
@@ -3047,7 +3061,7 @@ impl ExtensionRunner {
                         &path,
                         kind.as_str(),
                         *budget,
-                        Some((waits.as_ref(), *scope)),
+                        Some((waits.as_ref(), *scope, self.settled_window)),
                         self.handler_stall_listener.as_ref(),
                         if is_tool_call_event {
                             self.tool_call_work.track(handler_future)
@@ -3061,7 +3075,9 @@ impl ExtensionRunner {
                     handler_budget::BudgetedHandlerOutcome::Settled(result) => result,
                     handler_budget::BudgetedHandlerOutcome::Stopped(verdict) => {
                         self.runtime.assert_active()?;
-                        self.report_stopped_handler(&path, kind, verdict, *budget);
+                        if verdict != handler_budget::HandlerStopVerdict::Yielded {
+                            self.report_stopped_handler(&path, kind, verdict, *budget);
+                        }
                         continue;
                     }
                 }
@@ -3507,7 +3523,7 @@ impl ExtensionRunner {
                         &path,
                         EventKind::MessageEnd.as_str(),
                         *budget,
-                        Some((waits.as_ref(), *scope)),
+                        Some((waits.as_ref(), *scope, None)),
                         self.handler_stall_listener.as_ref(),
                         handler(&mut event, &context),
                     )

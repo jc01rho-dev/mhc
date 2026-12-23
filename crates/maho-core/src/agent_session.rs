@@ -32,6 +32,7 @@ tokio::task_local! {
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
     static HELD_COMMAND_SESSION: String;
+    static SETTLED_OBSERVER_COMPLETION: tokio::sync::watch::Receiver<bool>;
 }
 struct PeerReleaseFlightGuard(Option<AgentSession>);
 
@@ -1913,6 +1914,7 @@ pub struct AgentSessionInner {
     tool_barrier: crate::session_work_barrier::ToolBarrier,
     session_thinking_memory: Mutex<crate::session_thinking_memory::SessionThinkingMemory>,
     settling_with_background_work: std::sync::atomic::AtomicBool,
+    settled_observer_windows: Arc<AtomicU64>,
     /// senpi `_isAgentRunActive`: set right before the agent run starts, cleared when it settles.
     agent_run_active: std::sync::atomic::AtomicBool,
     /// One delivery is offered to input handlers at a time, so the one out of its place is always the only one and
@@ -2153,6 +2155,23 @@ struct SettlingBackgroundWorkGuard<'a>(&'a std::sync::atomic::AtomicBool);
 impl Drop for SettlingBackgroundWorkGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct SettledObserverWindowGuard {
+    session: std::sync::Weak<AgentSessionInner>,
+    window: u64,
+    active: Arc<AtomicU64>,
+    completion: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for SettledObserverWindowGuard {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.upgrade() {
+            lock(&session.settled_delivery).cancel_window(self.window);
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.completion.send_replace(true);
     }
 }
 
@@ -3003,6 +3022,21 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
 impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn assert_active(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.session().map(|_| ())
+    }
+    fn agent_settled_delivery_done(&self) -> maho_ext_api::ExtensionFuture<'static, ()> {
+        let completion = self
+            .session()
+            .map(|_| SETTLED_OBSERVER_COMPLETION.try_with(Clone::clone).ok());
+        Box::pin(async move {
+            if let Some(mut completion) = completion? {
+                completion
+                    .wait_for(|done| *done)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+            }
+            Ok(())
+        })
     }
     /// senpi `ctx.resolveSecretForFill` (senpi#7945): answer through the session's registered resolvers.
     /// The value joins the session scrub before this returns, so no later output of the session carries it.
@@ -4192,25 +4226,29 @@ impl SessionExtensionActions {
         person: bool,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
         let session = self.session()?;
-        let deferred_session = session.clone();
-        let deferred_content = content.clone();
-        let deferred_options = options.clone();
         let deferred_generation = session.monitor_generation.load(Ordering::SeqCst);
         let deferred_abort_generation = session.user_abort_generation.load(Ordering::SeqCst);
-        let spawner = session.clone();
-        if lock(&session.settled_delivery).defer_trigger_turn(move |claim| {
-            let guard = deferred_session.work_barrier.begin();
-            spawner.spawn_session_task(async move {
-                if deferred_session.state().disposed || deferred_session.monitor_generation.load(Ordering::SeqCst) != deferred_generation
-                    || deferred_session.user_abort_generation.load(Ordering::SeqCst) != deferred_abort_generation {
-                    claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart);
-                    return;
-                }
-                claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::Delegated);
-                if let Err(error) = SessionExtensionActions(Arc::downgrade(&deferred_session.inner)).send_user_message_with(deferred_content, deferred_options, person) { deferred_session.emit(AgentSessionEvent::ContinuationError { error_message: error.message }); }
-                drop(guard);
-            });
-        }) { return Ok(()); }
+        if person {
+            lock(&session.settled_delivery).yield_observers();
+        } else {
+            let deferred_session = session.clone();
+            let deferred_content = content.clone();
+            let deferred_options = options.clone();
+            let spawner = session.clone();
+            if lock(&session.settled_delivery).defer_trigger_turn(move |claim| {
+                let guard = deferred_session.work_barrier.begin();
+                spawner.spawn_session_task(async move {
+                    if deferred_session.state().disposed || deferred_session.monitor_generation.load(Ordering::SeqCst) != deferred_generation
+                        || deferred_session.user_abort_generation.load(Ordering::SeqCst) != deferred_abort_generation {
+                        claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart);
+                        return;
+                    }
+                    claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::Delegated);
+                    if let Err(error) = SessionExtensionActions(Arc::downgrade(&deferred_session.inner)).send_user_message_with(deferred_content, deferred_options, person) { deferred_session.emit(AgentSessionEvent::ContinuationError { error_message: error.message }); }
+                    drop(guard);
+                });
+            }) { return Ok(()); }
+        }
         let readiness = lock(&session.binding_readiness).as_ref().map(|pending| {
             let (ready, receiver) = tokio::sync::oneshot::channel();
             lock(pending).push(receiver);
@@ -6182,6 +6220,7 @@ impl AgentSession {
                     crate::session_thinking_memory::SessionThinkingMemory::new(),
                 ),
                 settling_with_background_work: std::sync::atomic::AtomicBool::new(false),
+                settled_observer_windows: Arc::new(AtomicU64::new(0)),
                 agent_run_active: std::sync::atomic::AtomicBool::new(false),
                 delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
@@ -8326,7 +8365,16 @@ impl AgentSession {
             } else {
                 json!(text)
             };
-            messages.push(session_message_from_value(json!({"role":"custom","customType":crate::held_inputs::HELD_INPUT_ENTRY,"content":content,"display":true,"details":{"heldInputId":input["inputId"]},"timestamp":maho_ai::utils::diagnostics::now_ms()})).map_err(|error| error.to_string())?);
+            // The delivered message keeps the held input's own metadata (senpi#3888: an ask-user answer's origin);
+            // the fork's `heldInputId` stays alongside it so the delivery tracker still finds the message.
+            let mut details = match input.get("details") {
+                Some(details @ Value::Object(_)) => details.clone(),
+                _ => json!({}),
+            };
+            if let Value::Object(map) = &mut details {
+                map.insert("heldInputId".to_owned(), input["inputId"].clone());
+            }
+            messages.push(session_message_from_value(json!({"role":"custom","customType":crate::held_inputs::HELD_INPUT_ENTRY,"content":content,"display":true,"details":details,"timestamp":maho_ai::utils::diagnostics::now_ms()})).map_err(|error| error.to_string())?);
         }
         let held_message_ids = messages
             .iter()
@@ -11399,13 +11447,24 @@ impl AgentSession {
                 // off the interactive thread.
                 let session = self.clone();
                 let snapshot = extra.clone();
+                // The blocking task reads the transcript without hydrating it in place: during a
+                // run that would race the run's own appends and its abort.
                 match tokio::task::spawn_blocking(move || {
-                    session.final_admission_estimate(&snapshot, compacted)
+                    session.final_admission_estimate_over(
+                        &session.runtime_messages_read_only(),
+                        &snapshot,
+                        compacted,
+                    )
                 })
                 .await
                 {
                     Ok(measure) => measure?,
-                    Err(_) => self.final_admission_estimate(&extra, compacted)?,
+                    // The inline measure would have panicked on this thread; keep that. A cancelled
+                    // task only happens while the runtime shuts down: measure inline as before.
+                    Err(error) => match error.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(_) => self.final_admission_estimate(&extra, compacted)?,
+                    },
                 }
             }
         };
@@ -11423,8 +11482,17 @@ impl AgentSession {
         extra: &[AgentMessage],
         compacted: bool,
     ) -> Result<ContextEstimate, String> {
-        let messages = self
-            .messages()
+        self.final_admission_estimate_over(&self.messages(), extra, compacted)
+    }
+
+    /// The final admission measure over `messages` followed by `extra`.
+    fn final_admission_estimate_over(
+        &self,
+        messages: &[AgentMessage],
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        let messages = messages
             .iter()
             .chain(extra)
             .map(session_message_to_value)
@@ -19730,6 +19798,12 @@ impl AgentSession {
         if veto.cancelled {
             return Ok(veto);
         }
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         self.rebuild_runtime_for_reload().await
     }
 
@@ -19911,14 +19985,41 @@ impl AgentSession {
 
     /// senpi `checkReloadVeto`: `{ cancelled, reason? }`, the reason only when cancelled.
     pub async fn check_reload_veto(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         let result = self
             .session_before(maho_ext_api::ExtensionEvent::SessionBeforeReload)
             .await?;
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         let cancelled = result.cancel == Some(true);
         Ok(maho_ext_api::ReloadVetoDecision {
             cancelled,
             reason: if cancelled { result.reason } else { None },
         })
+    }
+
+    fn reload_busy_reason(&self) -> Option<&'static str> {
+        if self.state().prompt_start_pending {
+            return Some("A prompt is being admitted.");
+        }
+        if !*self.session_start_settled.subscribe().borrow() {
+            return Some("A session is starting.");
+        }
+        if self.settled_observer_windows.load(Ordering::SeqCst) > 0
+            || lock(&self.settled_delivery).active()
+        {
+            return Some("A turn is settling.");
+        }
+        None
     }
 
     fn expand_input(&self, text: &str, templates: bool) -> Result<String, String> {
@@ -20829,18 +20930,7 @@ impl AgentSession {
     /// turns goes through here so a sentinel never reaches a consumer.
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
-            // Read the flag under the same lock as the transcript it describes, so a commit that
-            // flips it beside a tokenized transcript cannot be missed.
-            let (messages, tokenized) = self.agent.with_messages(|messages| {
-                (
-                    messages.to_vec(),
-                    self.runtime_messages_tokenized.load(Ordering::SeqCst),
-                )
-            });
-            if tokenized {
-                return self.materialize_resident_messages(messages);
-            }
-            return messages;
+            return self.runtime_messages_read_only();
         }
         if self
             .runtime_messages_tokenized
@@ -20852,6 +20942,21 @@ impl AgentSession {
             return messages;
         }
         self.agent.with_messages(<[AgentMessage]>::to_vec)
+    }
+
+    /// Hydrates a snapshot without replacing the live transcript or changing its tokenized flag.
+    fn runtime_messages_read_only(&self) -> Vec<AgentMessage> {
+        let (messages, tokenized) = self.agent.with_messages(|messages| {
+            (
+                messages.to_vec(),
+                self.runtime_messages_tokenized.load(Ordering::SeqCst),
+            )
+        });
+        if tokenized {
+            self.materialize_resident_messages(messages)
+        } else {
+            messages
+        }
     }
 
     /// The newest assistant of `runtime_messages()`, copying only that message.
@@ -24636,16 +24741,89 @@ impl AgentSession {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        lock(&self.settled_delivery).begin(generation);
+        let (window, mut yield_receiver) = {
+            let mut delivery = lock(&self.settled_delivery);
+            let window = delivery.begin_window(generation);
+            let receiver = delivery.yield_receiver(window).expect("settled window");
+            (window, receiver)
+        };
+        let (completion, receiver) = tokio::sync::watch::channel(false);
+        let active = Arc::clone(&self.settled_observer_windows);
+        active.fetch_add(1, Ordering::SeqCst);
+        let observer_window = SettledObserverWindowGuard {
+            session: Arc::downgrade(&self.inner),
+            window,
+            active,
+            completion,
+        };
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
-        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
-            .await;
         self.emit(AgentSessionEvent::AgentSettled);
+        let runner = self
+            .extension_runner_for(maho_ext_api::EventKind::AgentSettled)
+            .await
+            .map(|mut runner| {
+                runner.set_settled_window(window);
+                runner
+            });
+        let release_runner = runner.clone();
+        let handler_session = self.clone();
+        let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
+            if let Some(mut runner) = runner
+                && let Err(error) =
+                    Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
+            {
+                handler_session.emit(AgentSessionEvent::ContinuationError {
+                    error_message: error.to_string(),
+                });
+            }
+        }));
+        let yielded = async move {
+            if yield_receiver.wait_for(|yielded| *yielded).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(yielded);
+        let did_yield = tokio::select! {
+            biased;
+            () = &mut handlers => false,
+            () = &mut yielded => true,
+        };
+        if did_yield {
+            if let Some(runner) = release_runner {
+                runner.yield_settled_handlers(window);
+            }
+            let provider_scope = maho_ai::node::provider_scope::active_provider_scope();
+            let reporter_for_task = self.clone();
+            let task = if let Some(scope) = provider_scope {
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        maho_ai::node::provider_scope::run_with_provider_scope_async(
+                            &scope, handlers,
+                        )
+                        .await
+                    {
+                        reporter_for_task.emit(AgentSessionEvent::ContinuationError {
+                            error_message: format!("agent_settled handlers failed: {error}"),
+                        });
+                    }
+                })
+            } else {
+                tokio::spawn(handlers)
+            };
+            let reporter = self.clone();
+            self.spawn_session_task(async move {
+                if let Err(error) = task.await {
+                    reporter.emit(AgentSessionEvent::ContinuationError {
+                        error_message: format!("agent_settled handlers failed: {error}"),
+                    });
+                }
+            });
+        }
         // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
         // and the boundary close happen atomically so a join arriving after this point is not
         // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
@@ -24661,9 +24839,10 @@ impl AgentSession {
                 abort_cause: None,
             });
         }
-        let batch =
-            lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
+        let batch = lock(&self.settled_delivery)
+            .finish_window(window, self.user_abort_generation.load(Ordering::SeqCst));
         drop(settling);
+        drop(observer_window);
         for action in batch.actions {
             action();
         }

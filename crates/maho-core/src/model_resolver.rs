@@ -523,7 +523,9 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("chatgpt-subscription", "gpt-6-sol"),
     ("ollama", "qwen3.5:397b"),
     ("cursor", "auto"),
-    ("radius", "balanced"),
+    // Radius resolves its catalog after discovery. Its router aliases (balanced, cheap, precise) left the catalog on
+    // 2026-12-15 (senpi#8508), so the default is a concrete model it serves.
+    ("radius", "claude-opus-5-5"),
     ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-3.1-pro-preview"),
@@ -1059,6 +1061,21 @@ mod tests {
                 default(provider)
             );
         }
+    }
+
+    #[test]
+    fn radius_default_is_a_concrete_model_in_its_bundled_catalog() {
+        let default = DEFAULT_MODEL_PER_PROVIDER
+            .iter()
+            .find(|(provider, _)| *provider == "radius")
+            .map(|(_, id)| *id)
+            .expect("radius default");
+        assert!(!["balanced", "cheap", "precise"].contains(&default));
+        assert!(
+            maho_ai::providers::radius_models::radius_models()
+                .iter()
+                .any(|model| model.id == default)
+        );
     }
 
     fn model(provider: &str, id: &str) -> Model {

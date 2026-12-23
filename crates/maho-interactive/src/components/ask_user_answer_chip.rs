@@ -249,30 +249,34 @@ mod tests {
 
     #[test]
     fn headers_from_custom_entries_match_headers_from_the_full_history() {
-        let ask = |request_id: &str, headers: &[&str]| {
+        let mut manager = maho_core::session_manager::SessionManager::in_memory("/tmp", None, None);
+        let decoy = |entry_type: &str, id: &str, request_id: &str, headers: &[&str]| {
             serde_json::json!({
-                "type": "custom",
+                "type": entry_type,
+                "id": id,
+                "parentId": null,
+                "timestamp": "2026-01-01T00:00:00.000Z",
                 "customType": ASK_USER_QUESTION_ENTRY,
                 "data": {"requestId": request_id, "headers": headers},
             })
         };
-        let history = vec![
-            serde_json::json!({"type": "message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Wrong"]}}),
-            ask("r1", &["First"]),
-            ask("r2", &["Other"]),
-            ask("r1", &["Second", "Third"]),
-            // Non-custom decoys after the newest custom match: the newest-first scan must skip
-            // them, so only the final `custom` entry above can win for `r1`.
-            serde_json::json!({"type": "custom_message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Late"]}}),
-            // No `custom` match for `r3`: both views must ignore this decoy and return empty.
-            serde_json::json!({"type": "message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r3", "headers": ["Decoy"]}}),
-            serde_json::json!({"type": "model_change"}),
-        ];
-        let custom: Vec<Value> = history
-            .iter()
-            .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
-            .cloned()
-            .collect();
+        manager.append_entry_raw(decoy("message", "wrong", "r1", &["Wrong"]));
+        for (request_id, headers) in [
+            ("r1", vec!["First"]),
+            ("r2", vec!["Other"]),
+            ("r1", vec!["Second", "Third"]),
+        ] {
+            manager.append_custom(
+                ASK_USER_QUESTION_ENTRY,
+                Some(serde_json::json!({"requestId": request_id, "headers": headers})),
+            );
+        }
+        manager.append_entry_raw(decoy("custom_message", "late", "r1", &["Late"]));
+        manager.append_entry_raw(decoy("message", "other", "r3", &["Decoy"]));
+        manager.append_model_change("provider", "model", None, None);
+        let history = manager.entries();
+        let custom = manager.entries_of_types(&["custom"]);
+        assert_eq!(custom.len(), 3);
         for request_id in ["r1", "r2", "r3"] {
             assert_eq!(
                 get_ask_user_answer_headers(&custom, request_id),
@@ -283,5 +287,7 @@ mod tests {
             get_ask_user_answer_headers(&custom, "r1"),
             vec!["Second", "Third"]
         );
+        assert_eq!(get_ask_user_answer_headers(&custom, "r2"), vec!["Other"]);
+        assert!(get_ask_user_answer_headers(&custom, "r3").is_empty());
     }
 }

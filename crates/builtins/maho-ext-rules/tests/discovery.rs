@@ -1,5 +1,5 @@
 use maho_ext_rules::rules::{
-    finder::{FinderOptions, RuleDiscoveryCache, find_rule_candidates},
+    finder::{BrandRules, FinderOptions, RuleDiscoveryCache, find_rule_candidates},
     scanner::{scan_rule_files, scan_rule_tree},
 };
 use std::{collections::BTreeSet, fs};
@@ -154,6 +154,7 @@ fn discovery_walks_target_ancestors_and_keeps_both_home_single_files() {
             home_dir: home.path(),
             disabled_sources: &disabled,
             skip_user_home: false,
+            brand_rules: None,
         },
         &mut RuleDiscoveryCache::default(),
     );
@@ -179,6 +180,7 @@ fn discovery_omits_disabled_sources_and_caches_missing_files() {
                 home_dir: root.path(),
                 disabled_sources: &disabled,
                 skip_user_home: true,
+                brand_rules: None,
             },
             cache,
         )
@@ -206,10 +208,47 @@ fn discovery_normalizes_target_dot_segments_without_walking_outside_root() {
             home_dir: root.path(),
             disabled_sources: &disabled,
             skip_user_home: true,
+            brand_rules: None,
         },
         &mut RuleDiscoveryCache::default(),
     );
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].distance, 0);
     assert_eq!(files[0].relative_path, "AGENTS.md");
+}
+
+#[test]
+fn discovery_scans_the_brand_home_rules_for_the_brand_subdir() {
+    // Given
+    let home = tempfile::tempdir().unwrap();
+    let brand = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".omo/rules")).unwrap();
+    fs::create_dir_all(brand.path().join("rules")).unwrap();
+    fs::write(home.path().join(".omo/rules/old.md"), "old").unwrap();
+    fs::write(brand.path().join("rules/new.md"), "new").unwrap();
+    let disabled = BTreeSet::new();
+    let directory = brand.path().join("rules");
+    // When
+    let files = find_rule_candidates(
+        FinderOptions {
+            project_root: None,
+            target_file: None,
+            home_dir: home.path(),
+            disabled_sources: &disabled,
+            skip_user_home: false,
+            brand_rules: Some(BrandRules {
+                subdir: ".omo/rules",
+                directory: &directory,
+            }),
+        },
+        &mut RuleDiscoveryCache::default(),
+    );
+    // Then
+    let brand_candidates: Vec<_> = files
+        .iter()
+        .filter(|file| file.source == "~/.omo/rules")
+        .collect();
+    assert_eq!(brand_candidates.len(), 1);
+    assert!(brand_candidates[0].path.ends_with("new.md"));
+    assert!(!files.iter().any(|file| file.path.ends_with("old.md")));
 }

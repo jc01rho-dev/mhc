@@ -138,3 +138,102 @@ fn numeric_fields_use_javascript_exponent_thresholds() {
         .collect();
     assert_eq!(numbers, ["100000000000000000000", "1e+21", "1e-7"]);
 }
+
+/// senpi test/suite/regressions/6337-log-writers-registered-secrets.test.ts (config-reload.log case): a value a
+/// config reference resolved to reaches a reason and a watcher error message, and every line carries the redacted
+/// text. The value is assembled at runtime and has no credential shape, so only the registry can catch it.
+#[test]
+fn registered_resolved_values_are_redacted_in_reasons_and_watcher_messages() {
+    let resolved = format!("zq7~{}-value", "7".repeat(6));
+    maho_core::config_reference_redaction::remember_resolved_reference_value(&resolved);
+    let root = tempfile::tempdir().unwrap();
+    let requested = format!("settings changed: apiKey \"{resolved}\"");
+    let deferred = format!("{}{resolved}", "x".repeat(190));
+    let message = format!("bad value {resolved}");
+    let settings = root
+        .path()
+        .join("settings.json")
+        .to_string_lossy()
+        .into_owned();
+    let mut logger = ConfigReloadLogger::new(root.path(), None).unwrap();
+    logger.log(
+        LogLevel::Info,
+        LogEvent::ReloadRequested {
+            reason: &requested,
+            paths: &[],
+        },
+    );
+    logger.log(
+        LogLevel::Warn,
+        LogEvent::ReloadDeferred { reason: &deferred },
+    );
+    logger.log(
+        LogLevel::Error,
+        LogEvent::WatcherError {
+            path: &settings,
+            message: &message,
+        },
+    );
+    let text = fs::read_to_string(root.path().join("logs/config-reload.log")).unwrap();
+    assert!(!text.contains(&resolved), "{text}");
+    // Redaction runs before truncation: a cut must not leave a prefix the registry no longer matches.
+    assert!(!text.contains("zq7"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+    assert_eq!(text.trim().split('\n').count(), 3, "{text}");
+}
+
+/// The same regression's last case: ordinary text survives the config-reload writer unchanged.
+#[test]
+fn ordinary_text_is_written_unchanged() {
+    let ordinary = "settings changed: theme dark, model sonnet";
+    let root = tempfile::tempdir().unwrap();
+    let mut logger = ConfigReloadLogger::new(root.path(), None).unwrap();
+    logger.log(
+        LogLevel::Info,
+        LogEvent::ReloadDeferred { reason: ordinary },
+    );
+    let entry: serde_json::Value = serde_json::from_str(
+        fs::read_to_string(root.path().join("logs/config-reload.log"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(entry["reason"], ordinary);
+}
+
+/// The resolver's own registration path (senpi test/suite/regressions/6335-worker-realm-log-writers.test.ts): a
+/// value resolved through `resolve_config_reference` is redacted by the writer in the realm that resolved it, even
+/// though it has no credential shape.
+#[test]
+fn a_value_resolved_through_the_resolver_is_redacted() {
+    use serde_json::json;
+    use std::collections::HashMap;
+    let value = format!("resolved~{}-value", "5".repeat(6));
+    let env = HashMap::from([("SENPI_LOG_RESOLVER".to_owned(), value.clone())]);
+    let mut reference: maho_core::config_reference_resolver::ConfigValue =
+        serde_json::from_value(json!({ "$env": "SENPI_LOG_RESOLVER" })).unwrap();
+    maho_core::config_reference_resolver::remember_config_reference_origin(
+        &mut reference,
+        maho_core::config_reference_resolver::ConfigReferenceContext::trusted(
+            "/cfg/models.json",
+            "providers.synthetic.apiKey",
+        ),
+    );
+    let resolved = maho_core::config_reference_resolver::resolve_config_reference(
+        &reference,
+        None,
+        Some(&env),
+    )
+    .unwrap();
+    assert_eq!(resolved, value);
+    let root = tempfile::tempdir().unwrap();
+    let request = format!("provider rejected key {resolved}");
+    let mut logger = ConfigReloadLogger::new(root.path(), None).unwrap();
+    logger.log(
+        LogLevel::Warn,
+        LogEvent::ReloadDeferred { reason: &request },
+    );
+    let text = fs::read_to_string(root.path().join("logs/config-reload.log")).unwrap();
+    assert!(!text.contains(&value), "{text}");
+    assert!(text.contains("provider rejected key [redacted]"), "{text}");
+}

@@ -24,6 +24,7 @@ fn is_held_input_data(v: &Value) -> bool {
         && v["revision"].is_number()
         && v["text"].is_string()
         && v.get("prepare").is_none_or(|p| p == true)
+        && v.get("details").is_none_or(Value::is_object)
         && v.get("images").is_none_or(|imgs| {
             imgs.as_array().is_some_and(|a| {
                 a.iter().all(|i| {
@@ -172,6 +173,17 @@ mod tests {
                 .expect("settled")["kind"],
             "already_delivered"
         );
+    }
+    #[test]
+    fn held_input_details_must_be_an_object_and_are_kept() {
+        // senpi#3888: a held input may carry an object of its own metadata (an ask-user answer's origin).
+        let mut h = HeldInputs::new(&[]);
+        let bad = json!({"inputId":"i","revision":1,"text":"t","details":5});
+        assert!(h.hold(bad, |_, _| Ok("e".into())).is_err());
+        let details = json!({"origin":"ask-user-answer","requestId":"req-1"});
+        let good = json!({"inputId":"j","revision":1,"text":"t","details":details});
+        h.hold(good, |_, _| Ok("e2".into())).expect("hold");
+        assert_eq!(h.pending()[0]["details"]["origin"], "ask-user-answer");
     }
 
     #[test]

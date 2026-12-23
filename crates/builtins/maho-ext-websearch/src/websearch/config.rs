@@ -1,5 +1,6 @@
 use super::{provider_endpoints::is_allowed_provider_base_url, types::*};
 use serde_json::{Map, Value, value::RawValue};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 // RawValue validates JSON without converting overflow literals to bounded numbers.
 // Only this ingestion boundary projects nonfinite numbers to null, which the
@@ -271,13 +272,42 @@ pub fn project_websearch_config_paths(cwd: &Path) -> [PathBuf; 2] {
 /// Every location the loader can read, in order (senpi#4178: the exhaustion guidance names exactly these): the
 /// project's files, then the home ones. Whether the project's are read at all depends on its trust.
 pub fn websearch_config_paths(cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    websearch_config_paths_in(cwd, home, &maho_core::config::current_env())
+}
+
+/// `websearchConfigPaths` with an explicit environment: the list is deduplicated, and `<ENV_PREFIX>_HOME` moves the
+/// brand's own home file (senpi 41326bd508).
+pub fn websearch_config_paths_in(
+    cwd: &Path,
+    home: &Path,
+    env: &HashMap<String, String>,
+) -> Vec<PathBuf> {
     let mut paths = project_websearch_config_paths(cwd).to_vec();
-    paths.extend([
-        home.join("websearch.json"),
-        home.join(".senpi/websearch.json"),
-        home.join(".pi/websearch.json"),
-    ]);
+    for path in home_websearch_config_paths(home, env) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
     paths
+}
+
+/// The user-level files the loader reads, in order. The fork reads `~/.senpi/websearch.json` when the brand home is
+/// not relocated, so only a relocated home replaces that entry.
+fn home_websearch_config_paths(home: &Path, env: &HashMap<String, String>) -> [PathBuf; 3] {
+    let brand = if maho_core::config::has_relocated_brand_home_with(env) {
+        PathBuf::from(maho_core::config::brand_home_dir_with(
+            &home.to_string_lossy(),
+            env,
+        ))
+        .join("websearch.json")
+    } else {
+        home.join(".senpi/websearch.json")
+    };
+    [
+        home.join("websearch.json"),
+        brand,
+        home.join(".pi/websearch.json"),
+    ]
 }
 /// Every location the loader reads, in order; the project's files only once the project is trusted.
 pub async fn load_websearch_config_for(
@@ -285,16 +315,29 @@ pub async fn load_websearch_config_for(
     home: &Path,
     project_trusted: bool,
 ) -> Result<ConfigLoadResult, std::io::Error> {
+    load_websearch_config_with(
+        cwd,
+        home,
+        project_trusted,
+        &maho_core::config::current_env(),
+    )
+    .await
+}
+
+/// `loadWebsearchConfig` with an explicit environment: the brand home `<ENV_PREFIX>_HOME`
+/// relocates comes from `env`, never from the process environment.
+pub async fn load_websearch_config_with(
+    cwd: &Path,
+    home: &Path,
+    project_trusted: bool,
+    env: &HashMap<String, String>,
+) -> Result<ConfigLoadResult, std::io::Error> {
     let mut paths: Vec<PathBuf> = if project_trusted {
         project_websearch_config_paths(cwd).to_vec()
     } else {
         Vec::new()
     };
-    paths.extend([
-        home.join("websearch.json"),
-        home.join(".senpi/websearch.json"),
-        home.join(".pi/websearch.json"),
-    ]);
+    paths.extend(home_websearch_config_paths(home, env));
     let mut seen = Vec::new();
     for path in paths {
         if seen.contains(&path) {
@@ -402,6 +445,68 @@ mod tests {
             assert_eq!(source, cwd.path().join(winner).to_string_lossy());
             assert_eq!(config.providers[0].config.id.as_deref(), Some("project"));
         }
+    }
+    #[test]
+    fn a_relocated_brand_home_moves_the_user_websearch_file_into_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let brand = home.path().join("app-home");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let paths = websearch_config_paths_in(cwd.path(), home.path(), &env);
+        assert!(paths.contains(&brand.join("websearch.json")));
+        assert!(!paths.contains(&home.path().join(".senpi/websearch.json")));
+        let baseline = websearch_config_paths_in(cwd.path(), home.path(), &HashMap::new());
+        assert!(baseline.contains(&home.path().join(".senpi/websearch.json")));
+    }
+    #[tokio::test]
+    async fn a_relocated_brand_home_loads_the_user_websearch_file_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let home = dir.path().join("home");
+        let brand = dir.path().join("app-home");
+        tokio::fs::create_dir_all(&cwd).await.unwrap();
+        tokio::fs::create_dir_all(home.join(".senpi"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&brand).await.unwrap();
+        tokio::fs::write(
+            home.join(".senpi/websearch.json"),
+            b"{\"provider\":\"duckduckgo-html\",\"auto\":false,\"id\":\"user\"}",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            brand.join("websearch.json"),
+            b"{\"provider\":\"duckduckgo-html\",\"auto\":false,\"id\":\"brand\"}",
+        )
+        .await
+        .unwrap();
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let ConfigLoadResult::Ok { config, source } =
+            load_websearch_config_with(&cwd, &home, false, &env)
+                .await
+                .unwrap()
+        else {
+            panic!("expected relocated brand config");
+        };
+        assert_eq!(source, brand.join("websearch.json").to_string_lossy());
+        assert_eq!(config.providers[0].config.id.as_deref(), Some("brand"));
+        // Without a relocation the user's `~/.senpi/websearch.json` is still what the loader reads.
+        let ConfigLoadResult::Ok { config, source } =
+            load_websearch_config_with(&cwd, &home, false, &HashMap::new())
+                .await
+                .unwrap()
+        else {
+            panic!("expected user config");
+        };
+        assert_eq!(source, home.join(".senpi/websearch.json").to_string_lossy());
+        assert_eq!(config.providers[0].config.id.as_deref(), Some("user"));
     }
     #[test]
     fn backend_alias_and_false_auto_are_preserved() {

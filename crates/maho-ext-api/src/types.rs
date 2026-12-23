@@ -1990,6 +1990,10 @@ pub trait ExtensionContextActions: Send + Sync {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         Ok(())
     }
+    /// Chain work after the settled handlers return; awaiting this from a handler would deadlock.
+    fn agent_settled_delivery_done(&self) -> ExtensionFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// senpi `ctx.resolveSecretForFill` (senpi#7945): resolve a secret reference for a browser fill through
     /// the session's registered resolvers. The value is added to the session scrub before this returns.
     /// Meant for the eval kernel's fill bridge only: the value must go to the browser field, never into a

@@ -1500,3 +1500,239 @@ async fn omo_directory_creation_is_not_a_config_change_but_its_config_file_is() 
         .await
         .unwrap();
 }
+
+/// Context actions of a busy session. Each flush reads the idle state once, so an idle check after the
+/// settled handler ran is its flush.
+struct SettledActions {
+    seen: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+impl ExtensionContextActions for SettledActions {
+    /// The end of the settled delivery, held until the test releases it.
+    fn agent_settled_delivery_done(&self) -> ExtensionFuture<'static, ()> {
+        self.seen.send("awaiting").expect("observer");
+        let seen = self.seen.clone();
+        let release = self.release.lock().expect("release").take();
+        Box::pin(async move {
+            if let Some(release) = release {
+                release.await.expect("released");
+            }
+            seen.send("completed").expect("observer");
+            Ok(())
+        })
+    }
+    fn get_model(&self) -> Option<Model> {
+        None
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> std::path::PathBuf {
+        "/fixture/agent".into()
+    }
+    fn is_idle(&self) -> bool {
+        self.seen.send("idle check").expect("observer");
+        false
+    }
+    fn is_project_trusted(&self) -> bool {
+        false
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, _: Option<AbortSource>) {
+        panic!("unexpected abort")
+    }
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Err("unexpected reload".into()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn shutdown(&self) {
+        panic!("unexpected shutdown")
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        panic!("unexpected settings")
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        0.0
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        panic!("unexpected settings")
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        panic!("unexpected settings")
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        panic!("unexpected settings")
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        panic!("unexpected settings")
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        panic!("unexpected settings")
+    }
+    fn compact(&self, _: CompactOptions) {
+        panic!("unexpected compaction")
+    }
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err("unexpected provider request".into()) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        panic!("unexpected compaction")
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn end_compaction(&self, _: EndCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Err("unexpected compaction".into()) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        Default::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        panic!("unexpected hooks")
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
+    }
+}
+
+struct SettledFixture {
+    root: tempfile::TempDir,
+    api: ExtensionApi,
+    ctx: ExtensionContext,
+    seen: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+impl SettledFixture {
+    /// A started config-reload session that watches its directory.
+    async fn start() -> Self {
+        let root = tempfile::tempdir().expect("root");
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("config-reload", root.path().into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        maho_ext_config_reload::ConfigReload.register(&mut api);
+        let (sender, seen) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let mut ctx = context(root.path());
+        ctx.mode = ExtensionMode::Tui;
+        ctx.session_manager = Arc::new(BoundSession(Arc::new(SettledActions {
+            seen: sender,
+            release: std::sync::Mutex::new(Some(released)),
+        })));
+        let fixture = Self {
+            root,
+            api,
+            ctx,
+            seen,
+            release: Some(release),
+        };
+        fixture
+            .emit(ExtensionEvent::SessionStart(SessionStartEvent {
+                sizes_only: false,
+                reason: SessionReason::Startup,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            }))
+            .await;
+        fixture
+    }
+
+    async fn emit(&self, mut event: ExtensionEvent) {
+        let kind = match &event {
+            ExtensionEvent::SessionStart(_) => EventKind::SessionStart,
+            ExtensionEvent::SessionShutdown(_) => EventKind::SessionShutdown,
+            _ => EventKind::AgentSettled,
+        };
+        (self.api.registered.handlers[&kind][0])(&mut event, &self.ctx)
+            .await
+            .expect("handler");
+    }
+
+    async fn quit(&self) {
+        self.emit(ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            closed: false,
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        }))
+        .await;
+    }
+
+    async fn next(&mut self) -> &'static str {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.seen.recv())
+            .await
+            .expect("bounded wait")
+            .expect("observer open")
+    }
+}
+
+#[tokio::test]
+async fn agent_settled_with_nothing_pending_neither_waits_nor_flushes() {
+    let _handoff = CLASSIC_HANDOFF.lock().await;
+    let mut fixture = SettledFixture::start().await;
+
+    fixture.emit(ExtensionEvent::AgentSettled).await;
+    fixture.quit().await;
+
+    assert!(fixture.seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn agent_settled_flushes_a_pending_change_after_the_settled_delivery() {
+    let _handoff = CLASSIC_HANDOFF.lock().await;
+    let mut fixture = SettledFixture::start().await;
+    let staged = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(staged.path(), "{\"fixture\":\"ctrl+x\"}").unwrap();
+    std::fs::rename(staged.path(), fixture.root.path().join("keybindings.json")).unwrap();
+    // The change reads the idle state for its report, then its own flush finds the session busy.
+    assert_eq!(fixture.next().await, "idle check");
+    assert_eq!(fixture.next().await, "idle check");
+
+    fixture.emit(ExtensionEvent::AgentSettled).await;
+    assert_eq!(fixture.next().await, "awaiting");
+    tokio::task::yield_now().await;
+    assert!(fixture.seen.try_recv().is_err());
+
+    fixture.release.take().unwrap().send(()).unwrap();
+    assert_eq!(fixture.next().await, "completed");
+    assert_eq!(fixture.next().await, "idle check");
+    fixture.quit().await;
+}

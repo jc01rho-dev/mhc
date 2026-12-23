@@ -41,7 +41,8 @@ pub fn session_of_pid_command_output(
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_owned());
     let env_override = maho_core::brand::env_value("CODING_AGENT_DIR", env);
-    let dir = maho_core::config::resolve_agent_dir(&cwd, home_dir, env_override.as_deref());
+    let dir =
+        maho_core::config::resolve_agent_dir_with(&cwd, home_dir, env_override.as_deref(), env);
     if let Err(error) = maho_core::config::assert_agent_dir_allowed_in_tests(
         &dir,
         &maho_core::config::config_dir_name(),
@@ -213,5 +214,46 @@ mod tests {
                 "chain": [pid],
             })
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recorded_child_in_a_relocated_brand_home_is_attested() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let brand = tmp.path().join("app-home");
+        std::fs::create_dir_all(&home).expect("home");
+        let agent_dir = brand.join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("brand agent dir");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        let pid = child.id();
+        let attestation = maho_tools::session_spawn_attestation::attest_session_spawn(
+            &session_spawns_dir(&agent_dir),
+            "session-relocated",
+            pid,
+        );
+        assert!(attestation.recorded());
+
+        let pid_text = pid.to_string();
+        let (text, code) = session_of_pid_command_output(
+            &argv(&["session-of-pid", pid_text.as_str(), "--json"]),
+            &env,
+            &home.to_string_lossy(),
+        )
+        .expect("answered");
+        let _killed = child.kill();
+        let _waited = child.wait();
+        attestation.release();
+        let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+
+        assert_eq!(code, 0, "{record}");
+        assert_eq!(record["sessionId"], "session-relocated");
     }
 }

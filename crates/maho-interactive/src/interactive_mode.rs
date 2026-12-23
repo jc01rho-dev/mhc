@@ -4203,11 +4203,12 @@ impl InteractiveMode {
                 .await;
             timeout.abort();
             let mut selection_error = immediate_selection_error;
-            if previous_model.provider == "unknown"
-                && previous_model.id == "unknown"
-                && session.model() == previous_model
-                && session.session_id() == session_id
-            {
+            if crate::login_outcome::should_select_login_default(
+                &previous_model,
+                &session.model(),
+                &session_id,
+                &session.session_id(),
+            ) {
                 let models = match runtime.get_available(Some(&provider_id)).await {
                     Ok(models) => models,
                     Err(error) => {
@@ -4241,17 +4242,11 @@ impl InteractiveMode {
                         .iter()
                         .find(|(provider, _)| *provider == provider_id)
                         .map(|(_, id)| *id);
-                    let selected = provider_models
-                        .iter()
-                        .find(|model| Some(model.id.as_str()) == default_id)
-                        .copied()
-                        .or_else(|| {
-                            if provider_id == "radius" {
-                                provider_models.first().copied()
-                            } else {
-                                None
-                            }
-                        });
+                    let selected = crate::login_outcome::select_login_default(
+                        provider_models.iter().copied(),
+                        &provider_id,
+                        default_id,
+                    );
                     match selected {
                         None => {
                             selection_error = Some(format!(
@@ -4259,7 +4254,14 @@ impl InteractiveMode {
                                 default_id.unwrap_or("")
                             ))
                         }
-                        Some(model) => {
+                        Some(model)
+                            if crate::login_outcome::should_select_login_default(
+                                &previous_model,
+                                &session.model(),
+                                &session_id,
+                                &session.session_id(),
+                            ) =>
+                        {
                             let result = match host {
                                 Some(host) => {
                                     host.set_model(provider_id.clone(), model.id.clone()).await
@@ -4288,6 +4290,7 @@ impl InteractiveMode {
                                 }
                             }
                         }
+                        Some(_) => {}
                     }
                 }
             }
@@ -12589,10 +12592,12 @@ impl InteractiveMode {
                 });
             let mut selection_error = None;
             if result.is_ok()
-                && previous_model.provider == "unknown"
-                && previous_model.id == "unknown"
-                && session.model() == previous_model
-                && session.session_id() == session_id
+                && crate::login_outcome::should_select_login_default(
+                    &previous_model,
+                    &session.model(),
+                    &session_id,
+                    &session.session_id(),
+                )
             {
                 let models = match runtime.get_available(Some(&provider_id)).await {
                     Ok(models) => models,
@@ -12623,17 +12628,16 @@ impl InteractiveMode {
                     .iter()
                     .find(|(id, _)| *id == provider_id)
                     .map(|(_, model)| *model);
-                if let Some(model) = models
-                    .iter()
-                    .find(|model| Some(model.id.as_str()) == default_id)
-                    .or_else(|| {
-                        if provider_id == "radius" {
-                            models.first()
-                        } else {
-                            None
-                        }
-                    })
-                {
+                if let Some(model) = crate::login_outcome::select_login_default(
+                    models.iter(),
+                    &provider_id,
+                    default_id,
+                ) && crate::login_outcome::should_select_login_default(
+                    &previous_model,
+                    &session.model(),
+                    &session_id,
+                    &session.session_id(),
+                ) {
                     let selected = match host {
                         Some(host) => host.set_model(provider_id.clone(), model.id.clone()).await,
                         None => session.set_model(model.clone()).await.map(|_| ()),

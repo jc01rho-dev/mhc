@@ -488,3 +488,124 @@ fn user_message_client_message_id_and_nested_is_error_and_legacy_turn_id_are_pre
             .contains("transient provider error")
     );
 }
+
+/// senpi test/suite/regressions/issue-8959-restart-budget.test.ts (senpi#8959): a resume directive can be
+/// persisted before the continuation does any work, so only a productive continuation is charged.
+mod restart_budget_8959 {
+    use super::*;
+
+    fn killed_mid_run(run: impl FnOnce(&mut Vec<Value>), cut_tool: bool) -> Vec<Value> {
+        let mut branch = vec![
+            json!({ "type": "message", "message": { "role": "user", "content": "Original request", "timestamp": 1 } }),
+            json!({ "type": "message", "message": { "role": "assistant", "stopReason": "stop" } }),
+        ];
+        run(&mut branch);
+        branch.push(json!({ "type": "custom", "customType": "session-lifecycle", "data": { "runActive": true } }));
+        if cut_tool {
+            branch.push(json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }));
+        }
+        branch
+    }
+
+    fn engine_started(branch: &mut Vec<Value>) {
+        branch.push(json!({ "type": "custom", "customType": "engine-turn-start", "data": { "customType": "senpi-monitor:event" } }));
+        branch.push(json!({ "type": "custom_message", "customType": "senpi-monitor:event", "content": "build finished", "display": false, "details": {} }));
+    }
+
+    fn interrupted(branch: &mut Vec<Value>) {
+        branch.push(json!({ "type": "custom_message", "customType": STOP_RESUME_CUSTOM_TYPE, "content": "resume", "display": false, "details": { "resumeCause": "interrupted" } }));
+    }
+
+    fn assistant_answer(branch: &mut Vec<Value>, stop_reason: &str) {
+        branch.push(json!({ "type": "message", "message": { "role": "assistant", "stopReason": stop_reason } }));
+    }
+
+    fn crash_holds() -> Vec<SessionHold> {
+        vec![hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY)]
+    }
+
+    #[test]
+    fn continues_once_after_two_empty_attempts_and_a_single_productive_continuation() {
+        let branch = killed_mid_run(
+            |branch| {
+                engine_started(branch);
+                interrupted(branch);
+                assistant_answer(branch, "aborted");
+                interrupted(branch);
+                branch.push(json!({ "type": "message", "message": { "role": "toolResult", "toolCallId": "cut", "toolName": "read", "content": [{ "type": "text", "text": "interrupted" }], "details": { "interrupted": true }, "isError": true, "timestamp": 2 } }));
+                interrupted(branch);
+                assistant_answer(branch, "stop");
+                assistant_answer(branch, "stop");
+            },
+            true,
+        );
+        assert_eq!(restart_hold_data(true, &branch, false), None);
+        assert_eq!(
+            restart_release(&crash_holds(), &branch),
+            Some(RestartRelease::Resume {
+                interrupted_run: true
+            })
+        );
+    }
+
+    #[test]
+    fn does_not_charge_an_earlier_empty_directive_for_work_done_by_a_later_engine_turn() {
+        let branch = killed_mid_run(
+            |branch| {
+                engine_started(branch);
+                interrupted(branch);
+                engine_started(branch);
+                assistant_answer(branch, "stop");
+                interrupted(branch);
+                assistant_answer(branch, "stop");
+                interrupted(branch);
+            },
+            true,
+        );
+        assert_eq!(restart_hold_data(true, &branch, false), None);
+        assert_eq!(
+            restart_release(&crash_holds(), &branch),
+            Some(RestartRelease::Resume {
+                interrupted_run: true
+            })
+        );
+    }
+
+    #[test]
+    fn still_stops_after_three_productive_continuations_even_with_empty_attempts_between_them() {
+        let branch = killed_mid_run(
+            |branch| {
+                engine_started(branch);
+                for _ in 0..RESTART_CONTINUATION_LIMIT {
+                    interrupted(branch);
+                    interrupted(branch);
+                    assistant_answer(branch, "stop");
+                }
+            },
+            true,
+        );
+        assert_eq!(
+            restart_hold_data(true, &branch, false),
+            Some(json!({ "reason": RestartHoldReason::RepeatedRestartLimit.as_str() }))
+        );
+        assert_eq!(restart_release(&crash_holds(), &branch), None);
+    }
+
+    #[test]
+    fn holds_a_fresh_crash_without_progress() {
+        let branch = killed_mid_run(
+            |branch| {
+                engine_started(branch);
+                for _ in 0..RESTART_CONTINUATION_LIMIT {
+                    interrupted(branch);
+                }
+            },
+            false,
+        );
+        assert_eq!(
+            restart_hold_data(true, &branch, false),
+            Some(json!({ "reason": RestartHoldReason::RepeatedRestartNoProgress.as_str() }))
+        );
+        assert_eq!(restart_release(&crash_holds(), &branch), None);
+    }
+}

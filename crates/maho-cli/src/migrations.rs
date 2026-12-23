@@ -1,4 +1,5 @@
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 pub struct MigrationResult {
@@ -20,22 +21,12 @@ pub fn run_migrations_with_lock(
             deprecation_warnings: Vec::new(),
         });
     }
-    if maho_core::config::config_flat_layout() {
-        let migration = crate::brand_dir_migration::migrate_engine_state_to_brand_dir(
-            &home.join(".senpi/agent"),
-            &home.join(maho_core::config::config_dir_name()),
-        )?;
-        if migration.migrated && !migration.copied.is_empty() {
-            crate::cli::stdout_guard::write_line(&format!(
-                "\x1b[32mCopied existing settings from {} to {}\x1b[39m\n",
-                migration.from.display(),
-                migration.to.display()
-            ));
-            crate::cli::stdout_guard::write_line(
-                "\x1b[2mThe original directory is untouched; the two installs keep separate state from now on.\x1b[22m\n",
-            );
-        }
-    }
+    // A relocated brand home belongs to the app that set it: nothing of the user's is copied into it.
+    migrate_brand_dir_state(
+        home,
+        maho_core::config::config_flat_layout(),
+        &maho_core::config::current_env(),
+    )?;
     let migrated_auth_providers = migrate_auth_to_auth_json(agent)?;
     let completed = crate::migrations_state::read_completed_scan_migrations(agent);
     if !completed.contains("restoreDrainedPiDirs") {
@@ -61,6 +52,34 @@ pub fn run_migrations_with_lock(
         migrated_auth_providers,
         deprecation_warnings,
     })
+}
+
+/// senpi `migrateEngineStateForBrand`: the first-run copy-forward from `.senpi/agent` into the
+/// brand dir. A relocated brand home belongs to the app that set it, so nothing of the user's is
+/// copied into it; the decision reads `flat_layout` and `env`, never the process environment.
+pub fn migrate_brand_dir_state(
+    home: &Path,
+    flat_layout: bool,
+    env: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    if !flat_layout || maho_core::config::has_relocated_brand_home_with(env) {
+        return Ok(());
+    }
+    let migration = crate::brand_dir_migration::migrate_engine_state_to_brand_dir(
+        &home.join(".senpi/agent"),
+        &home.join(maho_core::config::config_dir_name()),
+    )?;
+    if migration.migrated && !migration.copied.is_empty() {
+        crate::cli::stdout_guard::write_line(&format!(
+            "\x1b[32mCopied existing settings from {} to {}\x1b[39m\n",
+            migration.from.display(),
+            migration.to.display()
+        ));
+        crate::cli::stdout_guard::write_line(
+            "\x1b[2mThe original directory is untouched; the two installs keep separate state from now on.\x1b[22m\n",
+        );
+    }
+    Ok(())
 }
 
 pub fn show_deprecation_warnings(warnings: &[String]) -> std::io::Result<()> {

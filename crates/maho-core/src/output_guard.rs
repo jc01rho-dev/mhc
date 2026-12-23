@@ -23,6 +23,11 @@ thread_local! {
     static HANDLER_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Serializes tests that swap the process-wide stderr writer, so a capture in one module never steals another's
+/// handler.
+#[cfg(test)]
+pub(crate) static STDERR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct StdoutTakeover {
     raw_stdout_write: WriteSink,
     raw_stderr_write: WriteSink,
@@ -420,8 +425,15 @@ mod tests {
         guard.visible_stderr = None;
     }
 
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        STDERR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn stdout_takeover_is_idempotent_and_restorable() {
+        let _serial = serial();
         reset();
         assert!(!is_stdout_taken_over());
         take_over_stdout();
@@ -435,6 +447,7 @@ mod tests {
 
     #[test]
     fn hidden_diagnostics_are_redirected_and_failures_fall_back() {
+        let _serial = serial();
         reset();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let capture = Arc::clone(&seen);
@@ -466,6 +479,7 @@ mod tests {
 
     #[test]
     fn visible_stderr_observers_are_notified_and_detached_on_drop() {
+        let _serial = serial();
         reset();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observer = {
@@ -483,11 +497,17 @@ mod tests {
 
     #[tokio::test]
     async fn raw_stdout_writes_and_flushes() {
-        reset();
+        // The lock is taken only around the shared-state reset: holding a std Mutex across an await is a clippy
+        // error, and the stderr tests that share this state hold the same lock for their whole body.
+        {
+            let _serial = serial();
+            reset();
+        }
         write_raw_stdout("a");
         write_raw_stdout_chunk("b").await;
         flush_raw_stdout().await;
         wait_for_raw_stdout_backpressure().await;
+        let _serial = serial();
         reset();
     }
 }

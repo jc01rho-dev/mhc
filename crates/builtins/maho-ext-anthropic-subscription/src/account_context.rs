@@ -95,11 +95,12 @@ pub fn attempt_account_log_data(
         .as_ref()
         .is_some_and(|name| environment.get(name).is_some_and(|value| !value.is_empty()));
     let home = maho_core::config::home_dir();
-    let config_dir = maho_core::config::config_dir_name();
+    let brand_home =
+        std::path::PathBuf::from(maho_core::config::brand_home_dir_with(&home, environment));
     let default_dir = if maho_core::config::config_flat_layout() {
-        std::path::Path::new(&home).join(&config_dir)
+        brand_home
     } else {
-        std::path::Path::new(&home).join(&config_dir).join("agent")
+        brand_home.join("agent")
     };
     let is_default = std::path::Path::new(agent_dir) == default_dir;
     let directory = std::path::Path::new(agent_dir);

@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use crate::session_file_identity::FileIdentity;
+pub use crate::session_file_identity::{
+    CapturedBase, FileIdentity, capture_transcript_base, fingerprint_line,
+};
 
 /// The first `count` entries of a session file as one load or rewrite left them, named without holding them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,42 +98,12 @@ impl TranscriptJournal {
     }
 }
 
-fn entry_field<'a>(entry: &'a Value, key: &str) -> &'a str {
-    entry
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("undefined")
-}
-
 fn fingerprint(entries: &[Value]) -> String {
     let mut hash = Sha256::new();
     for entry in entries {
-        hash.update(format!(
-            "{}\u{0}{}\n",
-            entry_field(entry, "type"),
-            entry_field(entry, "id")
-        ));
+        hash.update(fingerprint_line(entry));
     }
     hex::encode(hash.finalize())
-}
-
-/// The loaded/written entries described now; the owning descriptor supplies their identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapturedBase {
-    pub count: usize,
-    pub id_fingerprint: String,
-    pub history: usize,
-}
-
-pub fn capture_transcript_base(entries: &[Value]) -> CapturedBase {
-    CapturedBase {
-        count: entries.len(),
-        id_fingerprint: fingerprint(entries),
-        history: entries
-            .iter()
-            .filter(|entry| entry.get("type").and_then(Value::as_str) != Some("session"))
-            .count(),
-    }
 }
 
 /// Reads `base` through its captured identity only. It stops at `count`, so a legal append after the base is
@@ -285,7 +257,7 @@ mod tests {
         let identity =
             crate::session_file_identity::capture_file_identity(&file, &path.to_string_lossy())
                 .expect("identity");
-        let captured = capture_transcript_base(&entries());
+        let captured = capture_transcript_base(&entries(), None);
         assert_eq!(captured.history, 1);
         let base = PersistedBase {
             file_identity: identity,

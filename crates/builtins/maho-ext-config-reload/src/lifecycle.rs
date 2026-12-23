@@ -195,7 +195,47 @@ impl Extension for ConfigReload {
                 Arc::new(move |_, ctx| {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
-                        schedule_flush(state, ctx.clone(), None)?;
+                        if kind == EventKind::AgentSettled {
+                            let pending = !state
+                                .lock()
+                                .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                                .pending
+                                .is_empty();
+                            if !pending {
+                                return Ok(EventResult::None);
+                            }
+                            let completion = match ctx.actions() {
+                                Ok(actions) => actions.agent_settled_delivery_done(),
+                                Err(_) => {
+                                    schedule_flush(state, ctx.clone(), None)?;
+                                    return Ok(EventResult::None);
+                                }
+                            };
+                            let ctx = ctx.clone();
+                            let scope = maho_ai::node::provider_scope::active_provider_scope();
+                            tokio::spawn(async move {
+                                let work = async move {
+                                    if let Err(error) = completion.await {
+                                        ctx.ui.notify(&error.to_string(), NotificationType::Error);
+                                    } else if let Err(error) =
+                                        schedule_flush(state, ctx.clone(), None)
+                                    {
+                                        ctx.ui.notify(&error.to_string(), NotificationType::Error);
+                                    }
+                                };
+                                if let Some(scope) = scope {
+                                    // Fails only when the scope closed: the session is gone, with nothing to flush.
+                                    let _ = maho_ai::node::provider_scope::run_with_provider_scope_async(
+                                        &scope, work,
+                                    )
+                                    .await;
+                                } else {
+                                    work.await;
+                                }
+                            });
+                        } else {
+                            schedule_flush(state, ctx.clone(), None)?;
+                        }
                         Ok(EventResult::None)
                     })
                 }),

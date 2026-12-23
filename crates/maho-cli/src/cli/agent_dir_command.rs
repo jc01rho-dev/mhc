@@ -34,7 +34,8 @@ pub fn agent_directory_command_output(
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_owned());
     let env_override = maho_core::brand::env_value("CODING_AGENT_DIR", env);
-    let dir = maho_core::config::resolve_agent_dir_in(&cwd, home_dir, env_override.as_deref(), env);
+    let dir =
+        maho_core::config::resolve_agent_dir_with(&cwd, home_dir, env_override.as_deref(), env);
     if let Err(error) = maho_core::config::assert_agent_dir_allowed_in_tests(
         &dir,
         &maho_core::config::config_dir_name(),
@@ -63,7 +64,9 @@ pub fn describe_selection(
         .find(|name| env.contains_key(name));
     let explicit = selector.filter(|name| env.get(name).is_some_and(|value| !value.is_empty()));
     let config_dir = maho_core::config::config_dir_name();
-    let default_root = if env
+    let default_root = if maho_core::config::has_relocated_brand_home_with(env) {
+        std::path::PathBuf::from(maho_core::config::brand_home_dir_with(home_dir, env))
+    } else if env
         .get(maho_core::config::OMO_HOME_ENV)
         .is_some_and(|value| !value.trim().is_empty())
     {
@@ -168,6 +171,79 @@ mod tests {
         let record = describe_selection("/home/u/p/.x/agent", &HashMap::new(), "/home/u");
         assert_eq!(record["rule"], "project-local");
         assert_eq!(record["source"], "project-local");
+    }
+
+    #[test]
+    fn a_relocated_brand_home_is_the_only_home_default() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("user");
+        let brand = tmp.path().join("app-home");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let default = if maho_core::config::config_flat_layout() {
+            brand.clone()
+        } else {
+            brand.join("agent")
+        };
+        assert_eq!(
+            describe_selection(&default.to_string_lossy(), &env, &home.to_string_lossy())["rule"],
+            "home-default"
+        );
+        let user_default = home
+            .join(maho_core::config::config_dir_name())
+            .join("agent");
+        assert_eq!(
+            describe_selection(
+                &user_default.to_string_lossy(),
+                &env,
+                &home.to_string_lossy()
+            )["rule"],
+            "project-local"
+        );
+    }
+
+    #[test]
+    fn the_command_output_resolves_the_brand_home_from_its_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("user");
+        let brand = tmp.path().join("app-home");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let (text, code) = agent_directory_command_output(
+            &argv(&["config", "agent-dir", "--json"]),
+            &env,
+            &home.to_string_lossy(),
+        )
+        .expect("answered");
+        assert_eq!(code, 0);
+        let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let expected = if maho_core::config::config_flat_layout() {
+            brand.clone()
+        } else {
+            brand.join("agent")
+        };
+        assert_eq!(record["rule"], "home-default");
+        assert_eq!(record["dir"], expected.to_string_lossy().into_owned());
+        // The same command with no `_HOME` still resolves the user's own brand dir.
+        let (text, code) = agent_directory_command_output(
+            &argv(&["config", "agent-dir", "--json"]),
+            &HashMap::new(),
+            &home.to_string_lossy(),
+        )
+        .expect("answered");
+        assert_eq!(code, 0);
+        let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let user_dir = if maho_core::config::config_flat_layout() {
+            home.join(maho_core::config::config_dir_name())
+        } else {
+            home.join(maho_core::config::config_dir_name())
+                .join("agent")
+        };
+        assert_eq!(record["dir"], user_dir.to_string_lossy().into_owned());
     }
 
     #[test]

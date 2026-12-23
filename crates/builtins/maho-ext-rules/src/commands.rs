@@ -2,7 +2,7 @@ use crate::rules::{
     engine::Engine,
     types::{LoadedRule, MatchReason},
 };
-use maho_ext_api::{ExtensionApi, ExtensionFailure, NotificationType};
+use maho_ext_api::{ExtensionApi, ExtensionFailure, NotificationType, ToolContext};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -20,6 +20,7 @@ pub fn register_slash_commands(api: &mut ExtensionApi, engine: Arc<Mutex<Engine>
                 let mut engine = shared
                     .lock()
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                engine.set_session_env(ctx.session_env().as_ref());
                 let loaded = engine.load_static_rules(&ctx.cwd);
                 let tokens: Vec<_> = args.split_whitespace().collect();
                 let command = tokens.first().copied().unwrap_or("");
@@ -94,6 +95,7 @@ pub fn register_slash_commands(api: &mut ExtensionApi, engine: Arc<Mutex<Engine>
                 let mut engine = shared
                     .lock()
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                engine.set_session_env(ctx.session_env().as_ref());
                 engine.reset_session(Some(&ctx.cwd.to_string_lossy()));
                 let loaded = engine.load_static_rules(&ctx.cwd);
                 ctx.ui.notify(

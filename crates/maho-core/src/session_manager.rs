@@ -950,6 +950,14 @@ fn probe_session_header(file_path: &str) -> HeaderProbe {
     }
 }
 
+/// The refusal of a non-empty file that holds no session, whether a load or a switch meets it.
+fn invalid_session_file(path: &str) -> String {
+    format!(
+        "Session file is not a valid {} session: {path}. Missing or invalid header; restore a backup or fork the remaining entries.",
+        app_name()
+    )
+}
+
 pub fn read_session_header(file_path: &str) -> Option<Value> {
     match probe_session_header(file_path) {
         HeaderProbe::Found(header) => return Some(header),
@@ -1812,15 +1820,34 @@ impl SessionManager {
         self.set_session_file_inner(session_file, options, true)
     }
 
+    /// Rejects a replacement session file that holds no session while it is not empty, the same error a load
+    /// of it reports, so the live session goes on writing where it was (senpi#8483).
+    fn reject_invalid_switch_candidate(&self, session_file: &str) -> Result<(), String> {
+        let Ok(metadata) = std::fs::metadata(session_file) else {
+            return Ok(());
+        };
+        if metadata.is_dir() || metadata.len() == 0 {
+            return Ok(());
+        }
+        if read_session_header(session_file).is_some()
+            || !load_entries_from_file(session_file).is_empty()
+        {
+            return Ok(());
+        }
+        Err(invalid_session_file(session_file))
+    }
+
     fn set_session_file_inner(
         &mut self,
         session_file: &str,
         options: Option<NewSessionOptions>,
         trim_at_load: bool,
     ) -> Result<(), String> {
+        let candidate = resolve_moved_session_path(session_file);
+        // senpi#8483: a headerless replacement is rejected before the writer's path, fence or resident history move.
+        self.reject_invalid_switch_candidate(&candidate)?;
         self.owned_header_file = None;
-        let session_file = resolve_moved_session_path(session_file);
-        let session_file = session_file.as_str();
+        let session_file = candidate.as_str();
         if self.persist {
             let resolved = resolve_path(session_file, session_file, &PathInputOptions::default());
             crate::session_write_reservation::reserve_session_write(&resolved);
@@ -1912,7 +1939,7 @@ impl SessionManager {
                 staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
                 shrink_json_to_fit(entry);
             };
-            let (entries, identity) = if self.captures_transcript_base {
+            let (entries, identity, loaded) = if self.captures_transcript_base {
                 crate::session_entry_file::load_entries_from_file_with_identity_prepared(
                     &current,
                     &mut prepare,
@@ -1921,20 +1948,19 @@ impl SessionManager {
                 (
                     load_entries_from_file_prepared(&current, &mut prepare),
                     None,
+                    None,
                 )
             };
             if self.captures_transcript_base && !entries.is_empty() {
-                self.transcript_file.capture(identity, Some(&entries));
+                self.transcript_file
+                    .capture(identity, Some(&entries), loaded);
             }
             if entries.is_empty() {
                 let size = std::fs::metadata(&current)
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
                 if size > 0 {
-                    return Err(format!(
-                        "Session file is not a valid {} session: {current}. Missing or invalid header; restore a backup or fork the remaining entries.",
-                        app_name()
-                    ));
+                    return Err(invalid_session_file(&current));
                 }
                 // An empty file carries no identity yet, so a caller-supplied id (or the file name's) still applies.
                 self.reset_to_new_session(with_file_name_id(&current, options));
@@ -2879,7 +2905,7 @@ impl SessionManager {
         identity: Option<crate::session_file_identity::FileIdentity>,
     ) {
         let entries = self.file_entries.clone();
-        self.transcript_file.capture(identity, Some(&entries));
+        self.transcript_file.capture(identity, Some(&entries), None);
         let persistence = self.transcript_persistence_with(true);
         let unavailable = self.transcript_file.unavailable;
         if let Some(journal) = &mut self.transcript_journal {
@@ -5765,6 +5791,35 @@ mod tests {
                 manager.session_id(),
             ))
             .join(format!("{}.json", std::process::id()))
+    }
+
+    /// senpi test/suite/regressions/8483-live-transcript.test.ts: a rejected switch keeps the writer on the
+    /// original session and leaves the invalid file untouched.
+    #[test]
+    fn a_rejected_switch_keeps_writing_to_the_original_session() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let dir = dir.path().to_string_lossy();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("header");
+        let first =
+            manager.append_message(json!({"role":"user","content":"original","timestamp":1}));
+        let original = manager.session_file().expect("file").to_owned();
+        let other = format!("{original}.invalid");
+        let tail = "{\"type\":\"custom\",\"customType\":\"orphan\"}\n";
+        std::fs::write(&other, tail).expect("write invalid");
+        let error = manager
+            .set_session_file(&other, None)
+            .expect_err("rejected");
+        assert!(error.contains("is not a valid"), "{error}");
+        let next = manager
+            .append_message(json!({"role":"user","content":"after rejection","timestamp":2}));
+        assert_eq!(std::fs::read_to_string(&other).expect("read invalid"), tail);
+        let ids = load_entries_from_file(&original)
+            .iter()
+            .filter(|entry| entry["type"] == "message")
+            .map(|entry| entry["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![first["id"].clone(), next["id"].clone()]);
     }
 
     /// A flushed session (a user and an assistant message) in `<tmp>/sessions/project`, so the directory can go

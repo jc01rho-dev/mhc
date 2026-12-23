@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 use crate::session_transcript_journal::{
-    FileIdentity, PersistedBase, TranscriptUnavailableReason, capture_transcript_base,
+    CapturedBase, FileIdentity, PersistedBase, TranscriptUnavailableReason, capture_transcript_base,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -35,9 +35,14 @@ impl TranscriptFile {
 
     /// Install a capture taken by the generation `reset` returned; `entries` (the loaded or written
     /// entries) make it a persisted base. Returns false when a later reset superseded it.
-    pub fn capture(&mut self, identity: Option<FileIdentity>, entries: Option<&[Value]>) -> bool {
+    pub fn capture(
+        &mut self,
+        identity: Option<FileIdentity>,
+        entries: Option<&[Value]>,
+        loaded: Option<CapturedBase>,
+    ) -> bool {
         self.reset();
-        self.install(self.generation, identity, entries)
+        self.install(self.generation, identity, entries, loaded)
     }
 
     pub fn install(
@@ -45,11 +50,12 @@ impl TranscriptFile {
         generation: u64,
         identity: Option<FileIdentity>,
         entries: Option<&[Value]>,
+        loaded: Option<CapturedBase>,
     ) -> bool {
         if generation != self.generation {
             return false;
         }
-        let captured = entries.map(capture_transcript_base);
+        let captured = entries.map(|entries| capture_transcript_base(entries, loaded));
         match identity {
             None => {
                 self.unavailable =
@@ -91,19 +97,49 @@ mod tests {
             json!({"type":"session","id":"s"}),
             json!({"type":"message","id":"a"}),
         ];
-        assert!(file.capture(Some(identity()), Some(&entries)));
+        assert!(file.capture(Some(identity()), Some(&entries), None));
         assert_eq!(file.history, 1);
         assert_eq!(file.base.as_ref().map(|base| base.count), Some(2));
         let stale = file.generation();
         file.reset();
-        assert!(!file.install(stale, Some(identity()), None));
+        assert!(!file.install(stale, Some(identity()), None, None));
         assert!(file.identity.is_none());
+    }
+
+    #[test]
+    fn a_loaded_fingerprint_is_reused_only_while_the_count_still_matches() {
+        let entries = [
+            json!({"type":"session","id":"s"}),
+            json!({"type":"message","id":"a"}),
+        ];
+        let loaded = CapturedBase {
+            count: 2,
+            id_fingerprint: "sentinel".into(),
+            history: 9,
+        };
+        let mut file = TranscriptFile::default();
+        assert!(file.capture(Some(identity()), Some(&entries), Some(loaded.clone())));
+        assert_eq!(
+            file.base.as_ref().map(|base| base.id_fingerprint.as_str()),
+            Some("sentinel")
+        );
+        assert_eq!(file.history, 9);
+        let mut shorter = TranscriptFile::default();
+        assert!(shorter.capture(Some(identity()), Some(&entries[..1]), Some(loaded)));
+        assert_ne!(
+            shorter
+                .base
+                .as_ref()
+                .map(|base| base.id_fingerprint.as_str()),
+            Some("sentinel")
+        );
+        assert_eq!(shorter.history, 0);
     }
 
     #[test]
     fn a_missing_identity_marks_the_transcript_unavailable() {
         let mut file = TranscriptFile::default();
-        assert!(file.capture(None, None));
+        assert!(file.capture(None, None, None));
         assert_eq!(
             file.unavailable,
             Some(TranscriptUnavailableReason::TranscriptFileIdentityUnavailable)

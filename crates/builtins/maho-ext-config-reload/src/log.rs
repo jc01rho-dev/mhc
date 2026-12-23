@@ -109,12 +109,6 @@ static SENSITIVE_PATH: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
     std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(^|[/\\])(?:auth\.json|credentials?(?:\.[^/\\]+)?)$")
     });
-static SENSITIVE_TEXT: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))[^\s&,"'}\]]+"#,
-        )
-    });
 /// A failed sink waits this long before trying the file again (`LOG_SINK_RETRY_MS`).
 pub const LOG_SINK_RETRY_MS: u64 = 5_000;
 const ROTATION_LOCK_STALE_MS: u128 = 10_000;
@@ -132,7 +126,6 @@ pub struct ConfigReloadLogger {
     retry_at: u64,
     now_ms: LogClock,
     sensitive_path: regex::Regex,
-    sensitive_text: regex::Regex,
 }
 impl ConfigReloadLogger {
     pub fn new(agent_dir: &Path, max_bytes: Option<u64>) -> Result<Self, regex::Error> {
@@ -152,13 +145,15 @@ impl ConfigReloadLogger {
             retry_at: 0,
             now_ms,
             sensitive_path: SENSITIVE_PATH.clone()?,
-            sensitive_text: SENSITIVE_TEXT.clone()?,
         })
     }
+    /// Every text field runs through the shared log redaction before truncation (senpi#6337): a resolved reference
+    /// value or a credential shape is replaced, then an authorization header or credential query parameter keeps its
+    /// name with the value replaced. Truncating first could leave a prefix of a value that no longer matches.
     fn safe_text(&self, text: &str) -> String {
-        let redacted = self.sensitive_text.replace_all(text, "${1}[redacted]");
+        let redacted = maho_core::sensitive_output::redact_log_text(text);
         if redacted.encode_utf16().count() <= 200 {
-            return redacted.into_owned();
+            return redacted;
         }
         let mut units: usize = 0;
         let prefix: String = redacted

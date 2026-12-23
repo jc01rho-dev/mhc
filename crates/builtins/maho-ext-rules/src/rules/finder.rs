@@ -109,6 +109,15 @@ pub struct FinderOptions<'a> {
     pub home_dir: &'a Path,
     pub disabled_sources: &'a BTreeSet<String>,
     pub skip_user_home: bool,
+    pub brand_rules: Option<BrandRules<'a>>,
+}
+
+/// Where the brand's own user rules live when that is not `<home>/<subdir>`: the brand home `<ENV_PREFIX>_HOME`
+/// relocates (oh-my-openagent#17049). `subdir` is the USER_HOME_RULE_SUBDIRS entry it replaces.
+#[derive(Clone, Copy)]
+pub struct BrandRules<'a> {
+    pub subdir: &'a str,
+    pub directory: &'a Path,
 }
 
 pub fn find_rule_candidates(
@@ -176,10 +185,14 @@ pub fn find_rule_candidates(
         for subdir in USER_HOME_RULE_SUBDIRS {
             let source = format!("~/{subdir}");
             if !options.disabled_sources.contains(&source) {
+                let directory = options
+                    .brand_rules
+                    .filter(|brand| brand.subdir == *subdir)
+                    .map_or_else(|| home.join(subdir), |brand| brand.directory.to_path_buf());
                 add_directory(
                     &mut candidates,
                     cache,
-                    &home.join(subdir),
+                    &directory,
                     &home,
                     &source,
                     GLOBAL_DISTANCE,
@@ -324,6 +337,7 @@ mod tests {
                 home_dir: &home,
                 disabled_sources: &disabled,
                 skip_user_home: false,
+                brand_rules: None,
             },
             &mut cache,
         );
