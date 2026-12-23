@@ -1416,7 +1416,7 @@ mod tests {
             }));
             history.push(text);
         }
-        let request = todo_texts(&maho_core::messages::convert_to_llm(&messages));
+        let request = todo_texts(&maho_core::messages::convert_to_llm(messages.clone()));
         assert_eq!(history.len(), 15);
         assert_eq!(request.len(), 15);
         assert!(history.iter().all(|text| text.contains(&items[63])));
@@ -1433,7 +1433,7 @@ mod tests {
         .messages;
         assert_eq!(todo_texts(&replay), history);
         assert_eq!(
-            todo_texts(&maho_core::messages::convert_to_llm(&replay)),
+            todo_texts(&maho_core::messages::convert_to_llm(replay.clone())),
             request
         );
 
@@ -1446,13 +1446,13 @@ mod tests {
         let mut edited = last.clone();
         edited["content"] = serde_json::json!([{"type": "text", "text": "replacement"}]);
         assert_eq!(
-            todo_texts(&maho_core::messages::convert_to_llm(&[edited])),
+            todo_texts(&maho_core::messages::convert_to_llm(vec![edited])),
             ["replacement"]
         );
         let mut failed = last;
         failed["isError"] = serde_json::json!(true);
         assert_eq!(
-            todo_texts(&maho_core::messages::convert_to_llm(&[failed])),
+            todo_texts(&maho_core::messages::convert_to_llm(vec![failed])),
             [history[13].clone()]
         );
         assert!(request[..14].iter().all(|text| !text.contains(&items[63])));
