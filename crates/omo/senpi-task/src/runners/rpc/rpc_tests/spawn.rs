@@ -760,7 +760,9 @@ fn an_ancestry_required_child_with_an_unproven_engine_is_not_spawned() {
             "{version:?}"
         );
         assert!(
-            failure.message.contains("cannot prove support for senpi"),
+            failure
+                .message
+                .contains("task.allowedProviders is set in omo.json"),
             "{version:?}: {}",
             failure.message
         );

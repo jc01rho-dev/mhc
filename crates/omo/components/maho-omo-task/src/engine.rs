@@ -118,11 +118,12 @@ fn narrow_task_allowed_providers(config: &mut Value, kept: &Option<Vec<String>>)
     };
     // The kept allowlist must survive a live config whose root or `task` entry is not an object
     // (`null`, `false`, ...): rebuild the missing objects rather than leaving the allowlist off.
-    let root = config.as_object_mut().unwrap_or_else(|| {
+    if !config.is_object() {
         *config = Value::Object(serde_json::Map::new());
-        // `config` is an object now, so the conversion cannot fail.
-        config.as_object_mut().unwrap_or_else(|| unreachable!())
-    });
+    }
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
     let task = root
         .entry("task")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
