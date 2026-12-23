@@ -14812,12 +14812,10 @@ impl AgentSession {
                 self.clear_tool_barrier();
                 return Ok(());
             }
-            // The lease may have moved while the usage hold awaited: a run that took the agent, or a stop
-            // that began, owns the queue now and this continuation must not arm over it.
-            if self.agent.signal().is_some() || self.agent_run_active.load(Ordering::SeqCst) {
-                if self.agent.signal().is_none() {
-                    self.clear_tool_barrier();
-                }
+            // The lease may have moved while the usage hold awaited: a run that took the agent owns the
+            // queue now and this continuation must not arm over it.
+            if self.agent.signal().is_some() {
+                self.clear_tool_barrier();
                 return Ok(());
             }
             // The queued input is a new turn with its own deadline and handler waits: the stop it waited behind must
@@ -14845,7 +14843,6 @@ impl AgentSession {
                 if armed
                     .is_some_and(|armed| self.handler_turn_scope.load(Ordering::SeqCst) == armed)
                     && self.agent.signal().is_none()
-                    && !self.agent_run_active.load(Ordering::SeqCst)
                     && let Some(tracker) = self.deadline_tracker.get()
                 {
                     tracker.disarm();

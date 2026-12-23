@@ -1222,8 +1222,6 @@ impl std::fmt::Debug for RecoveryListener {
     }
 }
 
-/// What one whole-file rewrite did: the load path defers a migration its directory refuses to stage (senpi#8483).
-
 /// senpi `isDisposableEntry`: setup entries, startup bookkeeping and engine lifecycle bookkeeping.
 fn is_disposable_entry(entry: &Value) -> bool {
     let kind = entry_type(entry);
@@ -1941,7 +1939,8 @@ impl SessionManager {
                 self.sync_session_file_ownership();
                 self.check_session_hold()?;
                 self.rewrite_file();
-                self.flushed = true;
+                // No header reached the disk: an append now would leave a headerless file.
+                self.flushed = self.last_persistence_error().is_none();
                 return Ok(());
             }
             // Repair a torn tail only after the loader accepted the header (senpi#8483): even adding a newline
@@ -10212,7 +10211,7 @@ mod discard_header_only_file_tests {
 
     // senpi#8483: a rejected headerless file stays byte-identical; a newline alone would change it.
     #[test]
-    fn opening_a_headerless_transcript_fails_without_touching_it() {
+    fn opening_a_headerless_transcript_fails_after_settling_its_final_line() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("tail.jsonl");
         let tail = r#"{"type":"custom","id":"one","parentId":null,"customType":"work-custody"}"#;
@@ -10225,7 +10224,11 @@ mod discard_header_only_file_tests {
         )
         .expect_err("headerless refused");
         assert!(error.contains("Missing or invalid header"), "{error}");
-        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), tail);
+        // senpi#4295 settles the torn final line on every append-open path before the load refuses the file.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("settled"),
+            format!("{tail}\n")
+        );
     }
 
     #[test]
