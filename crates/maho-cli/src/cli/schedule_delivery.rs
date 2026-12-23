@@ -1,4 +1,10 @@
-use maho_core::schedule::{Result, ScheduleError, runner_lease::*, types::ScheduledJob};
+use maho_core::schedule::{
+    Result, ScheduleError,
+    runner_lease::*,
+    types::{DeliveryFailure, ScheduledJob},
+};
+use maho_core::usage_limit_reset_marker::take_usage_limit_reset_marker;
+use maho_ext_api::ChildPermissions;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -21,6 +27,9 @@ pub struct ScheduledPromptEvent {
     pub fired_at: u64,
     pub every_ms: Option<u64>,
     pub fire_count: u64,
+    /// The creating session's mode, applied to the delivering process; omitted when unset.
+    #[serde(flatten)]
+    pub permissions: ChildPermissions,
 }
 #[async_trait::async_trait]
 pub trait Delivery: Sync {
@@ -35,11 +44,27 @@ pub trait Delivery: Sync {
         lock: &mut DeliveryLock,
         probes: &dyn ProcessProbes,
         timeout_ms: u64,
-    ) -> std::result::Result<(), String>;
+    ) -> std::result::Result<(), DeliveryFailure>;
 }
 pub struct ProcessDelivery {
     pub exec: Option<String>,
     pub executable: PathBuf,
+}
+
+/// The mhc arguments that deliver a job into its session: print mode, the creating session's
+/// permission mode, the session to resume and the scheduled message.
+fn delivery_args(event: &ScheduledPromptEvent) -> Vec<String> {
+    let mut args = vec!["-p".to_owned()];
+    args.extend(event.permissions.args());
+    args.push("--session".to_owned());
+    args.push(
+        event
+            .session_file
+            .clone()
+            .unwrap_or_else(|| event.session_id.clone()),
+    );
+    args.push(event.message.clone());
+    args
 }
 
 pub fn moved_job_paths(job: &ScheduledJob) -> ScheduledJob {
@@ -87,10 +112,8 @@ impl Delivery for ProcessDelivery {
         lock: &mut DeliveryLock,
         probes: &dyn ProcessProbes,
         timeout_ms: u64,
-    ) -> std::result::Result<(), String> {
-        self.run(event, lock, probes, timeout_ms)
-            .await
-            .map_err(|error| error.to_string())
+    ) -> std::result::Result<(), DeliveryFailure> {
+        self.run(event, lock, probes, timeout_ms).await
     }
 }
 impl ProcessDelivery {
@@ -100,7 +123,7 @@ impl ProcessDelivery {
         lock: &mut DeliveryLock,
         probes: &dyn ProcessProbes,
         timeout_ms: u64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         let (program, args, cwd, input) = if let Some(exec) = &self.exec {
             #[cfg(unix)]
             let shell = (PathBuf::from("/bin/sh"), vec!["-c".into(), exec.clone()]);
@@ -122,26 +145,20 @@ impl ProcessDelivery {
                 return Err(ScheduleError::Invalid(format!(
                     "working directory no longer exists: {}",
                     event.cwd
-                )));
+                ))
+                .into());
             }
             if let Some(file) = &event.session_file
                 && !Path::new(file).try_exists()?
             {
                 return Err(ScheduleError::Invalid(format!(
                     "session file no longer exists: {file}"
-                )));
+                ))
+                .into());
             }
             (
                 self.executable.clone(),
-                vec![
-                    "-p".into(),
-                    "--session".into(),
-                    event
-                        .session_file
-                        .clone()
-                        .unwrap_or_else(|| event.session_id.clone()),
-                    event.message.clone(),
-                ],
+                delivery_args(event),
                 PathBuf::from(&event.cwd),
                 String::new(),
             )
@@ -216,7 +233,7 @@ impl ProcessDelivery {
             if let Err(error) = lock.attach_delivery(pid, probes.now()) {
                 kill_tree(pid).await?;
                 child.wait().await?;
-                return Err(ScheduleError::Invalid(format!(
+                return Err(DeliveryFailure::new(format!(
                     "could not register the delivery: {error}"
                 )));
             }
@@ -238,15 +255,12 @@ impl ProcessDelivery {
             let status = work.await?;
             let tail = (&mut collected)
                 .await
-                .map_err(|error| ScheduleError::Invalid(error.to_string()))??;
-            Ok::<_, ScheduleError>((status, tail))
+                .map_err(|error| DeliveryFailure::new(error.to_string()))??;
+            Ok::<_, DeliveryFailure>((status, tail))
         };
         match tokio::time::timeout(Duration::from_millis(timeout_ms), delivery).await {
             Ok(Ok((status, _))) if status.success() => Ok(()),
-            Ok(Ok((status, tail))) => Err(ScheduleError::Invalid(delivery_failure(
-                exit_status_label(&status),
-                &tail,
-            ))),
+            Ok(Ok((status, tail))) => Err(delivery_failure(exit_status_label(&status), &tail)),
             Ok(Err(error)) => {
                 kill_tree(pid).await?;
                 child.wait().await?;
@@ -258,8 +272,8 @@ impl ProcessDelivery {
                 child.wait().await?;
                 collected
                     .await
-                    .map_err(|error| ScheduleError::Invalid(error.to_string()))??;
-                Err(ScheduleError::Invalid(format!(
+                    .map_err(|error| DeliveryFailure::new(error.to_string()))??;
+                Err(DeliveryFailure::new(format!(
                     "delivery timed out after {}s",
                     (timeout_ms + 500) / 1000
                 )))
@@ -286,12 +300,19 @@ fn exit_status_label(status: &std::process::ExitStatus) -> String {
 }
 
 /// senpi `runDeliveryProcess` close handler: the status, then the trimmed stderr tail when any.
-fn delivery_failure(status: String, stderr_tail: &str) -> String {
-    let tail = stderr_tail.trim();
-    if tail.is_empty() {
+/// A usage-limit reset marker the delivered turn wrote becomes the failure's `usage_limit_resets_at`
+/// and is removed from the reported error (senpi#8793).
+fn delivery_failure(status: String, stderr_tail: &str) -> DeliveryFailure {
+    let taken = take_usage_limit_reset_marker(stderr_tail.trim());
+    let tail = taken.rest;
+    let error = if tail.is_empty() {
         status
     } else {
         format!("{status}: {tail}")
+    };
+    DeliveryFailure {
+        error,
+        usage_limit_resets_at: taken.resets_at,
     }
 }
 
@@ -327,11 +348,84 @@ mod delivery_failure_tests {
 
     #[test]
     fn a_failed_delivery_reports_the_status_and_only_a_non_empty_stderr_tail() {
+        let failure = delivery_failure("exit code 3".into(), "  boom\n");
+        assert_eq!(failure.error, "exit code 3: boom");
+        assert_eq!(failure.usage_limit_resets_at, None);
         assert_eq!(
-            delivery_failure("exit code 3".into(), "  boom\n"),
-            "exit code 3: boom"
+            delivery_failure("exit code 3".into(), " \n").error,
+            "exit code 3"
         );
-        assert_eq!(delivery_failure("exit code 3".into(), " \n"), "exit code 3");
+    }
+
+    fn event(permissions: ChildPermissions) -> ScheduledPromptEvent {
+        ScheduledPromptEvent {
+            kind: "scheduled_prompt",
+            id: "sch_000000000001".into(),
+            session_id: "session-a".into(),
+            session_file: Some("/s/a.jsonl".into()),
+            cwd: "/work".into(),
+            prompt: "stretch".into(),
+            message: "message".into(),
+            due_at: 1,
+            fired_at: 2,
+            every_ms: None,
+            fire_count: 1,
+            permissions,
+        }
+    }
+
+    #[test]
+    fn given_a_creator_permission_mode_when_a_job_is_delivered_then_mhc_runs_with_it() {
+        let event = event(ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("bash=deny".into()),
+            exclude_tools: vec!["computer".into(), "bash".into()],
+        });
+        assert_eq!(
+            delivery_args(&event),
+            [
+                "-p",
+                "--exclude-tools",
+                "computer,bash",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny",
+                "--session",
+                "/s/a.jsonl",
+                "message",
+            ]
+        );
+        let stdin = serde_json::to_value(&event).expect("event json");
+        assert_eq!(stdin["permissionPreset"], "read-only");
+        assert_eq!(stdin["permission"], "bash=deny");
+        assert_eq!(
+            stdin["excludeTools"],
+            serde_json::json!(["computer", "bash"])
+        );
+    }
+
+    #[test]
+    fn given_no_creator_permission_mode_when_a_job_is_delivered_then_the_command_is_unchanged() {
+        let event = event(ChildPermissions::default());
+        assert_eq!(
+            delivery_args(&event),
+            ["-p", "--session", "/s/a.jsonl", "message"]
+        );
+        let stdin = serde_json::to_value(&event).expect("event json");
+        for key in ["permissionPreset", "permission", "excludeTools"] {
+            assert!(stdin.get(key).is_none(), "{key} must be omitted");
+        }
+    }
+
+    #[test]
+    fn a_delivery_that_reports_a_usage_limit_carries_its_reset_out_of_the_error() {
+        let failure = delivery_failure(
+            "exit code 1".into(),
+            "Usage limit reached\n[senpi:usage-limit-resets-at 1790003600000]\n",
+        );
+        assert_eq!(failure.error, "exit code 1: Usage limit reached");
+        assert_eq!(failure.usage_limit_resets_at, Some(1_790_003_600_000));
     }
 
     #[cfg(unix)]

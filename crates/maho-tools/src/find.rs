@@ -117,7 +117,7 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     .args(["--glob", "--color=never", "--hidden"]);
                 let mut inside_git = false;
                 for parent in root.ancestors() {
-                    if crate::path_utils::path_exists(&parent.join(".git")).await {
+                    if crate::path_utils::path_exists(&parent.join(".git")).await? {
                         inside_git = true;
                         break;
                     }

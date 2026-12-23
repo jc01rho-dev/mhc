@@ -49,6 +49,8 @@ pub enum HostRequest {
         instance_id: Option<String>,
         /// With `drain`: wait up to this long for that generation to exit.
         wait_ms: Option<u64>,
+        /// Every live generation of the endpoint, not only the current one (senpi#8511).
+        all: bool,
     },
     Handoff {
         target: HostTarget,
@@ -143,6 +145,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
             expected_generation,
             instance_id,
             wait_ms,
+            all,
         } => {
             stop_outcome_with(
                 &target.socket,
@@ -155,6 +158,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                     expected_generation,
                     instance_id,
                     wait_ms,
+                    all,
                 },
             )
             .await
@@ -270,6 +274,19 @@ pub async fn ensure_outcome(
     let mut startup = Vec::new();
     let mut presenter_enrollment = None;
     let (pid, reused) = match ensured {
+        crate::host_ensure::EnsuredHost::Refused("profile_isolation_unmet") => {
+            let error = crate::host_decision::HostEnsureRefusedError::new(
+                socket,
+                crate::host_decision::HostRefusalReason::ProfileIsolationUnmet,
+                before.as_ref(),
+            );
+            return Ok(refusal(false, before.as_ref(), {
+                let mut body = ensure_refusal_body(socket, &error);
+                body.insert("detail".into(), error.detail().into());
+                body.insert("startup".into(), startup_answer(&timer, &[]));
+                body
+            }));
+        }
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
                 false,
@@ -500,6 +517,7 @@ pub fn identity_payload(
             .collect(),
         identity: maho_core::engine_build_identity::engine_build_identity().clone(),
         launch_profile: None,
+        requires_no_extensions: false,
         started_by_us: false,
         platform: if cfg!(windows) {
             "win32"
@@ -519,6 +537,7 @@ pub fn identity_payload(
         .map(|lifecycle| match lifecycle {
             crate::host_protocol_info::HostLifecycle::Ready => "ready",
             crate::host_protocol_info::HostLifecycle::Stopping => "stopping",
+            crate::host_protocol_info::HostLifecycle::Unresponsive => "unresponsive",
         });
     let mut payload = serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"upgradeable":decision["upgradeable"]});
     // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build names both
@@ -651,6 +670,54 @@ pub struct StopOptions {
     pub expected_generation: Option<HostStopGeneration>,
     pub instance_id: Option<String>,
     pub wait_ms: Option<u64>,
+    /// Every live generation of the endpoint (senpi#8511); never with `drain` or `expected_generation`.
+    pub all: bool,
+}
+/// `stop --all` (senpi#8511): every proven generation is signalled and named. A generation left running because its
+/// identity could not be proven makes the answer a refusal, so a caller never reads "done" while one is still alive.
+async fn stop_all_outcome(
+    socket: &str,
+    agent_dir: &std::path::Path,
+    force: bool,
+    immediate: bool,
+) -> std::io::Result<HostOutcome> {
+    let outcome = crate::host_stop::stop_all_hosts(crate::host_stop::StopHostOptions {
+        socket: socket.into(),
+        agent_dir: Some(agent_dir.into()),
+        force,
+        immediate,
+        ..Default::default()
+    })
+    .await?;
+    let result = match outcome {
+        crate::host_stop::StopAllHostsOutcome::Refuse { reason } => {
+            return Ok(refusal(
+                false,
+                None,
+                serde_json::Map::from_iter([
+                    ("reason".into(), reason.into()),
+                    ("socket".into(), socket.into()),
+                ]),
+            ));
+        }
+        crate::host_stop::StopAllHostsOutcome::StoppedAll(result) => result,
+    };
+    let unproven = !result.unproven.is_empty();
+    let mut payload: serde_json::Map<String, serde_json::Value> = serde_json::Map::from_iter([
+        ("action".into(), "stopped_all".into()),
+        ("stopped".into(), serde_json::to_value(result.stopped)?),
+        ("unproven".into(), serde_json::to_value(result.unproven)?),
+        ("socket".into(), socket.into()),
+    ]);
+    if !unproven {
+        return Ok(HostOutcome {
+            exit_code: HOST_EXIT_OK,
+            payload: payload.into(),
+        });
+    }
+    // senpi `refusal("refuse", undefined, { ...payload, reason })`: the body's `action` stays `stopped_all`.
+    payload.insert("reason".into(), "unknown_owner".into());
+    Ok(refusal(false, None, payload))
 }
 pub async fn stop_outcome_with(
     socket: &str,
@@ -665,6 +732,7 @@ pub async fn stop_outcome_with(
         expected_generation,
         instance_id,
         wait_ms,
+        all,
     } = options;
     // `immediate` is a hard stop, never a drain (senpi#7811): refused here too, not only in the CLI parser, so a
     // caller that skips the parser cannot drain an owner's stop into a stall wait.
@@ -678,6 +746,22 @@ pub async fn stop_outcome_with(
                 (
                     "detail".into(),
                     "immediate is for a hard stop, not drain".into(),
+                ),
+            ]),
+        ));
+    }
+    if all && (drain || expected_generation.is_some() || instance_id.is_some() || wait_ms.is_some())
+    {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "all stops every generation; it takes neither drain nor expected_generation"
+                        .into(),
                 ),
             ]),
         ));
@@ -697,6 +781,9 @@ pub async fn stop_outcome_with(
                 ),
             ]),
         ));
+    }
+    if all {
+        return stop_all_outcome(socket, agent_dir, force, immediate).await;
     }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?
@@ -1139,6 +1226,89 @@ mod tests {
             "upgrade_unsupported"
         );
         assert_eq!(upgrade_refusal("unknown_owner"), "unknown_owner");
+    }
+    /// An endpoint nothing answers on, with one registered generation: a real child process named with `start`, or with
+    /// its own start time.
+    #[cfg(unix)]
+    fn registered_child(start: Option<&str>) -> (tempfile::TempDir, String, tokio::process::Child) {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp
+            .path()
+            .join("absent.sock")
+            .to_string_lossy()
+            .into_owned();
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid,
+                process_start_time: start
+                    .map(str::to_owned)
+                    .or_else(|| crate::host_reservations::read_process_start_time(pid)),
+                socket: socket.clone(),
+                instance_id: "g1".into(),
+                generation: 1.,
+                launch_profile_id: String::new(),
+                build: None,
+            },
+        )
+        .unwrap();
+        (temp, socket, child)
+    }
+    // senpi#8511: a generation that cannot be proven empty is stopped only by force, and the answer names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_refuses_an_unanswering_generation_until_forced() {
+        use std::os::unix::process::ExitStatusExt;
+        let (temp, socket, mut child) = registered_child(None);
+        let pid = child.id().unwrap();
+        let refused = stop_all_outcome(&socket, temp.path(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(refused.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(refused.payload["reason"], "sessions_unknown");
+        assert!(child.try_wait().unwrap().is_none(), "nothing was signalled");
+
+        let stopped = stop_all_outcome(&socket, temp.path(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(stopped.exit_code, HOST_EXIT_OK, "{}", stopped.payload);
+        assert_eq!(stopped.payload["action"], "stopped_all");
+        assert_eq!(
+            stopped.payload["stopped"],
+            serde_json::json!([{"instanceId": "g1", "pid": pid, "current": true}])
+        );
+        assert_eq!(stopped.payload["unproven"], serde_json::json!([]));
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the generation ends")
+            .unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::TERM.as_raw())
+        );
+    }
+    // A generation left running makes the answer a refusal, so no caller reads "done" while one is still alive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_answers_a_refusal_naming_a_generation_it_cannot_prove() {
+        let (temp, socket, mut child) = registered_child(Some("not-this-process"));
+        let outcome = stop_all_outcome(&socket, temp.path(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["action"], "stopped_all");
+        assert_eq!(outcome.payload["reason"], "unknown_owner");
+        assert_eq!(outcome.payload["stopped"], serde_json::json!([]));
+        assert_eq!(outcome.payload["unproven"][0]["instanceId"], "g1");
+        assert!(child.try_wait().unwrap().is_none(), "nothing was signalled");
     }
     // senpi#7811: the runner refuses immediate+drain before any probe, so the core contract holds without the CLI.
     #[tokio::test]

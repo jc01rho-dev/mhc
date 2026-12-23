@@ -15,7 +15,10 @@ use crate::thread::remote::ports::{
 
 use super::account::{StatusRound, account_devices};
 use super::device::AccountDevice;
-use super::refusals::{ThreadRefusal, refusal, tool_refusal};
+use super::refusals::{
+    DEVICE_ADDRESS_HINT, LISTING_UNREACHABLE, ThreadRefusal, as_refusal, listing_failure, refusal,
+    tool_refusal,
+};
 use super::solo_retry::ask_silent_alone;
 use super::types::{Found, Pin, Resolution};
 
@@ -110,7 +113,7 @@ pub async fn probe_across(
         return Some(Err(refusal(
             "ambiguous_target",
             format!("Session {thread} is held on more than one device; none was picked."),
-            "Address the session on one device with <device>/<session id>.",
+            DEVICE_ADDRESS_HINT,
             Some(json!({ "candidates": candidates })),
         )));
     }
@@ -193,12 +196,11 @@ async fn listed_once(
         None => match device_listing(remote, pin.device).await {
             Ok(listing) => listing,
             Err(message) => {
-                return Some(Err(refusal(
-                    "device_unavailable",
-                    "The account's session listing could not be reached.",
-                    "Retry when the device service is reachable.",
-                    Some(json!({ "reason": message })),
-                )));
+                return Some(Err(as_refusal(listing_failure(
+                    message,
+                    LISTING_UNREACHABLE,
+                    None,
+                ))));
             }
         },
     };

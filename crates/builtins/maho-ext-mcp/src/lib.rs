@@ -33,6 +33,7 @@ pub mod idle;
 pub mod index;
 pub mod instructions;
 pub mod invocation;
+pub mod list_cache_hints;
 pub mod log;
 pub mod logging;
 pub mod manager;

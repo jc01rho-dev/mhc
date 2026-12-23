@@ -99,6 +99,7 @@ struct SpawnInput {
     apply: Option<bool>,
     merge: Option<senpi_task::state::IsolationMergeMode>,
     run_in_background: Option<bool>,
+    promote: Option<bool>,
     tasks: Option<Vec<SpawnItem>>,
 }
 #[derive(Deserialize)]
@@ -133,6 +134,7 @@ impl From<SpawnInput> for SpawnParamsInput {
             apply: input.apply,
             merge: input.merge,
             run_in_background: input.run_in_background,
+            promote: input.promote,
             tasks: input.tasks.map(|items| {
                 items
                     .into_iter()

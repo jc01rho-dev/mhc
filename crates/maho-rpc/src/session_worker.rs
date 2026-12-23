@@ -171,6 +171,8 @@ fn canonical(path: &str) -> String {
 struct WorkerSession {
     runtime: std::sync::Arc<maho_core::agent_session_runtime::AgentSessionRuntime>,
     scope: maho_ai::node::provider_scope::ProviderScope,
+    /// Opened with `persistence: "none"`: its binding never acquires a control inbox (senpi 655206c938).
+    memory_only: bool,
 }
 struct WorkerState {
     port: std::sync::Arc<WorkerPort>,
@@ -407,6 +409,7 @@ impl WorkerState {
                 if self.current().is_some() {
                     return Err("Invalid session commit".into());
                 }
+                let memory_only = profile.memory_only;
                 let mut registry = crate::session_worker_registry::create_session_worker_registry();
                 let crate::session_registry::OpenAdmission::Create(handle) = registry
                     .admit_open(profile.clone(), false, crate::connection_handler::now_ms())
@@ -423,6 +426,7 @@ impl WorkerState {
                 let session = std::sync::Arc::new(WorkerSession {
                     runtime,
                     scope: entry.scope.clone(),
+                    memory_only,
                 });
                 let ordered = acceptance == Some(true);
                 self.port
@@ -478,7 +482,13 @@ impl WorkerState {
                                 sink,
                                 display.capabilities,
                                 Some(std::sync::Arc::clone(&self.roles)),
-                                crate::host_session_control::profile_host_socket(&session.runtime),
+                                if session.memory_only {
+                                    None
+                                } else {
+                                    crate::host_session_control::profile_host_socket(
+                                        &session.runtime,
+                                    )
+                                },
                             ),
                         )
                         .await,
@@ -646,7 +656,7 @@ impl WorkerState {
             H::McpFormBound { .. }
             | H::McpFormAvailability { .. }
             | H::McpFormSettlement { .. } => Ok(None),
-            H::Close => {
+            H::Close { cause } => {
                 self.closing
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.private_forms.abort_all();
@@ -658,9 +668,12 @@ impl WorkerState {
                 }
                 lock(&self.roles).clear();
                 if let Some(session) = self.current() {
-                    let _ =
-                        crate::session_teardown::dispose_runtime(&session.runtime, &session.scope)
-                            .await;
+                    let _ = crate::session_teardown::dispose_runtime(
+                        &session.runtime,
+                        &session.scope,
+                        cause,
+                    )
+                    .await;
                 }
                 std::process::exit(0)
             }

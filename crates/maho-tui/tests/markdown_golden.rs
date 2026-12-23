@@ -170,3 +170,27 @@ fn streaming_renders_match_cached_renders_for_every_prefix() {
         }
     }
 }
+
+#[test]
+fn streaming_code_block_is_highlighted_again_instead_of_using_shared_cache() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut theme = chalk_theme();
+    theme.id = 9_824_731;
+    let observed = Arc::clone(&calls);
+    theme.highlight_code = Some(Arc::new(move |code, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        code.lines().map(str::to_owned).collect()
+    }));
+    let source = "```rust\nlet x = 1;\n```";
+    let mut markdown = Markdown::new(source, 0, 0, theme, None, MarkdownOptions::default());
+    markdown.set_streaming(true);
+    let first = markdown.render(80);
+    markdown.set_text(source);
+    assert_eq!(markdown.render(80), first);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

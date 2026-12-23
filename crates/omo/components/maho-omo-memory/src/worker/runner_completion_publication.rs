@@ -80,6 +80,8 @@ pub fn settle_reflection_run(
         duration_ms: Some(duration),
         merged_commit_sha: None,
         files_changed: None,
+        dropped_count: None,
+        drop_reason: None,
         consecutive_failures: Some(if input.result.outcome == "failed" {
             health.streak + 1
         } else {
@@ -132,7 +134,6 @@ pub fn publish_finalized_reflection_run(
 ) -> Result<ReflectionRunResult, String> {
     ensure_renderer();
     let dir = identity.paths.reflection.join("completions");
-    let health = read_reflection_health(&dir, 100, now_ms);
     result.completion.duration_ms = Some(
         memory_core::support::time::parse_rfc3339(&result.completion.started_at)
             .zip(memory_core::support::time::parse_rfc3339(
@@ -151,11 +152,6 @@ pub fn publish_finalized_reflection_run(
             result.completion.files_changed = files;
         }
     }
-    result.completion.consecutive_failures = Some(if result.completion.outcome == "failed" {
-        health.streak
-    } else {
-        0
-    });
     result.completion = record_reflection_completion(&dir, &result.completion, live, now_ms)
         .map_err(|error| error.to_string())?;
     health_alert(&dir);

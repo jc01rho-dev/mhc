@@ -27,6 +27,38 @@ fn error(code: &'static str, location: &str, detail: impl Into<String>) -> RpcId
 /// A supervisor refuses a public challenge its engine has not answered within the budget (senpi#7055), with
 /// `errorData.retry_after_ms`, instead of letting the client's own handshake deadline expire in silence.
 pub const RPC_HOST_OVERLOADED: &str = "host_overloaded";
+/// A host refuses the challenge because its internal hop was busy before admission (omo 956dd7cd51, senpi#16235),
+/// with the delay it named in `errorData.retry_after_ms`.
+pub const RPC_HOST_BUSY: &str = "host_busy";
+
+/// The refusals a host answers the challenge with before admitting the connection (senpi-task `host-refusal.ts`
+/// `PRE_ADMISSION_REFUSALS`): the auth filter's `auth_required`, a supervisor's `host_overloaded`, a busy internal
+/// hop's `host_busy`, or a draining host's `host_unavailable`. Any other `success: false` (an older host's
+/// `unknown_command`) is not one and keeps the unchallenged-host path.
+pub fn pre_admission_refusal(reply: &Value) -> Option<&'static str> {
+    if reply.get("success").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let code = reply
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .or_else(|| reply.get("error").and_then(Value::as_str))?;
+    let code = if code.starts_with("host_unavailable:") {
+        RPC_HOST_UNAVAILABLE
+    } else {
+        code
+    };
+    match code {
+        "auth_required" => Some("auth_required"),
+        RPC_HOST_OVERLOADED => Some(RPC_HOST_OVERLOADED),
+        RPC_HOST_BUSY => Some(RPC_HOST_BUSY),
+        RPC_HOST_UNAVAILABLE => Some(RPC_HOST_UNAVAILABLE),
+        _ => None,
+    }
+}
+
+/// Host admission refuses the handshake of a draining or unserved host (senpi#7388, omo#16510).
+pub const RPC_HOST_UNAVAILABLE: &str = "host_unavailable";
 
 /// A pre-admission refusal: the filter's `auth_required`/`auth_failed`, or the supervisor's
 /// `host_overloaded` (senpi `authRefusal`).
@@ -73,6 +105,25 @@ pub fn host_overloaded_error(endpoint: &str, retry_after_ms: Option<u64>) -> Rpc
     }
 }
 
+/// A host that refused the challenge before admission (omo 956dd7cd51, senpi `RpcHostRefusalError`): a busy
+/// internal hop (`host_busy`) or an unavailable one keeps the `retry_after_ms` it named instead of being read as an
+/// identity failure, and is never an identity claim.
+pub fn host_refusal_error(
+    code: &'static str,
+    endpoint: &str,
+    retry_after_ms: Option<u64>,
+) -> RpcIdentityError {
+    RpcIdentityError {
+        code,
+        location: endpoint.into(),
+        detail: format!(
+            "the host refused the connection before authenticating it ({code}); retry after {} ms",
+            retry_after_ms.unwrap_or(0)
+        ),
+        retry_after_ms,
+    }
+}
+
 /// The `retry_after_ms` a refusal names (senpi `retryAfter(errorData)`): finite and non-negative, or absent.
 pub fn retry_after_ms(error_data: &Value) -> Option<u64> {
     let value = error_data.get("retry_after_ms")?;
@@ -85,6 +136,25 @@ pub fn auth_required_error(endpoint: &str) -> RpcIdentityError {
         "auth_required",
         endpoint,
         "the host requires authentication; set SENPI_RPC_KEY_ROOT to the host's agent dir",
+    )
+}
+
+/// The `host_unavailable` handshake refusal (senpi#7388, omo#16510): the host admission refused the
+/// connection before proving an identity.
+pub fn host_unavailable_error(endpoint: &str, detail: impl Into<String>) -> RpcIdentityError {
+    let detail = detail.into();
+    let trimmed = detail
+        .strip_prefix("host_unavailable:")
+        .map(str::trim)
+        .unwrap_or(detail.as_str());
+    error(
+        RPC_HOST_UNAVAILABLE,
+        endpoint,
+        if trimmed.is_empty() || trimmed == RPC_HOST_UNAVAILABLE {
+            "the host is unavailable"
+        } else {
+            trimmed
+        },
     )
 }
 fn hex32(value: &str) -> bool {
@@ -211,6 +281,42 @@ mod tests {
         let auth = serde_json::json!({"launch_id":launch,"server_nonce":server,"server_proof":hex::encode(proof(&key,"senpi-rpc-server",launch,&nonce,&server))});
         assert!(verify_server(&key, &auth, &nonce, "endpoint").is_ok());
         assert!(verify_server(&key, &auth, &"c".repeat(64), "endpoint").is_err());
+    }
+    #[test]
+    fn pre_admission_refusal_reads_the_codes_and_keeps_the_retry_delay() {
+        let busy = serde_json::json!({"success":false,"error":"host_busy: internal connection busy","errorCode":"host_busy","errorData":{"reason":"internal_connection_busy","retry_after_ms":250}});
+        assert_eq!(pre_admission_refusal(&busy), Some(RPC_HOST_BUSY));
+        let refused =
+            host_refusal_error(RPC_HOST_BUSY, "/h.sock", retry_after_ms(&busy["errorData"]));
+        assert_eq!(refused.code, "host_busy");
+        assert_eq!(refused.retry_after_ms, Some(250));
+        assert_eq!(
+            pre_admission_refusal(&serde_json::json!({"success":false,"error":"host_unavailable"})),
+            Some("host_unavailable")
+        );
+        assert_eq!(
+            pre_admission_refusal(
+                &serde_json::json!({"success":false,"errorCode":"host_overloaded"})
+            ),
+            Some(RPC_HOST_OVERLOADED)
+        );
+        assert_eq!(
+            pre_admission_refusal(
+                &serde_json::json!({"success":false,"errorCode":"auth_required"})
+            ),
+            Some("auth_required")
+        );
+        // An older host answering `unknown_command` is not a pre-admission refusal.
+        assert_eq!(
+            pre_admission_refusal(
+                &serde_json::json!({"success":false,"errorCode":"unknown_command"})
+            ),
+            None
+        );
+        assert_eq!(
+            pre_admission_refusal(&serde_json::json!({"success":true})),
+            None
+        );
     }
     #[cfg(unix)]
     #[test]

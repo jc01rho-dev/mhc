@@ -1813,8 +1813,9 @@ fn malformed_provider_settings_fall_back_to_default_tool_options() {
         &serde_json::Value::Null,
         &Default::default(),
     );
-    let options =
-        maho_ext_anthropic_subscription::options::tool_options(&settings, false, false, None);
+    let options = maho_ext_anthropic_subscription::options::tool_options(
+        &settings, false, false, None, false,
+    );
     assert!(!options.contains_key("extraArgs"));
     assert_eq!(
         options["tools"],

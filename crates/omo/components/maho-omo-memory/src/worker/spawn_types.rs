@@ -10,6 +10,7 @@ pub struct ReflectionSpawnPaths {
     pub transcript: PathBuf,
     pub persona: PathBuf,
     pub prompt: PathBuf,
+    pub commit_message: PathBuf,
     pub skills_usage: Option<PathBuf>,
     pub memory_usage: Option<PathBuf>,
     pub dream_state: Option<PathBuf>,

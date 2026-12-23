@@ -15,11 +15,13 @@ use crate::thread::adapter::BoxFuture;
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadResultSummary;
 use crate::thread::contracts_state::ThreadModel;
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
 use crate::thread::model_match::ModelChoice;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::thread_state::thread_model;
 use crate::thread::worktree::thread_worktree::{ThreadWorktree, WorktreeRequest};
 
+use super::in_use::ThreadInUse;
 use super::interrupt::InterruptOutcome;
 
 /// Active model and thinking level snapshot before a compound `model:level` switch (`#14482`).
@@ -71,14 +73,15 @@ impl ControlError {
 
 pub type ControlResult<T> = Result<T, ControlError>;
 
-/// A typed refusal for the thread a control addressed.
+/// A typed refusal for the thread a control addressed. A control chooses a code a thread operation may emit, never one
+/// only a peer or a stored receipt can carry ([`crate::thread::operation_errors`]).
 pub fn refuse(
     code: &str,
     message: impl Into<String>,
     next_action: impl Into<String>,
     details: Option<Value>,
 ) -> ControlError {
-    ControlError::Refused(Box::new(thread_tool_failure(
+    ControlError::Refused(Box::new(thread_operation_failure(
         code,
         message,
         next_action,
@@ -159,8 +162,35 @@ pub trait SessionControl: Send + Sync {
     /// level the active model cannot run.
     fn set_thinking_level(&self, level: String) -> BoxFuture<ControlResult<()>>;
     fn get_messages(&self) -> BoxFuture<ControlResult<Vec<Value>>>;
+    /// One page of the session's newest entries, sent by its holder (`paged_reader.rs`, #14047).
+    /// `Unsupported`: the holder pages nothing, and the read takes the whole transcript (`get_messages`).
+    fn read_entry_page(
+        &self,
+        _read: crate::thread::paged_reader::EntryRead,
+    ) -> BoxFuture<ControlResult<crate::thread::local_entry_page::LocalEntryPageOutcome>> {
+        Box::pin(async { Ok(crate::thread::local_entry_page::LocalEntryPageOutcome::Unsupported) })
+    }
     /// Whether a turn is in flight: the listing's activity, else the engine's own `get_state`.
     fn running(&self) -> BoxFuture<ControlResult<bool>>;
+    /// The work that keeps the thread in use (`in_use.rs`, #15901): the engine's own `get_state`, and the listing's
+    /// activity unless `engine_only` (a read after an interrupt, which the listing taken before it predates). A leg
+    /// that cannot say answers `None`.
+    fn in_use(&self, _engine_only: bool) -> BoxFuture<ControlResult<Option<ThreadInUse>>> {
+        let none = Ok(None);
+        Box::pin(async move { none })
+    }
+    /// The engine version the holder of the thread reports now (#15901): this device's listing, or another device's
+    /// account row. A leg that cannot say answers `None`.
+    fn engine_version(&self) -> Option<String> {
+        None
+    }
+    /// `thread_restart`'s unload (#15901): the close ladder without a close recorded on request (`record: false`,
+    /// omo#14648). senpi then writes no `rpc_effect` unload entry, so the wake sweep keeps the messages queued for the
+    /// thread and the reopened session drains them once, as any start-up does (#16079). A leg that cannot say falls
+    /// back to the plain close.
+    fn close_for_restart(&self) -> BoxFuture<ControlResult<CloseAnswer>> {
+        self.close(CloseOptions::default())
+    }
     /// senpi `set_session_archived`: the archived flag in the session file, nothing else; refuses `unsupported` when
     /// the engine does not know the command.
     fn set_archived(&self, archived: bool) -> BoxFuture<ControlResult<()>>;

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use senpi_task::runners::rpc::{
     model_admission::{RpcModelAdmissionOptions, create_rpc_model_admission},
     process::RpcSpawnDescriptor,
-    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn},
+    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn_for_engine},
 };
 use senpi_task::runners::rpc_process::RpcProcessRunnerOptions;
 
@@ -36,21 +36,26 @@ pub fn resolved_omo_config(
     config
 }
 
-/// The task planner's live omo config (`createLiveConfigProvider`): the register-time load, plus a
-/// provider that re-reads per plan, keeps the last good config when a reload introduces an error and
-/// warns once per cause.
+/// The task planner's live omo config (`createLiveConfigProvider`): the register-time load, a
+/// provider that re-reads per plan (250 ms cache), keeps the last good config when a reload
+/// introduces an error and warns once per cause, and a dispatch-policy provider with no cache that
+/// reads `task.allowedProviders` fresh at every child launch, both seeded from the same startup load.
 pub fn live_omo_config(
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
-) -> (serde_json::Value, maho_omo_task::planner::ResolveOmoConfig) {
+) -> (
+    serde_json::Value,
+    maho_omo_task::planner::ResolveOmoConfig,
+    maho_omo_task::planner::ResolveOmoConfig,
+) {
     use maho_omo_task::live_config_provider::{
-        DEFAULT_LIVE_CONFIG_CACHE_TTL_MS, LiveConfigProviderOptions, create_live_config_provider,
-        system_clock_ms,
+        DEFAULT_LIVE_CONFIG_CACHE_TTL_MS, LiveConfigLoad, LiveConfigProviderOptions,
+        create_live_config_provider, system_clock_ms,
     };
-    let load = {
+    let load: Arc<dyn Fn() -> LiveConfigLoad + Send + Sync> = {
         let cwd = cwd.to_path_buf();
         let env = env.clone();
-        move || live_config_load(&cwd, &env)
+        Arc::new(move || live_config_load(&cwd, &env))
     };
     let initial = load();
     let config = initial.config.clone();
@@ -58,22 +63,28 @@ pub fn live_omo_config(
     // omo config, so the config the planner adopts publishes its Fable execution gate setting
     // process-wide; a reload the provider rejects leaves the last good config's setting in force.
     maho_ai::model_execution_gate::apply_config(&config);
-    let provider = create_live_config_provider(LiveConfigProviderOptions {
-        load_config: Arc::new(move || Ok(load())),
-        initial,
-        merged_config_path: omo_config_core::MERGED_OMO_CONFIG_PATH.to_string(),
-        warn: Arc::new(|message: &str, meta: serde_json::Value| {
-            maho_ext_api::diagnostic(&format!("{message}: {meta}"));
-        }),
-        cache_ttl_ms: DEFAULT_LIVE_CONFIG_CACHE_TTL_MS,
-        now: Arc::new(system_clock_ms),
-    });
-    let provider: maho_omo_task::planner::ResolveOmoConfig = Arc::new(move || {
-        let adopted = provider();
-        maho_ai::model_execution_gate::apply_config(&adopted);
-        adopted
-    });
-    (config, provider)
+    let provider_with_ttl = |cache_ttl_ms: u64, initial: LiveConfigLoad| {
+        let load = load.clone();
+        let provider = create_live_config_provider(LiveConfigProviderOptions {
+            load_config: Arc::new(move || Ok(load())),
+            initial,
+            merged_config_path: omo_config_core::MERGED_OMO_CONFIG_PATH.to_string(),
+            warn: Arc::new(|message: &str, meta: serde_json::Value| {
+                maho_ext_api::diagnostic(&format!("{message}: {meta}"));
+            }),
+            cache_ttl_ms,
+            now: Arc::new(system_clock_ms),
+        });
+        let provider: maho_omo_task::planner::ResolveOmoConfig = Arc::new(move || {
+            let adopted = provider();
+            maho_ai::model_execution_gate::apply_config(&adopted);
+            adopted
+        });
+        provider
+    };
+    let planner = provider_with_ttl(DEFAULT_LIVE_CONFIG_CACHE_TTL_MS, initial.clone());
+    let dispatch_policy = provider_with_ttl(0, initial);
+    (config, planner, dispatch_policy)
 }
 
 fn live_config_load(
@@ -210,6 +221,13 @@ pub fn live_parent_registry(
 pub fn native_child_session_manager(
     child: &senpi_task::runners::in_process::child_options::ChildSessionOptions,
 ) -> Result<maho_core::session_manager::SessionManager, senpi_task::host::HostError> {
+    // An ephemeral child keeps no transcript (senpi#8850): it runs on an in-memory session.
+    if !child.session_manager.is_persisted() {
+        return Ok(maho_core::session_manager::SessionManager::in_memory(
+            &child.cwd, None, None,
+        ));
+    }
+    super::default_extensions::register_history_load_folds();
     maho_core::session_manager::SessionManager::open(
         &child.session_manager.session_file().to_string_lossy(),
         Some(child.session_manager.session_dir()),
@@ -676,9 +694,21 @@ pub fn native_rpc_options(
         on_warning: None,
     };
     let catalog = runtime.clone();
+    let native_engine_version = {
+        let current = maho_core::engine_build_identity::engine_version();
+        if senpi_task::runners::engine_spawned_by::engine_accepts_spawned_by(Some(current)) {
+            current
+        } else {
+            senpi_task::runners::engine_spawned_by::SPAWNED_BY_MIN_ENGINE_VERSION
+        }
+    };
     RpcProcessRunnerOptions {
         build_spawn: Some(Arc::new(move |spec| {
-            native_profile(build_rpc_spawn(spec, &runtime))
+            native_profile(build_rpc_spawn_for_engine(
+                spec,
+                &runtime,
+                Some(native_engine_version),
+            ))
         })),
         model_admission: Some(create_rpc_model_admission(RpcModelAdmissionOptions {
             build_spawn: Some(Arc::new(move |spec| {

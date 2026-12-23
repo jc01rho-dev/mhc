@@ -32,15 +32,36 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "{error}");
         std::process::exit(1);
     }
-    let early_args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&early_args)
+    // omo#17049: parse --omo-home (and normalize any relative OMO_HOME env var) first while
+    // single-threaded, so the CLI, internal roles, hooks, and every child process share one
+    // absolute relocated omo home regardless of each child's working directory.
+    let mut cli_args: Vec<String> = std::env::args().skip(1).collect();
     {
+        let before_env = maho_core::config::current_env();
+        let mut next_env = before_env.clone();
+        match maho_core::config::apply_omo_home_flag(&mut cli_args, &mut next_env) {
+            Ok(applied) => {
+                if applied.directory.is_some() && next_env != before_env {
+                    maho_process_env::apply(&before_env, &next_env);
+                }
+            }
+            Err(error) => {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}: {error}",
+                    maho_core::config::app_command()
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&cli_args) {
         std::process::exit(code);
     }
     #[cfg(feature = "omo")]
     {
-        let hook_args: Vec<String> = std::env::args().skip(1).collect();
-        if hook_args.first().is_some_and(|arg| arg == "--memory-hook") {
+        if cli_args.first().is_some_and(|arg| arg == "--memory-hook") {
             let cwd = match std::env::current_dir() {
                 Ok(cwd) => cwd,
                 Err(error) => {
@@ -50,7 +71,7 @@ fn main() {
             };
             std::process::exit(
                 maho_omo_memory::worker::spawn_supervisor_support::run_memory_hook(
-                    &hook_args[1..],
+                    &cli_args[1..],
                     &cwd,
                 ),
             );
@@ -80,7 +101,7 @@ fn main() {
     let entry = std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(ENTRY_THREAD_STACK_BYTES)
-        .spawn(run);
+        .spawn(move || run(cli_args));
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
@@ -202,9 +223,8 @@ fn ensure_managed_tool(
 /// branch - help, version, export, list-tips, list-models, host, schedule, a metadata command - returns its code
 /// here instead of calling `std::process::exit`, so an embedding owner regains control and only `main()` ends the
 /// process (senpi#2955). `Err(message)` is a startup failure that prints one line and exits 1.
-fn run() -> Result<i32, String> {
+fn run(mut argv: Vec<String>) -> Result<i32, String> {
     use std::path::PathBuf;
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // senpi main.ts `main()`: `resetTimings()` opens the startup phase timeline (`PI_TIMING=1`).
     maho_core::timings::reset_timings(maho_core::timings::TimingLabel::Main);
     // senpi rpc-entry.ts: the `<app>-rpc` entry is `main(["--mode", "rpc", ...argv])`; the single native
@@ -224,6 +244,11 @@ fn run() -> Result<i32, String> {
     // resolve the brand before scrubbing it, mark the agent, and enter offline mode.
     let _ = maho_core::brand::brand_profile();
     let startup_env = maho_core::config::current_env();
+    // senpi cli.ts/cli-main.ts `internal-bootstrap`: a supervised POSIX host consumes its 32-byte key
+    // from the inherited descriptor before any thread or descendant can inherit it, and
+    // `startup_process_env` below scrubs `SENPI_RPC_INTERNAL_KEY_FD` from the process environment.
+    maho_rpc::internal_bootstrap::init_internal_host_bootstrap(&startup_env)
+        .map_err(|error| error.to_string())?;
     // senpi cli.ts `dispatchAgentDirectoryCommand`: answered before settings, migrations, extensions
     // or hosts, and before the process env is rewritten.
     if let Some((record, code)) = maho_cli::cli::agent_dir_command::agent_directory_command_output(

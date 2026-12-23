@@ -446,7 +446,7 @@ impl ExtensionContextActions for PolicyActions {
         Box::pin(async move {
             Ok(ProviderRequestPreparation {
                 messages,
-                transform_payload: Arc::new(|payload| Box::pin(async move { Ok(payload) })),
+                transform_payload: Arc::new(|payload, _model| Box::pin(async move { Ok(payload) })),
                 transform_headers: Arc::new(|headers| Box::pin(async move { Ok(headers) })),
             })
         })
@@ -2909,6 +2909,7 @@ async fn message_end_outside_the_post_compaction_window_still_refuses_a_relative
 struct CwdCaptureRegistry {
     model: Model,
     seen: std::sync::Mutex<Vec<Option<String>>>,
+    sessions: std::sync::Mutex<Vec<Option<String>>>,
 }
 #[cfg(test)]
 impl ModelRegistry for CwdCaptureRegistry {
@@ -2953,10 +2954,15 @@ impl ModelRegistry for CwdCaptureRegistry {
         _: &maho_ai::types::Context,
         options: Option<maho_ai::types::StreamOptions>,
     ) -> Result<maho_ai::utils::event_stream::AssistantMessageEventStream, ExtensionFailure> {
+        let options = options.unwrap_or_default();
+        self.sessions
+            .lock()
+            .expect("session capture")
+            .push(options.session_id);
         self.seen
             .lock()
             .expect("cwd capture")
-            .push(options.and_then(|options| options.request.cwd));
+            .push(options.request.cwd);
         let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
         let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
         response.stop_reason = maho_ai::types::StopReason::Stop;
@@ -3004,6 +3010,7 @@ async fn context_summary_request_carries_the_session_cwd() {
     let registry = Arc::new(CwdCaptureRegistry {
         model,
         seen: std::sync::Mutex::new(Vec::new()),
+        sessions: std::sync::Mutex::new(Vec::new()),
     });
     let mut ctx = context();
     ctx.cwd = "/work/session".into();
@@ -3024,6 +3031,61 @@ async fn context_summary_request_carries_the_session_cwd() {
     assert_eq!(
         *registry.seen.lock().expect("cwd capture"),
         vec![Some("/work/session".to_owned())]
+    );
+}
+
+/// senpi issue-3406-compaction-opencode-session-id.test.ts "forwards the authentic session ID to
+/// summarizationStream for x-opencode-session": an opencode-go summary request carries the session's
+/// id in its stream options, which the OpenCode provider wrapper turns into `x-opencode-session`.
+#[tokio::test]
+async fn context_summary_request_forwards_the_session_id_for_opencode() {
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","api":"openai-completions","provider":"opencode-go","baseUrl":"https://opencode.ai/zen/go/v1","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":128000,"maxTokens":4096})).expect("opencode-go model");
+    let entries = vec![
+        serde_json::json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"message to compact ".repeat(1000),"timestamp":0}}),
+        serde_json::json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"continue","timestamp":0}}),
+    ];
+    let mut settings = maho_core::compaction::settings::default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    let preparation =
+        maho_core::compaction::compaction::prepare_compaction(&entries, &settings, true, false)
+            .expect("opencode preparation");
+    let snapshot = maho_ext_compaction::speculative::SpeculativeCompactionSnapshot {
+        generation: 1,
+        expected_revision: 0,
+        model: model.clone(),
+        context_window: 128000,
+        preparation,
+        branch_entries: entries,
+        prompt_variant: maho_ext_compaction::prompts::PromptVariant::Default,
+        custom_instructions: None,
+        system_prompt: None,
+        tools: Vec::new(),
+        origin: None,
+    };
+    let registry = Arc::new(CwdCaptureRegistry {
+        model,
+        seen: std::sync::Mutex::new(Vec::new()),
+        sessions: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut ctx = context();
+    ctx.session_manager = Arc::new(PolicySession(Arc::new(PolicyActions::new(
+        policy_settings(),
+    ))));
+    ctx.model_registry = registry.clone();
+    let expected = ctx.session_manager.session_id().to_owned();
+    let result = maho_ext_compaction::speculative::run_extension_compaction_for_context(
+        &ctx,
+        &snapshot,
+        None,
+        &|_| {},
+    )
+    .await
+    .expect("summary generated")
+    .expect("summary result");
+    assert_eq!(result.summary, "summary");
+    assert_eq!(
+        *registry.sessions.lock().expect("session capture"),
+        vec![Some(expected)]
     );
 }
 

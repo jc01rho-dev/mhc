@@ -33,7 +33,7 @@ pub async fn run_print_runtime(
     runtime: &maho_core::agent_session_runtime::AgentSessionRuntime,
     scope: &maho_ai::node::provider_scope::ProviderScope,
     json_mode: bool,
-    initial: Option<(String, Vec<maho_ai::types::ImageContent>)>,
+    initial: Option<(String, Vec<maho_ai::types::ImageContent>, Vec<ContentBlock>)>,
     messages: &[String],
     output: impl tokio::io::AsyncWrite + Unpin,
     diagnostics: impl tokio::io::AsyncWrite + Unpin,
@@ -51,7 +51,7 @@ pub async fn run_print_runtime(
     )
     .await
     .map_err(std::io::Error::other);
-    let disposed = crate::session_teardown::dispose_runtime(runtime, scope)
+    let disposed = crate::session_teardown::dispose_runtime(runtime, scope, None)
         .await
         .map_err(std::io::Error::other);
     let result = result?;
@@ -61,7 +61,7 @@ pub async fn run_print_runtime(
 pub async fn run_print_session(
     session: &maho_core::agent_session::AgentSession,
     json_mode: bool,
-    initial: Option<(String, Vec<maho_ai::types::ImageContent>)>,
+    initial: Option<(String, Vec<maho_ai::types::ImageContent>, Vec<ContentBlock>)>,
     messages: &[String],
     mut output: impl tokio::io::AsyncWrite + Unpin,
     mut diagnostics: impl tokio::io::AsyncWrite + Unpin,
@@ -106,12 +106,13 @@ pub async fn run_print_session(
     // session never settles a turn, so no `agent_idle` is expected and the runner must not wait.
     let ran_prompt = initial.is_some() || !messages.is_empty();
     let prompts = async {
-        if let Some((text, images)) = initial {
+        if let Some((text, images, content)) = initial {
             session
                 .prompt(
                     &text,
                     maho_core::agent_session::PromptOptions {
                         images: Some(images),
+                        media: content,
                         session_title_prompt: Some(
                             maho_core::agent_session::SessionTitlePrompt::Disabled,
                         ),
@@ -202,15 +203,15 @@ pub async fn run_print_session(
         // assistant is copied (and hydrated) here. It is the same message.
         Ok(()) if !json_mode => {
             let assistant = session.last_runtime_assistant();
-            let rendered =
-                format_print_result(assistant.as_ref()).map_err(std::io::Error::other)?;
-            output.write_all(rendered.stdout.as_bytes()).await?;
-            diagnostics.write_all(rendered.stderr.as_bytes()).await?;
-            rendered.exit_code
+            write_text_print_output(&mut output, &mut diagnostics, assistant.as_ref()).await?
         }
         // senpi v2026.10.27-2: JSON mode shares text mode's exit status, so a parent that only checks
         // the code never takes an errored or aborted run for success.
-        Ok(()) => i32::from(json_run_failed(session.last_runtime_assistant().as_ref())),
+        Ok(()) => {
+            let assistant = session.last_runtime_assistant();
+            write_usage_limit_reset_marker(&mut diagnostics, assistant.as_ref()).await?;
+            i32::from(json_run_failed(assistant.as_ref()))
+        }
     };
     output.flush().await?;
     diagnostics.flush().await?;
@@ -333,6 +334,50 @@ pub fn json_run_failed(message: Option<&AssistantMessage>) -> bool {
         matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
     })
 }
+/// Writes text print-mode stdout/stderr and appends the usage-limit reset marker at the end of
+/// stderr so `stderr_tail` readers keep the marker even when the error body is long (senpi#8793).
+async fn write_text_print_output<O, D>(
+    output: &mut O,
+    diagnostics: &mut D,
+    assistant: Option<&AssistantMessage>,
+) -> std::io::Result<i32>
+where
+    O: tokio::io::AsyncWrite + Unpin,
+    D: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let rendered = format_print_result(assistant).map_err(std::io::Error::other)?;
+    output.write_all(rendered.stdout.as_bytes()).await?;
+    diagnostics.write_all(rendered.stderr.as_bytes()).await?;
+    if !rendered.stderr.is_empty() && !rendered.stderr.ends_with('\n') {
+        diagnostics.write_all(b"\n").await?;
+    }
+    write_usage_limit_reset_marker(diagnostics, assistant).await?;
+    Ok(rendered.exit_code)
+}
+/// senpi#8793: a parent schedule runner pauses a recurring job until a usage limit this turn hit
+/// resets, so a failed print-mode run names that reset on stderr in a machine-written line.
+async fn write_usage_limit_reset_marker<W: tokio::io::AsyncWrite + Unpin>(
+    diagnostics: &mut W,
+    message: Option<&AssistantMessage>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(message) = message else {
+        return Ok(());
+    };
+    if !json_run_failed(Some(message)) {
+        return Ok(());
+    }
+    let now = u64::try_from(maho_ai::utils::diagnostics::now_ms()).unwrap_or(0);
+    let Some(resets_at) = maho_core::usage_limit_reset_marker::usage_limit_resets_at(message, now)
+    else {
+        return Ok(());
+    };
+    let marker = maho_core::usage_limit_reset_marker::format_usage_limit_reset_marker(resets_at);
+    diagnostics
+        .write_all(format!("{marker}\n").as_bytes())
+        .await
+}
 pub fn format_print_result(
     message: Option<&AssistantMessage>,
 ) -> Result<PrintOutput, serde_json::Error> {
@@ -381,7 +426,11 @@ pub fn format_print_result(
                 )?);
                 output.stdout.push('\n');
             }
-            ContentBlock::Thinking(_) | ContentBlock::ToolCall(_) | ContentBlock::Image(_) => {}
+            ContentBlock::Thinking(_)
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::Image(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_) => {}
         }
     }
     Ok(output)
@@ -393,6 +442,7 @@ pub struct PrintModeOptions {
     pub messages: Vec<String>,
     pub initial_message: Option<String>,
     pub initial_images: Vec<maho_ai::types::ImageContent>,
+    pub initial_content: Vec<ContentBlock>,
 }
 /// Run print (single-shot) mode: send the prompts, output the result, return the exit code
 /// (senpi `runPrintMode`).
@@ -403,9 +453,13 @@ pub async fn run_print_mode(
     output: impl tokio::io::AsyncWrite + Unpin,
     diagnostics: impl tokio::io::AsyncWrite + Unpin,
 ) -> std::io::Result<i32> {
-    let initial = options
-        .initial_message
-        .map(|text| (text, options.initial_images.clone()));
+    let initial = options.initial_message.map(|text| {
+        (
+            text,
+            options.initial_images.clone(),
+            options.initial_content.clone(),
+        )
+    });
     run_print_runtime(
         runtime,
         scope,
@@ -707,5 +761,34 @@ mod tests {
     #[test]
     fn absent_assistant_outputs_nothing() {
         assert_eq!(format_print_result(None).unwrap(), PrintOutput::default());
+    }
+    /// senpi#8793: a failed print-mode turn that hit a quota names its reset on stderr so the
+    /// schedule runner pauses the recurring job until then.
+    #[tokio::test]
+    async fn a_failed_quota_turn_writes_the_usage_limit_reset_marker() {
+        let resets_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+        let quota = serde_json::from_value(json!({
+            "role":"assistant","content":[],"api":"openai-completions","provider":"faux","model":"faux-1",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+            "stopReason":"error","errorMessage":"usage limit","timestamp":0,
+            "providerDiagnostic":{"category":"quota","evidence":"structured_code","resetsAt":resets_at}
+        }))
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut diagnostics = Vec::new();
+        let exit_code = write_text_print_output(&mut stdout, &mut diagnostics, Some(&quota))
+            .await
+            .unwrap();
+        assert_eq!(exit_code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(diagnostics).unwrap(),
+            format!(
+                "usage limit\n{}\n",
+                maho_core::usage_limit_reset_marker::format_usage_limit_reset_marker(
+                    u64::try_from(resets_at).unwrap()
+                )
+            )
+        );
     }
 }

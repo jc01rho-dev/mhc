@@ -176,6 +176,123 @@ fn gated_core(
     (core, gate, calls)
 }
 
+#[tokio::test]
+async fn rpc_started_response_precedes_provider_completion_and_carries_turn_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, gate, mut calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let session_path = temp.path().join("rpc-started.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+    let input_core = core.clone();
+    let input = tokio::spawn(async move {
+        input_core.handle(Some("c"), &json!({"id":"start", "type":"prompt", "sessionId":session_id, "message":"identity", "clientMessageId":"message-1", "clientTurnId":"turn-1"}).to_string()).await
+    });
+    let response = reply_to(&mut client, "start").await;
+    assert_eq!(response["data"]["disposition"], "started");
+    assert_eq!(response["data"]["clientTurnId"], "turn-1");
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .unwrap()
+        .expect("provider entered");
+    gate.send(true).unwrap();
+    tokio::time::timeout(BOUND, input)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let raw = std::fs::read_to_string(session_path).unwrap();
+    assert!(
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["message"]["role"] == "user"
+                && entry["message"]["clientMessageId"] == "message-1"
+                && entry["message"]["clientTurnId"] == "turn-1")
+    );
+}
+
+#[tokio::test]
+async fn rpc_when_idle_start_for_both_modes_starts_and_answers_before_completion() {
+    for (kind, expected) in [("steer", "steer"), ("follow_up", "follow_up")] {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, gate, mut calls) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let session_path = temp.path().join("rpc-idle.jsonl");
+        let session_id = open_session(&core, &mut client, &session_path).await;
+        let input_core = core.clone();
+        let input = tokio::spawn(async move {
+            input_core.handle(Some("c"), &json!({"id":"start", "type":kind, "whenIdle":"start", "sessionId":session_id, "message":"start now", "clientMessageId":"idle-1", "clientTurnId":"idle-turn"}).to_string()).await
+        });
+        let response = reply_to(&mut client, "start").await;
+        assert_eq!(response["command"], expected);
+        assert_eq!(response["data"]["disposition"], "started");
+        assert_eq!(response["data"]["clientTurnId"], "idle-turn");
+        tokio::time::timeout(BOUND, calls.recv())
+            .await
+            .unwrap()
+            .expect("provider entered");
+        gate.send(true).unwrap();
+        tokio::time::timeout(BOUND, input)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let raw = std::fs::read_to_string(session_path).unwrap();
+        assert!(
+            raw.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|entry| entry["message"]["role"] == "user"
+                    && entry["message"]["clientTurnId"] == "idle-turn")
+        );
+    }
+}
+
+#[tokio::test]
+async fn rpc_queued_prompt_answers_before_active_turn_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, gate, mut calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let path = temp.path().join("rpc-queued.jsonl");
+    let session_id = open_session(&core, &mut client, &path).await;
+    let first_core = core.clone();
+    let first_session = session_id.clone();
+    let first = tokio::spawn(async move {
+        first_core
+            .handle(
+                Some("c"),
+                &json!({"id":"first","type":"prompt","sessionId":first_session,"message":"first"})
+                    .to_string(),
+            )
+            .await
+    });
+    assert_eq!(
+        reply_to(&mut client, "first").await["data"]["disposition"],
+        "started"
+    );
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .unwrap()
+        .expect("provider entered");
+    let queued_core = core.clone();
+    let queued = tokio::spawn(async move {
+        queued_core.handle(Some("c"), &json!({"id":"queued","type":"prompt","sessionId":session_id,"message":"later","streamingBehavior":"followUp","clientMessageId":"queued-1","clientTurnId":"queued-turn"}).to_string()).await
+    });
+    let response = reply_to(&mut client, "queued").await;
+    assert_eq!(response["data"]["disposition"], "queued");
+    assert_eq!(response["data"]["admission"]["state"], "queued");
+    assert_eq!(response["data"]["clientTurnId"], "queued-turn");
+    gate.send(true).unwrap();
+    tokio::time::timeout(BOUND, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(BOUND, queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Whether this host still holds the session loaded (the registry is the host's own open-session set).
 async fn loaded(core: &HostCore, session_id: &str) -> bool {
     core.registry.lock().await.get(session_id).is_some()
@@ -579,4 +696,134 @@ fn an_abandoned_preflight_answers_once_with_its_error_code() {
     assert_eq!(answers[0]["success"], false);
     assert_eq!(answers[0]["id"], "prompt");
     assert_eq!(answers[0]["sessionId"], "rpc-1");
+}
+
+/// senpi#8514: `abandon_overdue` stamps each unanswered preflight with the first pass that saw it
+/// and abandons only entries whose own age (or retirement deadline) is overdue.
+#[test]
+fn abandon_overdue_stamps_each_preflight_independently() {
+    use maho_rpc::prompt_preflights::PromptPreflights;
+    let preflights = Arc::new(PromptPreflights::default());
+    let abandoned = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+    let log1 = Arc::clone(&abandoned);
+    let _t1 = preflights.track(move || log1.lock().unwrap().push("first"));
+    // First pass at 1_000 stamps t1 at 1_000; grace 1_000 is not overdue yet.
+    preflights.abandon_overdue(1_000., |since| 1_000. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 1);
+
+    let log2 = Arc::clone(&abandoned);
+    let _t2 = preflights.track(move || log2.lock().unwrap().push("second"));
+    // Pass at 1_500 stamps t2 at 1_500; neither is overdue.
+    preflights.abandon_overdue(1_500., |since| 1_500. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 2);
+
+    // Pass at 2_000: t1 (age 1_000) is abandoned; t2 (age 500) survives.
+    preflights.abandon_overdue(2_000., |since| 2_000. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 1);
+    assert_eq!(*abandoned.lock().unwrap(), vec!["first"]);
+
+    // Pass at 2_500: t2 (age 1_000) is abandoned.
+    preflights.abandon_overdue(2_500., |since| 2_500. - since >= 1_000.);
+    assert_eq!(preflights.open_count(), 0);
+    assert_eq!(*abandoned.lock().unwrap(), vec!["first", "second"]);
+}
+
+/// senpi#8514 (4a883c8089 + 9ed804e7b4): past the handoff grace, a draining generation refuses
+/// new turn input to an idle session before recording it and schedules its park via drain_sweep.
+#[tokio::test]
+async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (core, gate, mut calls) = gated_core(dir.path());
+    let mut client = peer(&core, "c");
+    let session_path = dir.path().join("late-refusal.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+
+    let session = {
+        let registry = core.registry.lock().await;
+        registry
+            .get(&session_id)
+            .and_then(|entry| entry.runtime.as_ref())
+            .expect("open runtime")
+            .session()
+            .clone()
+    };
+    let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _settled_sub = session.subscribe(Arc::new(move |event| {
+        if matches!(event, maho_ext_api::AgentSessionEvent::AgentSettled) {
+            let _ = settled_tx.send(());
+        }
+    }));
+
+    let run_core = Arc::clone(&core);
+    let run_sid = session_id.clone();
+    let first = tokio::spawn(async move {
+        run_core
+            .handle(
+                Some("c"),
+                &json!({"id": "p1", "type": "prompt", "sessionId": run_sid, "message": "first"})
+                    .to_string(),
+            )
+            .await
+    });
+    tokio::time::timeout(BOUND, calls.recv())
+        .await
+        .expect("first turn reached provider")
+        .expect("call signal");
+
+    // Begin drain with 0ms grace while the session is busy so it stays open past grace.
+    core.begin_drain_with_grace(0.).await;
+    assert!(loaded(&core, &session_id).await, "busy session stays open");
+
+    let _ = gate.send(true);
+    let first_reply = reply_to(&mut client, "p1").await;
+    assert_eq!(first_reply["success"], true, "{first_reply}");
+    tokio::time::timeout(BOUND, first)
+        .await
+        .expect("first settled")
+        .expect("join")
+        .expect("handle");
+    tokio::time::timeout(BOUND, settled_rx.recv())
+        .await
+        .expect("first turn settled")
+        .expect("settled event");
+    tokio::time::timeout(BOUND, session.wait_for_idle())
+        .await
+        .expect("first turn idle");
+    assert!(
+        !maho_rpc::handoff_activity::is_handoff_busy(session.activity_snapshot()),
+        "session must be handoff-idle after AgentSettled"
+    );
+
+    core.handle(
+        Some("c"),
+        &json!({"id": "p2", "type": "prompt", "sessionId": session_id, "message": "late"})
+            .to_string(),
+    )
+    .await
+    .expect("late handle");
+    let mut late_reply = None;
+    let mut saw_closed = false;
+    tokio::time::timeout(BOUND, async {
+        while late_reply.is_none() || !saw_closed {
+            let record = next(&mut client).await;
+            if record["id"] == "p2" {
+                late_reply = Some(record);
+            } else if record["type"] == "session_closed" && record["sessionId"] == session_id {
+                saw_closed = true;
+            }
+        }
+    })
+    .await
+    .expect("late prompt refused and idle session parked");
+    let late_reply = late_reply.expect("late reply");
+    assert_eq!(late_reply["success"], false, "{late_reply}");
+    assert_eq!(late_reply["errorCode"], "handoff_preflight_expired");
+    let texts = user_texts(&session_path);
+    assert!(texts.iter().any(|text| text == "first"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "late"), "{texts:?}");
+    assert!(
+        !loaded(&core, &session_id).await,
+        "refused idle session must park via drain_sweep"
+    );
 }

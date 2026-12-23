@@ -253,6 +253,37 @@ impl Drop for AbortWakerGuard<'_> {
     }
 }
 
+/// omo `planWithWarmBarrel` catalog half (omo #16731): a plan refused as `model_unavailable` is
+/// confirmed against exactly one live catalog refresh before the refusal stands. The fork's
+/// planner is native Rust, so there is no lazy senpi barrel to warm; only the catalog recheck is
+/// ported. Without a refreshable catalog the planner answers once, unchanged.
+fn plan_with_catalog_recheck(
+    planner: &crate::manager::types::ChildPlanner,
+    spec: &crate::manager::types::ManagerStartSpec,
+    model_catalog: Option<&crate::manager::types::ModelCatalogResolver>,
+) -> Result<ResolvedChildPlan, Box<PlanResolutionError>> {
+    type PlanResult = Result<ResolvedChildPlan, Box<PlanResolutionError>>;
+    let is_model_miss = |result: &PlanResult| {
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == PlanResolutionCode::ModelUnavailable)
+    };
+    let Some(resolver) = model_catalog else {
+        return (planner)(spec);
+    };
+    let Some(catalog) = resolver() else {
+        return (planner)(spec);
+    };
+    crate::senpi::recheck_after_catalog_refresh(
+        &mut |_| (planner)(spec),
+        &is_model_miss,
+        Some(catalog.as_ref()),
+        None,
+        None,
+    )
+}
+
 struct Inner {
     store: TaskRecordStore,
     saver: Arc<dyn TaskRecordSaver + Send + Sync>,
@@ -260,7 +291,9 @@ struct Inner {
     cloud_runner: Option<Arc<dyn ManagedRunner>>,
     cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_offload: CloudOffloadConfig,
+    resolve_route_gateway: Option<crate::manager::task_route::ResolveRouteGateway>,
     planner: crate::manager::types::ChildPlanner,
+    model_catalog: Option<crate::manager::types::ModelCatalogResolver>,
     config: crate::manager::types::ManagerConfig,
     /// `task.parent_model_fallback`; `false` is the designated-chain-only policy (omo #12010).
     parent_model_fallback: bool,
@@ -507,6 +540,9 @@ pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str 
         ManagedRunnerError::Runner(failure) => match failure.kind {
             RunnerFailureKind::DepthExceeded => "In-process child depth limit exceeded.",
             RunnerFailureKind::SessionCreateFailed => "In-process child session creation failed.",
+            RunnerFailureKind::SessionTeardownFailed => {
+                "The child session was refused, and shutting it down failed; inspect the engine before respawning."
+            }
             RunnerFailureKind::ChildPromptFailed => "Child prompt failed to start.",
             RunnerFailureKind::ToolsUnavailable => {
                 "Parent kernel tools are unavailable for this child."
@@ -524,7 +560,9 @@ pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str 
             RunnerFailureKind::ChildTurnFailed => GENERIC_START_FAILURE_MESSAGE,
         },
         ManagedRunnerError::HostSessionOpen(open) => match open {
-            HostSessionOpenError::Host { .. } => "The task host is unavailable.",
+            HostSessionOpenError::Host { .. } | HostSessionOpenError::HostUnavailable(_) => {
+                "The task host is unavailable."
+            }
             HostSessionOpenError::SessionPathInUse { .. } => {
                 "The task host refused the child session (session_path_in_use)."
             }
@@ -635,7 +673,9 @@ impl TaskManager {
                 cloud_runner: options.cloud_runner,
                 cloud_available: options.cloud_available,
                 cloud_offload: options.cloud_offload,
+                resolve_route_gateway: options.resolve_route_gateway,
                 planner: options.planner,
+                model_catalog: options.model_catalog,
                 cwd: options.cwd,
                 concurrency: Mutex::new(TaskConcurrency::new(options.config.concurrency.clone())),
                 config: options.config,
@@ -1171,7 +1211,11 @@ impl TaskManager {
         };
         let _scope = AdmissionScope(entered.scope);
         let spec = &entered.spec;
-        let plan = match (self.inner.planner)(spec) {
+        let plan = match plan_with_catalog_recheck(
+            &self.inner.planner,
+            spec,
+            self.inner.model_catalog.as_ref(),
+        ) {
             Ok(plan) => plan,
             Err(error) => return StartResult::PlanUnresolved(*error),
         };
@@ -1220,7 +1264,11 @@ impl TaskManager {
         };
         let _scope = AdmissionScope(entered.scope);
         let spec = &entered.spec;
-        let plan = match (self.inner.planner)(spec) {
+        let plan = match plan_with_catalog_recheck(
+            &self.inner.planner,
+            spec,
+            self.inner.model_catalog.as_ref(),
+        ) {
             Ok(plan) => plan,
             Err(error) => return OwnedStartResult::NotStarted(StartResult::PlanUnresolved(*error)),
         };
@@ -1428,6 +1476,10 @@ impl TaskManager {
                 requested_fingerprint: owner.fingerprint.clone(),
             });
         }
+        let route = crate::manager::task_route::task_route(
+            record.resolved_model.as_ref(),
+            self.inner.resolve_route_gateway.as_ref(),
+        );
         Some(OwnedStartResult::Started {
             task: StartedTask {
                 name: record
@@ -1437,6 +1489,7 @@ impl TaskManager {
                 task_id: record.task_id,
                 status: record.status,
                 resolved_model: record.resolved_model,
+                route,
                 queue_position: None,
                 name_warning: None,
             },
@@ -3869,11 +3922,16 @@ impl Inner {
             record: final_record.clone(),
         };
         let started = |status: TaskStatus, queue_position: Option<usize>| {
+            let route = crate::manager::task_route::task_route(
+                plan.resolved_model.as_ref(),
+                self.resolve_route_gateway.as_ref(),
+            );
             StartResult::Started(StartedTask {
                 task_id: final_record.task_id.clone(),
                 status,
                 name: registration.name.clone(),
                 resolved_model: plan.resolved_model.clone(),
+                route,
                 queue_position,
                 name_warning: registration.warning.clone(),
             })

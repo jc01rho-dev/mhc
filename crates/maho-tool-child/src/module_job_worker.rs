@@ -200,6 +200,7 @@ mod tests {
             barrier_clock: BarrierClock::create(2).expect("clock"),
             job_id: "j".into(),
             reentry: None,
+            job_name: None,
         };
         install_worker_barrier(&data, Box::new(|_| {}), &ProcessEnv::new())
     }

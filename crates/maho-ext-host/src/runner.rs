@@ -59,6 +59,9 @@ impl ExtensionActions for GatedActions {
     fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
         self.inner.get_all_tools()
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.inner.excluded_tool_names()
+    }
     fn lifecycle(&self) -> Result<Arc<dyn LifecycleApi>, ExtensionFailure> {
         self.inner.lifecycle()
     }
@@ -521,6 +524,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_entries_of_kinds(kinds)
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        self.active();
+        self.session.find_latest_custom_data(custom_type, pick)
+    }
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
         self.active();
         self.session.for_each_entry(visit)
@@ -532,6 +543,10 @@ impl SessionManager for ContextSessionManager {
     fn get_branch(&self) -> Vec<SessionEntry> {
         self.active();
         self.session.get_branch()
+    }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        self.active();
+        self.session.get_latest_branch_entry_of_kind(kind)
     }
     fn has_entry(&self, id: &str) -> bool {
         self.active();
@@ -553,6 +568,17 @@ impl SessionManager for ContextSessionManager {
     ) -> JsonValue {
         self.active();
         self.session.reduce_history_memoized(key, initial, add)
+    }
+    fn reduce_branch_history_memoized(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.active();
+        self.session
+            .reduce_branch_history_memoized(key, tip, initial, add)
     }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         self.active();
@@ -1136,6 +1162,26 @@ impl ExtensionSessionSettings for ContextSessionManager {
     }
 }
 
+struct CachedHandlerEntries {
+    raw: Vec<(String, ExtensionHandler)>,
+    owned: Arc<Vec<(String, ExtensionHandler)>>,
+}
+
+struct HandlerEntries {
+    entries: Arc<Vec<(String, ExtensionHandler)>>,
+    index: usize,
+}
+
+impl Iterator for HandlerEntries {
+    type Item = (String, ExtensionHandler);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.entries.get(self.index)?.clone();
+        self.index += 1;
+        Some(entry)
+    }
+}
+
 #[derive(Clone)]
 pub struct ExtensionRunner {
     pub extensions: Arc<Vec<LoadedExtension>>,
@@ -1184,6 +1230,8 @@ pub struct ExtensionRunner {
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
     /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
     pub tool_call_work: crate::tool_call_work::ToolCallWork,
+    /// Cached flattened handler lists per event type (senpi eced5a9577).
+    handler_entry_cache: Arc<std::sync::Mutex<BTreeMap<EventKind, Arc<CachedHandlerEntries>>>>,
 }
 /// senpi `QUEUED_LIFECYCLE_EVENTS` plus the boundary events `emitBoundary` walks under the same budget.
 const fn is_budgeted_event(kind: EventKind) -> bool {
@@ -1250,6 +1298,23 @@ impl ExtensionRunner {
             crate::extension_handle_ledger::RunnerHandleLedgers::register_runner_extensions(
                 &extensions,
             );
+        let handler_entry_cache = Arc::new(std::sync::Mutex::new(BTreeMap::<
+            EventKind,
+            Arc<CachedHandlerEntries>,
+        >::new()));
+        let weak_cache = Arc::downgrade(&handler_entry_cache);
+        let _release_handler_cache = runtime.track_subscription(Box::new(move || {
+            let Some(cache) = weak_cache.upgrade() else {
+                return;
+            };
+            let entries = {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *cache)
+            };
+            drop(entries);
+        }));
         Self {
             handle_ledgers,
             session_start_turns: Arc::new(
@@ -1287,6 +1352,7 @@ impl ExtensionRunner {
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
             tool_call_work: crate::tool_call_work::ToolCallWork::default(),
+            handler_entry_cache,
         }
     }
     pub fn from_static(extensions: Vec<Box<dyn Extension>>, context: ExtensionContext) -> Self {
@@ -1582,13 +1648,18 @@ impl ExtensionRunner {
         let header_runner = self.clone();
         Ok(ProviderRequestPreparation {
             messages,
-            transform_payload: Arc::new(move |payload| {
+            transform_payload: Arc::new(move |payload, model| {
                 let mut runner = payload_runner.clone();
                 let exclude = exclude_path.clone();
                 Box::pin(async move {
                     runner.runtime.assert_active()?;
                     runner
-                        .emit_before_provider_request(payload, exclude.as_deref())
+                        .emit_before_provider_request_with_metadata(
+                            payload,
+                            model,
+                            None,
+                            exclude.as_deref(),
+                        )
                         .await
                 })
             }),
@@ -2039,7 +2110,6 @@ impl ExtensionRunner {
         for path in paths {
             let handlers: Vec<ExtensionHandler> = self
                 .handlers(EventKind::SessionStop)
-                .into_iter()
                 .filter(|(owner, _)| *owner == path)
                 .map(|(_, handler)| handler)
                 .collect();
@@ -2215,9 +2285,43 @@ impl ExtensionRunner {
             })
             .collect()
     }
-    fn handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
-        self.own_handlers(self.raw_handlers(kind))
+    fn handlers(&self, kind: EventKind) -> HandlerEntries {
+        let cached = self
+            .handler_entry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&kind)
+            .cloned();
+        let entries = match cached.filter(|cached| self.handler_entries_current(kind, &cached.raw))
+        {
+            Some(cached) => Arc::clone(&cached.owned),
+            None => {
+                let raw = self.raw_handlers(kind);
+                let owned = Arc::new(self.own_handlers(raw.clone()));
+                let replaced = {
+                    let mut cache = self
+                        .handler_entry_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.runtime.assert_active().is_ok() {
+                        cache.insert(
+                            kind,
+                            Arc::new(CachedHandlerEntries {
+                                raw,
+                                owned: Arc::clone(&owned),
+                            }),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                drop(replaced);
+                owned
+            }
+        };
+        HandlerEntries { entries, index: 0 }
     }
+
     /// Whether `handler` of `path` was registered `{ policySafe: true }` (senpi#7944): load-registered
     /// options first, then live-registered ones, matched by handler identity.
     fn policy_safe_handler(&self, path: &str, kind: EventKind, handler: &ExtensionHandler) -> bool {
@@ -2371,6 +2475,52 @@ impl ExtensionRunner {
             }
         }
         out
+    }
+    /// Whether `cached` still matches the loaded and live handlers for this event.
+    fn handler_entries_current(
+        &self,
+        kind: EventKind,
+        cached: &[(String, ExtensionHandler)],
+    ) -> bool {
+        let mut index = 0;
+        for e in self.extensions.iter() {
+            let loaded = e.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
+            let live = self
+                .runtime
+                .live_handlers(&e.identity.path, kind)
+                .unwrap_or_default();
+            if loaded.is_empty() && live.is_empty() {
+                continue;
+            }
+            let start = index;
+            for handler in loaded {
+                if index >= cached.len() {
+                    return false;
+                }
+                let (path, seen) = &cached[index];
+                if path != &e.identity.path || !Arc::ptr_eq(seen, handler) {
+                    return false;
+                }
+                index += 1;
+            }
+            for handler in live {
+                let in_previous = cached[start..index]
+                    .iter()
+                    .any(|(_, seen)| Arc::ptr_eq(seen, &handler));
+                if in_previous {
+                    continue;
+                }
+                if index >= cached.len() {
+                    return false;
+                }
+                let (path, seen) = &cached[index];
+                if path != &e.identity.path || !Arc::ptr_eq(seen, &handler) {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+        index == cached.len()
     }
     pub fn get_all_registered_tools(&self) -> Vec<RegisteredTool> {
         // PERF-DIVERGENCE(senpi runner.ts): upstream merges tools with linear name scans per tool; this port indexes the first position per name in a HashMap and moves tools instead of cloning them. Precedence and output order are identical.
@@ -3430,6 +3580,15 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
+                // senpi#8465: a handler that refuses the request stops it; any other failure is reported and the
+                // request goes out as if the handler had returned nothing.
+                Err(error)
+                    if is_provider_request_refusal(&error)
+                        || error.class.as_deref()
+                            == Some("DelegationRefusedEngineCannotEnforce") =>
+                {
+                    return Err(error);
+                }
                 Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
             }
             self.runtime.assert_active()?;

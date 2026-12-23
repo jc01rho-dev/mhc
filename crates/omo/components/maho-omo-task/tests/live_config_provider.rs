@@ -1,5 +1,6 @@
 use maho_omo_task::live_config_provider::{
     LiveConfigDiagnostic, LiveConfigLoad, LiveConfigProviderOptions, create_live_config_provider,
+    create_live_config_provider_with_rejected_reload, stricter_allowed_providers,
 };
 use maho_omo_task::planner::{ResolveOmoConfig, create_task_child_planner_live};
 use senpi_task::host::{HostError, SenpiModelRegistry};
@@ -245,4 +246,110 @@ fn a_live_planner_resolves_each_spawn_against_the_config_read_for_that_plan() {
     assert_eq!(spawn(), "lab/first");
     *live.lock().unwrap_or_else(PoisonError::into_inner) = lane("lab/second");
     assert_eq!(spawn(), "lab/second");
+}
+
+#[test]
+fn stricter_allowed_providers_intersects_and_never_widens() {
+    let unset = quick("good/model");
+    let one = json!({ "categories": { "quick": { "model": "good/model" } }, "task": { "allowedProviders": ["opencodex"] } });
+    let two = json!({ "task": { "allowedProviders": ["opencodex", "anthropic"] } });
+    let other = json!({ "task": { "allowedProviders": ["opencodex", "opengateway"] } });
+    let empty = json!({ "task": { "allowedProviders": [] } });
+    let malformed = json!({ "task": { "allowedProviders": "opencodex" } });
+
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&unset, &one)),
+        Some(vec!["opencodex".to_string()])
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&two, &other)),
+        Some(vec!["opencodex".to_string()])
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&one, &other)),
+        Some(vec!["opencodex".to_string()])
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&one, &empty)),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&one, &malformed)),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&one, &unset)),
+        Some(vec!["opencodex".to_string()])
+    );
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&stricter_allowed_providers(&unset, &unset)),
+        None
+    );
+}
+
+#[test]
+fn a_rejected_reload_with_malformed_allowed_providers_narrows_live_config_to_empty() {
+    for (label, before) in [
+        ("a malformed list over no list", None),
+        ("a malformed list over a list", Some(vec!["opencodex"])),
+    ] {
+        let initial = match before {
+            None => quick("good/model"),
+            Some(list) => json!({
+                "categories": { "quick": { "model": "good/model" } },
+                "task": { "allowedProviders": list },
+            }),
+        };
+        let fixture = Fixture::new(load(initial, vec![]), 10);
+        let rejected = load(
+            json!({
+                "categories": { "quick": { "model": "rejected/model" } },
+                "task": { "allowedProviders": [] },
+            }),
+            vec![diagnostic(
+                "validation",
+                PROJECT_LAYER,
+                "task.allowedProviders must be an array of provider ids",
+            )],
+        );
+        let adopted = fixture.reload_with(Ok(rejected));
+        assert_eq!(
+            senpi_task::allowed_providers_from_config(&adopted),
+            Some(Vec::new()),
+            "{label}"
+        );
+        assert_eq!(
+            adopted["categories"]["quick"]["model"], "good/model",
+            "{label}"
+        );
+        assert_eq!(fixture.warning_count(), 1, "{label}");
+    }
+
+    let initial = load(
+        json!({ "task": { "allowedProviders": ["opencodex"] } }),
+        vec![],
+    );
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let now = Arc::clone(&clock);
+    let provider = create_live_config_provider_with_rejected_reload(
+        LiveConfigProviderOptions {
+            load_config: Arc::new(|| {
+                Ok(load(
+                    json!({ "task": { "allowedProviders": [] } }),
+                    vec![diagnostic("validation", PROJECT_LAYER, "rejected")],
+                ))
+            }),
+            initial,
+            merged_config_path: MERGED.to_string(),
+            warn: Arc::new(|_, _| {}),
+            cache_ttl_ms: 10,
+            now: Arc::new(move || now.load(Ordering::SeqCst)),
+        },
+        None,
+    );
+    clock.fetch_add(20, Ordering::SeqCst);
+    assert_eq!(
+        senpi_task::allowed_providers_from_config(&provider()),
+        Some(vec!["opencodex".to_string()])
+    );
 }

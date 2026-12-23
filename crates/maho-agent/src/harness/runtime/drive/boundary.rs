@@ -292,6 +292,8 @@ pub async fn finish_run_boundary(
                     content: maho_ai::types::UserContent::Text(text),
                     timestamp: super::retry::now_ms(),
                     client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
                 };
                 let entry = NewEntry::message(
                     &id,

@@ -72,6 +72,7 @@ fn thinking_level_from_str(level: &str) -> Option<ThinkingLevel> {
         "high" => Some(ThinkingLevel::High),
         "xhigh" => Some(ThinkingLevel::Xhigh),
         "max" => Some(ThinkingLevel::Max),
+        "persistent" => Some(ThinkingLevel::Persistent),
         _ => None,
     }
 }
@@ -84,6 +85,7 @@ fn thinking_level_as_str(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -329,6 +331,7 @@ fn map_thinking_level_to_effort(model: &Model, level: Option<ThinkingLevel>) -> 
         Some(ThinkingLevel::Medium) => "medium",
         Some(ThinkingLevel::High) => "high",
         Some(ThinkingLevel::Xhigh) | Some(ThinkingLevel::Max) => "max",
+        Some(ThinkingLevel::Persistent) => "high",
         None => "high",
     }
 }
@@ -372,8 +375,8 @@ fn create_image_block(mime_type: &str, data: &str) -> Result<Value, String> {
 
 fn convert_tool_result_content(content: &[ContentBlock]) -> Result<Vec<Value>, String> {
     let mut result: Vec<Value> = Vec::new();
-    for block in content {
-        match block {
+    for block in content.iter().map(crate::utils::text::text_or_image) {
+        match &block {
             ContentBlock::Image(image) => {
                 result.push(json!({ "image": create_image_block(&image.mime_type, &image.data)? }))
             }
@@ -735,18 +738,15 @@ fn build_additional_model_request_fields(model: &Model, options: &StreamOptions)
             "output_config": { "effort": map_thinking_level_to_effort(model, Some(reasoning)) },
         })
     } else {
-        let default_budgets: [(&str, u64); 6] = [
+        let default_budgets: [(&str, u64); 4] = [
             ("minimal", 1024),
             ("low", 2048),
             ("medium", 8192),
             ("high", 16384),
-            ("xhigh", 16384),
-            ("max", 16384),
         ];
-        let level = match reasoning {
-            ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
-            other => thinking_level_as_str(other),
-        };
+        let level = clamp_reasoning(reasoning)
+            .map(thinking_level_as_str)
+            .unwrap_or("high");
         let budget = options
             .extra
             .get("thinkingBudgets")
@@ -755,7 +755,7 @@ fn build_additional_model_request_fields(model: &Model, options: &StreamOptions)
             .or_else(|| {
                 default_budgets
                     .iter()
-                    .find(|(name, _)| *name == thinking_level_as_str(reasoning))
+                    .find(|(name, _)| *name == level)
                     .map(|(_, budget)| *budget)
             })
             .unwrap_or(0);
@@ -1970,6 +1970,7 @@ fn set_budget(budgets: &mut ThinkingBudgets, level: ThinkingLevel, budget: u64) 
         ThinkingLevel::Medium => budgets.medium = Some(budget),
         ThinkingLevel::High => budgets.high = Some(budget),
         ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.max = Some(budget),
+        ThinkingLevel::Persistent => budgets.high = Some(budget),
     }
 }
 
@@ -2193,6 +2194,8 @@ mod tests {
                     content: crate::types::UserContent::Text("  ".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
                 }),
                 crate::types::Message::ToolResult(crate::types::ToolResultMessage {
                     nested_calls: None,

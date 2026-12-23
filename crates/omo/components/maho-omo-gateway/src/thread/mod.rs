@@ -42,28 +42,37 @@ pub mod intake_admission;
 pub mod lazy_live_surface;
 pub mod ledger_change;
 pub mod live_surface;
+pub mod local_entry_page;
+pub mod local_read_failure;
 pub mod local_transport;
 pub mod model_match;
 pub mod native;
 pub mod opened_by;
+pub mod operation_errors;
+pub mod paged_reader;
 pub mod provenance;
 pub mod provenance_config;
 pub mod provenance_record;
 pub mod provenance_resolver;
 pub mod queued_turns;
+pub mod read_cursor;
 pub mod read_item;
 pub mod read_ops;
 pub mod reader;
+pub mod reader_file_window;
 pub mod registration;
 pub mod remote;
 pub mod reply_permission;
 pub mod reply_target;
 pub mod result;
+pub mod retired;
+pub mod retired_failure;
 pub mod run_alerts;
 pub mod run_context;
 pub mod same_device_wake;
 pub mod schema;
 pub mod sdk;
+pub mod send_book;
 pub mod session_args_schema;
 pub mod session_wait_types;
 pub mod store;
@@ -85,6 +94,7 @@ pub mod thread_row;
 pub mod thread_state;
 pub mod tool_receipts;
 pub mod tools;
+pub mod tui_turn;
 pub mod turn_reservation;
 pub mod types;
 pub mod wake;
@@ -105,6 +115,10 @@ pub use engine::{
     GatewayTarget,
 };
 pub use errors::{ThreadErrorCode, ThreadToolFailure, thread_tool_failure};
+pub use operation_errors::{
+    THREAD_OPERATION_ERROR_CODES, THREAD_WIRE_ONLY_CODES, ThreadOperationErrorCode,
+    is_thread_operation_error_code, thread_operation_failure,
+};
 pub use provenance::{delivery_provenance_line, delivery_sender, render_delivery_text};
 pub use provenance_record::{PROVENANCE_MIGRATION, is_provenance};
 pub use provenance_resolver::{ProvenanceRuntime, ProvenanceWorkspace, resolve_provenance};

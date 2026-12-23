@@ -17,6 +17,8 @@ mod kill_guard_check_and_shims;
 mod kill_guard_judge;
 #[path = "kill_guard_runtime_delivery.rs"]
 mod kill_guard_runtime_delivery;
+#[path = "provider_request_refusal.rs"]
+mod provider_request_refusal;
 #[path = "reopen_and_auth.rs"]
 mod reopen_and_auth;
 #[path = "sdk_accounts.rs"]

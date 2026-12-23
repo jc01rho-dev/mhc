@@ -221,7 +221,11 @@ impl ServerConnection {
         let connection = self.clone();
         tokio::spawn(async move {
             if let Err(error) = connection.renew().await {
-                connection.mark_failure(ServerConnectionState::Degraded, Some(error));
+                // Upstream `#refreshLegacyForms`: a renewal a later generation superseded is not this
+                // connection's failure.
+                if !connection.is_superseded_connect_failure(&error) {
+                    connection.mark_failure(ServerConnectionState::Degraded, Some(error));
+                }
             }
             connection
                 .renegotiating_forms
@@ -304,6 +308,19 @@ impl ServerConnection {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_error
             .clone()
+    }
+    /// Upstream `isSupersededConnectFailure`: a failure whose connect ran under an older generation than the
+    /// connection's current one was superseded before its caller saw it (a state listener renewed between the
+    /// transport failure and the caller's catch). The connect task stamps the generation on the error it
+    /// returns, so equal-valued failures from two racing generations stay distinct.
+    pub fn is_superseded_connect_failure(&self, error: &McpError) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        error
+            .connect_generation
+            .is_some_and(|generation| generation != inner.generation)
     }
     pub fn on_state_change(&self) -> broadcast::Receiver<ServerConnectionStateChangedEvent> {
         self.states.subscribe()
@@ -409,7 +426,14 @@ impl ServerConnection {
                     let generation = inner.generation;
                     let connection = this.clone();
                     tokio::spawn(async move {
-                        let result = connection.open_connection(generation).await;
+                        let result =
+                            connection
+                                .open_connection(generation)
+                                .await
+                                .map_err(|mut error| {
+                                    error.connect_generation = Some(generation);
+                                    error
+                                });
                         {
                             let mut inner = connection
                                 .inner

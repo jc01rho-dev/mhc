@@ -67,6 +67,14 @@ impl SessionManager for SessionView {
             })
         })
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        (self.session)()?
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
         (self.session)().map(|session| {
             session.with_session_manager(|manager| manager.current_context().messages)
@@ -85,6 +93,11 @@ impl SessionManager for SessionView {
                 manager.for_each_entry(keep, &mut |value| visit(entry(value)));
             });
         }
+    }
+    fn has_entry(&self, id: &str) -> bool {
+        (self.session)().is_some_and(|session| {
+            session.with_session_manager(|manager| manager.current_branch_has_entry(id))
+        })
     }
     fn get_branch(&self) -> Vec<SessionEntry> {
         (self.session)().map_or_else(Vec::new, |session| {
@@ -122,6 +135,11 @@ impl SessionManager for SessionView {
                     .collect()
             })
         })
+    }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        (self.session)()?
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(entry)
     }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
         if let Some(session) = (self.session)() {

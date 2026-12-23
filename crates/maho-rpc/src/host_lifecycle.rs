@@ -5,6 +5,8 @@ pub const HOST_IDLE_EXIT_MS_ENV: &str = "SENPI_RPC_HOST_IDLE_EXIT_MS";
 pub const DEFAULT_HOST_IDLE_EXIT_MS: f64 = 900000.;
 pub const HANDOFF_GRACE_MS_ENV: &str = "SENPI_RPC_HANDOFF_GRACE_MS";
 pub const DEFAULT_HANDOFF_GRACE_MS: f64 = 600000.;
+/// Hard handoff deadline (senpi#8511): see [`resolve_handoff_retire_ms`].
+pub const HANDOFF_RETIRE_MS_ENV: &str = "SENPI_RPC_HANDOFF_RETIRE_MS";
 pub use crate::host_launch_spec::HostLifecyclePolicyInput;
 // The launch surface lives in its own module (senpi host-lifecycle-launch.ts); re-exported at its original home.
 #[cfg(unix)]
@@ -272,6 +274,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .filter(|value| !value.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| crate::protocol_identity::resolve_instance_id(None));
+    // senpi#8515: name this supervisor's generation for the shared stderr.log before any diagnostics.
+    crate::host_supervisor_log::install_host_log_prefix(&instance_id, std::process::id());
     let settings = crate::host_daemon_state::read_host_settings(&paths)?;
     let policy = resolve_host_policy(
         &settings
@@ -292,7 +296,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     } else {
         None
     };
-    // senpi `prepareInternalHop`: a Windows pipe secret, or a fresh memory-only POSIX key the child gets on stdin.
+    // senpi `prepareInternalHop`: a Windows pipe secret, or a fresh memory-only POSIX key the child gets on a pipe of
+    // its own.
     let hop = crate::host_lifecycle_internal_key::prepare_internal_hop(&paths.dir, platform)?;
     let internal = hop.internal;
     let internal_secret = hop.internal_secret;
@@ -326,6 +331,20 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // Linux: supervisor death reaches the child as FIFO EOF; the held writer is never closed by this process.
     let _lifetime_binding = hop.lifetime_binding;
     let daemon_dir = paths.dir.to_string_lossy().into_owned();
+    // senpi#4839: the internal key travels on a pipe of its own, never on fd 0. The child inherits the read end at the
+    // descriptor SENPI_RPC_INTERNAL_KEY_FD names; the write end stays in this supervisor until it exits.
+    #[cfg(unix)]
+    let key_pipe = internal_key.as_ref().map(internal_key_pipe).transpose()?;
+    #[cfg(unix)]
+    let internal_key_fd = key_pipe.as_ref().map(|(read_end, _)| {
+        use std::os::fd::AsRawFd;
+        read_end.as_raw_fd().unsigned_abs()
+    });
+    // win32 hops carry a pipe secret instead of a key.
+    #[cfg(not(unix))]
+    let internal_key_fd = None;
+    // senpi `loadHostChildTrustHandOff`: the engine trust generation this supervisor adopted, if any (senpi#6312).
+    let adopted_trust = crate::engine_trust::adopted_engine_trust();
     // senpi `spawnHostChild`: the environment that binds the child to this supervisor and its generation.
     let child_env = crate::host_lifecycle_launch::host_child_env(
         env.clone(),
@@ -337,7 +356,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             public_socket: &public_socket,
             internal: &internal,
             internal_secret: internal_secret.is_some(),
-            internal_key: internal_key.is_some(),
+            internal_key_fd,
+            trust_hand_off: adopted_trust.as_ref(),
             supervisor_start: hop.supervisor_start.as_ref(),
             lifetime_fifo: _lifetime_binding
                 .as_ref()
@@ -380,9 +400,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         _ => None,
     };
     #[cfg(unix)]
-    let mut child = {
-        // POSIX stdin is the key pipe, so the presenter channel rides the shell's stdout slot: the target's stdout is
-        // /dev/null either way.
+    let child = {
+        // The presenter channel rides the shell's stdout slot: the target's stdout is /dev/null either way.
         let mut command = match &presenter {
             Some((_, channel)) => {
                 let mut command = channel.command(
@@ -401,13 +420,10 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         command
             .env_clear()
             .envs(child_env)
-            // POSIX stdin is the key pipe: one write, and its write end stays alive until this supervisor exits.
-            // The presenter `/bin/sh` wrapper execs the target in place, so stdin reaches it unchanged.
-            .stdin(if internal_key.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
+            // stdin is /dev/null from the start: the key rides its own inherited descriptor and the child never
+            // touches fd 0 (senpi#4839). The presenter `/bin/sh` wrapper execs the target in place, so the key
+            // descriptor reaches it unchanged.
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
             .process_group(0);
@@ -420,15 +436,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         command.spawn()?
     };
     #[cfg(unix)]
-    let _key_pipe = match (internal_key, child.stdin.take()) {
-        (Some(key), Some(mut stdin)) => {
-            use tokio::io::AsyncWriteExt;
-            // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
-            let _ = stdin.write_all(&key).await;
-            Some(stdin)
-        }
-        (_, stdin) => stdin,
-    };
+    let _key_pipe = key_pipe.map(|(_, write_end)| write_end);
     // The opt-in relay runs beside the supervisor; the child's copy of the channel was handed over at spawn.
     #[cfg(unix)]
     let _presenter_relay = presenter.and_then(|(adopted, channel)| {
@@ -500,6 +508,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             kind: "supervisor".into(),
             generation: Some(instance_id.clone()),
         },
+        supervisor_dir: internal.dir.clone(),
     };
     let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(false);
     let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
@@ -507,11 +516,23 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
     // senpi `createPublicProxy` admission authority: created before the teardown so every shutdown path stops it
     // first and flushes its pending refusals before the internal directory is removed.
-    let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::new(
+    // Owner death is observed by the ticker, but activity and drain state must be read when protocol is requested.
+    let owner_gone_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let draining_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let activity = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::host_lifecycle_activity::SupervisorActivity::new(policy.effective_idle_exit_ms()),
+    ));
+    let admission_reclaimable = admission_reclaimable(
+        owner_gone_now.clone(),
+        draining_now.clone(),
+        activity.clone(),
+    );
+    let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::with_reclaimable(
         serde_json::json!({"protocolVersion":1,"serverVersion":maho_core::engine_build_identity::engine_build_identity().text,"capabilities":[],"instanceId":instance_id})
             .as_object()
             .cloned()
             .unwrap_or_default(),
+        Some(admission_reclaimable),
     ));
     let mut teardown = GenerationTeardown {
         child,
@@ -529,13 +550,14 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         public_endpoint: public_endpoint.clone(),
         admission: admission.clone(),
     };
-    // Drain (senpi `drainForHandoff`/`registerSupervisorSignals`): SIGUSR1 asks the child to park
-    // its sessions and leave; the supervisor keeps serving the public path until the child exits,
-    // which is what ends this generation. The grace timer only re-asks - it never kills a busy child.
+    // Drain (senpi `drainForHandoff`/`registerSupervisorSignals`): the child is asked to drain through its relay,
+    // and the supervisor keeps serving the public path until the child exits, which is what ends this generation. The
+    // grace timer only re-asks - it never kills a busy child. SIGUSR1 is no longer a drain request (senpi#7044): any
+    // process of the same user could send it, so a requester the host refused drained it anyway.
     // Registered before the startup handshake, not after it: the private internal directory already exists, so a
     // stop arriving during host startup must run the same cleanup instead of the default kill (senpi #4216).
     #[cfg(unix)]
-    let shutdown_rx = register_supervisor_signals(drain_tx.clone());
+    let shutdown_rx = register_supervisor_signals();
     #[cfg(windows)]
     let shutdown_rx = register_supervisor_signals();
     let mut shutdown_rx = match shutdown_rx {
@@ -653,6 +675,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         let public_socket = public_socket.clone();
         let generation_files = generation_files.clone();
         let drain_tx = drain_tx.clone();
+        let publication_paths = paths.clone();
+        let publication_instance = instance_id.clone();
         #[cfg(windows)]
         let public_secret = public_secret.clone();
         #[cfg(unix)]
@@ -673,6 +697,18 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     endpoint.publish().map_err(std::io::Error::other)?;
                 }
                 if launch.bind_socket.is_some() && *bind_socket != public_socket {
+                    // A predecessor that drained leaves what may start after it on the endpoint record (senpi#7044).
+                    if let Some(refusal) = crate::host_endpoint_owner::retirement_refusal(
+                        &publication_paths,
+                        maho_core::engine_build_identity::engine_build_identity(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|error| std::io::Error::other(error.to_string()))?
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "{public_socket}: {refusal}; refusing to replace it"
+                        )));
+                    }
                     crate::socket_ownership::adopt_public_socket(
                         std::path::Path::new(bind_socket),
                         std::path::Path::new(&public_socket),
@@ -718,6 +754,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     identity,
                 );
             }
+            // This generation owns the endpoint now: the record a successor checks names it, with no retirement.
+            crate::host_endpoint_owner::claim_endpoint(&publication_paths, &publication_instance)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
             // The signal-free drain request (senpi#3653): armed BEFORE it is advertised, so an asker that finds the
             // marker never writes into a generation that is not yet reading.
             let drain_request_watch =
@@ -757,9 +796,6 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // senpi `SupervisorActivity`: the owner check reads quiescence from the same observer connection and clients the
     // idle decision does. The public proxy does not classify clients, so every live client is attached here: owner
     // quiescence still needs zero clients.
-    let activity = std::sync::Arc::new(std::sync::Mutex::new(
-        crate::host_lifecycle_activity::SupervisorActivity::new(policy.effective_idle_exit_ms()),
-    ));
     // senpi `SupervisorOwner`: an ensured generation (or a launch carrying `--owner-fd`) binds its lifetime owner;
     // a direct launch without an owner record has none. The owner leaving a quiescent host ends this generation.
     let mut owner =
@@ -933,6 +969,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         crate::host_lifecycle_ticker::tick_interval_ms(policy.idle_exit_ms),
     ));
     owner_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // senpi#8511: a drain past its retirement deadline retires this generation through the ordinary shutdown below.
+    let (retire_tx, mut retire_rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let mut retired: Option<f64> = None;
     // senpi `SupervisorDrain`: `admission.stop()` refuses opens from the drain on (senpi `beginStopping`).
     let supervisor_drain = {
         let daemon_dir = paths.dir.clone();
@@ -954,6 +993,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 &generation_id,
                 draining_for_ms,
             );
+        });
+        drain.set_retire(move |draining_for_ms| {
+            let _ = retire_tx.send(draining_for_ms);
         });
         drain
     };
@@ -981,6 +1023,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 }
                 break;
             },
+            Some(draining_for_ms)=retire_rx.recv()=>{retired=Some(draining_for_ms);break;},
             Some(())=gone_rx.recv()=>{
                 // senpi: "rpc host child exit observed by identity watchdog", exit 0.
                 child_running.store(false,std::sync::atomic::Ordering::SeqCst);
@@ -988,12 +1031,19 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             },
             _changed=shutdown_rx.changed()=>{if let Some(code)=*shutdown_rx.borrow(){signal_code=Some(code);break;}},
             _=owner_ticker.tick(),if owner.is_some()&&!draining=>{
-                if let Some(owner)=owner.as_mut()
-                    && owner.tick(owner_clock_ms()).await{owner_gone=true;break;}
+                if let Some(owner)=owner.as_mut(){
+                    // A reload or probe may discover a replacement owner; do not advertise the old result while it runs.
+                    owner_gone_now.store(false,std::sync::atomic::Ordering::SeqCst);
+                    let exit=owner.tick(owner_clock_ms()).await;
+                    // Publish only owner state; the protocol callback checks current activity itself.
+                    owner_gone_now.store(owner.owner.owner_gone(),std::sync::atomic::Ordering::SeqCst);
+                    if exit{owner_gone=true;break;}
+                }
             },
             changed=drain_rx.changed()=>{
                 if changed.is_ok()&&*drain_rx.borrow()&&!draining{
                     draining=true;
+                    draining_now.store(true,std::sync::atomic::Ordering::SeqCst);
                     // senpi `SupervisorDrain.drain`: admission stops, the child is asked, the soft grace re-asks.
                     supervisor_drain.drain();
                 }
@@ -1019,7 +1069,16 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     if let Some(mut owner) = owner {
         owner.owner.stop();
     }
-    let (reason, exit_code) = child_end_verdict(signal_code, child_exit_verdict, owner_gone);
+    let (reason, exit_code) = match retired {
+        Some(draining_for_ms) => (
+            format!(
+                "drain still running after {}ms: retiring this generation",
+                draining_for_ms as u64
+            ),
+            0,
+        ),
+        None => child_end_verdict(signal_code, child_exit_verdict, owner_gone),
+    };
     let exit_code =
         crate::host_lifecycle_shutdown::perform_shutdown(&mut teardown, &state, &reason, exit_code)
             .await;
@@ -1028,6 +1087,20 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         std::process::exit(exit_code);
     }
     Ok(())
+}
+/// The protocol report is informational: it combines the last confirmed owner death with the current activity.
+#[cfg(any(unix, windows))]
+fn admission_reclaimable(
+    owner_gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activity: std::sync::Arc<std::sync::Mutex<crate::host_lifecycle_activity::SupervisorActivity>>,
+) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+    std::sync::Arc::new(move || {
+        owner_gone.load(std::sync::atomic::Ordering::SeqCst)
+            && !draining.load(std::sync::atomic::Ordering::SeqCst)
+            && crate::host_lifecycle_activity::lock_activity(&activity).quiescent()
+            && !draining.load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 /// The reason/code the supervisor reports once its child is gone (senpi `host-lifecycle.ts`
 /// `child.once("exit")`). A stop the supervisor is performing itself keeps its own reason and code;
@@ -1392,6 +1465,34 @@ fn write_child_pid_record(
     }
     result
 }
+/// The pipe the internal key travels on (senpi#4839). The 32-byte key is written once, which fits the pipe buffer so
+/// it never blocks; the read end is left inheritable so the host child finds it at the same descriptor, and the
+/// write end stays close-on-exec in this supervisor, whose exit the child reads as EOF on its lifetime reopen.
+#[cfg(unix)]
+fn internal_key_pipe(
+    key: &[u8; 32],
+) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    #[cfg(not(target_vendor = "apple"))]
+    let (read_end, write_end) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    #[cfg(target_vendor = "apple")]
+    let (read_end, write_end) = {
+        let (read_end, write_end) = rustix::pipe::pipe()?;
+        rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)?;
+        (read_end, write_end)
+    };
+    // Place the inherited read end strictly above every fixed inherited slot (stdio 0..=2,
+    // HOST_CHILD_WATCH_FD 3, and MCP_PRESENTER_BOOTSTRAP_FD 4 which the presenter `/bin/sh`
+    // wrapper rebinds at `exec` time). Mirrors `OwnerPipe::new`.
+    let read_end =
+        rustix::io::fcntl_dupfd_cloexec(&read_end, crate::internal_bootstrap::INTERNAL_KEY_MIN_FD)?;
+    // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
+    if let Ok(writer) = write_end.try_clone() {
+        let _ = std::io::Write::write_all(&mut std::fs::File::from(writer), key);
+    }
+    rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::empty())?;
+    Ok((read_end, write_end))
+}
 /// The pid is recorded at once and its start time added when it can be read: a bounded wait of 1 s probes, then
 /// one unhurried read (#3658). An identity read after the child exited is never recorded: its pid may already
 /// name an unrelated process (senpi `recordChildPid`). Best-effort, 0600, by rename; released with the generation.
@@ -1453,14 +1554,19 @@ pub fn resolve_handoff_grace_ms(env: &HashMap<String, String>) -> f64 {
     parse_idle_exit_ms(env.get(HANDOFF_GRACE_MS_ENV).map(String::as_str))
         .unwrap_or(DEFAULT_HANDOFF_GRACE_MS)
 }
-/// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP
-/// shut the supervisor down (143/129) and SIGUSR1 drains this generation into its successor. The
-/// returned receiver carries the shutdown code; the drain trigger is the caller's channel. POSIX
-/// only: win32 has no gentle signal, so it is never wired.
+/// Hard handoff deadline (senpi#8511): a generation still draining this long after its drain began retires through
+/// its ordinary shutdown. Defaults to three grace periods, so the overdue alarm fires twice before anything is ended.
+pub fn resolve_handoff_retire_ms(env: &HashMap<String, String>) -> f64 {
+    parse_idle_exit_ms(env.get(HANDOFF_RETIRE_MS_ENV).map(String::as_str))
+        .unwrap_or_else(|| 3. * resolve_handoff_grace_ms(env))
+}
+/// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP shut the supervisor
+/// down (143/129). SIGUSR1 used to be the gentler drain request and any process of the same user could send it, so a
+/// requester the host had refused could drain it anyway (senpi#7044). It is no longer a drain request: a drain arrives
+/// as a drain request (host-stop-intent), written by `host stop --drain` or by this generation's own host for a handoff
+/// it admitted. The signal keeps a handler only because its default disposition would terminate the supervisor.
 #[cfg(unix)]
-fn register_supervisor_signals(
-    drain_tx: tokio::sync::watch::Sender<bool>,
-) -> std::io::Result<tokio::sync::watch::Receiver<Option<i32>>> {
+fn register_supervisor_signals() -> std::io::Result<tokio::sync::watch::Receiver<Option<i32>>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -1471,7 +1577,7 @@ fn register_supervisor_signals(
             tokio::select! {
                 _=terminate.recv()=>{if shutdown_tx.send(Some(143)).is_err(){break;}},
                 _=hangup.recv()=>{if shutdown_tx.send(Some(129)).is_err(){break;}},
-                _=user1.recv()=>{if drain_tx.send(true).is_err(){break;}},
+                _=user1.recv()=>{crate::host_supervisor_log::supervisor_log("ignored SIGUSR1: a drain is requested, not signalled (a handoff is admitted by the host); still serving");},
                 else=>break,
             }
         }
@@ -1929,6 +2035,78 @@ pub mod win32_pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn protocol_reclaimability_reads_current_activity_and_drain() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let owner_gone = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(Mutex::new(
+            crate::host_lifecycle_activity::SupervisorActivity::new(1_000.),
+        ));
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_opened(1);
+        let admission = crate::host_admission::HostAdmission::with_reclaimable(
+            Default::default(),
+            Some(admission_reclaimable(
+                owner_gone.clone(),
+                draining.clone(),
+                activity.clone(),
+            )),
+        );
+        let reclaimable = || admission.protocol().contains_key("reclaim_reason");
+        assert!(!reclaimable());
+        owner_gone.store(true, Ordering::SeqCst);
+        assert!(reclaimable());
+
+        // No owner tick occurs between these protocol reads.
+        crate::host_lifecycle_activity::lock_activity(&activity)
+            .observe_host_event(r#"{"type":"agent_start","sessionId":"s"}"#);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity)
+            .observe_host_event(r#"{"type":"agent_settled","sessionId":"s"}"#);
+        assert!(reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).set_clients(1, 0);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).set_clients(0, 0);
+        assert!(reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_lost(1, false, 0.);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_opened(2);
+        assert!(reclaimable());
+        draining.store(true, Ordering::SeqCst);
+        assert!(!reclaimable());
+        admission.stop();
+        assert!(!reclaimable());
+    }
+    /// senpi#4839: the child inherits a key pipe read end that already holds the key, while the write end stays
+    /// close-on-exec in the supervisor.
+    #[cfg(unix)]
+    #[test]
+    fn the_internal_key_pipe_hands_the_child_an_inheritable_read_end_holding_the_key() {
+        use std::os::fd::AsRawFd;
+        let key = [9u8; 32];
+        let (read_end, write_end) = internal_key_pipe(&key).unwrap();
+        assert!(
+            read_end.as_raw_fd() >= crate::internal_bootstrap::INTERNAL_KEY_MIN_FD,
+            "key pipe fd {} must sit above stdio (0..=2), child watch (3), and presenter (4)",
+            read_end.as_raw_fd()
+        );
+        assert!(
+            !rustix::io::fcntl_getfd(&read_end)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&write_end)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        let mut read = [0u8; 32];
+        std::io::Read::read_exact(&mut std::fs::File::from(read_end), &mut read).unwrap();
+        assert_eq!(read, key);
+    }
     #[tokio::test(start_paused = true)]
     async fn the_hard_exit_bound_fires_only_on_win32_and_is_disarmed_by_dropping_it() {
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

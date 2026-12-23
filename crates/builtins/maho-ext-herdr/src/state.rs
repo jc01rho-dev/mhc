@@ -1,8 +1,14 @@
+use maho_ext_api::ProgramStatusKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HerdrBlock {
+    pub label: Option<String>,
+    pub kind: Option<ProgramStatusKind>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HerdrState {
-    pub blocked: Vec<(String, Option<String>)>,
+    pub blocked: Vec<(String, HerdrBlock)>,
     pub turn_active: bool,
     pub child_count: u64,
     pub monitor_count: u64,
@@ -12,6 +18,7 @@ pub enum HerdrStateEvent {
         active: bool,
         id: String,
         label: Option<String>,
+        kind: Option<ProgramStatusKind>,
     },
     Turn {
         active: bool,
@@ -34,10 +41,15 @@ pub fn reduce_herdr_state(mut state: HerdrState, event: HerdrStateEvent) -> Herd
         HerdrStateEvent::Turn { active } => state.turn_active = active,
         HerdrStateEvent::Children { count } => state.child_count = count,
         HerdrStateEvent::Monitors { count } => state.monitor_count = count,
-        HerdrStateEvent::Blocked { active, id, label } => {
+        HerdrStateEvent::Blocked {
+            active,
+            id,
+            label,
+            kind,
+        } => {
             let index = state.blocked.iter().position(|(key, _)| *key == id);
             match (active, index) {
-                (true, None) => state.blocked.push((id, label)),
+                (true, None) => state.blocked.push((id, HerdrBlock { label, kind })),
                 (false, Some(index)) => {
                     state.blocked.remove(index);
                 }
@@ -48,10 +60,10 @@ pub fn reduce_herdr_state(mut state: HerdrState, event: HerdrStateEvent) -> Herd
     state
 }
 pub fn select_herdr_report(state: &HerdrState) -> HerdrReport {
-    if let Some((_, message)) = state.blocked.first() {
+    if let Some((_, block)) = state.blocked.first() {
         return HerdrReport {
             state: "blocked".into(),
-            message: message.clone(),
+            message: block.label.clone(),
         };
     }
     let mut parts = Vec::new();
@@ -81,6 +93,17 @@ pub fn select_herdr_report(state: &HerdrState) -> HerdrReport {
         }
     }
 }
+/// The kind of the block the report shows, the oldest open one.
+pub fn select_herdr_blocked_kind(state: &HerdrState) -> Option<ProgramStatusKind> {
+    state.blocked.first().and_then(|(_, block)| block.kind)
+}
+pub fn herdr_blocked_kind(value: &Value) -> Option<ProgramStatusKind> {
+    match value.get("kind").and_then(Value::as_str) {
+        Some("permission") => Some(ProgramStatusKind::Permission),
+        Some("question") => Some(ProgramStatusKind::Question),
+        _ => None,
+    }
+}
 pub fn is_herdr_blocked_event(value: &Value) -> bool {
     value.is_object()
         && value.get("active").is_some_and(Value::is_boolean)
@@ -89,4 +112,5 @@ pub fn is_herdr_blocked_event(value: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
         && value.get("label").is_none_or(Value::is_string)
+        && (value.get("kind").is_none() || herdr_blocked_kind(value).is_some())
 }

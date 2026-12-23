@@ -19,18 +19,41 @@ pub trait EditOperations: Send + Sync {
 pub struct LocalEditOperations;
 impl EditOperations for LocalEditOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
-        Box::pin(async move { Ok(tokio::fs::read(path).await?) })
+        Box::pin(async move {
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            let mut buffer = Vec::new();
+            use tokio::io::AsyncReadExt;
+            file.read_to_end(&mut buffer)
+                .await
+                .map_err(|e| crate::definition::node_fs_error(e, "read", path))?;
+            Ok(buffer)
+        })
     }
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
-        Box::pin(async move { Ok(tokio::fs::write(path, content).await?) })
+        Box::pin(async move {
+            maho_machine_ops::files::identity_access::write_whole(path, content.as_bytes())
+                .await
+                .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            Ok(())
+        })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .await?;
+            let _file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen {
+                    read: true,
+                    write: true,
+                    create: false,
+                },
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
             Ok(())
         })
     }
@@ -111,6 +134,10 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
             check_filesystem_policy(policy.as_ref(), &path, FilesystemOperation::Write, "edit")
                 .await?;
             call.signal.check()?;
+            if local {
+                crate::path_utils::refuse_identity_file(&path).await?;
+                crate::path_utils::refuse_special_file(&path, &input.path, "edit").await?;
+            }
             if let Err(error) = ops.access(&path).await {
                 call.signal.check()?;
                 let message = match &error {
@@ -129,9 +156,6 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
                     "Could not edit file: {}. {message}.",
                     input.path
                 )));
-            }
-            if local {
-                crate::path_utils::refuse_special_file(&path, &input.path, "edit").await?;
             }
             call.signal.check()?;
             let buffer = ops.read_file(&path).await?;

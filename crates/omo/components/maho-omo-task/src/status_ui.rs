@@ -86,6 +86,7 @@ struct State {
     live_refresh: Option<u64>,
     /// A child event arrived since the last record refresh; the next render refreshes first.
     records_stale: bool,
+    disposed: bool,
 }
 pub struct TaskStatusUi {
     pub manager: Arc<dyn StatusUiManager>,
@@ -132,10 +133,13 @@ impl TaskStatusUi {
             return false;
         }
         // Clear before listing so a child event racing `list` re-marks the cache stale.
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .records_stale = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disposed {
+                return false;
+            }
+            state.records_stale = false;
+        }
         let session = self
             .runtime
             .lock()
@@ -151,31 +155,39 @@ impl TaskStatusUi {
         }
         let active: Vec<_> = records
             .iter()
-            .filter(|record| {
-                !is_terminal(record.status) && self.manager.was_background(&record.task_id)
-            })
+            .filter(|record| !is_terminal(record.status) && self.record_is_background(record))
             .map(|record| record.task_id.clone())
             .collect();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.records = records;
-        let active_ids: std::collections::HashSet<&str> =
-            active.iter().map(String::as_str).collect();
-        let stale: Vec<_> = state
-            .subscriptions
-            .keys()
-            .filter(|id| !active_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for id in stale {
-            if let Some(unsubscribe) = state.subscriptions.remove(&id) {
-                unsubscribe();
+        // The state lock is NOT held while a child subscription is installed: a subscription may
+        // replay buffered activity synchronously, and its listener takes the same lock. The
+        // listener only marks the cache stale and queues the next paint, so a replay never
+        // re-enters subscription setup.
+        let to_subscribe: Vec<String> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disposed {
+                return false;
             }
-            state.activity.remove(&id);
-        }
-        for id in active {
-            if state.subscriptions.contains_key(&id) {
-                continue;
+            state.records = records;
+            let active_ids: std::collections::HashSet<&str> =
+                active.iter().map(String::as_str).collect();
+            let stale: Vec<_> = state
+                .subscriptions
+                .keys()
+                .filter(|id| !active_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for id in stale {
+                if let Some(unsubscribe) = state.subscriptions.remove(&id) {
+                    unsubscribe();
+                }
+                state.activity.remove(&id);
             }
+            active
+                .into_iter()
+                .filter(|id| !state.subscriptions.contains_key(id))
+                .collect()
+        };
+        for id in to_subscribe {
             let weak = Arc::downgrade(self);
             let task_id = id.clone();
             let listener = Arc::new(move |event: &ManagedChildEvent| {
@@ -191,7 +203,18 @@ impl TaskStatusUi {
                 }
             });
             if let Some(unsubscribe) = self.manager.subscribe_child(&id, listener) {
-                state.subscriptions.insert(id, unsubscribe);
+                let drop_sub = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.disposed || state.subscriptions.contains_key(&id) {
+                        Some(unsubscribe)
+                    } else {
+                        state.subscriptions.insert(id, unsubscribe);
+                        None
+                    }
+                };
+                if let Some(unsubscribe) = drop_sub {
+                    unsubscribe();
+                }
             }
         }
         true
@@ -256,27 +279,53 @@ impl TaskStatusUi {
             }
         }
     }
+    /// A persisted `notify_on_terminal` flag on the freshly listed record already answers for it
+    /// (omo 064b8dc0c3): reloading it through `was_background` would only repeat the store read
+    /// `list` just performed. A record without the flag still asks `was_background`, which keeps
+    /// in-memory-only promotion.
+    fn record_is_background(&self, record: &TaskRecord) -> bool {
+        record.notify_on_terminal || self.manager.was_background(&record.task_id)
+    }
     pub fn schedule_sync(self: &Arc<Self>) {
-        let refreshed = self.refresh_cached_records();
+        if !self.refresh_cached_records() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.disposed {
+                state.records_stale = true;
+            }
+        }
+        self.schedule_paint(true);
+    }
+    /// Queues one paint on the shared timer. A store mutation restarts the debounce
+    /// (`restart_debounce`); a child-activity event only asks for a paint and reuses a pending
+    /// one, so a burst of activity coalesces into the next paint instead of re-arming the timer.
+    fn schedule_paint(self: &Arc<Self>, restart_debounce: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.live_refresh.is_some() {
+        if state.disposed || state.live_refresh.is_some() {
             return;
         }
         if let Some(handle) = state.pending.take() {
+            if !restart_debounce {
+                state.pending = Some(handle);
+                return;
+            }
             self.timers.clear(handle);
         }
         let weak = Arc::downgrade(self);
         state.pending = Some(self.timers.set(
             Box::new(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pending = None;
-                    if refreshed {
-                        ui.render_cached_records();
-                    } else {
+                    let stale = {
+                        let mut state = ui.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state.pending = None;
+                        if state.disposed {
+                            return;
+                        }
+                        state.records_stale
+                    };
+                    if stale {
                         ui.sync_now();
+                    } else {
+                        ui.render_cached_records();
                     }
                 }
             }),
@@ -286,32 +335,21 @@ impl TaskStatusUi {
     /// Child-activity variant of [`Self::schedule_sync`]: defers the record refresh to render time
     /// instead of re-listing every record on each child event.
     fn schedule_activity_sync(self: &Arc<Self>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.records_stale = true;
-        if state.live_refresh.is_some() {
-            return;
-        }
-        if let Some(handle) = state.pending.take() {
-            self.timers.clear(handle);
-        }
-        let weak = Arc::downgrade(self);
-        state.pending = Some(self.timers.set(
-            Box::new(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pending = None;
-                    ui.sync_now();
-                }
-            }),
-            250,
-        ));
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .records_stale = true;
+        self.schedule_paint(false);
     }
     fn schedule_live_refresh(self: &Arc<Self>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.live_refresh.is_some() {
+        if state.disposed || state.live_refresh.is_some() {
             return;
+        }
+        // A subscription can replay activity synchronously during a refresh. Its pending paint
+        // is superseded by the live frame; records_stale keeps that frame refreshing the records.
+        if let Some(handle) = state.pending.take() {
+            self.timers.clear(handle);
         }
         let weak = Arc::downgrade(self);
         state.live_refresh = Some(self.timers.set(
@@ -346,6 +384,7 @@ impl TaskStatusUi {
     pub fn dispose(&self) {
         self.cost_feed.dispose();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.disposed = true;
         if let Some(handle) = state.pending.take() {
             self.timers.clear(handle);
         }
@@ -357,6 +396,7 @@ impl TaskStatusUi {
         }
         state.activity.clear();
         state.records.clear();
+        state.records_stale = false;
     }
 }
 pub fn activity_from_event(event: &ManagedChildEvent) -> Option<String> {

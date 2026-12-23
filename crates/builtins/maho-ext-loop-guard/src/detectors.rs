@@ -419,4 +419,22 @@ mod tests {
         let result = (gate.admit(&detection), gate.admit(&detection));
         assert_eq!(result, (true, false));
     }
+    #[test]
+    fn discovery_run_fires() {
+        let mut tracker = ToolCallTracker::default();
+        for _ in 0..3 {
+            tracker.record(
+                "mcp_list_resources",
+                Some(&serde_json::json!({"server":"srv"})),
+            );
+        }
+        for _ in 0..3 {
+            tracker.record("mcp_list_resources", None);
+        }
+        let result = detect_discovery_run(tracker.records());
+        assert!(matches!(
+            result,
+            Some(LoopGuardDetection::Discovery { count: 3, .. })
+        ));
+    }
 }

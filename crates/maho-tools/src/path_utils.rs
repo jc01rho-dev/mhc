@@ -186,15 +186,30 @@ pub fn resolve_to_cwd(path: &str, cwd: &Path) -> PathBuf {
     }
     result
 }
-pub async fn path_exists(path: &Path) -> bool {
-    tokio::fs::metadata(path).await.is_ok()
+/// Whether `path` exists. A filesystem that does not answer is not an absence: the stall propagates so the
+/// caller stops probing instead of waiting again or reading it as "missing" (senpi#6736).
+pub async fn path_exists(path: &Path) -> Result<bool, ToolError> {
+    match maho_machine_ops::lookup_answered(
+        tokio::fs::metadata(path),
+        path,
+        None,
+        maho_machine_ops::FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(true),
+        // An answered lookup keeps the old `metadata(...).is_ok()` absence semantics for every io error.
+        Ok(Err(_)) => Ok(false),
+        // The filesystem left the lookup unanswered (no abort signal is threaded into the local probes).
+        Err(machine) => Err(ToolError::Message(machine.message)),
+    }
 }
-pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> PathBuf {
+pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
     let mut path = path.to_owned();
     let resolved = loop {
         let resolved = resolve_to_cwd(&path, cwd);
-        if path_exists(&resolved).await {
-            return resolved;
+        if path_exists(&resolved).await? {
+            return Ok(resolved);
         }
         match unquoted_path(&path) {
             Some(unquoted) => path = unquoted,
@@ -214,11 +229,11 @@ pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> PathBuf {
         nfd.replace('\'', "\u{2019}"),
     ] {
         let candidate = PathBuf::from(candidate);
-        if candidate != resolved && path_exists(&candidate).await {
-            return candidate;
+        if candidate != resolved && path_exists(&candidate).await? {
+            return Ok(candidate);
         }
     }
-    resolved
+    Ok(resolved)
 }
 fn unquoted_path(path: &str) -> Option<String> {
     let path = path.trim();
@@ -294,19 +309,188 @@ pub async fn refuse_special_file(
     display_path: &str,
     verb: &str,
 ) -> Result<(), ToolError> {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) if !metadata.is_file() && !metadata.is_dir() => {
+    match maho_machine_ops::lookup_answered(
+        tokio::fs::metadata(path),
+        path,
+        None,
+        maho_machine_ops::FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+    {
+        Ok(Ok(metadata)) if !metadata.is_file() && !metadata.is_dir() => {
             Err(ToolError::Message(format!(
                 "Could not {verb} file: {display_path}. It is a special file, not a regular file."
             )))
         }
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(machine_op_error_to_tool_error(error)),
+    }
+}
+
+/// Map a machine-op error onto a tool error, preserving the io-error kind that callers branch on
+/// (missing vs permission) and the identity-refusal message verbatim.
+pub fn machine_op_error_to_tool_error(error: maho_machine_ops::MachineOpError) -> ToolError {
+    use maho_machine_ops::OpErrorCode;
+    match error.code {
+        OpErrorCode::PolicyDenied => ToolError::Message(error.message),
+        OpErrorCode::Aborted => ToolError::Aborted,
+        _ if error.is_filesystem_not_answering() => ToolError::Message(error.message),
+        _ => ToolError::Io(machine_io_error(error)),
+    }
+}
+
+fn machine_io_error(error: maho_machine_ops::MachineOpError) -> std::io::Error {
+    use maho_machine_ops::OpErrorCode;
+    if let Some(raw) = error.raw_os_error {
+        return std::io::Error::from_raw_os_error(raw);
+    }
+    let kind = error.io_kind.unwrap_or(match error.code {
+        OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+        OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+        _ => std::io::ErrorKind::Other,
+    });
+    std::io::Error::new(kind, error.message)
+}
+
+/// Convert a machine-op error to a tool error labelled the way Node's `fs` reports `syscall` on
+/// `path`, while leaving identity refusals, aborts and unanswered filesystem lookups distinct.
+pub fn machine_op_error_to_node_tool_error(
+    error: maho_machine_ops::MachineOpError,
+    syscall: &str,
+    path: &Path,
+) -> ToolError {
+    match machine_op_error_to_tool_error(error) {
+        ToolError::Io(error) => {
+            ToolError::Io(crate::definition::node_fs_error(error, syscall, path))
+        }
+        other => other,
+    }
+}
+
+/// Refuse a protected device identity file before a local read/write/edit opens it (senpi#7528). The
+/// `IDENTITY_FILE_REFUSED <name>` refusal is returned unchanged so it reaches the model as-is; other guard
+/// outcomes (a missing path, or a permission probe the tool's own open reports) fail open to the existing handling.
+pub async fn refuse_identity_file(path: &Path) -> Result<(), ToolError> {
+    let Err(error) = maho_machine_ops::check_identity_access(path).await else {
+        return Ok(());
+    };
+    if error.is_filesystem_not_answering() || error.code == maho_machine_ops::OpErrorCode::Aborted {
+        return Err(machine_op_error_to_tool_error(error));
+    }
+    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied
+        && error.message.starts_with("IDENTITY_FILE_REFUSED")
+    {
+        return Err(ToolError::Message(error.message));
+    }
+    Ok(())
+}
+
+/// Run a local read-only lookup under the filesystem answer deadline (senpi#6736): an answered lookup
+/// keeps its own io error (relabelled like Node's `fs`), while an unanswered one fails with the deadline
+/// message naming the path instead of hanging or being read as an absence.
+pub(crate) async fn bounded_lookup<T>(
+    syscall: &str,
+    path: &Path,
+    lookup: impl std::future::Future<Output = std::io::Result<T>>,
+) -> Result<T, ToolError> {
+    match maho_machine_ops::lookup_answered(
+        lookup,
+        path,
+        None,
+        maho_machine_ops::FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+    {
+        Ok(result) => result.map_err(|error| {
+            ToolError::from(crate::definition::node_fs_error(error, syscall, path))
+        }),
+        Err(machine) => Err(ToolError::Message(machine.message)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{file_url_to_path, normalize_windows_shell_path, resolve_read_path_async};
+
+    #[test]
+    fn machine_errors_keep_their_io_kind_and_distinct_refusals() {
+        use crate::definition::ToolError;
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let error = super::machine_op_error_to_tool_error(
+                maho_machine_ops::MachineOpError::from(std::io::Error::new(kind, "failed")),
+            );
+            match error {
+                ToolError::Io(error) => assert_eq!(error.kind(), kind),
+                other => panic!("expected io error for {kind:?}, got {other:?}"),
+            }
+        }
+        let refused = super::machine_op_error_to_tool_error(
+            maho_machine_ops::MachineOpError::policy_denied("IDENTITY_FILE_REFUSED /tmp/id"),
+        );
+        assert!(
+            matches!(refused, ToolError::Message(message) if message.starts_with("IDENTITY_FILE_REFUSED "))
+        );
+        let unanswered = super::machine_op_error_to_tool_error(
+            maho_machine_ops::MachineOpError::from(maho_machine_ops::FilesystemNotAnsweringError {
+                path: std::path::PathBuf::from("/held"),
+                deadline_ms: 20,
+            }),
+        );
+        assert!(matches!(unanswered, ToolError::Message(_)));
+        let aborted =
+            super::machine_op_error_to_tool_error(maho_machine_ops::MachineOpError::aborted());
+        assert!(matches!(aborted, ToolError::Aborted));
+    }
+
+    #[test]
+    fn node_tool_error_uses_the_preserved_kind_and_path() {
+        use crate::definition::ToolError;
+        let path = std::path::Path::new("/tmp/missing");
+        let error = super::machine_op_error_to_node_tool_error(
+            maho_machine_ops::MachineOpError::from(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "failed",
+            )),
+            "open",
+            path,
+        );
+        let ToolError::Io(error) = error else {
+            panic!("node conversion keeps io errors");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        let message = error.to_string();
+        assert!(message.starts_with("ENOTDIR"), "{message}");
+        assert!(message.contains("/tmp/missing"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_of_a_directory_keeps_eisdir() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(directory.path().join("folder")).expect("mkdir");
+        let tool = crate::edit::create_edit_tool_definition(
+            directory.path().to_path_buf(),
+            crate::edit::EditToolOptions::default(),
+        );
+        let error = (tool.execute)(crate::definition::ToolCall {
+            id: "edit-directory",
+            params: serde_json::json!({
+                "path": "folder",
+                "edits": [{"oldText": "a", "newText": "b"}],
+            }),
+            signal: crate::definition::AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect_err("a directory is not editable");
+        assert!(error.to_string().contains("EISDIR"), "{error}");
+    }
 
     #[tokio::test]
     async fn literal_single_quoted_path_wins_when_both_files_exist() -> std::io::Result<()> {
@@ -316,7 +500,9 @@ mod tests {
         std::fs::write(&literal, "literal")?;
         std::fs::write(directory.path().join("name"), "unquoted")?;
         // When
-        let resolved = resolve_read_path_async("'name'", directory.path()).await;
+        let resolved = resolve_read_path_async("'name'", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, literal);
         Ok(())
@@ -331,7 +517,9 @@ mod tests {
         std::fs::write(&literal, "literal")?;
         std::fs::write(directory.path().join("name"), "unquoted")?;
         // When
-        let resolved = resolve_read_path_async("\"name\"", directory.path()).await;
+        let resolved = resolve_read_path_async("\"name\"", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, literal);
         Ok(())
@@ -350,7 +538,9 @@ mod tests {
             "\"'file name'\"",
         ] {
             // When
-            let resolved = resolve_read_path_async(input, directory.path()).await;
+            let resolved = resolve_read_path_async(input, directory.path())
+                .await
+                .expect("a path that answers resolves");
             // Then
             assert_eq!(resolved, expected, "input: {input}");
         }
@@ -368,7 +558,9 @@ mod tests {
             "quoted variant",
         )?;
         // When
-        let resolved = resolve_read_path_async("'Capture d'ecran.png'", directory.path()).await;
+        let resolved = resolve_read_path_async("'Capture d'ecran.png'", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, expected);
         Ok(())
@@ -379,7 +571,9 @@ mod tests {
         // Given
         let directory = tempfile::tempdir()?;
         // When
-        let resolved = resolve_read_path_async("\"'missing'\"", directory.path()).await;
+        let resolved = resolve_read_path_async("\"'missing'\"", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, directory.path().join("missing"));
         Ok(())

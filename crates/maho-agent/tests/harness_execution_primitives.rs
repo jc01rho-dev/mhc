@@ -26,6 +26,8 @@ fn user(content: &str, timestamp: i64) -> AgentMessage {
         content: UserContent::Text(content.to_owned()),
         timestamp,
         client_message_id: None,
+        client_turn_id: None,
+        details: None,
     }))
 }
 

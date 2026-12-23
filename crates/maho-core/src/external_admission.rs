@@ -89,6 +89,16 @@ impl InputHold {
     pub fn end(&self) {
         self.finish(false);
     }
+    /// Removes this hold without firing `on_inputs_settled` yet; returns whether the removal
+    /// emptied the hold table so the caller can notify once paired guards release.
+    pub fn end_quietly(&self) -> bool {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = s.holds.shift_remove(&self.id).is_some();
+        changed && s.holds.is_empty()
+    }
     fn finish(&self, accepted: bool) {
         let listeners = {
             let mut s = self
@@ -184,6 +194,18 @@ impl ExternalAdmission {
             .holds
             .is_empty()
     }
+
+    /// senpi `hasPendingDeliveries`: a queued or restored delivery is still waiting.
+    pub fn has_pending_deliveries(&self) -> bool {
+        let ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ledger.pending.values().any(|lane| !lane.is_empty()) {
+            return true;
+        }
+        ledger.restored.values().any(|owned| owned())
+    }
     pub fn begin_input(&self, command: bool, submitted_by_command: bool) -> InputHold {
         let mut s = self
             .input
@@ -212,6 +234,21 @@ impl ExternalAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .listeners
             .push(listener);
+    }
+    pub fn notify_inputs_settled(&self) {
+        let listeners = {
+            let s = self
+                .input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !s.holds.is_empty() {
+                return;
+            }
+            s.listeners.clone()
+        };
+        for l in listeners {
+            l();
+        }
     }
     pub fn begin_turn(&self) {
         self.ledger

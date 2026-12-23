@@ -349,6 +349,7 @@ impl TestTaskPort for FakeTaskManager {
             status: record.status,
             name: node_id.clone(),
             resolved_model: None,
+            route: None,
             queue_position: options.queued.contains(node_id).then_some(3),
             name_warning: None,
         };

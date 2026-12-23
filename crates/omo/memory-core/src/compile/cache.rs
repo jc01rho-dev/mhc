@@ -200,6 +200,7 @@ impl MemoryBlockCache {
 
     /// The block of `revision` at `as_of_ms`, from the persisted store when an earlier process
     /// stored the block of the same expiry slot, compiled (and stored, unless degraded) otherwise.
+    /// The boolean reports whether the compile degraded (a caller must not cache it in memory).
     fn compile_stored(
         &self,
         repo: &GitMemoryRepo,
@@ -207,21 +208,25 @@ impl MemoryBlockCache {
         revision: &str,
         options: &CompileMemoryBlockOptions,
         as_of_ms: i64,
-    ) -> Result<CompiledBlock, CompileError> {
+    ) -> Result<(CompiledBlock, bool), CompileError> {
         let store = self.store_within(&repo.dir);
         let key = self.persist_key(revision, name)?;
         if let Some(stored) = store.as_ref().and_then(|store| store.get_block(&key))
             && stored.slot == expiry_slot(&stored.expiries, as_of_ms)
         {
-            return Ok(CompiledBlock {
-                block: stored.block,
-                expiries: stored.expiries,
-            });
+            return Ok((
+                CompiledBlock {
+                    block: stored.block,
+                    expiries: stored.expiries,
+                },
+                false,
+            ));
         }
         *self.computing.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         let result = compile_memory_block_with_reads(repo, Some(revision), options, as_of_ms);
         let result = result.map(|compiled| {
-            if !compiled.degraded.is_empty() {
+            let degraded = !compiled.degraded.is_empty();
+            if degraded {
                 if let Some(report) = &self.options.on_degraded {
                     report(&repo.dir, revision, &compiled.degraded);
                 }
@@ -235,10 +240,13 @@ impl MemoryBlockCache {
                     },
                 );
             }
-            CompiledBlock {
-                block: compiled.block,
-                expiries: compiled.expiries,
-            }
+            (
+                CompiledBlock {
+                    block: compiled.block,
+                    expiries: compiled.expiries,
+                },
+                degraded,
+            )
         });
         *self.computing.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         self.settled_signal.notify_all();
@@ -368,14 +376,23 @@ impl MemoryBlockCache {
                 self.compile_stored(repo, &format!("block:{key}"), revision, options, at)
             }
             None => compile_memory_block_with_reads(repo, None, options, at).map(|result| {
-                CompiledBlock {
-                    block: result.block,
-                    expiries: result.expiries,
-                }
+                (
+                    CompiledBlock {
+                        block: result.block,
+                        expiries: result.expiries,
+                    },
+                    !result.degraded.is_empty(),
+                )
             }),
         };
         match compiled {
-            Ok(compiled) => {
+            Ok((compiled, degraded)) => {
+                // A degraded block serves this caller only and leaves the cache entry untouched
+                // (no slot, no expiries: a failed read drops that file's expiry instant), so the
+                // next compile of the same revision retries.
+                if degraded {
+                    return Ok(compiled);
+                }
                 let mut guard = self
                     .entries
                     .lock()

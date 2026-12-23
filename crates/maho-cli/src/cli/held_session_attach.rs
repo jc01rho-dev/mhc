@@ -211,6 +211,7 @@ async fn attach_prompts(
         .map(|text| AttachPrompt {
             text: text.clone(),
             images: Vec::new(),
+            media: Vec::new(),
         })
         .collect();
     if parsed.file_args.is_empty() {
@@ -219,6 +220,7 @@ async fn attach_prompts(
             out.push(AttachPrompt {
                 text: first.clone(),
                 images: Vec::new(),
+                media: Vec::new(),
             });
         }
         out.extend(rest);
@@ -228,6 +230,7 @@ async fn attach_prompts(
     let mut out = vec![AttachPrompt {
         text: format!("{}{}", processed.text, first.map_or("", String::as_str)),
         images: processed.images,
+        media: processed.content,
     }];
     out.extend(rest);
     Ok(out)
@@ -346,6 +349,7 @@ mod tests {
                 prompts: vec![AttachPrompt {
                     text: "hi".into(),
                     images: Vec::new(),
+                    media: Vec::new(),
                 }],
             })
         );
@@ -361,6 +365,23 @@ mod tests {
             panic!("expected refusal");
         };
         assert!(msg.contains("--model claude* names no provider"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_session_mcp_config_for_a_held_session() {
+        let args = Args {
+            unknown_flags: std::collections::BTreeMap::from([(
+                "mcp-config".to_owned(),
+                super::super::args::FlagValue::String("/tmp/goat-mcp.json".to_owned()),
+            )]),
+            ..Default::default()
+        };
+        let refused = held_session_attach_plan(&args, Path::new("."), Some(false))
+            .await
+            .expect("refused");
+        assert!(
+            matches!(refused, HeldSessionAttachPlan::Refusal(ref msg) if msg.contains("--mcp-config"))
+        );
     }
 
     #[tokio::test]

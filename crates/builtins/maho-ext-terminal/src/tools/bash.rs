@@ -88,6 +88,10 @@ pub async fn execute_configured_bash(
 /// context sets them.
 pub const SESSION_SPAWN_DELETIONS: &[&str] =
     &["PI_SESSION_CWD", "PI_GOAL_STORE_FILE", "OMO_BROWSER_ENGINE"];
+/// bash.ts `sessionSpawnContext` (senpi#8946): neither launch mode has a reader for an implicit pager, so an unset
+/// `PAGER`/`GIT_PAGER` defaults to `cat` in the base environment. An explicit value, empty included, is kept, and the
+/// session overrides still apply on top.
+pub const UNSET_PAGER_DEFAULTS: &[(&str, &str)] = &[("PAGER", "cat"), ("GIT_PAGER", "cat")];
 /// The `PI_*` variables a spawned command sees about its session (upstream `sessionEnvOverrides`): the session id,
 /// cwd, goal store, session file, model, reasoning level and browser engine of the call's context.
 pub fn session_env_overrides(
@@ -226,6 +230,21 @@ pub async fn execute_configured_bash_with_launch(
         dimension("cols", settings.default_cols as u16),
         dimension("rows", settings.default_rows as u16),
     );
+    // Both PTY launch paths: `options.env` holds the whole base environment (`get_shell_env()` or the launch's map),
+    // so a pager absent from it is unset for the command.
+    for (key, value) in UNSET_PAGER_DEFAULTS {
+        // Windows environment names are case-insensitive, so a lower-case pager name is the same variable.
+        let present = options.env.iter().any(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name.as_str() == *key
+            }
+        });
+        if !present {
+            options = options.env(*key, *value);
+        }
+    }
     if launch.is_none() {
         // bash.ts `sessionSpawnContext`: explicit deletions of the inherited session paths survive
         // backends that merge overrides with the host environment; the session overrides set them again.
@@ -844,12 +863,131 @@ mod tests {
         assert!(!marker.exists());
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
-    /// terminal-bash-tool-output.test.ts: foreground commands get the non-interactive environment.
+    #[cfg(unix)]
+    struct AdmittingBarrier;
+    #[cfg(unix)]
+    impl super::super::context::TerminalLaunchBarrier for AdmittingBarrier {
+        fn admit(
+            &self,
+            _session: super::super::context::TerminalLaunchSession,
+        ) -> super::super::context::TerminalBarrierFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    /// A launch whose base environment (upstream `ctx.getEnv()`) is the process environment without `PAGER` and
+    /// `GIT_PAGER`, with `set` applied: the pager assertions never depend on the host's own pager.
+    #[cfg(unix)]
+    fn launch_env(
+        dir: &std::path::Path,
+        set: &[(&str, &str)],
+    ) -> super::super::context::TerminalChildLaunch {
+        let mut env: std::collections::BTreeMap<String, String> = std::env::vars()
+            .filter(|(key, _)| key != "PAGER" && key != "GIT_PAGER")
+            .collect();
+        for (key, value) in set {
+            env.insert((*key).to_owned(), (*value).to_owned());
+        }
+        super::super::context::TerminalChildLaunch {
+            barrier: Arc::new(AdmittingBarrier),
+            env,
+            cwd: dir.to_path_buf(),
+        }
+    }
+    /// terminal-bash-tool-output.test.ts: foreground commands get the non-interactive environment, and unset
+    /// pagers default to cat.
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_commands_get_the_non_interactive_environment() {
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
-        let result = execute_bash(manager.clone(), call(json!({"command":"printf '%s|%s|%s|%s|%s|%s' \"$NO_COLOR\" \"$TERM\" \"$PAGER\" \"$GH_PAGER\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\"","timeout":10}))).await.unwrap();
-        assert_eq!(text_of(&result), "1|dumb|cat|cat|true|0");
+        let dir = tempfile::tempdir().unwrap();
+        let launch = launch_env(dir.path(), &[("TERM", "xterm-256color")]);
+        let result = execute_configured_bash_with_launch(
+            manager.clone(),
+            call(json!({"command":"printf '%s|%s|%s|%s|%s|%s|%s' \"$NO_COLOR\" \"$TERM\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\"","timeout":10})),
+            None,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            None,
+            Some(&launch),
+        )
+        .await
+        .unwrap();
+        assert!(
+            text_of(&result).contains("1|dumb|cat|cat|cat|true|0"),
+            "{}",
+            text_of(&result)
+        );
+        crate::manager::teardown_shared(&manager).await.unwrap();
+    }
+    /// senpi#8946: an explicit pager, including an empty string, takes precedence over the default.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_pager_choices_are_kept_independently() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let dir = tempfile::tempdir().unwrap();
+        for (set, expected) in [
+            (&[("PAGER", "custom")][..], "custom|cat"),
+            (&[("GIT_PAGER", "")][..], "cat|"),
+        ] {
+            let launch = launch_env(dir.path(), set);
+            let result = execute_configured_bash_with_launch(
+                manager.clone(),
+                call(json!({"command":"set -u; printf '%s|%s' \"$PAGER\" \"$GIT_PAGER\"","timeout":10})),
+                None,
+                &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+                None,
+                Some(&launch),
+            )
+            .await
+            .unwrap();
+            assert_eq!(text_of(&result).trim(), expected);
+        }
+        crate::manager::teardown_shared(&manager).await.unwrap();
+    }
+    /// senpi#8946: the background command must also exit without a pager waiting for input, while its terminal and
+    /// git prompt settings stay the user's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_pagers_default_while_terminal_and_git_prompt_settings_stay() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let launch = launch_env(
+            dir.path(),
+            &[
+                ("TERM", "xterm-256color"),
+                ("GIT_EDITOR", "nvim"),
+                ("GIT_TERMINAL_PROMPT", "1"),
+            ],
+        );
+        let result = execute_configured_bash_with_launch(
+            manager.clone(),
+            call(json!({"command":"printf 'TERM=%s GIT_EDITOR=%s GIT_TERMINAL_PROMPT=%s PAGER=%s GIT_PAGER=%s' \"$TERM\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\" \"$PAGER\" \"$GIT_PAGER\"","run_in_background":true})),
+            None,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            None,
+            Some(&launch),
+        )
+        .await
+        .unwrap();
+        let id = result.details.as_ref().unwrap()["bash_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        tokio::time::timeout(Duration::from_secs(5), wait_exit(exit))
+            .await
+            .unwrap()
+            .unwrap();
+        let output = manager
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .full_output()
+            .unwrap();
+        assert_eq!(
+            format_terminal_tool_output(&output).text.trim(),
+            "TERM=xterm-256color GIT_EDITOR=nvim GIT_TERMINAL_PROMPT=1 PAGER=cat GIT_PAGER=cat"
+        );
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
     /// ...and background sessions keep the inherited environment (no non-interactive overrides).

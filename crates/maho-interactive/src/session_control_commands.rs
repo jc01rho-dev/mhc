@@ -189,11 +189,32 @@ pub async fn run_control_command(
                 })),
             ))
         }
-        "list_sessions" => Some(success(
-            id,
-            kind,
-            Some(json!({"sessions": [session_row(session)]})),
-        )),
+        "list_sessions" => {
+            let row = session_row(session);
+            let rows = vec![row];
+            let cwds: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect();
+            let locations = maho_rpc::session_worktree::session_worktrees(&cwds).await;
+            let observed: Vec<Value> = rows
+                .into_iter()
+                .map(|mut r| {
+                    if let Some(cwd) = r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned)
+                        && let Some(f) = locations.get(&cwd)
+                    {
+                        if let Some(w) = &f.worktree {
+                            r["worktree"] = w.clone().into();
+                        }
+                        if let Some(b) = &f.branch {
+                            r["branch"] = b.clone().into();
+                        }
+                    }
+                    r
+                })
+                .collect();
+            Some(success(id, kind, Some(json!({"sessions": observed}))))
+        }
         "get_state" => {
             let mut state = maho_rpc::connection_handler::build_rpc_session_state(session, None);
             if let Some(state) = state.as_object_mut() {
@@ -304,10 +325,7 @@ fn session_row(session: &AgentSession) -> Value {
                 .header()
                 .and_then(|header| header.get("timestamp").cloned())
                 .unwrap_or(Value::Null),
-            manager
-                .entries()
-                .last()
-                .and_then(|entry| entry.get("timestamp").cloned()),
+            manager.last_entry_timestamp().cloned(),
         )
     });
     json!({

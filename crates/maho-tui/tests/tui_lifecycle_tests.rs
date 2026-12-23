@@ -6,9 +6,12 @@ use std::rc::Rc;
 
 use maho_tui::components::text::Text;
 use maho_tui::process_env::with_overrides;
+use maho_tui::program_status::{ProgramStatus, ProgramStatusState, encode_program_status};
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::terminal_colors::{RgbColor, TerminalColorScheme};
-use maho_tui::tui::{Component, TuiBase};
+use maho_tui::tui::{
+    Component, TuiBase, frame_line_bytes, leaves_default_state, row_from_default_state,
+};
 use maho_tui::tui_alt_screen::TuiAltScreen;
 
 #[derive(Default)]
@@ -239,4 +242,190 @@ fn alt_screen_focus_out_drops_an_active_drag_selection() {
     assert!(alt.has_active_selection());
     assert!(alt.handle_mouse_input("\x1b[O", 2, &mut terminal));
     assert!(!alt.has_active_selection());
+}
+
+struct LinesComponent(Rc<RefCell<Vec<String>>>);
+
+impl Component for LinesComponent {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        self.0.borrow().clone()
+    }
+}
+
+#[test]
+fn frame_line_bytes_track_cjk_tail_replacements_growth_shrink_and_stop() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let lines = Rc::new(RefCell::new(vec![
+        "한글 첫 줄".to_owned(),
+        "漢字 둘째 줄".to_owned(),
+    ]));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+
+    let frames = [
+        vec!["한글 첫 줄", "漢字 둘째 줄"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 가"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 나다라 漢"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 나다라 漢", "새 줄 🙂"],
+        vec!["한글 첫 줄"],
+    ];
+    for frame in frames {
+        *lines.borrow_mut() = frame.into_iter().map(str::to_owned).collect();
+        base.do_render(&mut terminal);
+        let expected: usize = base
+            .state
+            .borrow()
+            .previous_lines
+            .iter()
+            .map(|line| frame_line_bytes(line))
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(base.previous_lines_bytes(), expected);
+    }
+
+    base.reset_for_stop();
+    assert_eq!(base.previous_lines_bytes(), 0);
+}
+
+#[test]
+fn unchanged_prefix_reuses_the_held_total() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let initial: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+    let lines = Rc::new(RefCell::new(initial));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    base.do_render(&mut terminal);
+
+    lines.borrow_mut()[9] = "line 9 updated 한글 🙂".to_owned();
+    base.do_render(&mut terminal);
+    let expected: usize = base
+        .state
+        .borrow()
+        .previous_lines
+        .iter()
+        .map(|line| frame_line_bytes(line))
+        .sum();
+    assert_eq!(base.previous_lines_bytes(), expected);
+}
+
+fn working_status() -> ProgramStatus {
+    ProgramStatus {
+        state: ProgramStatusState::Working,
+        kind: None,
+        message: None,
+    }
+}
+
+#[test]
+fn program_status_writes_each_change_once_and_restores_a_transient_status_after_a_prompt() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let working = working_status();
+    let working_sequence = encode_program_status(Some(&working), Some("omo"));
+
+    base.set_program_status(Some(&working), Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, working_sequence);
+    // The same report is not published twice.
+    base.set_program_status(Some(&working), Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, working_sequence);
+
+    let lines = Rc::new(RefCell::new(vec!["\x1b]133;A\x07> prompt".to_owned()]));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal
+            .out
+            .contains(&format!("{working_sequence}\x1b[?7h\x1b[?2026l")),
+        "a frame that writes a prompt restores the transient working report: {:?}",
+        terminal.out
+    );
+    // A non-transient report is not restored by a prompt start.
+    let idle = ProgramStatus {
+        state: ProgramStatusState::Idle,
+        kind: None,
+        message: None,
+    };
+    let idle_sequence = encode_program_status(Some(&idle), Some("omo"));
+    base.set_program_status(Some(&idle), Some("omo"), &mut terminal);
+    lines.borrow_mut().push("\x1b]133;A\x07> next".to_owned());
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        !terminal.out.contains(&idle_sequence),
+        "only working and blocked records are transient: {:?}",
+        terminal.out
+    );
+
+    // Clearing writes once and is a no-op when nothing is active.
+    let clear = encode_program_status(None, Some("omo"));
+    terminal.out.clear();
+    base.set_program_status(None, Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, clear);
+    terminal.out.clear();
+    base.set_program_status(None, Some("omo"), &mut terminal);
+    assert!(terminal.out.is_empty());
+}
+
+#[test]
+fn take_program_status_from_keeps_the_report_without_rewriting_it() {
+    let mut previous = TuiBase::new();
+    let mut previous_terminal = RecordingTerminal::default();
+    let working = working_status();
+    let working_sequence = encode_program_status(Some(&working), Some("omo"));
+    previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
+    assert_eq!(previous_terminal.out, working_sequence);
+
+    let mut next = TuiBase::new();
+    let mut next_terminal = RecordingTerminal::default();
+    next.take_program_status_from(&mut previous);
+    next.set_program_status(Some(&working), Some("omo"), &mut next_terminal);
+    assert!(
+        next_terminal.out.is_empty(),
+        "the new renderer already holds the same report: {:?}",
+        next_terminal.out
+    );
+
+    // The previous renderer gave its record away, so setting the same status there writes again.
+    previous_terminal.out.clear();
+    previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
+    assert_eq!(previous_terminal.out, working_sequence);
+}
+
+#[test]
+fn row_from_default_state_drops_only_a_reset_that_changes_nothing() {
+    let reset = "\x1b[0m\x1b]8;;\x07";
+    assert_eq!(
+        row_from_default_state(&format!("plain text{reset}")),
+        "plain text"
+    );
+    assert_eq!(
+        row_from_default_state(&format!("\x1b[31mred{reset}")),
+        "\x1b[31mred\x1b[0m"
+    );
+    assert_eq!(
+        row_from_default_state(&format!("\x1b[31mred\x1b[0m{reset}")),
+        "\x1b[31mred\x1b[0m"
+    );
+    // A hyperlink or another escape keeps the whole segment reset.
+    let linked = format!("\x1b]8;;https://example.com\x07link\x1b]8;;\x07{reset}");
+    assert_eq!(row_from_default_state(&linked), linked);
+    assert!(leaves_default_state(&format!("plain{reset}"), false));
+    assert!(leaves_default_state("plain", true));
+    assert!(!leaves_default_state("plain", false));
+    assert!(!leaves_default_state("\x1b[31mred", true));
+    // Non-ASCII text carries UTF-8 continuation bytes in 0x80..=0x9F; only a C1 control is not text.
+    for text in ["한글 ── … ❯", "🚀 완료"] {
+        assert_eq!(row_from_default_state(&format!("{text}{reset}")), text);
+        assert!(leaves_default_state(text, true));
+    }
+    let c1 = format!("text\u{9b}31m{reset}");
+    assert_eq!(row_from_default_state(&c1), c1);
+    assert!(!leaves_default_state("text\u{9b}31m", true));
 }

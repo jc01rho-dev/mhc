@@ -9,6 +9,17 @@ use crate::session_holder_records::{SessionHolder, SessionHolderProbes, live_ses
 /// no id; any other failure (a directory where the path's parent should be, a permission denial) is an error the
 /// caller answers for itself, never a silent "no id" (senpi `sessionIdFromFile`, senpi#8102).
 pub fn session_id_from_file(session_file: &str) -> std::io::Result<Option<String>> {
+    Ok(session_header_from_file(session_file)?.and_then(|header| {
+        header
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }))
+}
+
+/// [`session_id_from_file`]'s header line itself (senpi `sessionHeaderFromFile`): a `session` entry naming a string id,
+/// so one read also yields its `timestamp`.
+pub fn session_header_from_file(session_file: &str) -> std::io::Result<Option<serde_json::Value>> {
     use std::io::BufRead;
     // Admission must not consume a pipe: its reader belongs to the session runtime.
     let metadata = match std::fs::metadata(session_file) {
@@ -24,12 +35,9 @@ pub fn session_id_from_file(session_file: &str) -> std::io::Result<Option<String
         let Some(entry) = crate::session_record::parse_entry_line(&line?) else {
             continue;
         };
-        let is_header = entry.get("type").and_then(serde_json::Value::as_str) == Some("session");
-        return Ok(entry
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|_| is_header)
-            .map(str::to_owned));
+        let is_header = entry.get("type").and_then(serde_json::Value::as_str) == Some("session")
+            && entry.get("id").is_some_and(serde_json::Value::is_string);
+        return Ok(is_header.then_some(entry));
     }
     Ok(None)
 }

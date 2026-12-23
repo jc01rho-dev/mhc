@@ -30,7 +30,9 @@ fn status_wire(status: MoveStatus) -> Value {
         MoveStatus::AcceptedRevoked => json!({"state":"accepted","revoked":true}),
         MoveStatus::Accepted => json!({"state":"accepted"}),
         MoveStatus::Declined { reason } => json!({"state":"declined","reason":reason.as_str()}),
-        MoveStatus::Failed { reason } => json!({"state":"failed","reason":reason.as_str()}),
+        MoveStatus::Failed { reason } => {
+            json!({"state":"failed","reason":reason.as_str(),"final":true})
+        }
     }
 }
 
@@ -504,7 +506,39 @@ async fn landed_when_fenced(ledger: &MoveLedger, error: &str) -> Option<Value> {
     Some(out)
 }
 
-pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Value) -> Value {
+#[derive(Debug)]
+struct MoveError {
+    message: String,
+    data: Option<serde_json::Value>,
+}
+impl From<String> for MoveError {
+    fn from(message: String) -> Self {
+        MoveError {
+            message,
+            data: None,
+        }
+    }
+}
+impl From<&str> for MoveError {
+    fn from(message: &str) -> Self {
+        MoveError {
+            message: message.to_owned(),
+            data: None,
+        }
+    }
+}
+
+/// One hosted session this host has open, as seen by `move_session` (senpi#8900): its file and who holds it open
+/// (`self` = the asking client's attachments, `other` = anyone else's).
+#[derive(Clone, Debug)]
+pub struct HostedOpenSession {
+    pub path: String,
+    pub session_id: String,
+    pub self_count: u64,
+    pub other_count: u64,
+}
+
+pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command: &Value) -> Value {
     if let Err(error) = validate_move_request(command) {
         return refusal_with_extra(command, "invalid_move_request", &error, None);
     }
@@ -526,7 +560,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
     let root = Path::new(agent_dir).join("session-moves");
     let ledger = MoveLedger::new(root.join("ledger"));
     let id = command["moveId"].as_str().unwrap_or_default();
-    let result: Result<Value, String> = async {
+    let result: Result<Value, MoveError> = async {
         match op {
             "prepare" => {
                 let cwd = command.get("cwd").and_then(Value::as_str).map(Path::new);
@@ -570,6 +604,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 })
                 .await
                 .map(wire)
+                .map_err(MoveError::from)
             }
             "identity" => {
                 let repo = if let Some(cwd) = command.get("cwd").and_then(Value::as_str) {
@@ -602,7 +637,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 .decline(id, DeclineReason::Cancelled)
                 .await
                 .map(wire)
-                .map_err(|error| error.to_string()),
+                .map_err(|error| MoveError::from(error.to_string())),
             "status" => {
                 let asked_buf: Option<(PathBuf, StatusFileKind)> = if let Some(sp) =
                     command.get("sessionPath").and_then(Value::as_str)
@@ -642,7 +677,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             }
             "export" => {
                 let path = &ordered_real_path(text(command, "sessionPath")?).await;
-                closed(hosted_paths, &path.to_string_lossy())?;
+                closed_with_data(hosted, &path.to_string_lossy())?;
                 let entries = load_entries(path).await;
                 if !matches!(
                     session_ownership(&entries),
@@ -662,7 +697,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 let state =
                     maho_core::session_move::extension_state::sealed_outgoing_state_dir(path, id)
                         .await?;
-                let guard = || closed(hosted_paths, &path.to_string_lossy());
+                let guard = || closed(hosted, &path.to_string_lossy());
                 let inline_max_bytes =
                     (command.get("inline").and_then(Value::as_bool) == Some(true)).then(|| {
                         command
@@ -723,7 +758,8 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             }
             "finish" => {
                 let path = &ordered_real_path(text(command, "sessionPath")?).await;
-                let guard = || closed(hosted_paths, &path.to_string_lossy());
+                closed_with_data(hosted, &path.to_string_lossy())?;
+                let guard = || closed(hosted, &path.to_string_lossy());
                 let answer =
                     maho_core::session_move::move_ledger::parse_move_status(&command["answer"])
                         .ok_or("invalid_move_request: invalid move answer")?;
@@ -813,7 +849,8 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             }
             "revoke" => {
                 let path = &ordered_real_path(text(command, "sessionPath")?).await;
-                let guard = || closed(hosted_paths, &path.to_string_lossy());
+                closed_with_data(hosted, &path.to_string_lossy())?;
+                let guard = || closed(hosted, &path.to_string_lossy());
                 maho_core::session_move::revoke::revoke_imported_move(
                     maho_core::session_move::revoke::RevokeMoveOptions {
                         session_file: path,
@@ -836,7 +873,8 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                     return Err(format!(
                         "{}: There is no session file at that path: the file is missing or has no session header.",
                         crate::session_move_wire::RPC_ERROR_NOT_A_SESSION_FILE
-                    ));
+                    )
+                    .into());
                 }
                 let (ownership, sealed_for_move) =
                     match session_ownership(&entries) {
@@ -889,9 +927,16 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             json!({"id":command["id"],"type":"response","command":"move_session","success":true,"data":data})
         }
         Err(error) => {
-            let (code, detail) = refusal_for(&error, op);
+            let (code, detail) = refusal_for(&error.message, op);
             let extra = if code == "move_fenced" {
-                landed_when_fenced(&ledger, &error).await
+                landed_when_fenced(&ledger, &error.message).await
+            } else if code == "session_open_here" {
+                error.data.or_else(|| {
+                    command
+                        .get("sessionPath")
+                        .and_then(Value::as_str)
+                        .and_then(|path| open_here_data(hosted, path))
+                })
             } else {
                 None
             };
@@ -987,15 +1032,46 @@ fn text<'a>(command: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("invalid_move_request: missing {key}"))
 }
 
-fn closed(hosted_paths: &[String], session_path: &str) -> Result<(), String> {
+fn closed(hosted: &[HostedOpenSession], session_path: &str) -> Result<(), String> {
     let target = std::fs::canonicalize(session_path).ok();
-    if hosted_paths.iter().any(|path| {
-        path == session_path
-            || target
-                .as_ref()
-                .is_some_and(|target| std::fs::canonicalize(path).ok().as_ref() == Some(target))
+    if hosted.iter().any(|entry| {
+        entry.path == session_path
+            || target.as_ref().is_some_and(|target| {
+                std::fs::canonicalize(&entry.path).ok().as_ref() == Some(target)
+            })
     }) {
         return Err("session_open_here: session is open on this host".into());
+    }
+    Ok(())
+}
+
+fn open_here_data(hosted: &[HostedOpenSession], session_path: &str) -> Option<Value> {
+    let target = std::fs::canonicalize(session_path).ok();
+    for entry in hosted {
+        if entry.path == session_path
+            || target.as_ref().is_some_and(|target| {
+                std::fs::canonicalize(&entry.path).ok().as_ref() == Some(target)
+            })
+        {
+            let data = crate::session_move_wire::RpcMoveOpenHereData {
+                holders: crate::session_move_wire::RpcMoveOpenHereHolders {
+                    self_count: entry.self_count,
+                    other: entry.other_count,
+                },
+                session_id: entry.session_id.clone(),
+            };
+            return Some(serde_json::to_value(data).unwrap_or(serde_json::Value::Null));
+        }
+    }
+    None
+}
+
+fn closed_with_data(hosted: &[HostedOpenSession], session_path: &str) -> Result<(), MoveError> {
+    if let Some(data) = open_here_data(hosted, session_path) {
+        return Err(MoveError {
+            message: "session_open_here: session is open on this host".into(),
+            data: Some(data),
+        });
     }
     Ok(())
 }
@@ -1008,6 +1084,79 @@ async fn load_entries(path: &Path) -> Vec<Value> {
 mod tests {
     use super::*;
     use maho_core::session_move::session_lock::HELD_HERE_STILL_STOPPING;
+
+    #[tokio::test]
+    async fn session_open_here_carries_holders() {
+        let hosted = vec![HostedOpenSession {
+            path: "/tmp/s.jsonl".to_owned(),
+            session_id: "sid-1".to_owned(),
+            self_count: 1,
+            other_count: 0,
+        }];
+        let resp = move_session(
+            "/tmp/agent",
+            &hosted,
+            &serde_json::json!({
+                "id": "1",
+                "op": "export",
+                "sessionPath": "/tmp/s.jsonl",
+                "moveId": "m-1",
+                "target": "device-b",
+            }),
+        )
+        .await;
+        assert_eq!(resp["success"], false);
+        assert_eq!(resp["error"], "session_open_here");
+        assert_eq!(resp["errorData"]["holders"]["self"], 1);
+        assert_eq!(resp["errorData"]["holders"]["other"], 0);
+        assert_eq!(resp["errorData"]["sessionId"], "sid-1");
+
+        let finish = move_session(
+            "/tmp/agent",
+            &hosted,
+            &serde_json::json!({
+                "id": "2",
+                "op": "finish",
+                "sessionPath": "/tmp/s.jsonl",
+                "moveId": "m-1",
+                "answer": {"state": "accepted"},
+            }),
+        )
+        .await;
+        assert_eq!(finish["success"], false);
+        assert_eq!(finish["error"], "session_open_here");
+        assert_eq!(finish["errorData"]["holders"]["self"], 1);
+        assert_eq!(finish["errorData"]["holders"]["other"], 0);
+        assert_eq!(finish["errorData"]["sessionId"], "sid-1");
+
+        let revoke = move_session(
+            "/tmp/agent",
+            &hosted,
+            &serde_json::json!({
+                "id": "3",
+                "op": "revoke",
+                "sessionPath": "/tmp/s.jsonl",
+                "moveId": "m-1",
+            }),
+        )
+        .await;
+        assert_eq!(revoke["success"], false);
+        assert_eq!(revoke["error"], "session_open_here");
+        assert_eq!(revoke["errorData"]["holders"]["self"], 1);
+        assert_eq!(revoke["errorData"]["holders"]["other"], 0);
+        assert_eq!(revoke["errorData"]["sessionId"], "sid-1");
+    }
+
+    #[test]
+    fn a_failed_move_record_is_answered_final_on_the_wire() {
+        let failed = MoveStatus::Failed {
+            reason: maho_core::session_move::move_ledger::FailReason::ImportFailed,
+        };
+        let expected = json!({"state": "failed", "reason": "import_failed", "final": true});
+        assert_eq!(status_wire(failed.clone()), expected);
+        assert_eq!(wire(MoveRecord::Status(failed)), expected);
+        assert!(status_wire(MoveStatus::Receiving).get("final").is_none());
+    }
 
     #[test]
     fn a_session_this_host_still_holds_is_refused_session_held_with_the_still_stopping_detail() {

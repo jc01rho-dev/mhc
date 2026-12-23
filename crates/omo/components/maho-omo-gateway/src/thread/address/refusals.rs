@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::thread::contracts_results::ThreadStatus;
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
+use crate::thread::operation_errors::thread_operation_failure;
 
 /// A refusal as the thread tools answer it: a taxonomy code, the message, the recovery step and the details.
 pub type ThreadRefusal = Box<ThreadToolFailure>;
@@ -47,8 +48,40 @@ pub fn refusal(
     next_action: impl Into<String>,
     details: Option<Value>,
 ) -> ThreadRefusal {
-    Box::new(thread_tool_failure(code, message, next_action, details))
+    Box::new(thread_operation_failure(
+        code,
+        message,
+        next_action,
+        details,
+    ))
 }
+
+/// The recovery step of every refusal that found one session on more than one device.
+pub const DEVICE_ADDRESS_HINT: &str =
+    "Address the session on one device with <device>/<session id>.";
+
+/// The account listing (or device list) that could not be reached (upstream `listingFailure`): `device_unavailable`
+/// with the reason, and the device when one is named. `message` defaults upstream to [`LISTING_UNREACHABLE`].
+pub fn listing_failure(
+    reason: impl Into<String>,
+    message: impl Into<String>,
+    device: Option<&str>,
+) -> ThreadToolFailure {
+    let mut details = Map::new();
+    if let Some(device) = device {
+        details.insert("device".to_owned(), Value::String(device.to_owned()));
+    }
+    details.insert("reason".to_owned(), Value::String(reason.into()));
+    thread_operation_failure(
+        "device_unavailable",
+        message,
+        "Retry when the device service is reachable.",
+        Some(Value::Object(details)),
+    )
+}
+
+/// `listingFailure`'s default message.
+pub const LISTING_UNREACHABLE: &str = "The account's session listing could not be reached.";
 
 pub fn as_failure(refused: &ThreadToolFailure) -> ThreadToolFailure {
     refused.clone()
@@ -78,7 +111,7 @@ pub fn tool_refusal(
     let details_value = serde_json::to_value(&core.details).ok();
     let typed = core.typed.as_deref().unwrap_or_default();
     let failure = match (&core.details, core.reason) {
-        (RefusalDetails::Device { .. }, "no_device") => thread_tool_failure(
+        (RefusalDetails::Device { .. }, "no_device") => thread_operation_failure(
             "not_found",
             format!("No device named {typed} is signed in to this account."),
             format!("Pass a device name or id from candidates, or {LIST_ALL}."),
@@ -90,7 +123,7 @@ pub fn tool_refusal(
             } else {
                 ""
             };
-            thread_tool_failure(
+            thread_operation_failure(
                 "ambiguous_target",
                 format!(
                     "{} {online_prefix}devices are named {typed}; none was picked.",
@@ -100,7 +133,7 @@ pub fn tool_refusal(
                 details_value,
             )
         }
-        (RefusalDetails::Device { candidates, .. }, _) => thread_tool_failure(
+        (RefusalDetails::Device { candidates, .. }, _) => thread_operation_failure(
             "ambiguous_target",
             format!(
                 "{} devices have an id starting {typed}; none was picked.",
@@ -109,7 +142,7 @@ pub fn tool_refusal(
             "Pass more of the device id, or its name.",
             details_value,
         ),
-        (RefusalDetails::Offline { .. }, _) => thread_tool_failure(
+        (RefusalDetails::Offline { .. }, _) => thread_operation_failure(
             "device_offline",
             format!("Device {typed} is offline."),
             "Retry when that device is online; nothing was queued.",
@@ -123,7 +156,7 @@ pub fn tool_refusal(
                 ..
             },
             _,
-        ) => thread_tool_failure(
+        ) => thread_operation_failure(
             "device_unavailable",
             format!(
                 "Nothing matched on the devices that answered; {} did not answer this listing round.",
@@ -198,7 +231,7 @@ pub fn tool_refusal(
             if let Some(answered) = answered {
                 details_map.insert("answered".to_owned(), json!(answered));
             }
-            thread_tool_failure(
+            thread_operation_failure(
                 "device_unavailable",
                 format!(
                     "No device that answered{answered_clause} holds {what}; {}.",
@@ -216,7 +249,7 @@ pub fn tool_refusal(
                 device_name,
             },
             _,
-        ) => thread_tool_failure(
+        ) => thread_operation_failure(
             "device_unavailable",
             format!(
                 "This device has no connection to the account's other devices, so {} could not be asked for {thread}.",
@@ -239,7 +272,7 @@ pub fn tool_refusal(
             } else {
                 "this device's service cannot make the single probe that would tell"
             };
-            thread_tool_failure(
+            thread_operation_failure(
                 "device_unavailable",
                 format!(
                     "{} does not list {thread}, and {why}, so whether it still holds that session is unknown.",
@@ -257,7 +290,7 @@ pub fn tool_refusal(
                 ..
             },
             _,
-        ) => thread_tool_failure(
+        ) => thread_operation_failure(
             "not_found",
             format!(
                 "No thread {thread} on {}.",
@@ -332,4 +365,26 @@ where
     map.insert("candidates".to_owned(), Value::Array(candidates));
     error.details = Some(Value::Object(map));
     Box::new(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_failure_is_device_unavailable_with_the_reason_and_only_a_named_device() {
+        let plain = listing_failure("socket closed", LISTING_UNREACHABLE, None);
+        assert_eq!(plain.code.as_str(), "device_unavailable");
+        assert_eq!(plain.details, Some(json!({ "reason": "socket closed" })));
+
+        let named = listing_failure(
+            "timeout".to_owned(),
+            "This device's device service could not list the account's devices.",
+            Some("dev-a"),
+        );
+        assert_eq!(
+            named.details,
+            Some(json!({ "device": "dev-a", "reason": "timeout" }))
+        );
+    }
 }

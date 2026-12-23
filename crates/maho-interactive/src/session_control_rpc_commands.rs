@@ -508,6 +508,7 @@ fn subscribe(
             ));
         }
     };
+    status.prepare_snapshot(&attachments.status_source, &options);
     let subscribed = status.subscribe(
         &attachments.status_source,
         &attachments.status_delivery,
@@ -588,7 +589,8 @@ fn admit_prompt(context: &RpcCommandContext, command: &ControlCommand) -> Value 
 }
 
 /// Input fields a host honours that admission cannot: refused by name instead of silently dropped.
-const UNSERVED_INPUT_FIELDS: [&str; 7] = [
+const UNSERVED_INPUT_FIELDS: [&str; 8] = [
+    "content",
     "images",
     "thinkingLevel",
     "expandPromptTemplates",

@@ -42,17 +42,19 @@ pub struct ReceiptExtra {
 
 /// Writes one receipt after the durable artifact it describes. The artifact is the source of truth and
 /// the receipt is the readable view, so a failed write is reported and never fails the run.
+/// Returns whether the receipt was written; `false` only when the write failed.
 pub fn emit_memory_receipt(
     runtime_dir: &Path,
     input: &MemoryReceiptInput,
     port: Option<&dyn MemoryReceiptsPort>,
     warn: Option<&ReceiptWarning<'_>>,
-) {
+) -> bool {
     let default_port = DefaultReceiptsPort;
     let effective_port = port.unwrap_or(&default_port);
-    if let Err(error) = effective_port.append(runtime_dir, input)
-        && let Some(warn) = warn
-    {
+    let Err(error) = effective_port.append(runtime_dir, input) else {
+        return true;
+    };
+    if let Some(warn) = warn {
         let mut fields = BTreeMap::new();
         fields.insert("kind".to_string(), input.kind().to_string());
         fields.insert("event".to_string(), input.event().to_string());
@@ -62,6 +64,7 @@ pub fn emit_memory_receipt(
             &fields,
         );
     }
+    false
 }
 
 /// Generation is `ledger.started_at`, the one value both a live emitter and a later backfill can read.

@@ -87,7 +87,7 @@ pub struct RunChildExit {
     pub code: Option<i32>,
     pub signal: Option<String>,
     pub finished_at: String,
-    /// The bootstrap's clock had reached the hard deadline, so its own enforcement may have ended the child.
+    /// Either enforcer reached the hard deadline before the bootstrap recorded this exit.
     pub timed_out: bool,
 }
 pub fn run_outcome_matches_ledger(attempt: Option<u32>, outcome: &RunOutcome) -> bool {

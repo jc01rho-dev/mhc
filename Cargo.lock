@@ -3708,6 +3708,7 @@ dependencies = [
  "maho-isolation",
  "maho-lsp",
  "maho-lsp-daemon",
+ "maho-machine-ops",
  "maho-mcp-builtins",
  "maho-memory",
  "maho-memory-core",
@@ -3885,12 +3886,15 @@ dependencies = [
  "ignore",
  "indexmap",
  "jiff",
+ "libc",
+ "libproc",
  "maho-agent",
  "maho-ai",
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
+ "maho-machine-ops",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
@@ -3940,6 +3944,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]
@@ -4255,9 +4260,11 @@ version = "0.0.0"
 dependencies = [
  "icu_collator",
  "maho-ai",
+ "maho-core",
  "maho-ext-api",
  "maho-ext-host",
  "maho-interactive",
+ "maho-machine-ops",
  "maho-test-support",
  "maho-tools",
  "maho-tui",
@@ -5190,6 +5197,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex-syntax",
+ "same-file",
  "tempfile",
 ]
 
@@ -5672,6 +5680,8 @@ version = "0.0.0"
 dependencies = [
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "uiautomation",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -5914,6 +5924,7 @@ dependencies = [
  "maho-omo-call-budget",
  "maho-omo-config-core",
  "maho-omo-config-resolution",
+ "maho-omo-sdk-contract",
  "maho-rpc",
  "maho-test-support",
  "maho-thread-address-core",
@@ -6265,8 +6276,10 @@ dependencies = [
 name = "maho-omo-ulw-loop"
 version = "0.0.0"
 dependencies = [
+ "filetime",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-omo-config-core",
  "maho-omo-idle-injection",
  "maho-omo-start-work-continuation",
  "maho-test-support",
@@ -6367,6 +6380,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6766,6 +6780,7 @@ dependencies = [
 name = "maho-task"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-ext-api",
  "maho-gateway",
@@ -6916,6 +6931,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -6929,6 +6945,7 @@ dependencies = [
  "maho-agent",
  "maho-ai",
  "maho-grep",
+ "maho-machine-ops",
  "maho-process-env",
  "nix 0.28.0",
  "percent-encoding",

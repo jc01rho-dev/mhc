@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::layout_node::{
     LayoutComponent, LayoutNode, LayoutViewport, ScrollLayoutNode, ScrollLayoutState,
 };
-use crate::tui::{Component, Container, TuiMouseEvent, TuiMouseEventResult};
+use crate::tui::{Component, Container, RenderedFrame, TuiMouseEvent, TuiMouseEventResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollViewScrollbar {
@@ -364,13 +364,18 @@ impl ScrollView {
 
 impl Component for ScrollView {
     fn render(&mut self, width: usize) -> Vec<String> {
+        self.render_frame(width).into_lines()
+    }
+
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
         let content_width = self.get_content_width(width);
-        let lines = self.child.borrow_mut().render(content_width);
-        if content_width == width {
-            lines
-        } else {
-            lines.into_iter().map(|line| format!("{line} ")).collect()
+        let mut child_frame = self.child.borrow_mut().render_frame(content_width);
+        if content_width != width {
+            child_frame.append_column();
         }
+        let mut frame = RenderedFrame::new(Vec::new());
+        frame.append_child(child_frame, &self.child);
+        frame
     }
 
     fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {

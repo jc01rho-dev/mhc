@@ -99,6 +99,23 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
     }
 }
 
+/// Registers every history fold the session folds once while its file loads (senpi `foldAtLoad`):
+/// the core reducers, the builtin extensions' reducers and the persona record. Idempotent, so each
+/// entry point that can open a session file calls it before the open.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::register_load_folds();
+    maho_ext_gpt_apply_patch::extension::register_history_load_folds();
+    maho_ext_handoff_hint::index::register_history_load_folds();
+    maho_ext_builtin_loose::prompt_url_widget::register_history_load_folds();
+    maho_ext_ttsr::index::register_history_load_folds();
+    maho_rpc::session_persona::register_history_load_folds();
+    maho_core::session_history_reduce::fold_at_load(
+        maho_ext_tool_search::activation_history::activation_markers_key(),
+        maho_ext_tool_search::activation_history::activation_markers_initial,
+        maho_ext_tool_search::activation_history::activation_markers_add,
+    );
+}
+
 /// MIT profile: startup config notices (migration + load diagnostics), the config hot-reload watch,
 /// the session-start model profile and the LSP tools (`maho-lsp`, linking through the `mhc-lsp`
 /// daemon when it sits beside the executable), the subagent delegation tools (`maho-task`),
@@ -847,6 +864,60 @@ impl senpi_task::host::SenpiModelRegistry for Registry {
             .find(provider, model)
             .map(|model| serde_json::to_value(model).expect("model serialization"))
     }
+    // omo #16731/#16732: the task manager's spawn-plan recheck refreshes the live extension
+    // catalog through the host registry. The manager is synchronous and runs off the async tool
+    // runtime, so drive the async refresh on a short-lived current-thread worker, the same bridge
+    // the memory facts/reflection launchers use.
+    fn catalog_refresh_supported(&self) -> bool {
+        self.0.catalog_refresh_supported()
+    }
+    fn refresh_catalog_blocking(
+        &self,
+        options: senpi_task::host::CatalogRefreshOptions,
+    ) -> Result<senpi_task::host::CatalogRefreshReport, senpi_task::host::HostError> {
+        let registry = self.0.clone();
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(
+                    move || -> Result<maho_ai::models::ModelsRefreshResult, String> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())?;
+                        runtime.block_on(async move {
+                            let result = tokio::time::timeout(
+                                std::time::Duration::from_millis(15_000),
+                                registry.refresh(maho_ai::models::ModelsRefreshOptions {
+                                    allow_network: Some(options.allow_network),
+                                    force: Some(options.force),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "model catalog refresh timed out after 15000ms".to_string()
+                            })?
+                            .map_err(|failure| failure.message)?;
+                            Ok(result)
+                        })
+                    },
+                )
+                .join()
+        });
+        match joined {
+            Ok(Ok(result)) => Ok(senpi_task::host::CatalogRefreshReport {
+                errors: result
+                    .errors
+                    .into_iter()
+                    .map(|(provider, error)| (provider, error.message))
+                    .collect(),
+            }),
+            Ok(Err(message)) => Err(senpi_task::host::HostError { message }),
+            Err(_) => Err(senpi_task::host::HostError {
+                message: "catalog refresh worker panicked".to_string(),
+            }),
+        }
+    }
 }
 /// What one child task's cancel adds to the Task owner's `session_stop` answer (senpi#7084): a cancelled task is
 /// stopped; one that is gone, already finished or on another run epoch is no failure; a cancel that waits on the
@@ -1013,8 +1084,10 @@ impl Extension for Task {
                         .and_then(|value| value.as_str().map(str::to_owned))
                 };
                 let mut native = super::task_runners::with_inherited_permission_preset(native, explicit_preset);
-                let (config, live_config) = super::task_runners::live_omo_config(&ctx.cwd, &environment);
-                let allowed_config = live_config.clone();
+                let (config, live_config, dispatch_policy) =
+                    super::task_runners::live_omo_config(&ctx.cwd, &environment);
+                // `task.allowedProviders` is read fresh at every dispatch, not from the planner's 250 ms cache.
+                let allowed_config = dispatch_policy;
                 let allowed_providers: senpi_task::child_model_scope::AllowedProvidersGetter = Arc::new(move || {
                     senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config())
                 });
@@ -1315,6 +1388,9 @@ impl ExtensionActions for TaskActions {
     fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
         self.actions()?.get_all_tools()
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.actions()?.excluded_tool_names()
+    }
 }
 struct Codemode {
     parent: TaskParent,
@@ -1444,6 +1520,9 @@ impl ExtensionActions for RuntimeActions {
     }
     fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
         self.actions()?.get_all_tools()
+    }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.actions()?.excluded_tool_names()
     }
 }
 struct ToolSearch {
@@ -1579,21 +1658,24 @@ mod mcp_registry_tests {
 
     /// Attaches one connection that no runtime owns, so only a registry dispose removes it.
     fn connect(binding: &super::McpRegistryBinding, dir: &std::path::Path) {
-        binding.registry.attach(
-            "key",
-            u64::MAX,
-            || {
-                ServerConnection::new(
-                    "server",
-                    McpServerConfig::default(),
-                    None,
-                    Arc::new(Mutex::new(
-                        McpLogger::new("server", dir, None).expect("logger"),
-                    )),
-                )
-            },
-            false,
-        );
+        binding
+            .registry
+            .attach(
+                "key",
+                u64::MAX,
+                || {
+                    ServerConnection::new(
+                        "server",
+                        McpServerConfig::default(),
+                        None,
+                        Arc::new(Mutex::new(
+                            McpLogger::new("server", dir, None).expect("logger"),
+                        )),
+                    )
+                },
+                false,
+            )
+            .unwrap();
     }
 
     /// The reloading factory over `binding`, with the widget channel's receiver the caller keeps open.

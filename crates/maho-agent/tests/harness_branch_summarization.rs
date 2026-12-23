@@ -22,6 +22,8 @@ fn message(text: &str) -> AgentMessage {
         content: UserContent::Blocks(vec![ContentBlock::text(text)]),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
+        details: None,
     }))
 }
 

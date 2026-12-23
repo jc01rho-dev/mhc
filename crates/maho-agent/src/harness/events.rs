@@ -1751,6 +1751,8 @@ mod wire_tests {
                         content: maho_ai::types::UserContent::Text("hi".into()),
                         timestamp: 1,
                         client_message_id: None,
+                        client_turn_id: None,
+                        details: None,
                     },
                 )),
             },

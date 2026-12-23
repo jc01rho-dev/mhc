@@ -13,6 +13,23 @@ use super::errors::ThreadToolFailure;
 use super::types::{DeliveryWait, ReceiptOutcome};
 use super::worktree::thread_worktree::ThreadWorktree;
 
+/// The field a call made under the caller's own `idempotency_key` carries its receipt's expiry in (ISO time, #14951):
+/// until then a repeat under that key answers this result again and acts no second time (`tool_receipts::RECEIPT_HORIZON_MS`).
+/// Absent when the caller named no key.
+pub const RECEIPT_EXPIRES_AT_FIELD: &str = "receipt_expires_at";
+
+/// `result` with when its receipt expires (`expires_at`, epoch milliseconds) as the ISO time
+/// [`RECEIPT_EXPIRES_AT_FIELD`] carries: the answer to a call that named its key.
+pub fn with_receipt_expiry(mut result: serde_json::Value, expires_at: i64) -> serde_json::Value {
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            RECEIPT_EXPIRES_AT_FIELD.to_owned(),
+            serde_json::Value::String(super::remote::ports::iso_from_ms(expires_at)),
+        );
+    }
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ThreadDataError {
@@ -206,6 +223,16 @@ pub enum ThreadReadSource {
     SessionJsonl,
 }
 
+/// Why a read fell back to the file: the host's turn is busy, its host stopped answering, or the caller asked for a
+/// file cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadFileReadReason {
+    HostBusy,
+    HostNotAnswering,
+    FileCursor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadTranscriptItem {
     pub seq: i64,
@@ -290,6 +317,9 @@ pub struct ThreadReadOk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub source: ThreadReadSource,
+    /// Why this read came from the file rather than the live host, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ThreadFileReadReason>,
     /// The approval mode the live session runs in (FAP's preset in use, #15931), for a thread on this device; absent
     /// on a file read, a read of another device's thread, or when the engine says none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +425,33 @@ pub struct ThreadInterruptOk {
     pub background: ThreadInterruptBackground,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// Why `thread_restart` left the thread as it was: this device's thread already runs the installed engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRestartReason {
+    AlreadyCurrent,
+}
+
+/// #15901 `thread_restart`. `restarted: false` with `reason: "already_current"`: this device's thread already runs the
+/// installed engine, and nothing changed. `restarted: true`: the session was unloaded and reopened under the same id;
+/// `engine_version` is what its holder lists after the reopen. `installed_version` is named only for this device's
+/// threads (another device's install is not known here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRestartOk {
+    pub thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ThreadRestartReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +689,49 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_names_whether_it_restarted_and_the_engines_before_and_after() {
+        let restarted = ThreadRestartOk {
+            thread: "t-1".into(),
+            device: None,
+            restarted: true,
+            reason: None,
+            engine_version: Some("2026.12.9".into()),
+            previous_engine_version: Some("2026.11.19-3".into()),
+            installed_version: Some("2026.12.9".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&restarted).unwrap_or_default(),
+            serde_json::json!({
+                "thread": "t-1",
+                "restarted": true,
+                "engine_version": "2026.12.9",
+                "previous_engine_version": "2026.11.19-3",
+                "installed_version": "2026.12.9",
+            })
+        );
+        let current = ThreadRestartOk {
+            thread: "t-1".into(),
+            device: Some("b".into()),
+            restarted: false,
+            reason: Some(ThreadRestartReason::AlreadyCurrent),
+            engine_version: Some("2026.12.9".into()),
+            previous_engine_version: None,
+            installed_version: Some("2026.12.9".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&current).unwrap_or_default(),
+            serde_json::json!({
+                "thread": "t-1",
+                "device": "b",
+                "restarted": false,
+                "reason": "already_current",
+                "engine_version": "2026.12.9",
+                "installed_version": "2026.12.9",
+            })
+        );
+    }
+
+    #[test]
     fn an_interrupt_background_is_tagged_by_its_status() {
         let stopped = ThreadInterruptBackground::Stopped {
             stopped: vec![ThreadInterruptBackgroundJob {
@@ -649,5 +749,40 @@ mod tests {
             serde_json::to_value(ThreadInterruptBackground::NotSupported).unwrap_or_default(),
             serde_json::json!({ "status": "not_supported" })
         );
+    }
+
+    #[test]
+    fn a_file_read_reason_names_why_and_is_omitted_when_none() {
+        let cases = [
+            (ThreadFileReadReason::HostBusy, "host_busy"),
+            (ThreadFileReadReason::HostNotAnswering, "host_not_answering"),
+            (ThreadFileReadReason::FileCursor, "file_cursor"),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap_or_default(),
+                serde_json::json!(expected)
+            );
+        }
+        let read = ThreadReadOk {
+            thread: "t-1".into(),
+            link: thread_link("t-1", "Build"),
+            items: Vec::new(),
+            truncated: false,
+            next_cursor: None,
+            source: ThreadReadSource::SessionJsonl,
+            reason: None,
+            permission_preset: None,
+            source_incomplete: None,
+            error_note: None,
+            device: None,
+            queued_turns: None,
+            queued_turns_error: None,
+            created_by: None,
+            metadata: None,
+            parentage_error: None,
+        };
+        let json = serde_json::to_value(&read).unwrap_or_default();
+        assert!(json.get("reason").is_none());
     }
 }

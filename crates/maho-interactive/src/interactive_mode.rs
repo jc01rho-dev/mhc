@@ -24,6 +24,34 @@ use maho_tui::tui::{Component, Container};
 use std::{cell::RefCell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
 type ImageSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ImageContent>)>;
+type MediaSubmissions = std::collections::VecDeque<(String, Vec<maho_ai::types::ContentBlock>)>;
+fn user_message_text_from_value(value: &serde_json::Value) -> String {
+    value["content"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            value["content"]
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| match part["type"].as_str() {
+                            Some("text") => {
+                                Some(part["text"].as_str().unwrap_or_default().to_owned())
+                            }
+                            Some("image") => None,
+                            Some(kind) => Some(format!(
+                                "[{kind}: {}]",
+                                part["mimeType"].as_str().unwrap_or_default()
+                            )),
+                            None => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        })
+}
 type CustomUiBuild = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<Box<dyn Component>, maho_ext_api::ExtensionFailure>>,
@@ -289,7 +317,11 @@ type ReloadShortcutSnapshot = (
     std::collections::BTreeMap<String, maho_ext_api::ExtensionShortcut>,
     Vec<String>,
 );
-type ReloadFollowup = Option<(ReloadShortcutSnapshot, RendererSnapshot)>;
+type ReloadFollowup = Option<(
+    maho_tui::keybindings::KeybindingsManager,
+    ReloadShortcutSnapshot,
+    RendererSnapshot,
+)>;
 
 /// Why `SwitchTail::Cancelled` carries no replacement: a local holder still owns the session file,
 /// or the `SessionBeforeSwitch` extension event vetoed the switch.
@@ -342,8 +374,31 @@ enum CopyOutcome {
     Empty,
 }
 
+/// What a transcript replay (`render_session_entries`) reads from one context entry.
+#[derive(Debug, PartialEq)]
+enum ReplayEntry {
+    /// A `custom` entry, materialized: it renders as a whole in its transcript position.
+    Custom(serde_json::Value),
+    /// An entry projecting context messages. `compaction` is a `compaction` entry; `leading` counts
+    /// the messages it projects before its own (a compaction's system message and pinned first
+    /// user message); `cost_notice` is (is a compaction, usage) for a compaction or branch summary
+    /// with a usage.
+    Message {
+        compaction: bool,
+        leading: usize,
+        cost_notice: Option<(bool, serde_json::Value)>,
+    },
+}
+
 /// The outcome of a queued settings write, reported on the UI task in park order.
 type SettingsWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
+
+type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+struct PendingWrite {
+    work: PendingWriteWork,
+    settle: SettingsWriteSettle,
+}
 
 /// A settings write queued by a user interaction. `SettingsManager::set` can `thread::sleep` on the
 /// file lock; it runs in `spawn_blocking` only after paint. `settle` reports the outcome on the UI
@@ -1081,12 +1136,18 @@ pub struct InteractiveMode {
     /// senpi's chrome-owned footer, built once from `chrome.createFooter`.
     chrome_footer: Option<Box<dyn crate::grok::chrome::InteractiveFooter>>,
     footer: Option<Box<dyn Component>>,
+    /// Provider/id selected via `/model --custom` whose context window was inferred from a base model (senpi#8700).
+    custom_window_estimate: Option<(String, String)>,
+    built_in_footer: Option<crate::components::footer::FooterComponent>,
+    working_shimmer: RefCell<crate::working_status::WorkingStatusShimmer>,
     footer_data: Arc<maho_core::footer_data_provider::FooterDataProvider>,
     /// When `tick` last polled the footer's git branch and provider count.
     footer_poll_ms: Option<f64>,
     /// A state change the next host frame must show (senpi `requestRender`); taken by
     /// [`InteractiveMode::take_frame_rebuild`].
     frame_dirty: bool,
+    cached_document_meta: Option<(usize, usize)>,
+    reuse_cached_document: bool,
     background_footer_animating: bool,
     /// Whether an editor autocomplete request was outstanding at the last poll.
     autocomplete_pending: bool,
@@ -1108,6 +1169,8 @@ pub struct InteractiveMode {
     assistant_segment_seen: BTreeMap<usize, AssistantSegmentSeen>,
     widgets: Vec<(String, Box<dyn Component>, maho_ext_api::WidgetPlacement)>,
     pub terminal_title: Option<String>,
+    /// senpi `setProgramStatus`: the latest extension report the host has not written yet.
+    pending_program_status: Option<Option<maho_ext_api::ProgramStatus>>,
     /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
     pending_bell: bool,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
@@ -1183,6 +1246,7 @@ pub struct InteractiveMode {
     /// Copy-on-write: undo snapshots share the map by refcount; writers go through `Rc::make_mut`.
     pending_images: Rc<RefCell<Rc<BTreeMap<u64, maho_ai::types::ImageContent>>>>,
     submission_images: Rc<RefCell<ImageSubmissions>>,
+    submission_media: Rc<RefCell<MediaSubmissions>>,
     working_indicator: Option<maho_ext_api::WorkingIndicatorOptions>,
     custom_editor: Option<Box<dyn maho_tui::editor_component::EditorComponent>>,
     /// senpi `fdPath`: the managed `fd` binary for the `@` file search.
@@ -1312,6 +1376,7 @@ pub struct InteractiveMode {
     /// The text of the in-flight turn and whether it was already confirmed as text, so a refusal
     /// can be classified against the catalog the submission ran with.
     pending_turn_submission: Option<(String, bool)>,
+    pending_user_inputs: std::collections::VecDeque<(String, PromptOptions)>,
     /// senpi `confirmsRefusedUnknownCommand`: the submitted text a refusal armed, so the next submit
     /// of the same text is sent as a message instead of being refused again.
     refused_unknown_command_text: Option<String>,
@@ -1320,6 +1385,7 @@ pub struct InteractiveMode {
     /// User-interaction settings writes (the selector's default model, recorded tips) deferred off
     /// the UI thread. See [`PendingSettingsWrite`].
     pending_settings_writes: Rc<RefCell<std::collections::VecDeque<PendingSettingsWrite>>>,
+    pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
     /// The newest `tipsHistory` record queued for the settings writer, read by tip resolution until
     /// that write settles, and the count of those writes queued so far.
     queued_tips_history: Option<std::collections::HashMap<String, u64>>,
@@ -1398,6 +1464,9 @@ impl<T: Component> Component for SharedDialog<T> {
     }
     fn wants_key_release(&self) -> bool {
         self.0.borrow().wants_key_release()
+    }
+    fn is_animating(&self) -> bool {
+        self.0.borrow().is_animating()
     }
     fn invalidate(&mut self) {
         self.0.borrow_mut().invalidate();
@@ -1500,10 +1569,19 @@ impl InteractiveMode {
         u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
     /// Whether a time-driven element repaints every frame: the working row, spinners, reveal
-    /// pacing, dialogs, animations, or the transcript warm-up. The host uses this to keep a fast
-    /// frame cadence while something animates and to idle-sleep when nothing does.
+    /// pacing, animations, or the transcript warm-up. The host uses this to keep a fast frame
+    /// cadence while something animates and to idle-sleep when nothing does. A mounted dialog
+    /// only counts while it reports [`Component::is_animating`]: a static selector (the model
+    /// picker) does not need the frame cadence.
     pub fn frame_is_animating(&self) -> bool {
         self.frame_animating()
+    }
+
+    /// Installs the wake callback the extension UI signals after queueing a request, so a
+    /// request raised off the render loop (an extension worker thread) cuts the input wait
+    /// short instead of trailing to the next frame or idle interval.
+    pub fn set_ui_request_wake(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.extension_ui.set_request_wake(wake);
     }
 
     /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
@@ -1520,7 +1598,9 @@ impl InteractiveMode {
     /// Whether the host must rebuild the mode's lines this frame. senpi repaints only when
     /// something calls `requestRender`: here a state change the frame reads sets `frame_dirty`,
     /// footer sources and UI intervals are polled, and a running time-driven element (working row,
-    /// spinners, reveal pacing, dialogs, animations, transcript warm-up) repaints every frame.
+    /// spinners, reveal pacing, reveal timers, transcript warm-up, or a dialog that reports
+    /// `is_animating`) repaints every frame. A static dialog does not: it paints on the frame
+    /// that mounted it (from input, or from a frame that already marked itself dirty) and on input.
     pub fn take_frame_rebuild(&mut self, now_ms: f64) -> bool {
         if self
             .account_dirty
@@ -1546,11 +1626,20 @@ impl InteractiveMode {
         if maho_tui::ui_intervals::run_due_ui_intervals(std::time::Instant::now()) {
             self.frame_dirty = true;
         }
-        std::mem::take(&mut self.frame_dirty) || self.frame_animating()
+        let dirty = std::mem::take(&mut self.frame_dirty);
+        if dirty {
+            self.reuse_cached_document = false;
+        }
+        dirty || self.frame_animating()
     }
     /// Ask the next host frame to rebuild the mode's lines.
     pub fn mark_frame_dirty(&mut self) {
         self.frame_dirty = true;
+        self.reuse_cached_document = false;
+    }
+    /// Disable one-shot reuse of the cached transcript document for the next render.
+    pub fn clear_cached_document_reuse(&mut self) {
+        self.reuse_cached_document = false;
     }
     fn frame_animating(&self) -> bool {
         !self.agent_idle
@@ -1558,6 +1647,7 @@ impl InteractiveMode {
             || self.provisional_working
             || self.working_started_ms.is_some()
             || self.pending_turn.is_some()
+            || !self.pending_user_inputs.is_empty()
             || self.pending_abort.is_some()
             || self.pending_bash.is_some()
             || self.pending_compact.is_some()
@@ -1566,7 +1656,10 @@ impl InteractiveMode {
             || self.share.is_some()
             || self.reload_box.is_some()
             || self.login_dialog.is_some()
-            || self.ui_dialog.is_some()
+            || self
+                .ui_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.is_animating())
             || self.question.is_some()
             || self.async_question_widget.is_some()
             || self.dialog_countdown.is_some()
@@ -2910,6 +3003,22 @@ impl InteractiveMode {
             .unwrap_or_else(|| self.get_normal_terminal_title())
     }
 
+    /// senpi `setProgramStatus`: hand an extension's OSC 7501 report to the mounted renderer, which
+    /// owns the terminal. A no-op while nothing changed.
+    pub fn write_program_status(
+        &mut self,
+        screen: &mut crate::tui_renderer::InteractiveTui,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+    ) {
+        if let Some(status) = self.pending_program_status.take() {
+            screen.set_program_status(
+                status.as_ref(),
+                Some(&maho_core::config::app_command()),
+                terminal,
+            );
+        }
+    }
+
     /// senpi `handleToolExecutionStart` / `handleToolExecutionEnd` / `clearActiveToolExecutionStatus`:
     /// the first still-running execution's label titles the terminal.
     fn refresh_active_tool_execution_terminal_title(&mut self) {
@@ -3017,6 +3126,7 @@ impl InteractiveMode {
             maho_ai::types::ImageContent,
         >::new())));
         let submission_images = Rc::new(RefCell::new(std::collections::VecDeque::new()));
+        let submission_media = Rc::new(RefCell::new(std::collections::VecDeque::new()));
         let images = pending_images.clone();
         editor.editor.on_image_markers_changed = Some(Box::new(move |order| {
             let previous = std::mem::take(&mut *images.borrow_mut());
@@ -3328,6 +3438,7 @@ impl InteractiveMode {
             managed_tool_status_started: false,
             pending_images,
             submission_images,
+            submission_media,
             session,
             events,
             _subscription: subscription,
@@ -3378,8 +3489,12 @@ impl InteractiveMode {
             chrome: options.chrome,
             chrome_footer: None,
             footer: None,
+            custom_window_estimate: None,
+            built_in_footer: None,
+            working_shimmer: RefCell::default(),
             widgets: Vec::new(),
             terminal_title: None,
+            pending_program_status: None,
             pending_bell: false,
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
@@ -3445,9 +3560,11 @@ impl InteractiveMode {
             provisional_user_echo: None,
             provisional_working: false,
             pending_turn_submission: None,
+            pending_user_inputs: std::collections::VecDeque::new(),
             refused_unknown_command_text: None,
             model_search_term: None,
             pending_settings_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             queued_tips_history: None,
             tips_history_writes: 0,
             pending_keybindings_edit: None,
@@ -3472,6 +3589,8 @@ impl InteractiveMode {
             pending_dialog_external_edit: Default::default(),
             footer_poll_ms: None,
             frame_dirty: true,
+            cached_document_meta: None,
+            reuse_cached_document: false,
             background_footer_animating: false,
             autocomplete_pending: false,
             footer_event_generation: 0,
@@ -3983,6 +4102,49 @@ impl InteractiveMode {
         );
     }
 
+    fn begin_custom_model_select(
+        &mut self,
+        selection: maho_core::custom_model::CustomModelSelection,
+    ) {
+        if self.session_host.is_some() {
+            self.show_error("Custom model IDs are unavailable on a remote session");
+            return;
+        }
+        let model = selection.model;
+        let thinking_level = selection.thinking_level;
+        let warning = selection.warning;
+        let window_inferred = selection.window_inferred;
+        self.show_status(format!("Model: {}", model.id));
+        if let Some(footer) = &mut self.footer {
+            footer.invalidate();
+        }
+        let session = self.session.clone();
+        let selected_model = model.clone();
+        self.park_action(
+            async move {
+                session
+                    .set_session_model_with_thinking(selected_model, thinking_level)
+                    .await
+                    .map(|change| change.and_then(|change| change.system_prompt_name))
+            },
+            move |mode, result| {
+                let ok = result.is_ok();
+                let provider = model.provider.clone();
+                let id = model.id.clone();
+                mode.finish_model_select(model, result);
+                if ok {
+                    mode.custom_window_estimate = window_inferred.then_some((provider, id));
+                    if let Some(footer) = &mut mode.footer {
+                        footer.invalidate();
+                    }
+                    if let Some(warning) = warning {
+                        mode.show_warning(&warning);
+                    }
+                }
+            },
+        );
+    }
+
     fn finish_model_select(
         &mut self,
         model: maho_ai::model::Model,
@@ -3990,6 +4152,7 @@ impl InteractiveMode {
     ) {
         match result {
             Ok(system_prompt_name) => {
+                self.custom_window_estimate = None;
                 if let Some(footer) = &mut self.footer {
                     footer.invalidate();
                 }
@@ -5002,24 +5165,34 @@ impl InteractiveMode {
         self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
-            if entry["type"] == "custom" {
-                self.add_custom_entry_to_chat(entry);
-                continue;
-            }
-            if !Self::entry_projects_message(entry) {
-                continue;
+            let (compaction, leading, cost_notice) = match entry {
+                ReplayEntry::Custom(entry) => {
+                    self.add_custom_entry_to_chat(entry);
+                    continue;
+                }
+                ReplayEntry::Message {
+                    compaction,
+                    leading,
+                    cost_notice,
+                } => (*compaction, *leading, cost_notice),
+            };
+            // senpi `sessionEntryItemsOf` flat-maps each entry's messages: a compaction projects
+            // its system message and pinned first user message before its summary. Skipping
+            // compactions hides only the summary.
+            for _ in 0..leading {
+                if let Some(leading) = messages.next() {
+                    self.add_history_message(&leading);
+                }
             }
             let message = messages.next();
-            if skip_compaction && entry["type"] == "compaction" {
+            if skip_compaction && compaction {
                 continue;
             }
             if let Some(message) = message {
                 self.add_history_message(&message);
             }
-            if let (Some(kind @ ("compaction" | "branch_summary")), Some(usage)) =
-                (entry["type"].as_str(), entry.get("usage"))
-            {
-                self.add_compaction_cost_notice(kind == "compaction", usage);
+            if let Some((is_compaction, usage)) = cost_notice {
+                self.add_compaction_cost_notice(*is_compaction, usage);
             }
         }
         for message in messages {
@@ -5028,27 +5201,66 @@ impl InteractiveMode {
         self.history_cache_misses.clear();
     }
 
+    /// What `render_session_entries` reads from each replayed context entry, in order. The walk
+    /// selects the same entries as the materialized `current_context_entries()` (or, once the
+    /// mirror is trimmed, `build_context_entries(&entries(), leaf_id())`) and materializes only
+    /// custom entries and the compaction/branch-summary entries that carry a usage.
     fn local_replay_context_entries(
         manager: &maho_core::session_manager::SessionManager,
-    ) -> Vec<serde_json::Value> {
-        // A fork to a pre-compaction leaf can discard the compaction without clearing the
-        // trimmed flag; only when the in-memory mirror is trimmed do we need the full disk
-        // history. Freshly opened/resumed sessions are untrimmed and materialize only the active
-        // context entries.
-        if manager.entries_after(0).is_none() {
-            let all = manager.entries();
-            return maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
-        }
-        manager.current_context_entries()
+    ) -> Vec<ReplayEntry> {
+        let mut entries = Vec::new();
+        manager.visit_replay_context_entries(&mut |entry, materialize| {
+            entries.extend(Self::replay_entry(entry, materialize));
+        });
+        entries
     }
 
-    /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
-    fn entry_projects_message(entry: &serde_json::Value) -> bool {
+    /// The `ReplayEntry` of one context entry, `None` when it renders nothing. Reads `type`, the
+    /// presence of `message` and whether `summary` is a non-empty string from `entry`, which a
+    /// resident token cannot change (it only stands in for a string of 1 KiB or more), and takes
+    /// everything else from `materialize(entry)`.
+    fn replay_entry(
+        entry: &serde_json::Value,
+        materialize: &dyn Fn(&serde_json::Value) -> serde_json::Value,
+    ) -> Option<ReplayEntry> {
+        let kind = entry["type"].as_str();
+        if kind == Some("custom") {
+            return Some(ReplayEntry::Custom(materialize(entry)));
+        }
+        let count = Self::entry_message_count(entry);
+        if count == 0 {
+            return None;
+        }
+        let cost_notice = match kind {
+            Some(kind @ ("compaction" | "branch_summary")) if entry.get("usage").is_some() => {
+                materialize(entry)
+                    .get("usage")
+                    .map(|usage| (kind == "compaction", usage.clone()))
+            }
+            _ => None,
+        };
+        Some(ReplayEntry::Message {
+            compaction: kind == Some("compaction"),
+            leading: count - 1,
+            cost_notice,
+        })
+    }
+
+    /// Cardinality of `session_entry_to_context_messages` without constructing its messages: a
+    /// compaction that pins the session's first user message projects it (and any `systemMessage`)
+    /// before its summary.
+    fn entry_message_count(entry: &serde_json::Value) -> usize {
         match entry["type"].as_str() {
-            Some("message") => entry.get("message").is_some(),
-            Some("configuration_update" | "custom_message" | "compaction") => true,
-            Some("branch_summary") => entry["summary"].as_str().is_some_and(|s| !s.is_empty()),
-            _ => false,
+            Some("message") => usize::from(entry.get("message").is_some()),
+            Some("configuration_update" | "custom_message") => 1,
+            Some("compaction") => {
+                1 + usize::from(entry.get("systemMessage").is_some())
+                    + usize::from(maho_core::session_brief::compaction_pins_brief(entry))
+            }
+            Some("branch_summary") => {
+                usize::from(entry["summary"].as_str().is_some_and(|s| !s.is_empty()))
+            }
+            _ => 0,
         }
     }
 
@@ -5257,6 +5469,25 @@ impl InteractiveMode {
         use maho_agent::types::{AgentMessage, CustomAgentMessage};
         match message {
             AgentMessage::Llm(maho_ai::types::Message::Assistant(message)) => {
+                if crate::provider_error_presentation::is_retryable_provider_message(
+                    message,
+                    self.host_model().context_window,
+                ) {
+                    let expanded = self.tools_expanded;
+                    self.with_provider_errors(|errors| {
+                        errors.record(
+                            message.error_message.as_deref().unwrap_or_default(),
+                            expanded,
+                        );
+                        errors.finish(None, None);
+                    });
+                } else if matches!(
+                    message.stop_reason,
+                    maho_ai::types::StopReason::Stop | maho_ai::types::StopReason::ToolUse
+                ) && let Some(errors) = &self.provider_errors
+                {
+                    errors.borrow_mut().clear();
+                }
                 crate::replay_assistant_tools::replay_assistant_tools(message, self);
                 // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream looks the message
                 // up in its cache-miss map directly; the port keys that lookup on the serialized
@@ -5294,6 +5525,7 @@ impl InteractiveMode {
                     streaming: None,
                 });
                 let value = serde_json::to_value(message).expect("user message");
+                // Only what was typed: the `[audio: ...]` labels the chat shows are not input to recall.
                 let text = value["content"]
                     .as_str()
                     .map(str::to_owned)
@@ -6086,12 +6318,13 @@ impl InteractiveMode {
 
     /// Pop the next queued editor submission (draining any pending tree copies first), paired with
     /// the pinned steer options. `None` when nothing is queued.
-    async fn next_submission(&mut self) -> Option<(String, PromptOptions)> {
+    async fn next_submission(&mut self) -> Result<Option<(String, PromptOptions)>, String> {
         if self.clipboard_blocks_submission || self.park_tree_copies() {
-            return None;
+            return Ok(None);
         }
-        let text = self.submissions.borrow_mut().pop_front();
-        let text = text?;
+        let Some(text) = self.submissions.borrow_mut().pop_front() else {
+            return Ok(None);
+        };
         // senpi releases a claimed ticket once the runtime took the input: the main loop takes it here.
         if !split_internal_command(&text).1
             && let Some(ticket) = self.submission_tickets.borrow_mut().pop_front()
@@ -6112,8 +6345,26 @@ impl InteractiveMode {
                 .and_then(|index| queued.remove(index))
                 .map(|(_, images)| images)
         };
+        let mut media = {
+            let mut queued = self.submission_media.borrow_mut();
+            queued
+                .iter()
+                .position(|(submitted, _)| submitted == &text)
+                .and_then(|index| queued.remove(index))
+                .map(|(_, media)| media)
+                .unwrap_or_default()
+        };
+        let is_initial = self.initial_submission.as_deref() == Some(text.as_str());
+        if !internal && !is_initial && self.attaches_mentioned_media(&text) {
+            let cwd = self.session.cwd();
+            media.extend(maho_tools::media_file::mentioned_media(
+                &text,
+                std::path::Path::new(&cwd),
+            )?);
+        }
         let mut options = PromptOptions {
             images,
+            media,
             streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
             // senpi `confirmsRefusedUnknownCommand`: the second submit of a refused text sends it
             // as a message instead of being refused again.
@@ -6131,13 +6382,24 @@ impl InteractiveMode {
                 None => maho_core::agent_session::SessionTitlePrompt::Disabled,
             });
         }
-        Some((text, options))
+        Ok(Some((text, options)))
+    }
+
+    /// senpi reads `@file` media only for the input its main loop starts a turn with: commands, shell input
+    /// and text queued behind a running turn or a compaction return from `onSubmit` before that.
+    fn attaches_mentioned_media(&self, text: &str) -> bool {
+        self.pending_turn.is_none()
+            && !self.host_is_streaming()
+            && !self.host_is_compacting()
+            && !text.starts_with('!')
+            && !is_builtin_command_submission(text)
+            && !self.is_extension_command(text)
     }
 
     /// senpi's `onSubmit` for direct callers: initiate the next queued submission and await the turn
     /// to completion. The production loop uses `dispatch_submission` instead.
     pub async fn submit_editor(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit(&text, options).await.map(Some)
@@ -6147,7 +6409,7 @@ impl InteractiveMode {
     /// without awaiting the turn. `poll_turn` advances the turn on later frames so rendering, input
     /// pumping and session-event consumption keep running while the turn is in flight.
     pub async fn dispatch_submission(&mut self) -> Result<Option<PromptDisposition>, String> {
-        let Some((text, options)) = self.next_submission().await else {
+        let Some((text, options)) = self.next_submission().await? else {
             return Ok(None);
         };
         self.submit_start(&text, options).await.map(Some)
@@ -6180,12 +6442,18 @@ impl InteractiveMode {
         &mut self,
         text: &str,
         images: Option<Vec<maho_ai::types::ImageContent>>,
+        media: Option<Vec<maho_ai::types::ContentBlock>>,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
         self.initial_submission = Some(trimmed.to_owned());
+        if let Some(media) = media.filter(|media| !media.is_empty()) {
+            self.submission_media
+                .borrow_mut()
+                .push_back((trimmed.to_owned(), media));
+        }
         self.enqueue_submission(text, images);
     }
 
@@ -6870,6 +7138,9 @@ impl InteractiveMode {
             return;
         }
         self.tools_expanded = expanded;
+        if let Some(errors) = &self.provider_errors {
+            errors.borrow_mut().set_expanded(expanded);
+        }
         // senpi `setToolsExpanded`: the active header follows the expansion.
         if self.custom_header.is_none()
             && let Some(expandable) = &self.built_in_expandable
@@ -6903,7 +7174,11 @@ impl InteractiveMode {
     /// in-flight turn (or abort future) wakes, instead of on a fixed cadence.
     pub async fn pump_turn_with(&mut self, waker: &std::task::Waker) {
         let had_turn = self.pending_turn.is_some();
-        if let Err(error) = self.dispatch_submission().await {
+        if !had_turn && let Some((text, options)) = self.pending_user_inputs.pop_front() {
+            self.keyword_turn_glow = crate::components::neon_border::has_glow_keyword(&text);
+            self.frame_dirty = true;
+            self.start_turn(text, options);
+        } else if let Err(error) = self.dispatch_submission().await {
             self.show_error(&error);
         }
         // A turn started in this iteration is not polled here. The frame paints the user echo and
@@ -6956,6 +7231,11 @@ impl InteractiveMode {
     #[doc(hidden)]
     pub fn record_shown_tip_for_test(&mut self, tip_id: &str, now_ms: u64) {
         self.set_tip_shown(tip_id, now_ms);
+    }
+
+    #[doc(hidden)]
+    pub fn rename_session_for_test(&mut self, path: &str, name: Option<&str>) {
+        (self.session_rename_callback())(path, name);
     }
 
     /// Whether parked work (`/new`, `/resume`, `/fork`, reload tails) is still in flight. The
@@ -7536,6 +7816,18 @@ impl InteractiveMode {
             // senpi `handleModelCommand`: an exact match switches, a miss opens the pre-filtered selector.
             // A cache miss paints the cached selector now; the 15s refresh is parked for a later frame.
             let search_term = search_term.trim().to_owned();
+            let models = self.session.model_registry().get_all();
+            if let Some(custom) = crate::custom_model_command::custom_model_command(
+                &search_term,
+                !self.host_scoped_models().is_empty(),
+                &models,
+            ) {
+                match custom {
+                    Err(error) => self.show_warning(&error),
+                    Ok(selection) => self.begin_custom_model_select(selection),
+                }
+                return Ok(PromptDisposition::Handled);
+            }
             if let Some(model) = self.cached_exact_model_match(&search_term) {
                 self.begin_model_select(model);
             } else if self.session_host.is_none() && self.host_scoped_models().is_empty() {
@@ -7586,6 +7878,10 @@ impl InteractiveMode {
         self.submit_prompt(text, options).await
     }
 
+    fn in_settle_window(&self) -> bool {
+        self.pending_turn.is_some() && self.agent_idle
+    }
+
     /// The non-command tail of senpi `onSubmit`: queue during compaction, steer into a live turn,
     /// or start a new turn.
     async fn submit_prompt(
@@ -7604,6 +7900,12 @@ impl InteractiveMode {
             return Ok(PromptDisposition::Handled);
         }
         self.flush_pending_bash_components();
+        if self.in_settle_window() {
+            self.pending_user_inputs
+                .push_back((text.to_owned(), options));
+            self.frame_dirty = true;
+            return Ok(PromptDisposition::Queued);
+        }
         if self.pending_turn.is_some() {
             // A turn is already in flight: park the enqueue so this frame can paint the cleared
             // editor before `prompt` runs. Order is the park order.
@@ -7822,7 +8124,38 @@ impl InteractiveMode {
         self.frame_dirty = true;
     }
 
+    /// Prompts typed while the last turn settled belong to the session on screen: before a session
+    /// replacement or an abort they go back to the editor instead of starting a turn afterwards.
+    fn take_pending_user_inputs(&mut self) -> Vec<String> {
+        self.pending_user_inputs
+            .drain(..)
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    fn restore_texts_to_editor(&mut self, texts: &[String]) {
+        if texts.is_empty() {
+            return;
+        }
+        let text = texts.join("\n\n");
+        let current = self.editor.editor.get_text();
+        self.editor.editor.set_text(
+            &[text.as_str(), current.as_str()]
+                .into_iter()
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+        self.frame_dirty = true;
+    }
+
+    fn restore_pending_user_inputs(&mut self) {
+        let texts = self.take_pending_user_inputs();
+        self.restore_texts_to_editor(&texts);
+    }
+
     fn park_new_session(&mut self) {
+        self.restore_pending_user_inputs();
         // Stale queued prompts for the old turn must neither block `/new` in the ordered park
         // chain nor execute against the replacement session.
         self.parked_actions
@@ -7909,6 +8242,7 @@ impl InteractiveMode {
         cwd_override: Option<String>,
         resumed_in_cwd: bool,
     ) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         let fallback_cwd = self.host_cwd();
@@ -8028,6 +8362,7 @@ impl InteractiveMode {
     }
 
     fn park_import(&mut self, path: String, cwd_override: Option<String>) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         let fallback_cwd = self.host_cwd();
@@ -8118,6 +8453,7 @@ impl InteractiveMode {
     }
 
     fn park_fork(&mut self, entry_id: String, include_entry: bool, cloned: bool) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         self.park_action(
@@ -8246,15 +8582,24 @@ impl InteractiveMode {
                 let followup = if matches!(&reload, Ok(decision) if !decision.cancelled) {
                     // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream collects the extension shortcuts and the tool renderers one after the other; both are read-only snapshots of the reloaded runner, so they are gathered concurrently.
                     let shortcuts = async {
-                        let effective = maho_core::keybindings::KeybindingsManager::create(Some(
-                            &session.agent_dir(),
-                        ))
-                        .get_effective_config();
-                        session.extension_shortcuts(&effective).await
+                        // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream `keybindings.reload()` reads keybindings.json synchronously on the UI thread; it is read once on the blocking pool here and that manager is installed by `finish_reload_run`.
+                        let agent_dir = session.agent_dir();
+                        let read_dir = agent_dir.clone();
+                        let manager = tokio::task::spawn_blocking(move || {
+                            maho_core::keybindings::KeybindingsManager::create(Some(&read_dir))
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            maho_core::keybindings::KeybindingsManager::create(Some(&agent_dir))
+                        });
+                        let shortcuts = session
+                            .extension_shortcuts(&manager.get_effective_config())
+                            .await;
+                        (manager.inner().clone(), shortcuts)
                     };
-                    let (shortcuts, renderers) =
+                    let ((manager, shortcuts), renderers) =
                         tokio::join!(shortcuts, session.tool_renderers_snapshot());
-                    Some((shortcuts, renderers))
+                    Some((manager, shortcuts, renderers))
                 } else {
                     None
                 };
@@ -8314,14 +8659,9 @@ impl InteractiveMode {
                 self.tool_reveal.fps = fps;
                 self.apply_smooth_streaming_render_fps();
                 self.rebuild_history();
-                let manager = maho_core::keybindings::KeybindingsManager::create(Some(
-                    &self.session.agent_dir(),
-                ))
-                .inner()
-                .clone();
-                maho_tui::keybindings::set_keybindings(manager.clone());
-                self.editor.set_keybindings(Arc::new(manager));
-                if let Some(((shortcuts, diagnostics), snapshot)) = followup {
+                if let Some((manager, (shortcuts, diagnostics), snapshot)) = followup {
+                    maho_tui::keybindings::set_keybindings(manager.clone());
+                    self.editor.set_keybindings(Arc::new(manager));
                     self.apply_extension_shortcuts(shortcuts, diagnostics);
                     self.install_tool_renderer_snapshot_map(snapshot);
                 }
@@ -8543,6 +8883,7 @@ impl InteractiveMode {
                 }
                 ShareUiRequest::EndUpload => self.restore_editor_after_share(),
             }
+            self.frame_dirty = true;
         }
     }
 
@@ -9350,6 +9691,36 @@ impl InteractiveMode {
                 },
             );
         }
+        let pending_writes = std::mem::take(&mut *self.pending_writes.borrow_mut());
+        for write in pending_writes {
+            let PendingWrite { work, settle } = write;
+            self.park_action(
+                async move {
+                    match tokio::task::spawn_blocking(work).await {
+                        Ok(result) => result,
+                        Err(error) => Err(error.to_string()),
+                    }
+                },
+                move |mode, result| settle(mode, result),
+            );
+        }
+    }
+
+    fn session_rename_callback(&self) -> crate::components::session_selector::SessionRenameHandler {
+        let rename_writes = self.pending_writes.clone();
+        Box::new(move |path, name| {
+            let path = path.to_owned();
+            let name = name.map(str::to_owned);
+            rename_writes.borrow_mut().push_back(PendingWrite {
+                work: Box::new(move || -> Result<(), String> {
+                    let mut manager =
+                        maho_core::session_manager::SessionManager::open(&path, None, None, None)?;
+                    manager.append_session_info(name.as_deref());
+                    Ok(())
+                }),
+                settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
+            });
+        })
     }
 
     /// Queue a global settings write from a user interaction; see [`PendingSettingsWrite`].
@@ -9582,24 +9953,16 @@ impl InteractiveMode {
         }
         self.parked_actions = remaining;
         self.request_abort();
-        let restored_count = queued.len() + parked_enqueues.len();
-        if restored_count > 0 {
-            let text = queued
-                .iter()
-                .map(|message| message.text.as_str())
-                .chain(parked_enqueues.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let current = self.editor.editor.get_text();
-            self.editor.editor.set_text(
-                &[text.as_str(), current.as_str()]
-                    .into_iter()
-                    .filter(|text| !text.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            );
-        }
-        restored_count
+        // Not on `SessionAbort`: that event trails this request, so it would also pull back a prompt
+        // the user sent after interrupting.
+        let restored = queued
+            .into_iter()
+            .map(|message| message.text)
+            .chain(parked_enqueues)
+            .chain(self.take_pending_user_inputs())
+            .collect::<Vec<_>>();
+        self.restore_texts_to_editor(&restored);
+        restored.len()
     }
 
     /// Queue the abort request for `poll_turn` to drive. No `tokio::spawn`, so the mode keeps its
@@ -10191,13 +10554,7 @@ impl InteractiveMode {
                     exited.borrow_mut().take();
                 }),
                 Box::new(move || host.request_render()),
-                Some(Box::new(|path, name| {
-                    if let Ok(mut manager) =
-                        maho_core::session_manager::SessionManager::open(path, None, None, None)
-                    {
-                        manager.append_session_info(name);
-                    }
-                })),
+                Some(self.session_rename_callback()),
                 Some(true),
                 self.host_session_file().as_deref(),
                 std::env::var("HOME").ok(),
@@ -11030,6 +11387,7 @@ impl InteractiveMode {
                     let session = self.session.clone();
                     let task_controller = controller.clone();
                     let runtime_key = Arc::as_ptr(&self.session) as usize as u64;
+                    let finished = take_scoped_refresh_finished_hook();
                     tokio::spawn(async move {
                         let signal = task_controller.signal();
                         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -11068,6 +11426,9 @@ impl InteractiveMode {
                             timed_out.load(std::sync::atomic::Ordering::SeqCst),
                             session.model_registry().get_available(),
                         ));
+                        if let Some(finished) = finished {
+                            let _ = finished.send(());
+                        }
                     });
                     receiver
                 });
@@ -12633,8 +12994,17 @@ impl InteractiveMode {
         self.login_dialog = Some(dialog);
     }
 
-    /// senpi `getProviderErrors().finish(raw)`: mounts each newly recorded notice in the chat.
+    /// senpi `getProviderErrors().finish(raw)`.
     fn finish_provider_error(&mut self, raw: &str) {
+        self.with_provider_errors(|errors| errors.finish(Some(raw), None));
+    }
+
+    /// senpi `getProviderErrors()`: applies `update` to the current provider-failure episode and
+    /// mounts each notice it newly recorded in the chat.
+    fn with_provider_errors(
+        &mut self,
+        update: impl FnOnce(&mut crate::provider_error_presentation::ProviderErrorPresentation),
+    ) {
         let presentation = self
             .provider_errors
             .get_or_insert_with(|| {
@@ -12644,7 +13014,7 @@ impl InteractiveMode {
             })
             .clone();
         let before = presentation.borrow().notices.len();
-        presentation.borrow_mut().finish(Some(raw), None);
+        update(&mut presentation.borrow_mut());
         let after = presentation.borrow().notices.len();
         for index in before..after {
             self.chat
@@ -13188,6 +13558,8 @@ impl InteractiveMode {
             dialog.dispose();
         }
         self.local_dialog_reply = None;
+        self.reuse_cached_document = false;
+        self.cached_document_meta = None;
     }
 
     pub fn hide_extension_input(&mut self) {
@@ -13214,6 +13586,7 @@ impl InteractiveMode {
                 // senpi `message_update`: visible assistant text ends a pending retry indicator.
                 if let AgentEvent::MessageUpdate { message, .. } = event
                     && message.as_assistant().is_some_and(|assistant| assistant.content.iter().any(|block| matches!(block, maho_ai::types::ContentBlock::Text(text) if !text.text.trim().is_empty()))) {
+                    if let Some(errors) = &self.provider_errors { errors.borrow_mut().clear(); }
                     self.clear_status_indicator(Some(StatusIndicatorKind::Retry));
                 }
                 self.handle_event(event);
@@ -13330,6 +13703,9 @@ impl InteractiveMode {
             AgentSessionEvent::HighReasoningWarning { model_id, provider, thinking_level } => self.show_high_reasoning_warning(model_id, provider, *thinking_level),
             AgentSessionEvent::ThinkingLevelChanged { level, .. } => self.show_status(format!("Thinking level: {}", serde_json::to_value(level).expect("level").as_str().expect("string"))),
             AgentSessionEvent::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => {
+                // The session decided to retry, so the failure is transient whatever its wording (senpi#2897).
+                let expanded = self.tools_expanded;
+                self.with_provider_errors(|errors| errors.retrying(error_message, expanded));
                 // senpi `shouldShowRetryIndicator`: a zero-delay retry onto a fallback model shows no countdown.
                 let fallback_applied = std::mem::take(&mut self.fallback_applied_before_retry_start);
                 if *delay_ms != 0 || !fallback_applied { self.show_retry_status_indicator(*attempt, *max_attempts, *delay_ms, error_message); }
@@ -13337,7 +13713,15 @@ impl InteractiveMode {
             AgentSessionEvent::AutoRetryEnd { success, attempt, final_error } => {
                 self.fallback_applied_before_retry_start = false;
                 self.clear_status_indicator(Some(StatusIndicatorKind::Retry));
-                if !*success && final_error.as_deref() != Some("Retry cancelled") {
+                // Show error only on final failure (success shows normal response).
+                if *success || final_error.as_deref() == Some("Retry cancelled") {
+                    if let Some(errors) = &self.provider_errors { errors.borrow_mut().clear(); }
+                } else if self.provider_errors.as_ref().is_some_and(|errors| errors.borrow().has_active_retry())
+                    || crate::provider_error_presentation::is_retryable_provider_error(final_error.as_deref())
+                {
+                    let attempts = Some(*attempt as usize);
+                    self.with_provider_errors(|errors| errors.finish(final_error.as_deref(), attempts));
+                } else {
                     self.show_error(&format!("Retry failed after {attempt} attempts: {}", final_error.as_deref().filter(|error| !error.is_empty()).unwrap_or("Unknown error")));
                 }
             }
@@ -13391,8 +13775,15 @@ impl InteractiveMode {
                 let step = self.provider_wait.tick_line_now();
                 self.apply_provider_wait_line(step);
             }
-            AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
-            AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
+            AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => {
+                if matches!(event, AgentSessionEvent::AgentIdle)
+                    && let Some(errors) = &self.provider_errors
+                {
+                    errors.borrow_mut().finish(None, None);
+                }
+                self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true;
+            }
+            AgentSessionEvent::SessionAbort { .. } => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
         }
@@ -13621,6 +14012,9 @@ impl InteractiveMode {
             self.handle_ui_request(request);
         }
         self.settle_questions();
+        // A custom-UI builder can finish on a frame no input caused; the mount below must show
+        // up on this frame instead of waiting for the idle backstop.
+        let mut dialog_changed = false;
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let mut index = 0;
         while index < self.custom_ui_builds.len() {
@@ -13634,6 +14028,7 @@ impl InteractiveMode {
                                 component.dispose();
                             } else {
                                 self.ui_dialog = Some(component);
+                                dialog_changed = true;
                             }
                         }
                         Err(error) => {
@@ -13651,6 +14046,9 @@ impl InteractiveMode {
             .as_ref()
             .is_some_and(tokio::sync::oneshot::Sender::is_closed);
         if closed {
+            if self.ui_dialog.is_some() {
+                dialog_changed = true;
+            }
             self.clear_ui_dialog();
         }
         let result = self.custom_ui_result.borrow_mut().take();
@@ -13661,10 +14059,14 @@ impl InteractiveMode {
             self.custom_ui_builds.clear();
             if let Some(mut component) = self.ui_dialog.take() {
                 component.dispose();
+                dialog_changed = true;
             }
             if let Some(reply) = self.custom_ui_reply.take() {
                 drop(reply.send(Ok(result)));
             }
+        }
+        if dialog_changed {
+            self.frame_dirty = true;
         }
     }
 
@@ -14214,6 +14616,7 @@ impl InteractiveMode {
                 NotificationStyle::Info => self.show_status(text),
             },
             UiRequest::Title(title) => self.terminal_title = Some(title),
+            UiRequest::ProgramStatus(status) => self.pending_program_status = Some(status),
             // senpi `themeController.setThemeInstance`: auto-sync stops and the instance is applied.
             UiRequest::ThemeInstance(theme) => {
                 match crate::interactive_extension_ui::theme_from_extension(
@@ -15038,6 +15441,10 @@ impl InteractiveMode {
                 },
             )
         };
+        let context_window_estimated = self
+            .custom_window_estimate
+            .as_ref()
+            .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
             home: std::env::var("HOME").ok(),
@@ -15050,6 +15457,7 @@ impl InteractiveMode {
             subagent_cost: self.footer_data.subagent_cost(),
             latest_cache_hit_rate,
             context_window: model.context_window as f64,
+            context_window_estimated,
             context_percent: usage.and_then(|usage| usage.percent),
             context_tokens: usage
                 .and_then(|usage| usage.tokens)
@@ -15152,22 +15560,12 @@ impl InteractiveMode {
             AgentEvent::MessageStart { message, .. } => {
                 if message.role() == "user" {
                     self.take_provisional_user_echo();
+                    // senpi `providerErrors?.newTurn()`: a new turn starts a fresh provider-failure notice.
+                    if let Some(errors) = &self.provider_errors {
+                        errors.borrow_mut().new_turn();
+                    }
                     let value = serde_json::to_value(message).expect("serializable agent message");
-                    let text = value["content"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            value["content"]
-                                .as_array()
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter_map(|part| part["text"].as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default()
-                        });
+                    let text = user_message_text_from_value(&value);
                     // senpi `addMessageToChat` user case: a non-empty transcript gets one blank row first.
                     if !text.is_empty() && !self.chat.children().is_empty() {
                         self.chat.add_child(crate::components::exploration_transcript_container::TranscriptChild::Other(Rc::new(RefCell::new(maho_tui::components::spacer::Spacer::new(1)))));
@@ -15245,6 +15643,35 @@ impl InteractiveMode {
                     let rendered =
                         final_message.then(|| self.aborted_message_for_rendering(assistant));
                     let assistant = rendered.as_ref().unwrap_or(assistant);
+                    let provider_error_owned = matches!(
+                        assistant.stop_reason,
+                        maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
+                    )
+                        && crate::provider_error_presentation::is_retryable_provider_message(
+                            assistant,
+                            self.host_model().context_window,
+                        );
+                    if final_message && self.streaming.is_some() {
+                        if provider_error_owned {
+                            let expanded = self.tools_expanded;
+                            self.with_provider_errors(|errors| {
+                                errors.record(
+                                    assistant.error_message.as_deref().unwrap_or_default(),
+                                    expanded,
+                                );
+                            });
+                        } else if matches!(
+                            assistant.stop_reason,
+                            maho_ai::types::StopReason::Stop | maho_ai::types::StopReason::ToolUse
+                        ) {
+                            if let Some(errors) = &self.provider_errors {
+                                errors.borrow_mut().clear();
+                            }
+                            self.clear_status_indicator(Some(
+                                crate::components::status_indicator::StatusIndicatorKind::Retry,
+                            ));
+                        }
+                    }
                     if let AgentEvent::MessageUpdate {
                         assistant_message_event:
                             maho_ai::types::AssistantMessageEvent::ToolcallDelta {
@@ -15286,7 +15713,13 @@ impl InteractiveMode {
                     let mut start = 0;
                     for (index, content) in assistant.content.iter().enumerate() {
                         if let maho_ai::types::ContentBlock::ToolCall(call) = content {
-                            self.update_assistant_segment(assistant, start, index, final_message);
+                            self.update_assistant_segment(
+                                assistant,
+                                start,
+                                index,
+                                final_message,
+                                provider_error_owned,
+                            );
                             start = index + 1;
                             // A tool call before the block now streaming is complete and its card already
                             // holds its arguments; only the streaming call needs its arguments re-applied.
@@ -15330,6 +15763,7 @@ impl InteractiveMode {
                         start,
                         assistant.content.len(),
                         final_message,
+                        provider_error_owned,
                     );
                     if matches!(event, AgentEvent::MessageEnd { .. })
                         && matches!(
@@ -15451,6 +15885,7 @@ impl InteractiveMode {
         start: usize,
         end: usize,
         final_message: bool,
+        provider_error_owned: bool,
     ) {
         if start == end && start != 0 {
             return;
@@ -15531,6 +15966,9 @@ impl InteractiveMode {
             } else {
                 value
             };
+            component
+                .borrow_mut()
+                .set_provider_error_owned(provider_error_owned);
             component
                 .borrow_mut()
                 .update_content(&value, Some(!final_message));
@@ -15728,41 +16166,7 @@ impl InteractiveMode {
     /// senpi `formatWorkingStatusShimmerText`: in truecolor the working text blends the theme's dim
     /// and text colors per character; a 256-color terminal keeps the stepped dim/text/bold ramp.
     fn working_status_shimmer(&self) -> Option<Box<crate::working_status::ShimmerStyle>> {
-        if self.theme.get_color_mode() != crate::theme::ColorMode::Truecolor {
-            return None;
-        }
-        let light_theme = self.theme.name.to_lowercase().contains("light");
-        let (default_base, default_text) = if light_theme {
-            ([118., 118., 118.], [17., 17., 17.])
-        } else {
-            ([102., 102., 102.], [229., 229., 231.])
-        };
-        let parse = |ansi: String| crate::working_status::parse_ansi_rgb_foreground(&ansi);
-        let highlight =
-            parse(self.theme.get_fg_ansi(crate::theme::ThemeColor::Dim)).unwrap_or(default_base);
-        let base =
-            parse(self.theme.get_fg_ansi(crate::theme::ThemeColor::Text)).unwrap_or(default_text);
-        Some(Box::new(move |text: &str, intensity: f64| {
-            let color = crate::working_status::blend_working_status_shimmer_rgb_color(
-                crate::working_status::WorkingStatusRgbColor {
-                    r: highlight[0],
-                    g: highlight[1],
-                    b: highlight[2],
-                },
-                crate::working_status::WorkingStatusRgbColor {
-                    r: base[0],
-                    g: base[1],
-                    b: base[2],
-                },
-                intensity * 0.9,
-            );
-            format!(
-                "\x1b[1m\x1b[38;2;{};{};{}m{text}\x1b[39m\x1b[22m",
-                color.r.round() as u8,
-                color.g.round() as u8,
-                color.b.round() as u8
-            )
-        }))
+        self.working_shimmer.borrow_mut().frame_shimmer(&self.theme)
     }
 
     fn tool_component(
@@ -15895,6 +16299,11 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
         self.tools_expanded
     }
     fn add_message(&mut self, message: maho_ai::types::AssistantMessage, owns_turn_notice: bool) {
+        let provider_error_owned =
+            crate::provider_error_presentation::is_retryable_provider_message(
+                &message,
+                self.host_model().context_window,
+            );
         let component = Rc::new(RefCell::new(AssistantMessageComponent::new(
             Some(serde_json::to_value(message).expect("assistant")),
             self.reveal.hide_thinking,
@@ -15908,7 +16317,7 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
         component
             .borrow_mut()
             .set_hidden_thinking_label(&self.hidden_thinking_label);
-        if owns_turn_notice {
+        if owns_turn_notice && !provider_error_owned {
             component.borrow_mut().set_owns_turn_notice(true);
         } else {
             component.borrow_mut().set_provider_error_owned(true);
@@ -16414,11 +16823,14 @@ impl Component for ProviderFailureNoticeSlot {
 
 impl Component for InteractiveMode {
     fn render(&mut self, width: usize) -> Vec<String> {
-        let (mut document, dock) = self.render_split(width);
+        self.render_frame(width).into_lines()
+    }
+    fn render_frame(&mut self, width: usize) -> maho_tui::tui::RenderedFrame {
+        let (mut document, dock) = self.render_split_frame(width);
         if let Some((top, _)) = &mut self.side_column_widget_bounds {
-            *top += document.len();
+            *top += document.lines().len();
         }
-        document.extend(dock);
+        document.append(maho_tui::tui::RenderedFrame::new(dock));
         document
     }
     fn handle_mouse(
@@ -16505,9 +16917,52 @@ impl InteractiveMode {
     /// document in a follow-end scroll view and pins the dock; the flat `render()` concatenation is
     /// only correct for the main-screen path, where the whole list scrolls together.
     pub fn render_split(&mut self, width: usize) -> (Vec<String>, Vec<String>) {
+        let (document, dock) = self.render_split_frame(width);
+        (document.into_lines(), dock)
+    }
+    fn render_split_frame(&mut self, width: usize) -> (maho_tui::tui::RenderedFrame, Vec<String>) {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
-        let rendered = (self.render_document(width), self.render_dock(width));
+        self.reuse_cached_document = false;
+        let rendered = (self.render_document_frame(width), self.render_dock(width));
+        self.finish_render_frame();
+        rendered
+    }
+    /// `dock_follows_document` is true for the regular renderer, whose one frame puts the dock below
+    /// the document; the fullscreen dock is its own region, so its rows start at zero.
+    pub fn render_dialog_dock_if_cached(
+        &mut self,
+        width: usize,
+        dock_follows_document: bool,
+    ) -> Option<(usize, Vec<String>)> {
+        let reuse = std::mem::take(&mut self.reuse_cached_document);
+        let (cached_width, doc_len) = self.cached_document_meta?;
+        if !reuse
+            || cached_width != width
+            || self.ui_dialog.is_none()
+            || !self.agent_idle
+            || !self.chat.is_fully_hydrated()
+            || self.frame_dirty
+        {
+            return None;
+        }
+        self.drain_events();
+        self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
+        if self.ui_dialog.is_none()
+            || !self.agent_idle
+            || !self.chat.is_fully_hydrated()
+            || self.frame_dirty
+        {
+            return None;
+        }
+        let dock = self.render_dock(width);
+        if dock_follows_document && let Some((top, _)) = &mut self.side_column_widget_bounds {
+            *top += doc_len;
+        }
+        self.finish_render_frame();
+        Some((doc_len, dock))
+    }
+    fn finish_render_frame(&mut self) {
         // senpi `renderNow(); markMcpFormPresented(opts)`: the private form's selector is on screen.
         if let Some(presented) = self.pending_mcp_form_presented.take()
             && self.ui_reply.borrow().is_some()
@@ -16518,13 +16973,22 @@ impl InteractiveMode {
             self.pending_question_click_submit = Some(true);
             self.editor_host.request_render();
         }
-        rendered
     }
     pub(crate) fn render_document(&mut self, width: usize) -> Vec<String> {
-        let mut lines = self.header_container.render(width);
-        lines.extend(self.loaded_resources_container.render(width));
-        lines.extend(self.chat.render(width));
-        lines
+        self.render_document_frame(width).into_lines()
+    }
+    fn render_document_frame(&mut self, width: usize) -> maho_tui::tui::RenderedFrame {
+        let mut frame = maho_tui::tui::RenderedFrame::new(self.header_container.render(width));
+        frame.append(maho_tui::tui::RenderedFrame::new(
+            self.loaded_resources_container.render(width),
+        ));
+        frame.append(self.chat.render_frame(width));
+        if self.ui_dialog.is_some() && self.agent_idle && self.chat.is_fully_hydrated() {
+            self.cached_document_meta = Some((width, frame.lines().len()));
+        } else {
+            self.cached_document_meta = None;
+        }
+        frame
     }
 
     /// Run after the TUI loop has successfully written the frame lines composed by the
@@ -16569,7 +17033,12 @@ impl InteractiveMode {
                 lines.extend(widget.render(width));
             }
         }
-        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
+        let snapshot = self.footer_snapshot();
+        let mut footer = self
+            .built_in_footer
+            .take()
+            .unwrap_or_else(|| crate::components::footer::FooterComponent::new(Default::default()));
+        footer.snapshot = snapshot;
         footer.now_ms = self.clock_ms();
         footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
         footer.set_compaction_delegated(self.compaction_delegated);
@@ -16604,6 +17073,7 @@ impl InteractiveMode {
         } else {
             footer.render(width, &self.theme).expect("footer layout")
         });
+        self.built_in_footer = Some(footer);
         lines
     }
 
@@ -16746,33 +17216,41 @@ impl InteractiveMode {
     fn render_pending_messages(&self, width: usize) -> Vec<String> {
         use maho_tui::components::truncated_text::TruncatedText;
         let (steering, follow_up) = self.get_all_queued_messages();
-        if steering.is_empty() && follow_up.is_empty() {
+        let has_session_queued = !steering.is_empty() || !follow_up.is_empty();
+        if !has_session_queued && self.pending_user_inputs.is_empty() {
             return Vec::new();
         }
         let mut lines = maho_tui::components::spacer::Spacer::new(1).render(width);
         let dim = |text: String| self.theme.fg(crate::theme::ThemeColor::Dim, &text);
-        for message in steering {
+        if has_session_queued {
+            for message in steering {
+                lines.extend(
+                    TruncatedText::with_padding(dim(format!("Steering: {message}")), 1, 0)
+                        .render(width),
+                );
+            }
+            for message in follow_up {
+                lines.extend(
+                    TruncatedText::with_padding(dim(format!("Follow-up: {message}")), 1, 0)
+                        .render(width),
+                );
+            }
+            let dequeue_hint =
+                crate::components::keybinding_hints::key_display_text("app.message.dequeue");
             lines.extend(
-                TruncatedText::with_padding(dim(format!("Steering: {message}")), 1, 0)
-                    .render(width),
+                TruncatedText::with_padding(
+                    dim(format!("↳ {dequeue_hint} to edit all queued messages")),
+                    1,
+                    0,
+                )
+                .render(width),
             );
         }
-        for message in follow_up {
+        for (text, _) in &self.pending_user_inputs {
             lines.extend(
-                TruncatedText::with_padding(dim(format!("Follow-up: {message}")), 1, 0)
-                    .render(width),
+                TruncatedText::with_padding(dim(format!("Follow-up: {text}")), 1, 0).render(width),
             );
         }
-        let dequeue_hint =
-            crate::components::keybinding_hints::key_display_text("app.message.dequeue");
-        lines.extend(
-            TruncatedText::with_padding(
-                dim(format!("↳ {dequeue_hint} to edit all queued messages")),
-                1,
-                0,
-            )
-            .render(width),
-        );
         lines
     }
 
@@ -16832,6 +17310,12 @@ impl InteractiveMode {
             }
             if self.ui_reply.borrow().is_none() && self.custom_ui_reply.is_none() {
                 self.clear_ui_dialog();
+            } else if self.agent_idle
+                && self.chat.is_fully_hydrated()
+                && self.pending_dialog_external_edit.borrow().is_none()
+                && !self.frame_dirty
+            {
+                self.reuse_cached_document = true;
             }
             self.drain_auth_ui_events();
             return;
@@ -16905,6 +17389,24 @@ impl InteractiveMode {
     }
 }
 
+std::thread_local! {
+    static NEXT_SCOPED_REFRESH_FINISHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One-shot test seam for the next `/scoped-models` catalog refresh.
+///
+/// `tx` is sent on the refresh task after its outcome is queued in its oneshot and before the
+/// task exits. Render after `recv` to apply it. Production frames drain the receiver in
+/// `render` / `handle_input` and do not arm this.
+pub fn arm_scoped_refresh_finished(tx: std::sync::mpsc::Sender<()>) {
+    NEXT_SCOPED_REFRESH_FINISHED.with(|slot| *slot.borrow_mut() = Some(tx));
+}
+
+fn take_scoped_refresh_finished_hook() -> Option<std::sync::mpsc::Sender<()>> {
+    NEXT_SCOPED_REFRESH_FINISHED.with(|slot| slot.borrow_mut().take())
+}
+
 /// senpi `showScopedModelsSelector`'s refresh outcome: the shared refresh result, whether the 15s
 /// timeout fired, and the available snapshot read after the refresh.
 type ScopedModelsRefreshOutcome = (
@@ -16927,10 +17429,22 @@ impl ScopedModelsRefreshDialog {
         let outcome = self
             .refresh
             .as_mut()
-            .and_then(|receiver| receiver.try_recv().ok());
-        if let Some(outcome) = outcome {
-            self.refresh = None;
-            (self.on_refreshed)(&mut self.selector, outcome);
+            .map(tokio::sync::oneshot::Receiver::try_recv);
+        match outcome {
+            Some(Ok(outcome)) => {
+                self.refresh = None;
+                (self.on_refreshed)(&mut self.selector, outcome);
+            }
+            // The sender was dropped without a result: the refresh can never land, so stop
+            // repainting for it instead of polling a closed receiver every frame.
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                self.refresh = None;
+                self.selector.set_refresh_status(
+                    "Could not refresh model catalogs; showing cached models.",
+                    crate::theme::ThemeColor::Warning,
+                );
+            }
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Empty)) | None => {}
         }
     }
 }
@@ -16946,6 +17460,9 @@ impl Component for ScopedModelsRefreshDialog {
     }
     fn has_input_handler(&self) -> bool {
         true
+    }
+    fn is_animating(&self) -> bool {
+        self.refresh.is_some()
     }
     fn invalidate(&mut self) {
         self.selector.invalidate();
@@ -17301,11 +17818,19 @@ mod tests {
             json!({"type": "configuration_update"}),
             json!({"type": "custom_message", "display": false}),
             json!({"type": "compaction", "summary": ""}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": {"role": "user", "content": "first"}}}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": null}}),
+            json!({"type": "compaction", "summary": "digest", "firstUserMessage": {"message": {"role": "user"}}}),
+            json!({"type": "compaction", "summary": "digest",
+                "systemMessage": {"role": "custom", "customType": "note", "content": "n", "display": false},
+                "firstUserMessage": {"entryId": "u1", "message": {"role": "user", "content": "first"}}}),
             json!({"type": "custom"}),
             json!({"type": "thinking_level_change"}),
             json!({"type": "unknown"}),
         ] {
-            let consumed = usize::from(InteractiveMode::entry_projects_message(&entry));
+            let consumed = InteractiveMode::entry_message_count(&entry);
             eprintln!(
                 "RP2_OWNER {}",
                 serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
@@ -17332,7 +17857,93 @@ mod tests {
 
         let replay = InteractiveMode::local_replay_context_entries(&manager);
 
-        assert_eq!(replay, expected);
+        assert_eq!(replay, replay_of_materialized(&expected));
+        assert!(!replay.is_empty());
+    }
+
+    /// `InteractiveMode::replay_entry` over already materialized context entries.
+    fn replay_of_materialized(entries: &[serde_json::Value]) -> Vec<ReplayEntry> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                InteractiveMode::replay_entry(entry, &|entry: &serde_json::Value| entry.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn local_replay_projects_the_materialized_context_entries() {
+        use maho_core::session_manager::{SessionManager, build_context_entries};
+        use serde_json::json;
+
+        let big = "x".repeat(64 * 1024);
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let check = |manager: &SessionManager, label: &str| {
+            // The selection `local_replay_context_entries` made before it walked unmaterialized.
+            let materialized = if manager.entries_after(0).is_none() {
+                build_context_entries(&manager.entries(), manager.leaf_id())
+            } else {
+                manager.current_context_entries()
+            };
+            let replay = InteractiveMode::local_replay_context_entries(manager);
+            assert_eq!(replay, replay_of_materialized(&materialized), "{label}");
+            replay
+        };
+        assert!(check(&manager, "empty").is_empty());
+
+        let root = manager.append_message(json!({"role": "user", "content": big, "timestamp": 0}));
+        manager.append_custom("note", Some(json!({"text": big})));
+        let kept = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": big}],
+            "timestamp": 1,
+        }));
+        manager.append_compaction(
+            &big,
+            kept["id"].as_str().expect("kept"),
+            10,
+            None,
+            Some(json!({"input": 1, "output": 2})),
+            None,
+        );
+        manager.append_custom("after", None);
+        manager.append_message(json!({"role": "user", "content": "after", "timestamp": 2}));
+        let replay = check(&manager, "compacted");
+        assert!(
+            replay
+                .iter()
+                .any(|entry| matches!(entry, ReplayEntry::Custom(_)))
+        );
+        assert!(replay.iter().any(|entry| matches!(
+            entry,
+            ReplayEntry::Message {
+                compaction: true,
+                cost_notice: Some((true, _)),
+                ..
+            }
+        )));
+
+        manager
+            .branch_with_summary(
+                root["id"].as_str(),
+                &big,
+                None,
+                Some(json!({"input": 3})),
+                None,
+            )
+            .expect("branch summary");
+        manager.append_message(json!({"role": "user", "content": "branched", "timestamp": 3}));
+        let replay = check(&manager, "branch summary");
+        assert!(replay.iter().any(|entry| matches!(
+            entry,
+            ReplayEntry::Message {
+                compaction: false,
+                cost_notice: Some((false, _)),
+                ..
+            }
+        )));
+        manager.drop_materialized_cache();
+        check(&manager, "branch summary, no materialized view");
     }
 
     // The three renderers paint distinct styles: `show_error` (`:11668`) paints

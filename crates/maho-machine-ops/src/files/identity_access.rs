@@ -18,8 +18,13 @@ use regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task_local;
 
+use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+#[cfg(windows)]
 use crate::files::bounded_realpath::is_missing_path_error;
+use crate::files::filesystem_answer::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms, lookup_answered,
+};
 use crate::files::identity_walk::{mounted_directory_aliases, path_equals};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 
@@ -28,6 +33,9 @@ pub const DEVICE_SERVICE_STATE_DIR_ENV: &str = "OMO_DEVICE_SERVICE_STATE_DIR";
 
 /// The `$XDG_CONFIG_HOME` override of the vault config directory.
 pub const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+
+/// Prefix carried by policy-denied errors refusing access to a protected identity file or directory.
+pub const IDENTITY_FILE_REFUSED: &str = "IDENTITY_FILE_REFUSED";
 
 task_local! {
     /// The authenticated service's state directory for the current task, when a caller set one.
@@ -88,6 +96,16 @@ pub fn identity_names() -> Vec<PathBuf> {
                 .join("device-identity.json"),
         );
         names.push(home.join(".config").join("typevault").join("identity.json"));
+    }
+    if let Some(omo_home) = std::env::var("OMO_HOME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        let root =
+            std::path::absolute(Path::new(&omo_home)).unwrap_or_else(|_| PathBuf::from(&omo_home));
+        names.push(root.join("device-identity.json"));
+        names.push(root.join("device-service").join("device-identity.json"));
     }
     if let Some(xdg) = std::env::var_os(XDG_CONFIG_HOME_ENV).filter(|value| !value.is_empty()) {
         names.push(PathBuf::from(xdg).join("typevault").join("identity.json"));
@@ -167,17 +185,51 @@ fn variant(name: &str, base: &str) -> bool {
         || name == format!("{base}~")
 }
 
-async fn read_linux_mountinfo() -> Option<String> {
-    if cfg!(target_os = "linux") {
-        tokio::fs::read_to_string("/proc/self/mountinfo").await.ok()
+fn abort_if_cancelled(signal: Option<&CancellationToken>) -> Result<(), MachineOpError> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        Err(MachineOpError::aborted())
     } else {
-        None
+        Ok(())
     }
+}
+
+async fn read_linux_mountinfo(
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<Option<String>, MachineOpError> {
+    abort_if_cancelled(signal)?;
+    if cfg!(target_os = "linux") {
+        let path = Path::new("/proc/self/mountinfo");
+        match filesystem_answer_ms(tokio::fs::read_to_string(path), path, signal, deadline_ms).await
+        {
+            Ok(text) => Ok(Some(text)),
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                Err(error)
+            }
+            Err(_) => Ok(None),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) async fn canonicalize_answered(
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<PathBuf, MachineOpError> {
+    let lookup = async { Ok::<_, io::Error>(canonicalize_filesystem_path(path).await) };
+    lookup_answered(lookup, path, signal, deadline_ms).await??
 }
 
 async fn identity_bases_with_mounts(
     mountinfo: Option<&str>,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Vec<PathBuf>, MachineOpError> {
+    abort_if_cancelled(signal)?;
     let mut bases: Vec<PathBuf> = Vec::new();
     for base in identity_names() {
         if !bases.contains(&base) {
@@ -192,7 +244,7 @@ async fn identity_bases_with_mounts(
         let (Some(dir), Some(file_name)) = (base.parent(), base.file_name()) else {
             continue;
         };
-        let canonical_dir = match canonicalize_filesystem_path(dir).await {
+        let canonical_dir = match canonicalize_answered(dir, signal, deadline_ms).await {
             Ok(path) => path,
             Err(error)
                 if error.code == OpErrorCode::PermissionDenied || is_symlink_loop_error(&error) =>
@@ -211,6 +263,14 @@ async fn identity_bases_with_mounts(
     Ok(bases)
 }
 
+fn directory_scan_may_skip(error: &MachineOpError) -> bool {
+    !error.is_filesystem_not_answering()
+        && matches!(
+            error.code,
+            OpErrorCode::NotFound | OpErrorCode::PermissionDenied
+        )
+}
+
 /// Every name that must be refused for `target`, the identity files themselves, the pending file, the
 /// target's own identity-shaped spelling, bind-mount coordinates on Linux, and - when
 /// `include_rotations` - every rotation sibling found by directory entry (a hard link need not
@@ -219,13 +279,16 @@ async fn protected_names_with_mountinfo(
     target: &Path,
     include_rotations: bool,
     mountinfo: Option<&str>,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Vec<PathBuf>, MachineOpError> {
+    abort_if_cancelled(signal)?;
     let requested_os: Option<&OsStr> = target.file_name();
     let requested_lossy = requested_os
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut names: Vec<PathBuf> = Vec::new();
-    for base in identity_bases_with_mounts(mountinfo).await? {
+    for base in identity_bases_with_mounts(mountinfo, signal, deadline_ms).await? {
         names.push(base.clone());
         let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = base
@@ -243,17 +306,21 @@ async fn protected_names_with_mountinfo(
         if !include_rotations {
             continue;
         }
-        let mut entries = match tokio::fs::read_dir(&dir).await {
+        let mut entries = match filesystem_answer_ms(
+            tokio::fs::read_dir(&dir),
+            &dir,
+            signal,
+            deadline_ms,
+        )
+        .await
+        {
             Ok(entries) => entries,
-            Err(error)
-                if is_missing_path_error(&error)
-                    || error.kind() == io::ErrorKind::PermissionDenied =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
+            Err(error) if directory_scan_may_skip(&error) => continue,
+            Err(error) => return Err(error),
         };
-        while let Some(entry) = entries.next_entry().await? {
+        while let Some(entry) =
+            filesystem_answer_ms(entries.next_entry(), &dir, signal, deadline_ms).await?
+        {
             let entry_os = entry.file_name();
             let entry_lossy = entry_os.to_string_lossy();
             if requested_os != Some(entry_os.as_os_str()) && variant(&entry_lossy, &name) {
@@ -266,8 +333,16 @@ async fn protected_names_with_mountinfo(
 
 /// Every identity-shaped name, for a native search helper that takes path globs.
 pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
-    let mountinfo = read_linux_mountinfo().await;
-    protected_names_with_mountinfo(Path::new(""), true, mountinfo.as_deref()).await
+    let signal: Option<&CancellationToken> = None;
+    let mountinfo = read_linux_mountinfo(signal, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
+    protected_names_with_mountinfo(
+        Path::new(""),
+        true,
+        mountinfo.as_deref(),
+        signal,
+        FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
 }
 
 /// Platform file identity: `(dev, ino)` on Unix, `(volume_serial_number, file_index)` via
@@ -287,7 +362,6 @@ impl FileIdentity {
             index: info.ino(),
         })
     }
-
     #[cfg(not(unix))]
     pub(crate) fn from_metadata(_info: &std::fs::Metadata) -> Option<Self> {
         None
@@ -295,23 +369,31 @@ impl FileIdentity {
 }
 
 #[cfg(unix)]
-async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
-    match tokio::fs::metadata(path).await {
+async fn file_identity_of_path(
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<Option<FileIdentity>, MachineOpError> {
+    match filesystem_answer_ms(tokio::fs::metadata(path), path, signal, deadline_ms).await {
         Ok(info) => Ok(FileIdentity::from_metadata(&info)),
+        Err(error) if error.is_filesystem_not_answering() => Err(error),
         Err(error)
-            if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
+            if error.code == OpErrorCode::NotFound
+                || error.code == OpErrorCode::PermissionDenied =>
         {
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
-
 #[cfg(unix)]
 async fn file_identity_of_open(
     file: &tokio::fs::File,
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
-    let info = file.metadata().await?;
+    let info = filesystem_answer_ms(file.metadata(), path, signal, deadline_ms).await?;
     Ok(FileIdentity::from_metadata(&info))
 }
 
@@ -340,57 +422,81 @@ fn windows_identity_for_path(path: &Path) -> io::Result<FileIdentity> {
 }
 
 #[cfg(windows)]
-async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
+async fn file_identity_of_path(
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<Option<FileIdentity>, MachineOpError> {
     let owned = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned))
-        .await
-        .map_err(|error| {
-            MachineOpError::new(
-                OpErrorCode::IoError,
-                format!("file identity lookup failed: {error}"),
-            )
-        })?;
-    match result {
-        Ok(identity) => Ok(Some(identity)),
-        Err(error)
+    let lookup = async move {
+        let join = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned));
+        match join.await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!(
+                "file identity lookup failed: {error}"
+            ))),
+        }
+    };
+    match lookup_answered(lookup, path, signal, deadline_ms).await {
+        Ok(Ok(identity)) => Ok(Some(identity)),
+        Ok(Err(error))
             if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
         {
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(windows)]
 async fn file_identity_of_open(
     file: &tokio::fs::File,
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
-    let std_file = file.try_clone().await?.into_std().await;
-    let identity = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file))
-        .await
-        .map_err(|error| {
-            MachineOpError::new(
-                OpErrorCode::IoError,
-                format!("file identity lookup failed: {error}"),
-            )
-        })??;
-    Ok(Some(identity))
+    let std_file = filesystem_answer_ms(file.try_clone(), path, signal, deadline_ms)
+        .await?
+        .into_std()
+        .await;
+    let lookup = async move {
+        let join = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file));
+        match join.await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!(
+                "file identity lookup failed: {error}"
+            ))),
+        }
+    };
+    match lookup_answered(lookup, path, signal, deadline_ms).await {
+        Ok(Ok(identity)) => Ok(Some(identity)),
+        Ok(Err(error)) => Err(error.into()),
+        Err(machine_error) => Err(machine_error),
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn file_identity_of_path(_path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
+async fn file_identity_of_path(
+    _path: &Path,
+    _signal: Option<&CancellationToken>,
+    _deadline_ms: u64,
+) -> Result<Option<FileIdentity>, MachineOpError> {
     Ok(None)
 }
 
 #[cfg(not(any(unix, windows)))]
 async fn file_identity_of_open(
     _file: &tokio::fs::File,
+    _path: &Path,
+    _signal: Option<&CancellationToken>,
+    _deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
     Ok(None)
 }
 
 pub(crate) fn refused(name: &Path) -> MachineOpError {
-    MachineOpError::policy_denied(format!("IDENTITY_FILE_REFUSED {}", name.display()))
+    MachineOpError::policy_denied(format!("{IDENTITY_FILE_REFUSED} {}", name.display()))
 }
 
 pub(crate) fn is_symlink_loop_error(error: &MachineOpError) -> bool {
@@ -423,16 +529,37 @@ pub(crate) struct IdentitySnapshot {
 }
 
 impl IdentitySnapshot {
-    pub(crate) async fn load() -> Result<Self, MachineOpError> {
-        let mountinfo = read_linux_mountinfo().await;
-        Self::load_with_mountinfo(true, mountinfo.as_deref()).await
+    pub(crate) async fn load_with_signal(
+        signal: Option<&CancellationToken>,
+        deadline_ms: u64,
+    ) -> Result<Self, MachineOpError> {
+        abort_if_cancelled(signal)?;
+        let mountinfo = read_linux_mountinfo(signal, deadline_ms).await?;
+        Self::load_with_mountinfo_signal(true, mountinfo.as_deref(), signal, deadline_ms).await
     }
 
+    #[cfg(test)]
     async fn load_with_mountinfo(
         include_rotations: bool,
         mountinfo: Option<&str>,
     ) -> Result<Self, MachineOpError> {
-        let raw_bases = identity_bases_with_mounts(mountinfo).await?;
+        Self::load_with_mountinfo_signal(
+            include_rotations,
+            mountinfo,
+            None,
+            FILESYSTEM_ANSWER_DEADLINE_MS,
+        )
+        .await
+    }
+
+    async fn load_with_mountinfo_signal(
+        include_rotations: bool,
+        mountinfo: Option<&str>,
+        signal: Option<&CancellationToken>,
+        deadline_ms: u64,
+    ) -> Result<Self, MachineOpError> {
+        abort_if_cancelled(signal)?;
+        let raw_bases = identity_bases_with_mounts(mountinfo, signal, deadline_ms).await?;
         let mut bases = Vec::with_capacity(raw_bases.len());
         let mut entries = Vec::new();
         for base in raw_bases {
@@ -442,7 +569,7 @@ impl IdentitySnapshot {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let resolved_dir = crate::node_path::resolve(Path::new(""), &dir);
-            let canonical_dir = match canonicalize_filesystem_path(&dir).await {
+            let canonical_dir = match canonicalize_answered(&dir, signal, deadline_ms).await {
                 Ok(path) => Some(path),
                 Err(error)
                     if error.code == OpErrorCode::PermissionDenied
@@ -463,9 +590,18 @@ impl IdentitySnapshot {
                 dir_names.push(dir.join("device-identity.pending"));
             }
             if include_rotations {
-                match tokio::fs::read_dir(&dir).await {
+                match filesystem_answer_ms(tokio::fs::read_dir(&dir), &dir, signal, deadline_ms)
+                    .await
+                {
                     Ok(mut dir_entries) => {
-                        while let Some(entry) = dir_entries.next_entry().await? {
+                        while let Some(entry) = filesystem_answer_ms(
+                            dir_entries.next_entry(),
+                            &dir,
+                            signal,
+                            deadline_ms,
+                        )
+                        .await?
+                        {
                             let entry_os = entry.file_name();
                             if variant(&entry_os.to_string_lossy(), &base_name) {
                                 let path = dir.join(entry_os);
@@ -475,15 +611,13 @@ impl IdentitySnapshot {
                             }
                         }
                     }
-                    Err(error)
-                        if is_missing_path_error(&error)
-                            || error.kind() == io::ErrorKind::PermissionDenied => {}
-                    Err(error) => return Err(error.into()),
+                    Err(error) if directory_scan_may_skip(&error) => {}
+                    Err(error) => return Err(error),
                 }
             }
             for name in dir_names {
                 let resolved = crate::node_path::resolve(Path::new(""), &name);
-                let canonical = match canonicalize_filesystem_path(&name).await {
+                let canonical = match canonicalize_answered(&name, signal, deadline_ms).await {
                     Ok(path) => Some(path),
                     Err(error)
                         if error.code == OpErrorCode::PermissionDenied
@@ -493,7 +627,7 @@ impl IdentitySnapshot {
                     }
                     Err(error) => return Err(error),
                 };
-                let identity = file_identity_of_path(&name).await?;
+                let identity = file_identity_of_path(&name, signal, deadline_ms).await?;
                 entries.push(ProtectedEntry {
                     name,
                     resolved,
@@ -509,7 +643,10 @@ impl IdentitySnapshot {
         &self,
         canonical: &Path,
         target_identity: Option<FileIdentity>,
+        signal: Option<&CancellationToken>,
+        deadline_ms: u64,
     ) -> Result<(), MachineOpError> {
+        abort_if_cancelled(signal)?;
         if let Some(requested_os) = canonical.file_name() {
             let requested_lossy = requested_os.to_string_lossy();
             for base in &self.bases {
@@ -525,7 +662,7 @@ impl IdentitySnapshot {
                 {
                     return Err(refused(&candidate));
                 }
-                match canonicalize_filesystem_path(&candidate).await {
+                match canonicalize_answered(&candidate, signal, deadline_ms).await {
                     Ok(candidate_canonical) if path_equals(&candidate_canonical, canonical) => {
                         return Err(refused(&candidate));
                     }
@@ -555,21 +692,37 @@ impl IdentitySnapshot {
         Ok(())
     }
 
-    pub(crate) async fn check_path_with_identity(
+    async fn check_path_with_identity_signal(
         &self,
         path: &Path,
         opened: Option<FileIdentity>,
+        signal: Option<&CancellationToken>,
+        deadline_ms: u64,
     ) -> Result<(), MachineOpError> {
-        let canonical = canonicalize_filesystem_path(path).await?;
+        abort_if_cancelled(signal)?;
+        let canonical = canonicalize_answered(path, signal, deadline_ms).await?;
         let target_identity = match opened {
             Some(identity) => Some(identity),
-            None => file_identity_of_path(&canonical).await?,
+            None => file_identity_of_path(&canonical, signal, deadline_ms).await?,
         };
-        self.check_canonical(&canonical, target_identity).await
+        self.check_canonical(&canonical, target_identity, signal, deadline_ms)
+            .await
     }
 
+    pub(crate) async fn check_path_with_signal(
+        &self,
+        path: &Path,
+        signal: Option<&CancellationToken>,
+        deadline_ms: u64,
+    ) -> Result<(), MachineOpError> {
+        self.check_path_with_identity_signal(path, None, signal, deadline_ms)
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn check_path(&self, path: &Path) -> Result<(), MachineOpError> {
-        self.check_path_with_identity(path, None).await
+        self.check_path_with_identity_signal(path, None, None, FILESYSTEM_ANSWER_DEADLINE_MS)
+            .await
     }
 }
 
@@ -584,16 +737,41 @@ pub(crate) async fn check_identity_access_with_identity(
     path: &Path,
     opened: Option<FileIdentity>,
 ) -> Result<(), MachineOpError> {
-    let canonical = canonicalize_filesystem_path(path).await?;
+    check_identity_access_with_identity_signal(path, opened, None, FILESYSTEM_ANSWER_DEADLINE_MS)
+        .await
+}
+
+pub(crate) async fn check_identity_access_with_signal(
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
+    check_identity_access_with_identity_signal(path, None, signal, deadline_ms).await
+}
+
+pub(crate) async fn check_identity_access_with_identity_signal(
+    path: &Path,
+    opened: Option<FileIdentity>,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
+    abort_if_cancelled(signal)?;
+    let canonical = canonicalize_answered(path, signal, deadline_ms).await?;
     let target_identity = match opened {
         Some(identity) => Some(identity),
-        None => file_identity_of_path(&canonical).await?,
+        None => file_identity_of_path(&canonical, signal, deadline_ms).await?,
     };
-    let mountinfo = read_linux_mountinfo().await;
-    let snapshot =
-        IdentitySnapshot::load_with_mountinfo(target_identity.is_some(), mountinfo.as_deref())
-            .await?;
-    snapshot.check_canonical(&canonical, target_identity).await
+    let mountinfo = read_linux_mountinfo(signal, deadline_ms).await?;
+    let snapshot = IdentitySnapshot::load_with_mountinfo_signal(
+        target_identity.is_some(),
+        mountinfo.as_deref(),
+        signal,
+        deadline_ms,
+    )
+    .await?;
+    snapshot
+        .check_canonical(&canonical, target_identity, signal, deadline_ms)
+        .await
 }
 
 /// Read a whole file as UTF-8 text, through an authorized descriptor.
@@ -648,16 +826,28 @@ pub async fn open_tool_file(
     path: &Path,
     options: ToolFileOpen,
 ) -> Result<tokio::fs::File, MachineOpError> {
-    check_identity_access(path).await?;
-    let file = tokio::fs::OpenOptions::new()
-        .read(options.read)
+    open_tool_file_with_signal(path, options, None, FILESYSTEM_ANSWER_DEADLINE_MS).await
+}
+
+/// Signal- and deadline-aware variant of [`open_tool_file`]. The open itself is bounded by `deadline_ms` and
+/// released when `signal` is cancelled, and the identity checks before and after it honor the same bound;
+/// a handle the filesystem hands over after the call gave up is dropped (closed) on the blocking pool. The
+/// public [`open_tool_file`] keeps its signature and uses the default deadline with no signal.
+pub async fn open_tool_file_with_signal(
+    path: &Path,
+    options: ToolFileOpen,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<tokio::fs::File, MachineOpError> {
+    check_identity_access_with_identity_signal(path, None, signal, deadline_ms).await?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(options.read)
         .write(options.write)
         .create(options.create)
-        .truncate(false)
-        .open(path)
-        .await?;
-    let identity = file_identity_of_open(&file).await?;
-    match check_identity_access_with_identity(path, identity).await {
+        .truncate(false);
+    let file = filesystem_answer_ms(opts.open(path), path, signal, deadline_ms).await?;
+    let identity = file_identity_of_open(&file, path, signal, deadline_ms).await?;
+    match check_identity_access_with_identity_signal(path, identity, signal, deadline_ms).await {
         Ok(()) => Ok(file),
         Err(error) => {
             drop(file);
@@ -670,17 +860,23 @@ pub(crate) async fn open_tool_file_with_snapshot(
     path: &Path,
     options: ToolFileOpen,
     snapshot: &IdentitySnapshot,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<tokio::fs::File, MachineOpError> {
-    snapshot.check_path(path).await?;
-    let file = tokio::fs::OpenOptions::new()
-        .read(options.read)
+    snapshot
+        .check_path_with_identity_signal(path, None, signal, deadline_ms)
+        .await?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(options.read)
         .write(options.write)
         .create(options.create)
-        .truncate(false)
-        .open(path)
-        .await?;
-    let identity = file_identity_of_open(&file).await?;
-    match snapshot.check_path_with_identity(path, identity).await {
+        .truncate(false);
+    let file = filesystem_answer_ms(opts.open(path), path, signal, deadline_ms).await?;
+    let identity = file_identity_of_open(&file, path, signal, deadline_ms).await?;
+    match snapshot
+        .check_path_with_identity_signal(path, identity, signal, deadline_ms)
+        .await
+    {
         Ok(()) => Ok(file),
         Err(error) => {
             drop(file);
@@ -693,7 +889,22 @@ pub(crate) async fn open_tool_file_with_snapshot(
 /// is authorized first, so a write whose open the filesystem answers only after the call gave up cannot
 /// empty the file (senpi `writeWhole`).
 pub async fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), MachineOpError> {
-    let mut file = open_tool_file(path, ToolFileOpen::write()).await?;
+    write_whole_with_signal(path, bytes, None, FILESYSTEM_ANSWER_DEADLINE_MS).await
+}
+
+/// Signal- and deadline-aware variant of [`write_whole`]. The open does not truncate: a write whose open the
+/// filesystem answers only after the call gave up cannot empty the file, since truncation waits for the
+/// authorized handle. The public [`write_whole`] keeps its signature and uses the default deadline with no
+/// signal.
+pub async fn write_whole_with_signal(
+    path: &Path,
+    bytes: &[u8],
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
+    let mut file =
+        open_tool_file_with_signal(path, ToolFileOpen::write(), signal, deadline_ms).await?;
+    abort_if_cancelled(signal)?;
     file.set_len(0).await?;
     file.write_all(bytes).await?;
     file.flush().await?;
@@ -865,5 +1076,131 @@ mod tests {
         with_device_identity_directory(Some(locked), check_identity_access(&workspace_file))
             .await
             .expect("unrelated workspace file must not fail on another account's 0000 dir");
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_to_an_identity_file_is_refused_and_a_look_alike_is_not() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let service = root.join("svc");
+        tokio::fs::create_dir(&service).await.expect("mkdir svc");
+        let identity = service.join("device-identity.json");
+        tokio::fs::write(&identity, "{}\n")
+            .await
+            .expect("write identity");
+        let alias = root.join("alias.txt");
+        std::fs::hard_link(&identity, &alias).expect("hard link");
+        // The same size as the identity, but another file.
+        let look_alike = root.join("look-alike.txt");
+        tokio::fs::write(&look_alike, "{}\n")
+            .await
+            .expect("write look-alike");
+
+        with_device_identity_directory(Some(service), async {
+            let error = check_identity_access(&alias)
+                .await
+                .expect_err("a hard link to an identity is refused");
+            assert_eq!(error.code, OpErrorCode::PolicyDenied);
+            assert!(
+                error.message.starts_with("IDENTITY_FILE_REFUSED"),
+                "{}",
+                error.message
+            );
+            check_identity_access(&look_alike)
+                .await
+                .expect("a file of the same size is not an identity");
+        })
+        .await;
+    }
+
+    #[test]
+    fn an_unanswered_directory_scan_is_never_skipped_as_missing() {
+        use crate::files::filesystem_answer::FilesystemNotAnsweringError;
+
+        let unanswered = MachineOpError::from(FilesystemNotAnsweringError {
+            path: PathBuf::from("/held/identity"),
+            deadline_ms: 20,
+        });
+        assert!(unanswered.is_filesystem_not_answering());
+        assert!(!directory_scan_may_skip(&unanswered));
+        assert!(!directory_scan_may_skip(&MachineOpError::aborted()));
+        assert!(!directory_scan_may_skip(&MachineOpError::from(
+            std::io::Error::from(std::io::ErrorKind::Other),
+        )));
+        assert!(directory_scan_may_skip(&MachineOpError::from(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )));
+        assert!(directory_scan_may_skip(&MachineOpError::from(
+            std::io::Error::from(std::io::ErrorKind::NotADirectory),
+        )));
+        assert!(directory_scan_may_skip(&MachineOpError::from(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_protected_name_scan_aborts_instead_of_skipping_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("create state");
+        let signal = CancellationToken::new();
+        signal.cancel();
+        with_device_identity_directory(Some(state), async {
+            let error =
+                protected_names_with_mountinfo(Path::new(""), true, None, Some(&signal), 600_000)
+                    .await
+                    .expect_err("a cancelled scan must abort");
+            assert_eq!(error.code, OpErrorCode::Aborted);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_snapshot_load_aborts_before_reading_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("create state");
+        let signal = CancellationToken::new();
+        signal.cancel();
+        with_device_identity_directory(Some(state), async {
+            let error = match IdentitySnapshot::load_with_mountinfo_signal(
+                true,
+                None,
+                Some(&signal),
+                600_000,
+            )
+            .await
+            {
+                Ok(_) => panic!("a cancelled snapshot load must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, OpErrorCode::Aborted);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn open_tool_file_with_signal_aborts_a_cancelled_call_before_identity_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("create state");
+        let id_file = state.join("device-identity.json");
+        std::fs::write(&id_file, "secret").expect("write identity");
+        let signal = CancellationToken::new();
+        signal.cancel();
+        with_device_identity_directory(Some(state), async {
+            let error =
+                open_tool_file_with_signal(&id_file, ToolFileOpen::write(), Some(&signal), 600_000)
+                    .await
+                    .expect_err("a cancelled open must abort");
+            assert_eq!(error.code, OpErrorCode::Aborted);
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&id_file).expect("identity intact"),
+            "secret"
+        );
     }
 }

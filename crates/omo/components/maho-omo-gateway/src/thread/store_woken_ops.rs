@@ -2,8 +2,8 @@
 //!
 //! Upstream counterpart: the `woken_*` half of `thread/gateway/store-worker.ts` (omo#13037 A3.1, A2.6, A3.5.3, A5.3).
 //! A row leaves `requested` in one `BEGIN IMMEDIATE` transaction, with no count on how many rows may be past it (the
-//! carrier defers a start only on measured host memory), and every later write is a compare-and-set on the generation a
-//! takeover raises, so a carrier that lost its lease writes nothing.
+//! carrier defers a start only on measured host memory). A lease is fenced by generation and phase: deferral drops the
+//! lease without consuming the next start's generation. Deletion reserves a higher generation for any future request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -94,19 +94,50 @@ fn touch_wake_marker(ctx: &StoreContext, durable_id: &str, now: i64) -> Result<(
     std::fs::rename(&temporary, &marker).map_err(io_failure)
 }
 
+const WAKE_FENCE: &str = "durable_id = ? AND generation = ? AND (state = 'requested') = ?";
+
 fn fenced(
     ctx: &StoreContext,
     fence: &WokenSessionFence,
     set: &str,
     params: SqlParams,
+    requested: bool,
 ) -> Result<bool, StoreError> {
     let mut all = params;
     all.push(v_str(&fence.durable_id));
     all.push(v_i64(fence.generation));
+    all.push(v_i64(i64::from(requested)));
     Ok(ctx.run(
-        &format!("UPDATE woken_sessions SET {set} WHERE durable_id = ? AND generation = ?"),
+        &format!("UPDATE woken_sessions SET {set} WHERE {WAKE_FENCE}"),
         &all,
     )? == 1)
+}
+
+/// A single floor covers every durable ID. Deleting a lower generation later must never move it back.
+/// This and the deletion share the caller's write transaction, including on the final failed attempt.
+fn delete_wake(
+    ctx: &StoreContext,
+    fence: &WokenSessionFence,
+    requested: bool,
+) -> Result<bool, StoreError> {
+    let deleted = ctx.run(
+        &format!("DELETE FROM woken_sessions WHERE {WAKE_FENCE}"),
+        &[
+            v_str(&fence.durable_id),
+            v_i64(fence.generation),
+            v_i64(i64::from(requested)),
+        ],
+    )?;
+    if deleted != 1 {
+        return Ok(false);
+    }
+    ctx.run(
+        "INSERT INTO gateway_meta (key, value) VALUES ('wake_generation_floor', ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value
+         WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        &[v_str((fence.generation + 1).to_string())],
+    )?;
+    Ok(true)
 }
 
 pub fn request_wake(
@@ -117,7 +148,7 @@ pub fn request_wake(
 ) -> Result<WakeRequestOutcome, StoreError> {
     transaction(ctx, "woken_request", || {
         let created = ctx.run(
-            "INSERT OR IGNORE INTO woken_sessions (durable_id, session_file, state, requested_at) VALUES (?, ?, 'requested', ?)",
+            "INSERT OR IGNORE INTO woken_sessions (durable_id, session_file, state, requested_at, generation) VALUES (?, ?, 'requested', ?, COALESCE((SELECT CAST(value AS INTEGER) FROM gateway_meta WHERE key = 'wake_generation_floor'), 0))",
             &[v_str(durable_id), v_str(session_file), v_i64(now)],
         )? == 1;
         touch_wake_marker(ctx, durable_id, now)?;
@@ -168,6 +199,7 @@ pub fn renew_lease(
             fence,
             "lease_expires_at = ?",
             vec![v_i64(now + WAKE_LEASE_MS)],
+            false,
         )? {
             Ok(Ok(require_woken_row(ctx, &fence.durable_id)?))
         } else {
@@ -208,6 +240,11 @@ pub fn take_over_wake(
         if current.generation != seen_generation {
             return Ok(WakeTakeOverOutcome::LostLease);
         }
+        if current.lease_owner.is_none() || current.lease_expires_at.is_none() {
+            return Ok(WakeTakeOverOutcome::NotLeased {
+                row: Box::new(current),
+            });
+        }
         if current.lease_expires_at.is_some_and(|at| at > now) {
             return Ok(WakeTakeOverOutcome::LeaseLive {
                 row: Box::new(current),
@@ -221,6 +258,7 @@ pub fn take_over_wake(
                 v_str(identity_json(&ctx.self_identity)),
                 v_i64(now + WAKE_LEASE_MS),
             ],
+            false,
         )?;
         Ok(WakeTakeOverOutcome::TakenOver {
             row: Box::new(require_woken_row(ctx, durable_id)?),
@@ -247,6 +285,7 @@ pub fn set_woken_state(
                 v_opt_i64(opened),
                 v_opt_str(host_instance),
             ],
+            false,
         )?;
         if written {
             Ok(Ok(require_woken_row(ctx, &fence.durable_id)?))
@@ -267,6 +306,7 @@ pub fn record_waiting(
             fence,
             "first_waiting_at = COALESCE(first_waiting_at, ?)",
             vec![v_i64(now)],
+            false,
         )? {
             Ok(Ok(require_woken_row(ctx, &fence.durable_id)?))
         } else {
@@ -285,15 +325,14 @@ pub fn retry_wake_later(
         let Some(row) = select_woken_row(ctx, &fence.durable_id)? else {
             return Ok(WakeRetryOutcome::LostLease);
         };
-        if row.generation != fence.generation {
+        if row.generation != fence.generation || row.state == WokenSessionState::Requested {
             return Ok(WakeRetryOutcome::LostLease);
         }
         let attempts = row.attempts + 1;
         if attempts >= WAKE_MAX_ATTEMPTS {
-            ctx.run(
-                "DELETE FROM woken_sessions WHERE durable_id = ? AND generation = ?",
-                &[v_str(&fence.durable_id), v_i64(fence.generation)],
-            )?;
+            if !delete_wake(ctx, fence, false)? {
+                return Ok(WakeRetryOutcome::LostLease);
+            }
             touch_wake_marker(ctx, &fence.durable_id, now)?;
             return Ok(WakeRetryOutcome::Failed { attempts });
         }
@@ -302,6 +341,7 @@ pub fn retry_wake_later(
             fence,
             "state = 'requested', lease_owner = NULL, lease_expires_at = NULL, attempts = ?, next_attempt_at = ?",
             vec![v_i64(attempts), v_i64(now + WAKE_RETRY_DELAY_MS)],
+            false,
         )?;
         Ok(WakeRetryOutcome::Deferred {
             row: Box::new(require_woken_row(ctx, &fence.durable_id)?),
@@ -315,11 +355,7 @@ pub fn end_wake(
     now: i64,
 ) -> Result<Result<(), LostLease>, StoreError> {
     transaction(ctx, "woken_end", || {
-        let deleted = ctx.run(
-            "DELETE FROM woken_sessions WHERE durable_id = ? AND generation = ?",
-            &[v_str(&fence.durable_id), v_i64(fence.generation)],
-        )?;
-        if deleted != 1 {
+        if !delete_wake(ctx, fence, fence.requested)? {
             return Ok(Err(LostLease));
         }
         touch_wake_marker(ctx, &fence.durable_id, now)?;
@@ -353,7 +389,7 @@ pub fn clear_waiting(
     fence: &WokenSessionFence,
 ) -> Result<Result<(), LostLease>, StoreError> {
     transaction(ctx, "woken_clear_waiting", || {
-        if fenced(ctx, fence, "first_waiting_at = NULL", Vec::new())? {
+        if fenced(ctx, fence, "first_waiting_at = NULL", Vec::new(), false)? {
             Ok(Ok(()))
         } else {
             Ok(Err(LostLease))

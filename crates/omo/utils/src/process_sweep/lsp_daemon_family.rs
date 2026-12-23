@@ -51,8 +51,8 @@ pub fn resolve_lsp_daemon_base_dir(options: &LspDaemonBaseDirOptions) -> PathBuf
     {
         return absolute(Path::new(&dir));
     }
-    resolve_home_dir(options.home_dir.as_deref(), |key| options.env_value(key))
-        .join(".omo")
+    let home = resolve_home_dir(options.home_dir.as_deref(), |key| options.env_value(key));
+    crate::home_directory::omo_home_path_with(&home, |key| options.env_value(key))
         .join("lsp-daemon")
 }
 

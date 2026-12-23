@@ -7,6 +7,29 @@ use std::collections::HashMap;
 /// Hidden internal launch route: wire-invisible, never advertised by the public CLI surface.
 pub const INTERNAL_SUPERVISOR_FLAG: &str = "--internal-rpc-host-supervisor";
 
+/// The supervisor argv that starts nothing: the program prints the engine it runs, `{ text, ordinal }`, as one JSON
+/// line on stdout and exits. A handoff asks the exact launch it is about to spawn (senpi#7044), so the engine a host
+/// judges is the successor binary's own, not the requester's build. A binary from before this flag finds no `--socket`
+/// and exits 2, which leaves its engine unknown, and an unknown engine is refused like an older one.
+pub const REPORT_ENGINE_FLAG: &str = "--report-engine";
+
+/// Answers a report-only argv (`REPORT_ENGINE_FLAG` alone) and exits once it is written; false for any other argv.
+pub fn report_engine_and_exit(argv: &[String]) -> bool {
+    if argv.len() != 1 || argv[0] != REPORT_ENGINE_FLAG {
+        return false;
+    }
+    use std::io::Write;
+    let build = maho_core::engine_build_identity::engine_build_identity();
+    let line = serde_json::json!({"text": build.text, "ordinal": build.ordinal});
+    let mut stdout = std::io::stdout();
+    let wrote = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+    if let Err(cause) = wrote {
+        eprintln!("cannot report the engine: {cause}");
+        std::process::exit(1);
+    }
+    std::process::exit(0)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SupervisorLaunch {
     pub socket: String,
@@ -271,7 +294,9 @@ pub struct HostChildEnv<'a> {
     pub public_socket: &'a str,
     pub internal: &'a crate::host_lifecycle::InternalSocketPath,
     pub internal_secret: bool,
-    pub internal_key: bool,
+    pub internal_key_fd: Option<u32>,
+    /// The engine trust generation this supervisor adopted, handed to the child (senpi#6312); `None` when none was.
+    pub trust_hand_off: Option<&'a crate::engine_trust::EngineTrustMarker>,
     pub supervisor_start: Option<&'a crate::host_lifecycle_internal_key::SupervisorStart>,
     pub lifetime_fifo: Option<&'a std::path::Path>,
     pub cleanup_paths: &'a [std::path::PathBuf],
@@ -288,6 +313,19 @@ pub fn host_child_env(
         HOST_CLEANUP_PATHS_ENV, HOST_PUBLIC_SOCKET_ENV, HOST_SCRATCH_DIR_ENV,
         HOST_WATCH_LIFETIME_FIFO_ENV, HOST_WATCH_PPID_ENV, HOST_WATCH_PSTART_ENV,
         HOST_WATCH_PSTART_TICKS_ENV,
+    };
+    // senpi#6325: the child inherits this supervisor's environment, so the adopted trust generation's hand-off is
+    // applied to that base, removals and Windows case aliases included, instead of being overlaid on it.
+    let handed_off = options.trust_hand_off.and_then(|marker| {
+        let base: std::collections::BTreeMap<String, String> = parent
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        crate::engine_trust::engine_trust_hand_off_environment(marker, options.platform, &base).ok()
+    });
+    let parent = match handed_off {
+        Some(environment) => environment.into_iter().collect(),
+        None => parent,
     };
     let mut env = crate::host_successor::successor_env(
         parent,
@@ -337,10 +375,10 @@ pub fn host_child_env(
             env.insert(HOST_WATCH_PSTART_TICKS_ENV.into(), ticks.clone());
         }
     }
-    if options.internal_key {
+    if let Some(fd) = options.internal_key_fd {
         env.insert(
-            crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV.into(),
-            "1".into(),
+            crate::internal_bootstrap::INTERNAL_KEY_FD_ENV.into(),
+            fd.to_string(),
         );
     }
     if let Some(fifo) = options.lifetime_fifo {
@@ -552,7 +590,8 @@ mod tests {
             public_socket: "/tmp/pub.sock",
             internal: &internal,
             internal_secret: false,
-            internal_key: true,
+            internal_key_fd: Some(5),
+            trust_hand_off: None,
             supervisor_start: Some(&start),
             lifetime_fifo: Some(std::path::Path::new("/tmp/hop/lifetime.fifo")),
             cleanup_paths: &cleanup,
@@ -578,7 +617,7 @@ mod tests {
             env[crate::host_watchdog::HOST_WATCH_LIFETIME_FIFO_ENV],
             "/tmp/hop/lifetime.fifo"
         );
-        assert_eq!(env[crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV], "1");
+        assert_eq!(env[crate::internal_bootstrap::INTERNAL_KEY_FD_ENV], "5");
         assert_eq!(
             env[crate::host_watchdog::HOST_CLEANUP_PATHS_ENV],
             "/d/pid\n/d/host.pid"
@@ -589,17 +628,83 @@ mod tests {
             &HostChildEnv {
                 platform: "win32",
                 internal_secret: true,
-                internal_key: false,
+                internal_key_fd: None,
                 supervisor_start: None,
                 lifetime_fifo: None,
                 ..options
             },
         );
         assert!(!win32.contains_key(crate::host_watchdog::HOST_PUBLIC_SOCKET_ENV));
-        assert!(!win32.contains_key(crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV));
+        assert!(!win32.contains_key(crate::internal_bootstrap::INTERNAL_KEY_FD_ENV));
         assert_eq!(
             win32[crate::socket_transport::SOCKET_SECRET_FILE_ENV],
             "/tmp/hop/.secret"
+        );
+    }
+    /// senpi#6325: the adopted trust generation's hand-off applies over the child's real inherited environment,
+    /// removals and Windows case aliases included, and every unrelated name is kept.
+    #[test]
+    fn the_trust_hand_off_applies_over_the_inherited_environment() {
+        let marker = crate::engine_trust::EngineTrustMarker {
+            v: 1,
+            file: "/home/u/.omo/engine-trust/aaaa.pem".into(),
+            sha256: "a".repeat(64),
+            automatic: "os".into(),
+            fallback_reason: None,
+            owner: "server".into(),
+            user: None,
+            defaults: Some(crate::engine_trust::EngineTrustDefaults {
+                file: "/home/u/.omo/engine-trust/defaults/empty.pem".into(),
+                dir: "/home/u/.omo/engine-trust/defaults/empty.d".into(),
+            }),
+            restore: std::collections::BTreeMap::from([
+                ("NODE_USE_SYSTEM_CA".to_owned(), Some("1".to_owned())),
+                ("BUN_OPTIONS".to_owned(), Some("--smol".to_owned())),
+            ]),
+        };
+        let internal = crate::host_lifecycle::InternalSocketPath {
+            socket: "/tmp/hop/host.sock".into(),
+            dir: None,
+            secret_path: None,
+        };
+        let parent = HashMap::from([
+            ("node_extra_ca_certs".to_owned(), "old.pem".to_owned()),
+            ("SENPI_ENGINE_TRUST_HOP".to_owned(), "1".to_owned()),
+            ("NODE_USE_SYSTEM_CA".to_owned(), "1".to_owned()),
+            ("BUN_OPTIONS".to_owned(), "--smol".to_owned()),
+            ("TEST_UNRELATED".to_owned(), "kept".to_owned()),
+        ]);
+        let env = host_child_env(
+            parent,
+            &HostChildEnv {
+                platform: "win32",
+                instance_id: "gen-1",
+                daemon_dir: "/d",
+                agent_dir: "/agent",
+                public_socket: "/tmp/pub.sock",
+                internal: &internal,
+                internal_secret: false,
+                internal_key_fd: None,
+                trust_hand_off: Some(&marker),
+                supervisor_start: None,
+                lifetime_fifo: None,
+                cleanup_paths: &[],
+            },
+        );
+        assert_eq!(env["TEST_UNRELATED"], "kept");
+        for removed in ["BUN_OPTIONS", "NODE_USE_SYSTEM_CA", "node_extra_ca_certs"] {
+            assert!(!env.contains_key(removed), "{removed}");
+        }
+        assert_eq!(env["NODE_EXTRA_CA_CERTS"], marker.file);
+        let mut handed = marker.clone();
+        handed.restore.clear();
+        let arrived: std::collections::BTreeMap<String, String> = env.into_iter().collect();
+        assert_eq!(
+            crate::engine_trust::classify_trust_arrival(&arrived, "win32"),
+            crate::engine_trust::TrustArrival {
+                hop: false,
+                marker: crate::engine_trust::TrustMarkerArrival::Addressed(Box::new(handed)),
+            }
         );
     }
 }

@@ -19,6 +19,8 @@ pub fn startup_process_env(
 ) -> HashMap<String, String> {
     let mut next = env.clone();
     maho_core::brand::scrub_brand_from_environment(&mut next);
+    // Launchers forward the internal key descriptor; only the engine consumes it so descendants never bootstrap.
+    next.remove(maho_rpc::internal_bootstrap::INTERNAL_KEY_FD_ENV);
     next.insert("PI_CODING_AGENT".to_owned(), "true".to_owned());
     next.insert("AI_AGENT".to_owned(), maho_core::config::app_name());
     if is_offline_mode(argv, env) {
@@ -155,6 +157,19 @@ mod tests {
         assert!(!next.contains_key(maho_core::brand::BRAND_ENV_VAR));
         assert_eq!(next.get("KEEP").map(String::as_str), Some("1"));
         assert!(!next.contains_key("PI_OFFLINE"));
+    }
+
+    #[test]
+    fn startup_env_scrubs_internal_key_fd_so_descendants_never_bootstrap() {
+        let next = startup_process_env(
+            &[],
+            &env(&[
+                (maho_rpc::internal_bootstrap::INTERNAL_KEY_FD_ENV, "5"),
+                ("KEEP", "1"),
+            ]),
+        );
+        assert!(!next.contains_key(maho_rpc::internal_bootstrap::INTERNAL_KEY_FD_ENV));
+        assert_eq!(next.get("KEEP").map(String::as_str), Some("1"));
     }
 
     #[test]

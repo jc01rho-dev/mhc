@@ -1,13 +1,14 @@
 use crate::{
     client::{HerdrClient, HerdrMethod},
     state::{
-        HerdrState, HerdrStateEvent, is_herdr_blocked_event, reduce_herdr_state,
-        select_herdr_report,
+        HerdrReport, HerdrState, HerdrStateEvent, herdr_blocked_kind, is_herdr_blocked_event,
+        reduce_herdr_state, select_herdr_blocked_kind, select_herdr_report,
     },
 };
 use maho_ext_api::{
     BusSubscription, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionMode, SessionManager, SessionReason,
+    ExtensionEvent, ExtensionMode, ExtensionUi, ProgramStatus, ProgramStatusState, SessionManager,
+    SessionReason,
 };
 use serde_json::{Value, json};
 use std::{
@@ -162,9 +163,10 @@ struct ReporterState {
     deps: HerdrDependencies,
     client: Option<Arc<HerdrClient>>,
     bound: Option<Arc<dyn SessionManager>>,
+    ui: Option<Arc<dyn ExtensionUi>>,
+    last_program_status: Option<ProgramStatus>,
     state: HerdrState,
     stopped: bool,
-    deferred: bool,
     last_report: Option<String>,
     title: Option<String>,
     subscriptions: Vec<BusSubscription>,
@@ -211,11 +213,31 @@ fn enqueue(
         result
     }))
 }
+fn report_program_status(state: &mut ReporterState, report: &HerdrReport) {
+    let program_state = match report.state.as_str() {
+        "blocked" => ProgramStatusState::Blocked,
+        "working" => ProgramStatusState::Working,
+        _ => ProgramStatusState::Idle,
+    };
+    let status = ProgramStatus {
+        state: program_state,
+        kind: select_herdr_blocked_kind(&state.state),
+        message: report.message.clone(),
+    };
+    if state.last_program_status.as_ref() == Some(&status) {
+        return;
+    }
+    if let Some(ui) = &state.ui {
+        ui.set_program_status(Some(status.clone()));
+    }
+    state.last_program_status = Some(status);
+}
 fn publish_begin(state: &mut ReporterState) -> Option<(Delivery, String)> {
     if state.stopped || state.bound.is_none() {
         return None;
     }
     let report = select_herdr_report(&state.state);
+    report_program_status(state, &report);
     let key = serde_json::to_string(&report).expect("report serializes");
     if state.last_report.as_ref() == Some(&key) {
         return None;
@@ -290,9 +312,10 @@ impl Extension for HerdrExtension {
             deps: deps.clone(),
             client: None,
             bound: None,
+            ui: None,
+            last_program_status: None,
             state: HerdrState::default(),
             stopped: false,
-            deferred: false,
             last_report: None,
             title: None,
             subscriptions: Vec::new(),
@@ -306,11 +329,14 @@ impl Extension for HerdrExtension {
             let state=start.clone();let bus=bus.clone();let deps=start_deps.clone();Box::pin(async move{
                 let ExtensionEvent::SessionStart(event)=event else{return Ok(EventResult::None)};
                 {
-                    let mut guard=state.lock().expect("reporter lock");if guard.stopped||guard.deferred||guard.bound.is_some()||ctx.mode!=ExtensionMode::Tui{return Ok(EventResult::None);}
-                    let (Some(enabled),Some(socket),Some(pane))=((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID"))else{return Ok(EventResult::None);};
-                    if enabled!="1"||socket.is_empty()||pane.is_empty(){return Ok(EventResult::None);}
-                    if has_user_reporter(&ctx.loaded_extension_paths){guard.deferred=true;return Ok(EventResult::None);}
-                    guard.bound=Some(ctx.session_manager.clone());guard.client=Some(Arc::new(HerdrClient::new(socket,pane,deps.now.clone())));
+                    let mut guard=state.lock().expect("reporter lock");if guard.stopped||guard.bound.is_some()||ctx.mode!=ExtensionMode::Tui{return Ok(EventResult::None);}
+                    // Program status (OSC 7501) reaches any terminal that reads it, such as herdr panes that set no
+                    // HERDR_* variables (senpi#5321); only the herdr socket client keeps those preconditions.
+                    guard.bound=Some(ctx.session_manager.clone());guard.ui=Some(ctx.ui.clone());
+                    if let (Some(enabled),Some(socket),Some(pane))=((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID"))
+                        &&enabled=="1"&&!socket.is_empty()&&!pane.is_empty()&&!has_user_reporter(&ctx.loaded_extension_paths){
+                        guard.client=Some(Arc::new(HerdrClient::new(socket,pane,deps.now.clone())));
+                    }
                     guard.state.turn_active = !ctx.is_idle();guard.state.child_count=count_running_child_tasks(&ctx.cwd,ctx.session_manager.session_id());
                     for channel in ["herdr:blocked","terminal_monitor_state"]{
                         let callback=state.clone();
@@ -318,7 +344,7 @@ impl Extension for HerdrExtension {
                             let mut guard=callback.lock().expect("reporter lock");if guard.stopped{return;}
                             let event=if channel=="herdr:blocked"{
                                 if !is_herdr_blocked_event(value){return;}
-                                HerdrStateEvent::Blocked{active:value["active"].as_bool().expect("validated"),id:value["id"].as_str().expect("validated").into(),label:value.get("label").and_then(Value::as_str).map(str::to_owned)}
+                                HerdrStateEvent::Blocked{active:value["active"].as_bool().expect("validated"),id:value["id"].as_str().expect("validated").into(),label:value.get("label").and_then(Value::as_str).map(str::to_owned),kind:herdr_blocked_kind(value)}
                             }else{
                                 if !maho_ext_builtin_loose::monitor_state_event::is_terminal_monitor_state_event(value){return;}
                                 let count=value["activeCount"].as_u64().or_else(||value["activeCount"].as_f64().and_then(|count|count.to_string().parse().ok())).expect("validated integer count");HerdrStateEvent::Monitors{count}
@@ -385,6 +411,9 @@ impl Extension for HerdrExtension {
                                 guard.subscriptions.clear();
                                 (std::mem::take(&mut guard.pending), poll)
                             };
+                            if event.reason == SessionReason::Quit {
+                                ctx.ui.set_program_status(None);
+                            }
                             if let Some(poll) = poll {
                                 let _result = poll.await;
                             }
@@ -396,9 +425,10 @@ impl Extension for HerdrExtension {
                                 .expect("reporter lock")
                                 .client
                                 .as_ref()
-                                .expect("bound client")
-                                .drain();
-                            drain.await;
+                                .map(|client| client.drain());
+                            if let Some(drain) = drain {
+                                drain.await;
+                            }
                             if event.reason == SessionReason::Quit {
                                 let work = enqueue(
                                     &mut state.lock().expect("reporter lock"),

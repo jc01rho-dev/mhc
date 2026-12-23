@@ -32,6 +32,7 @@ use super::port::{
     ControlError, ControlResult, SessionAdoptRequest, SessionHost, SessionOpenOptions,
     SessionOpenRequest, refuse,
 };
+use super::refusal_texts::{Slots, refusal};
 use super::session_host::{OPEN_SESSION_FORK, opened_thread};
 
 const ROUTE_UNLISTED: &str = "route_unlisted";
@@ -176,30 +177,34 @@ impl RelaySessionHost {
         };
         let shown = escape_for_display(reason);
         let device = &self.device;
-        let session_msg = if created {
+        let kept = worktree.is_some() && (created || left.is_some());
+        let (sentence, with_worktree) = if created {
             if routing_id.is_none() {
-                format!(
-                    "Device {device} made thread {thread}, but its route does not reach it ({shown}), and its open named no routing id to end it by: it is left with no live owner."
+                (
+                    "control.relay_made_unowned",
+                    "control.relay_made_unowned_worktree",
                 )
             } else {
-                format!(
-                    "Device {device} made thread {thread}, but its route does not reach it ({shown}), and ending it there failed: it is left with no live owner."
+                (
+                    "control.relay_made_end_failed",
+                    "control.relay_made_end_failed_worktree",
                 )
             }
         } else {
-            format!(
-                "Device {device} took the open, but its route does not reach the session it made ({shown}): no thread host there that this account reaches takes new threads."
+            (
+                "control.relay_open_unreachable",
+                "control.relay_open_unreachable_worktree",
             )
         };
-        let kept = worktree.is_some() && (created || left.is_some());
-        let remains = match (kept, worktree) {
-            (true, Some(wt)) => format!(
-                " The worktree {} made for it is still on that device.",
-                wt.path
-            ),
-            _ if created => String::new(),
-            _ => " Nothing was left behind.".to_owned(),
-        };
+        let mut slots = Slots::new();
+        slots.insert("device".to_owned(), device.clone());
+        slots.insert("reason".to_owned(), shown.clone());
+        if created {
+            slots.insert("thread".to_owned(), thread.to_owned());
+        }
+        if kept && let Some(wt) = worktree {
+            slots.insert("worktree".to_owned(), wt.path.clone());
+        }
         let mut details = Map::new();
         details.insert("device".to_owned(), json!(device));
         details.insert("reason".to_owned(), json!(shown));
@@ -222,12 +227,11 @@ impl RelaySessionHost {
                 );
             }
         }
-        refuse(
-            "device_unavailable",
-            format!("{session_msg}{remains}"),
-            "Start omo on that device (an omo session, or omo daemon run), or create the thread on another device.",
+        ControlError::Refused(Box::new(refusal(
+            if kept { with_worktree } else { sentence },
+            &slots,
             Some(Value::Object(details)),
-        )
+        )))
     }
 
     pub async fn held_under(&self, durable: Option<&str>) -> Option<String> {
@@ -275,7 +279,7 @@ impl RelaySessionHost {
         let mut thread_id = if step.reopens {
             let engine_id = opened_engine_id(data, &state)
                 .or_else(|| self.listed.as_ref().and_then(|l| l.durable_id.clone()));
-            let located = match engine_id {
+            let located = match engine_id.clone() {
                 Some(id) => locate_with_hint(id, step.located.clone()).await,
                 None => RemoteLocateOutcome::Refused {
                     reason: "unnamed_session".to_owned(),
@@ -289,15 +293,38 @@ impl RelaySessionHost {
                     session_id
                 }
                 RemoteLocateOutcome::Refused { reason } => {
+                    if let Some(failure) = not_signed_in_failure(&reason, &self.device) {
+                        return Err(ControlError::Refused(failure));
+                    }
                     let shown = escape_for_display(&reason);
+                    let thread_slot = engine_id.as_deref().unwrap_or("(unnamed)");
+                    let mut details = Map::new();
+                    details.insert("device".to_owned(), json!(self.device));
+                    if let Some(ref id) = engine_id {
+                        details.insert("thread".to_owned(), json!(id));
+                    }
+                    details.insert("retained".to_owned(), json!(true));
+                    details.insert("reason".to_owned(), json!(shown));
+                    if crate::thread::remote::outcome::service_lacks_locate(&reason) {
+                        details.insert("remedy".to_owned(), json!("update_omo"));
+                        return Err(refuse(
+                            "unsupported",
+                            format!(
+                                "Device {} opened the thread's file and may still hold session {thread_slot}, but its device service does not support locating reopened sessions ({shown}).",
+                                self.device
+                            ),
+                            "Update omo on that device, or call thread_list with all_scope (tool.thread_list({ all_scope: true }) in an eval cell) to find the session if it is already listed; do not open it again while it may be held there.",
+                            Some(Value::Object(details)),
+                        ));
+                    }
                     return Err(refuse(
                         "not_resumable",
                         format!(
-                            "Device {} opened the thread's file, but the reopened session cannot be reached there ({shown}).",
+                            "Device {} opened the thread's file and may still hold session {thread_slot}, but the reopened session cannot be reached there ({shown}).",
                             self.device
                         ),
-                        "Call thread_list with all_scope (tool.thread_list({ all_scope: true }) in an eval cell), then open the thread by the id it lists.",
-                        Some(json!({ "device": self.device, "reason": shown })),
+                        "Call thread_list with all_scope (tool.thread_list({ all_scope: true }) in an eval cell) to check whether the session is already live there before retrying; do not open it again if it is already listed.",
+                        Some(Value::Object(details)),
                     ));
                 }
             }
@@ -476,6 +503,8 @@ impl RelaySessionHost {
             status: Some(HostSessionStatus::Open),
             kind: None,
             archived: false,
+            dormant: false,
+            busy_turn: false,
             activity: None,
             error_code: None,
             turn_id: None,

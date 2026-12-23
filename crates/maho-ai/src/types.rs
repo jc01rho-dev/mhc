@@ -37,6 +37,7 @@ pub const KNOWN_APIS: &[&str] = &[
     "bedrock-converse-stream",
     "google-generative-ai",
     "google-vertex",
+    "google-interactions",
     "pi-messages",
 ];
 
@@ -213,6 +214,7 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 /// `"off" | ThinkingLevel`.
@@ -226,10 +228,11 @@ pub enum ModelThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 impl ModelThinkingLevel {
-    pub const ALL: [ModelThinkingLevel; 7] = [
+    pub const ALL: [ModelThinkingLevel; 8] = [
         ModelThinkingLevel::Off,
         ModelThinkingLevel::Minimal,
         ModelThinkingLevel::Low,
@@ -237,6 +240,7 @@ impl ModelThinkingLevel {
         ModelThinkingLevel::High,
         ModelThinkingLevel::Xhigh,
         ModelThinkingLevel::Max,
+        ModelThinkingLevel::Persistent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -248,6 +252,7 @@ impl ModelThinkingLevel {
             ModelThinkingLevel::High => "high",
             ModelThinkingLevel::Xhigh => "xhigh",
             ModelThinkingLevel::Max => "max",
+            ModelThinkingLevel::Persistent => "persistent",
         }
     }
 
@@ -257,13 +262,14 @@ impl ModelThinkingLevel {
 }
 
 impl ThinkingLevel {
-    pub const ALL: [ThinkingLevel; 6] = [
+    pub const ALL: [ThinkingLevel; 7] = [
         ThinkingLevel::Minimal,
         ThinkingLevel::Low,
         ThinkingLevel::Medium,
         ThinkingLevel::High,
         ThinkingLevel::Xhigh,
         ThinkingLevel::Max,
+        ThinkingLevel::Persistent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -274,6 +280,7 @@ impl ThinkingLevel {
             ThinkingLevel::High => "high",
             ThinkingLevel::Xhigh => "xhigh",
             ThinkingLevel::Max => "max",
+            ThinkingLevel::Persistent => "persistent",
         }
     }
 
@@ -291,6 +298,7 @@ impl From<ThinkingLevel> for ModelThinkingLevel {
             ThinkingLevel::High => ModelThinkingLevel::High,
             ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
             ThinkingLevel::Max => ModelThinkingLevel::Max,
+            ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
         }
     }
 }
@@ -797,6 +805,23 @@ pub struct ImageContent {
     pub mime_type: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioContent {
+    /// base64 encoded audio
+    pub data: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoContent {
+    /// base64 encoded video
+    pub data: String,
+    pub mime_type: String,
+}
+
+/// Older transcripts stored video bytes in image blocks.
 pub fn is_video_mime_type(mime_type: &str) -> bool {
     mime_type.to_lowercase().starts_with("video/")
 }
@@ -824,7 +849,8 @@ pub struct ProviderNativeContent {
 }
 
 /// Assistant content blocks (`TextContent | ThinkingContent | ToolCall | ProviderNativeContent`)
-/// plus `ImageContent`, which user/tool-result content shares.
+/// plus the input content blocks (`ImageContent`, `AudioContent`, `VideoContent`), which
+/// user/tool-result content shares.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentBlock {
@@ -834,6 +860,10 @@ pub enum ContentBlock {
     Thinking(ThinkingContent),
     #[serde(rename = "image")]
     Image(ImageContent),
+    #[serde(rename = "audio")]
+    Audio(AudioContent),
+    #[serde(rename = "video")]
+    Video(VideoContent),
     #[serde(rename = "toolCall")]
     ToolCall(ToolCall),
     #[serde(rename = "providerNative")]
@@ -846,6 +876,8 @@ impl ContentBlock {
             ContentBlock::Text(_) => "text",
             ContentBlock::Thinking(_) => "thinking",
             ContentBlock::Image(_) => "image",
+            ContentBlock::Audio(_) => "audio",
+            ContentBlock::Video(_) => "video",
             ContentBlock::ToolCall(_) => "toolCall",
             ContentBlock::ProviderNative(_) => "providerNative",
         }
@@ -969,7 +1001,7 @@ pub enum AssistantStopDetails {
     Sensitive,
 }
 
-/// `string | (TextContent | ImageContent)[]`.
+/// `string | InputContent[]` (text, image, audio or video blocks).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserContent {
@@ -991,6 +1023,16 @@ pub struct UserMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub client_message_id: Option<String>,
+    #[serde(
+        rename = "clientTurnId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_turn_id: Option<String>,
+    /// Optional JSON-serializable metadata, persisted with the session entry and forwarded on RPC
+    /// (senpi#3888: an ask-user answer's origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 /// Instructions and ordered declaration deltas at one point in the transcript.
@@ -1240,6 +1282,7 @@ pub fn sanitize_provider_diagnostic(value: &ProviderDiagnostic) -> Option<Provid
                 "invalid_request_error" => {
                     (Category::InvalidRequest, status.is_none_or(|s| s == 400))
                 }
+                "API_KEY_INVALID" => (Category::Auth, status.is_none_or(|s| s == 400)),
                 "overloaded_error" | "api_error" | "timeout_error" => (
                     Category::ProviderUnavailable,
                     status.is_none_or(|s| (500..=599).contains(&s)),
@@ -1309,15 +1352,21 @@ impl UsageLimitScope {
     }
 }
 
-/// Redaction-safe cause: a provider limit projected as user-facing advice, or a model id its route
-/// does not serve (`model_config`, never retried or fallen back).
+/// Redaction-safe cause: a provider limit projected as user-facing advice, a model id its route
+/// does not serve (`model_config`, never retried or fallen back), or local account labels requiring
+/// sign-in. `poolEmpty` marks a proxy's "unknown provider for model": the route lists the model but
+/// its credential pool was momentarily empty (omo#17080).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AssistantErrorCause {
     #[serde(rename = "usage_limit")]
     UsageLimit { scope: UsageLimitScope },
     #[serde(rename = "model_config")]
-    ModelConfig { model: String },
+    ModelConfig {
+        model: String,
+        #[serde(rename = "poolEmpty", default, skip_serializing_if = "Option::is_none")]
+        pool_empty: Option<bool>,
+    },
     /// The provider needs a new sign-in from these local account labels; distinct from credentials it rejected
     /// (senpi#7214).
     #[serde(rename = "sign_in_required")]

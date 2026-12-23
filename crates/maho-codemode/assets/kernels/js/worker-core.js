@@ -60,6 +60,7 @@ export function createWorkerCore(transport, options) {
 		const startedAtMs = performance.now();
 		activeCell = { cellId: message.cellId, interruption: null };
 		try {
+			if (message.modelEnv) applyModelEnvironment(message.modelEnv);
 			const outcome = await runtime.run(message.code, message.cellId, {
 				emit,
 				callTool: async (toolName, args) => await callTool(toolName, args),
@@ -196,6 +197,19 @@ export function createWorkerCore(transport, options) {
 
 function durationMs(startedAtMs) {
 	return Math.max(0, Math.round(performance.now() - startedAtMs));
+}
+
+// senpi#8614: the model keys belong to the cell's invocation, not the kernel's lifetime.
+function applyModelEnvironment(modelEnv) {
+	let changed = false;
+	for (const key of ["PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL"]) {
+		if (process.env[key] === modelEnv[key]) continue;
+		if (modelEnv[key] === undefined) delete process.env[key];
+		else process.env[key] = modelEnv[key];
+		changed = true;
+	}
+	// installShellCapture pins Bun.$ to a copy of the worker environment at startup.
+	if (changed) globalThis.Bun?.$?.env?.({ ...process.env });
 }
 
 function applySessionEnvironment(sessionEnv) {

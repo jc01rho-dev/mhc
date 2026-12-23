@@ -619,10 +619,8 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                 m["timestamp"] = Value::from(parse_entry_timestamp(entry));
                 m
             });
-            let pinned = entry
-                .get("firstUserMessage")
-                .and_then(|pin| pin.get("message"))
-                .cloned();
+            let pinned = crate::session_brief::compaction_pins_brief(entry)
+                .then(|| entry["firstUserMessage"]["message"].clone());
             [
                 system.into_iter().collect::<Vec<_>>(),
                 pinned.into_iter().collect::<Vec<_>>(),
@@ -700,6 +698,17 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
+/// A compaction whose `omit-unsafe-v1` policy makes `build_session_context_from_path` repair the
+/// messages of every entry before it.
+fn is_retained_message_checkpoint(entry: &Value) -> bool {
+    entry_type(entry) == "compaction"
+        && entry
+            .get("details")
+            .and_then(|details| details.get("retainedMessagePolicy"))
+            .and_then(Value::as_str)
+            == Some("omit-unsafe-v1")
+}
+
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -713,14 +722,7 @@ fn build_session_context_from_path<'a>(
     // later messages keep their normal semantics and the source transcript is never edited.
     let retained_ids: Option<std::collections::HashSet<&str>> = path
         .iter()
-        .rposition(|entry| {
-            entry_type(entry) == "compaction"
-                && entry
-                    .get("details")
-                    .and_then(|details| details.get("retainedMessagePolicy"))
-                    .and_then(Value::as_str)
-                    == Some("omit-unsafe-v1")
-        })
+        .rposition(|entry| is_retained_message_checkpoint(entry))
         .map(|recovery_index| {
             path[..recovery_index]
                 .iter()
@@ -1160,6 +1162,7 @@ pub struct SessionManager {
     cwd: String,
     persist: bool,
     flushed: bool,
+    deferred_migration_hash: Option<String>,
     /// The file `persist_header_now` created in this process; only it may be discarded on close (senpi#3263).
     owned_header_file: Option<String>,
     file_entries: Vec<Value>,
@@ -1188,7 +1191,13 @@ pub struct SessionManager {
     /// The mirror's last `full_entry_count - verbatim_from_count` entries are the history's own tail, in order.
     verbatim_from_count: usize,
     history_reductions: crate::session_history_reduce::HistoryReductions,
+    malformed_move_id_at_load: bool,
     last_write_error: Option<String>,
+    /// The session file whose disappearance was reported as unsaved, so a file that stays missing is reported once,
+    /// not on every append.
+    unsaved_missing_file: Option<String>,
+    /// Index in `file_entries` of the earliest entry not yet persisted after a failed flushed append.
+    first_unpersisted_entry: Option<usize>,
     /// Set when an append to the flushed file failed and may have left a partial last line.
     tail_may_be_torn: bool,
     /// Why the tail may be torn, for the notice the person gets when it is set aside.
@@ -1246,6 +1255,15 @@ fn is_conversation_entry(entry: &Value) -> bool {
         )
 }
 
+fn is_replace_committed(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| {
+            inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
+        })
+        .is_some()
+}
+
 impl SessionManager {
     /// senpi's private constructor up to the session-file step: callers then load a file
     /// (`set_session_file`, which can refuse a corrupt one) or start a new session.
@@ -1273,6 +1291,8 @@ impl SessionManager {
         );
         let manager = Self {
             last_write_error: None,
+            unsaved_missing_file: None,
+            first_unpersisted_entry: None,
             tail_may_be_torn: false,
             torn_tail_cause: crate::session_write_recovery::SessionRecoveryCause::Unknown,
             pending_recoveries: Vec::new(),
@@ -1286,6 +1306,7 @@ impl SessionManager {
             cwd: resolve_path(cwd, cwd, &PathInputOptions::default()),
             persist,
             flushed: false,
+            deferred_migration_hash: None,
             owned_header_file: None,
             file_entries: Vec::new(),
             entries_cache: EntriesCache::default(),
@@ -1308,6 +1329,7 @@ impl SessionManager {
             history_generation: 0,
             verbatim_from_count: 0,
             history_reductions: crate::session_history_reduce::HistoryReductions::new(),
+            malformed_move_id_at_load: false,
         };
         if persist && !manager.session_dir.is_empty() {
             let _ = std::fs::create_dir_all(&manager.session_dir);
@@ -1349,6 +1371,16 @@ impl SessionManager {
     }
 
     pub fn park_idle_memory(&mut self) -> bool {
+        let parked = self.park_idle_memory_unspilled();
+        if parked {
+            self.resident_store.spill_resident();
+        }
+        parked
+    }
+
+    /// `park_idle_memory` without its final spill: tokenizes the mirror into the resident store
+    /// and leaves the blob writes to the caller, which can run them outside the manager lock.
+    pub(crate) fn park_idle_memory_unspilled(&mut self) -> bool {
         if !self.persist
             || !self.flushed
             || self.resident_store.resolved_blobs_dir().is_none()
@@ -1363,7 +1395,6 @@ impl SessionManager {
         for entry in &mut self.file_entries {
             store.externalize_in_place_with_min(entry, 1024);
         }
-        self.resident_store.spill_resident();
         self.invalidate_entries_cache();
         self.file_entries.shrink_to_fit();
         true
@@ -1496,18 +1527,17 @@ impl SessionManager {
     }
 
     fn release_blobs_dir_unless_shared(&self) {
-        let Some(blobs_dir) = self.blobs_dir() else {
-            return;
-        };
-        if let Some(session_file) = &self.session_file
-            && crate::session_write_reservation::has_other_live_session_writer(
-                session_file,
-                &self.writer_owner(),
-            )
-        {
-            return;
-        }
-        let _ = std::fs::remove_dir_all(blobs_dir);
+        let blobs_dir = self.blobs_dir().filter(|_| {
+            !self.session_file.as_ref().is_some_and(|session_file| {
+                crate::session_write_reservation::has_other_live_session_writer(
+                    session_file,
+                    &self.writer_owner(),
+                )
+            })
+        });
+        // A spill still running for this session (the idle release writes blobs outside the
+        // manager lock) finishes first, and none started from an earlier ticket writes afterwards.
+        self.resident_store.release_blobs(blobs_dir.as_deref());
     }
 
     pub fn create(
@@ -1597,6 +1627,8 @@ impl SessionManager {
             "parentSession": resolved_source_path,
             "forkedFromLeafId": last_copied_entry_id,
         });
+        let fork_lock = crate::session_file_lock::lock_transcript(&new_session_file)
+            .map_err(|error| format!("Cannot fork: {error}"))?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1613,6 +1645,7 @@ impl SessionManager {
             }
         }
         drop(file);
+        drop(fork_lock);
         let manager = Self::open(
             &new_session_file,
             Some(&dir),
@@ -1803,6 +1836,7 @@ impl SessionManager {
         } else {
             crate::session_write_recovery::SessionRecoveryCause::Unknown
         };
+        self.first_unpersisted_entry = None;
         self.tail_may_be_torn = false;
         self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
         self.session_file = Some(resolved_file);
@@ -1810,6 +1844,8 @@ impl SessionManager {
         self.mirror_trimmed = false;
         self.trimmed_entry_count = 0;
         self.resident_store.clear();
+        self.malformed_move_id_at_load = false;
+        self.deferred_migration_hash = None;
         let Some(current) = self.session_file.clone() else {
             return Ok(());
         };
@@ -1834,6 +1870,14 @@ impl SessionManager {
             if self.persist {
                 self.settle_final_line(&current, recovery_cause)?;
             }
+            self.deferred_migration_hash = None;
+            let original_raw_hash = if self.persist && is_legacy_session_file(&current) {
+                Some(hash_file_raw_bytes(&current).map_err(|error| {
+                    format!("Failed to read legacy session before migration: {error}")
+                })?)
+            } else {
+                None
+            };
             // PERF-DIVERGENCE(senpi session-manager.ts): upstream parses every entry, then externalizes the
             // list. Here each entry's large strings move into a staging store as its line is parsed and are
             // handed to the resident store once this session's blob directory is settled, so loading never
@@ -1853,7 +1897,16 @@ impl SessionManager {
                     blobs_dir: None,
                 },
             );
+            // senpi `foldAtLoad`: the load sees every entry with its strings once, so the reducers a reader
+            // answers synchronously fold here, before the strings become resident tokens.
+            let mut folds = crate::session_history_reduce::LoadFolds::create();
+            let mut malformed_move_id = false;
             let mut prepare = |entry: &mut Value| {
+                folds.add(entry);
+                crate::session_move::extension_state::fold_malformed_move_id(
+                    &mut malformed_move_id,
+                    entry,
+                );
                 staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
                 shrink_json_to_fit(entry);
             };
@@ -1890,6 +1943,7 @@ impl SessionManager {
                 return Ok(());
             }
             self.file_entries = entries;
+            self.malformed_move_id_at_load = malformed_move_id;
             self.invalidate_entries_cache();
             self.session_id = self
                 .file_entries
@@ -1906,18 +1960,62 @@ impl SessionManager {
             // is the authority for every entry, so clearing them bounds the directory to one process lifetime.
             self.release_blobs_dir_unless_shared();
             self.resident_store.absorb(&staging);
+            let mut migration_deferred = false;
             if migrate_to_current_version(&mut self.file_entries) {
-                self.rewrite_file();
-                // The migration rewrote the mirror as the whole history, so trimming below is free to
-                // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
+                #[cfg(test)]
+                tests::run_before_migration_recheck_hook();
+                if self.persist {
+                    let expected = original_raw_hash.ok_or_else(|| {
+                        "Failed to fingerprint legacy session before migration".to_owned()
+                    })?;
+                    match crate::session_file_lock::lock_transcript(&current) {
+                        Ok(_lock) => {
+                            let on_disk = hash_file_raw_bytes(&current).map_err(|error| {
+                                format!("Failed to verify session before migration: {error}")
+                            })?;
+                            if on_disk != expected {
+                                return Err(
+                                    "Session changed during migration; reopen it before writing"
+                                        .to_owned(),
+                                );
+                            }
+                            self.last_write_error = None;
+                            if let Err(error) = self.rewrite_file_locked(&current) {
+                                return Err(format!("Failed to rewrite migrated session: {error}"));
+                            }
+                        }
+                        Err(error) if crate::session_file_lock::unavailable(&error) => {
+                            self.last_write_error = None;
+                            self.deferred_migration_hash = Some(expected);
+                            migration_deferred = true;
+                        }
+                        Err(error) => {
+                            return Err(format!("Failed to lock session for migration: {error}"));
+                        }
+                    }
+                }
+                // The migration rewrote the entries with their ids and current shape, so the load folds
+                // start over on those (senpi foldAtLoad, #571).
+                folds = crate::session_history_reduce::LoadFolds::create();
+                for entry in &self.file_entries {
+                    folds.add(&self.resident_store.materialize_cow(entry));
+                }
             }
             self.build_index();
-            self.flushed = true;
+            // Seeded before the trim below relinks the mirror (senpi foldAtLoad, #571).
+            folds.seed(
+                &self.history_reductions,
+                &self.file_entries,
+                self.leaf_id.as_deref(),
+                self.history_generation,
+                self.full_entry_count,
+            );
+            self.flushed = !migration_deferred;
             // senpi#7762: the history before the latest compaction is only ever read through a
             // whole-history read, so an open folds it into one stub-sized mirror now instead of keeping
             // every pre-compaction entry of a long session resident. The same trim a live compaction
             // applies, applied to the file's own last compaction.
-            if trim_at_load {
+            if trim_at_load && !migration_deferred {
                 self.trim_mirror_at_load();
             }
         } else {
@@ -2011,8 +2109,10 @@ impl SessionManager {
         self.trimmed_entry_count = 0;
         self.full_entry_count = 0;
         self.resident_store.clear();
+        self.malformed_move_id_at_load = false;
         if let Some(previous_blobs_dir) = previous_blobs_dir {
-            let _ = std::fs::remove_dir_all(previous_blobs_dir);
+            self.resident_store
+                .release_blobs(Some(previous_blobs_dir.as_str()));
         }
         self.by_id.clear();
         self.labels_by_id.clear();
@@ -2023,6 +2123,8 @@ impl SessionManager {
         self.settled_cache = crate::session_settled::NOT_SETTLED;
         self.usage_totals = UsageTotals::default();
         self.flushed = false;
+        self.first_unpersisted_entry = None;
+        self.deferred_migration_hash = None;
         timestamp
     }
 
@@ -2178,6 +2280,25 @@ impl SessionManager {
         if !self.file_entries.iter().all(is_disposable_entry) {
             return false;
         }
+        let mut expected = String::new();
+        for entry in &self.file_entries {
+            expected.push_str(&serialize_entry(&self.materialize_for_write(entry)));
+            expected.push('\n');
+        }
+        let Ok(_lock) = crate::session_file_lock::lock_transcript(&session_file) else {
+            return false;
+        };
+        match std::fs::read(&session_file) {
+            Ok(actual) if actual == expected.as_bytes() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+        if crate::session_write_reservation::has_other_live_session_writer(
+            &session_file,
+            &self.writer_owner(),
+        ) {
+            return false;
+        }
         if let Err(error) = std::fs::remove_file(&session_file)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -2185,6 +2306,7 @@ impl SessionManager {
         }
         self.owned_header_file = None;
         self.flushed = false;
+        self.first_unpersisted_entry = None;
         self.transcript_file.reset();
         true
     }
@@ -2200,11 +2322,51 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return;
         };
-        if let Err(error) = self.write_fence.assert_owned(&session_file) {
-            eprintln!("cannot rewrite session: {error}");
-            return;
+        let _lock = match crate::session_file_lock::lock_transcript(&session_file) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                return;
+            }
+        };
+        if let Some(expected) = self.deferred_migration_hash.clone() {
+            match hash_file_raw_bytes(&session_file) {
+                Ok(on_disk) if on_disk == expected => {}
+                Ok(_) => {
+                    self.last_write_error = Some(
+                        "Session changed during migration; reopen it before writing".to_owned(),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.last_write_error = Some(error.to_string());
+                    return;
+                }
+            }
         }
-        crate::session_write_reservation::reserve_session_write(&session_file);
+        self.last_write_error = None;
+        match self.rewrite_file_locked(&session_file) {
+            Ok(()) => {
+                if self.deferred_migration_hash.take().is_some() {
+                    self.flushed = true;
+                }
+            }
+            Err(error) if is_replace_committed(&error) => {
+                if self.deferred_migration_hash.take().is_some() {
+                    self.flushed = true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn rewrite_file_locked(&mut self, session_file: &str) -> std::io::Result<()> {
+        if let Err(error) = self.write_fence.assert_owned(session_file) {
+            eprintln!("cannot rewrite session: {error}");
+            self.last_write_error = Some(error.to_string());
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        crate::session_write_reservation::reserve_session_write(session_file);
         let mut content = String::new();
         for entry in &self.file_entries {
             // PERF-DIVERGENCE(senpi session-manager.ts): upstream serializes each stored object directly; this borrows entries without resident tokens instead of deep-cloning them through materialize. Serialized text is identical.
@@ -2216,7 +2378,7 @@ impl SessionManager {
             captured = Some(identity)
         };
         let written = crate::session_file_replace::replace_file_atomically(
-            Path::new(&session_file),
+            Path::new(session_file),
             &[content.as_bytes()],
             if self.captures_transcript_base {
                 Some(&mut record as crate::session_file_replace::CaptureIdentity<'_>)
@@ -2227,11 +2389,136 @@ impl SessionManager {
         if let Some(identity) = captured {
             self.capture_written_base(identity);
         }
-        if let Err(error) = written {
-            self.last_write_error = Some(error.to_string());
-            crate::hidden_stdout_log::append_debug_note(&format!(
-                "cannot rewrite session {session_file}: {error}"
+        match written {
+            Ok(()) => {
+                self.first_unpersisted_entry = None;
+                // The file on disk is now the complete serialized history (every line newline-terminated),
+                // so a torn tail recorded for the old file no longer describes it.
+                self.tail_may_be_torn = false;
+                self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
+                Ok(())
+            }
+            Err(error) => {
+                // The rename landed and only the directory sync failed: the file on disk is the
+                // new one, so the rewrite did not leave an unpersisted tail behind. The error is
+                // still reported: durability is not the same thing as a clean write.
+                if is_replace_committed(&error) {
+                    self.first_unpersisted_entry = None;
+                    self.tail_may_be_torn = false;
+                    self.torn_tail_cause =
+                        crate::session_write_recovery::SessionRecoveryCause::Unknown;
+                }
+                self.last_write_error = Some(error.to_string());
+                crate::hidden_stdout_log::append_debug_note(&format!(
+                    "cannot rewrite session {session_file}: {error}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// The flushed session file is gone (an outside process removed it, or the directory around it) and an entry is
+    /// due. Writes the whole history back from memory, or refuses when memory no longer holds all of it, and tells the
+    /// person once either way: the file comes back complete, or the failure is named instead of only logged.
+    fn rewrite_vanished_file(&mut self, session_file: &str) -> std::io::Result<()> {
+        let result = self.rewrite_history_from_memory(session_file);
+        match &result {
+            Ok(()) => {
+                self.unsaved_missing_file = None;
+                // The file is new, so no earlier failed append left a fragment in it.
+                self.tail_may_be_torn = false;
+                self.report_recovery(
+                    crate::session_write_recovery::SessionRecovery::file_missing(
+                        session_file,
+                        None,
+                    ),
+                );
+            }
+            // Every append meets the same missing file until it can be written; the person hears of it once.
+            Err(error) if self.unsaved_missing_file.as_deref() != Some(session_file) => {
+                self.unsaved_missing_file = Some(session_file.to_owned());
+                self.report_recovery(
+                    crate::session_write_recovery::SessionRecovery::file_missing(
+                        session_file,
+                        Some(&error.to_string()),
+                    ),
+                );
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn rewrite_history_from_memory(&mut self, session_file: &str) -> std::io::Result<()> {
+        // A trimmed mirror holds only the history after the last compaction; the entries before it lived in the file
+        // that is gone. Writing the mirror out would leave a file that reads as the whole session and is not, so refuse.
+        if self.mirror_trimmed {
+            return Err(std::io::Error::other(
+                "only the part of the history after the last compaction is still in memory",
             ));
+        }
+        // Strings the resident store spilled live in `resident-blobs` beside the session file and went with it; a
+        // write would persist their placeholder tokens as the text.
+        if self.file_entries.iter().any(|entry| {
+            crate::session_resident_store::contains_resident_token(
+                &self.materialize_for_write(entry),
+            )
+        }) {
+            return Err(std::io::Error::other(
+                "some message contents were kept only in the session directory, which is gone",
+            ));
+        }
+        self.check_session_hold().map_err(std::io::Error::other)?;
+        if !self.persist {
+            return Ok(());
+        }
+        self.write_fence
+            .assert_owned(session_file)
+            .map_err(std::io::Error::other)?;
+        if let Some(parent) = Path::new(session_file).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _lock = crate::session_file_lock::lock_transcript(session_file)?;
+        crate::session_write_reservation::reserve_session_write(session_file);
+        let mut content = String::new();
+        for entry in &self.file_entries {
+            content.push_str(&serialize_entry(&self.materialize_for_write(entry)));
+            content.push('\n');
+        }
+        let mut captured: Option<Option<crate::session_file_identity::FileIdentity>> = None;
+        let mut record = |identity: Option<crate::session_file_identity::FileIdentity>| {
+            captured = Some(identity)
+        };
+        let written = crate::session_file_replace::create_file_atomically_if_absent(
+            Path::new(session_file),
+            &[content.as_bytes()],
+            if self.captures_transcript_base {
+                Some(&mut record as crate::session_file_replace::CaptureIdentity<'_>)
+            } else {
+                None
+            },
+        );
+        if let Some(identity) = captured {
+            self.capture_written_base(identity);
+        }
+        match written {
+            Ok(()) => {
+                self.last_write_error = None;
+                self.first_unpersisted_entry = None;
+                self.tail_may_be_torn = false;
+                self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
+                Ok(())
+            }
+            Err(error) => {
+                if is_replace_committed(&error) {
+                    self.first_unpersisted_entry = None;
+                    self.tail_may_be_torn = false;
+                    self.torn_tail_cause =
+                        crate::session_write_recovery::SessionRecoveryCause::Unknown;
+                }
+                self.last_write_error = Some(error.to_string());
+                Err(error)
+            }
         }
     }
 
@@ -2247,25 +2534,106 @@ impl SessionManager {
             .assert_owned(&session_file)
             .map_err(std::io::Error::other)?;
         crate::session_write_reservation::reserve_session_write(&session_file);
+        if let Some(expected) = self.deferred_migration_hash.clone() {
+            let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            let on_disk = hash_file_raw_bytes(&session_file)?;
+            if on_disk != expected {
+                return Err(std::io::Error::other(
+                    "Session changed during migration; reopen it before writing",
+                ));
+            }
+            self.last_write_error = None;
+            match self.rewrite_file_locked(&session_file) {
+                Ok(()) => {}
+                Err(error) if is_replace_committed(&error) => {
+                    self.deferred_migration_hash = None;
+                    self.flushed = true;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+            self.deferred_migration_hash = None;
+            self.flushed = true;
+            return Ok(());
+        }
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
+            let start = self.first_unpersisted_entry.unwrap_or(order).min(order);
+            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's appendFileSync recreates a session file that is gone holding only the newest entry (no header, parent ids into lost entries) or throws when its directory is gone, and nothing tells the person; mhc never appends to a vanished file: it writes the whole history back from memory (or refuses when memory no longer holds all of it) and warns once.
+            if std::fs::metadata(&session_file)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                let result = self.rewrite_vanished_file(&session_file);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| !is_replace_committed(error))
+                {
+                    self.first_unpersisted_entry = Some(start);
+                }
+                return result;
+            }
+            // Present again: a later disappearance is a new one.
+            self.unsaved_missing_file = None;
+            let lock = match crate::session_file_lock::lock_transcript(&session_file) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.first_unpersisted_entry = Some(start);
+                    return Err(error);
+                }
+            };
+            let mut separator = false;
             if self.tail_may_be_torn {
-                let recovery = crate::session_write_recovery::truncate_to_last_complete_line(
+                let repair = match crate::session_write_recovery::truncate_to_last_complete_line(
                     Path::new(&session_file),
                     self.torn_tail_cause,
-                )?;
+                ) {
+                    Ok(repair) => repair,
+                    Err(error) => {
+                        self.first_unpersisted_entry = Some(start);
+                        return Err(error);
+                    }
+                };
                 self.tail_may_be_torn = false;
-                if let Some(recovery) = recovery {
-                    self.report_recovery(recovery);
+                match repair {
+                    Some(crate::session_write_recovery::TailRepair::Complete) => separator = true,
+                    Some(crate::session_write_recovery::TailRepair::SetAside(recovery)) => {
+                        self.report_recovery(recovery)
+                    }
+                    None => {}
                 }
             }
-            let persisted_entry = self.materialize_for_write(&self.file_entries[order]);
-            let appended = append_line(&session_file, &persisted_entry);
-            if let Err(error) = &appended {
-                self.tail_may_be_torn = true;
-                self.torn_tail_cause = crate::session_write_recovery::session_recovery_cause(error);
+            for index in start..=order {
+                let persisted_entry = self.materialize_for_write(&self.file_entries[index]);
+                match append_line(&session_file, &persisted_entry, separator) {
+                    Ok(()) => {
+                        separator = false;
+                    }
+                    // Removed since the check above: `append_line` never creates the file.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The rewrite below takes the same non-reentrant transcript lock itself; release ours first.
+                        drop(lock);
+                        let result = self.rewrite_vanished_file(&session_file);
+                        if result
+                            .as_ref()
+                            .is_err_and(|error| !is_replace_committed(error))
+                        {
+                            self.first_unpersisted_entry = Some(index);
+                        }
+                        return result;
+                    }
+                    Err(error) => {
+                        drop(lock);
+                        self.first_unpersisted_entry = Some(index);
+                        self.tail_may_be_torn = true;
+                        self.torn_tail_cause =
+                            crate::session_write_recovery::session_recovery_cause(&error);
+                        return Err(error);
+                    }
+                }
             }
-            return appended;
+            drop(lock);
+            self.first_unpersisted_entry = None;
+            return Ok(());
         }
         let durable_lifecycle = {
             let entry = &self.file_entries[order];
@@ -2311,6 +2679,10 @@ impl SessionManager {
         entry: Value,
         recovery_owner: Option<&crate::session_recovery_identity::RecoveryCarrier>,
     ) {
+        crate::session_move::extension_state::fold_malformed_move_id(
+            &mut self.malformed_move_id_at_load,
+            &entry,
+        );
         // PERF-DIVERGENCE(senpi session-manager.ts): upstream keeps one object per entry; the port deep-cloned each appended entry for externalize, for the push, and again for persist, so this moves the entry through externalize into file_entries and persists from there. Stored and written values are identical.
         let entry = self.resident_store.externalize_owned(entry);
         let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -2357,8 +2729,17 @@ impl SessionManager {
         // senpi's appendFileSync throws to the appending caller; the append_* surface here returns
         // the entry rather than a Result, so a failed write is reported instead of dropped.
         self.file_entries.push(entry);
+        let order = self.file_entries.len() - 1;
         self.last_write_error = None;
-        if let Err(error) = self.persist_entry(self.file_entries.len() - 1) {
+        if let Err(error) = self.persist_entry(order) {
+            // A committed replace (`is_replace_committed`) already left this entry on disk: the rewrite
+            // path keeps `first_unpersisted_entry` clear for it, so a retry must not write it again.
+            if self.flushed
+                && self.first_unpersisted_entry.is_none()
+                && !is_replace_committed(&error)
+            {
+                self.first_unpersisted_entry = Some(order);
+            }
             self.last_write_error = Some(error.to_string());
             crate::output_guard::maho_write_stderr(&format!(
                 "Failed to persist session entry to {}: {error}\n",
@@ -2416,12 +2797,28 @@ impl SessionManager {
         session_file: &str,
         cause: crate::session_write_recovery::SessionRecoveryCause,
     ) -> Result<(), String> {
-        match crate::session_entry_file::terminate_final_session_line(
-            Path::new(session_file),
-            cause,
-        )
-        .map_err(|error| error.to_string())?
-        {
+        let lock = match crate::session_file_lock::lock_transcript(session_file) {
+            Ok(lock) => lock,
+            Err(error) if crate::session_file_lock::unavailable(&error) => {
+                self.tail_may_be_torn = true;
+                self.torn_tail_cause = cause;
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let repair =
+            crate::session_entry_file::terminate_final_session_line(Path::new(session_file), cause);
+        drop(lock);
+        let outcome = match repair {
+            Ok(outcome) => outcome,
+            Err(error) if crate::session_file_lock::unavailable(&error) => {
+                self.tail_may_be_torn = true;
+                self.torn_tail_cause = cause;
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        match outcome {
             Some(crate::session_entry_file::FinalLineRepair::SetAside(recovery)) => {
                 self.report_recovery(recovery)
             }
@@ -2816,7 +3213,7 @@ impl SessionManager {
         entry
     }
 
-    fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
+    pub(crate) fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
         let path = self.current_branch();
         let located = crate::session_brief::find_session_brief_in_entries(&path)?;
         if located.holder.get("type").and_then(Value::as_str) == Some("message")
@@ -2862,8 +3259,8 @@ impl SessionManager {
     }
 
     fn trim_mirror_after_compaction(&mut self, compaction: &Value) {
-        // An unflushed mirror is the only copy of its entries, so it is never trimmed.
-        if !self.persist || !self.flushed {
+        // An unflushed mirror or one with pending unpersisted appends holds the only copy of those entries.
+        if !self.persist || !self.flushed || self.first_unpersisted_entry.is_some() {
             return;
         }
         let first_kept_entry_id = compaction
@@ -3087,6 +3484,15 @@ impl SessionManager {
             entry.insert("details".to_owned(), details);
         }
         let entry = Value::Object(entry);
+        // Ticket consumption can append at message_start, before message_end sees the existing entry.
+        let _persist = (custom_type
+            == crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE)
+            .then(|| {
+                crate::delivery_timing::begin_delivery_phase(
+                    crate::delivery_timing::DeliveryPhase::Persist,
+                )
+            })
+            .flatten();
         self.append_entry_owned_by(entry.clone(), recovery_owner);
         entry
     }
@@ -3131,6 +3537,15 @@ impl SessionManager {
         self.full_entry_count
     }
 
+    /// Returns the last appended resident entry's timestamp without loading history.
+    pub fn last_entry_timestamp(&self) -> Option<&Value> {
+        let last = self.file_entries.last()?;
+        if entry_type(last) == "session" {
+            return None;
+        }
+        last.get("timestamp")
+    }
+
     pub fn session_dir(&self) -> &str {
         &self.session_dir
     }
@@ -3147,6 +3562,10 @@ impl SessionManager {
         self.session_file.as_deref()
     }
 
+    pub fn malformed_move_id_at_load(&self) -> bool {
+        self.malformed_move_id_at_load
+    }
+
     pub fn is_persisted(&self) -> bool {
         self.persist
     }
@@ -3156,19 +3575,43 @@ impl SessionManager {
         if self.persist {
             return Ok(());
         }
-        let dir = get_default_session_dir_path(&self.cwd, &get_agent_dir());
-        std::fs::create_dir_all(&dir)?;
-        let timestamp = self
+        let invalid = |message: &str| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned())
+        };
+        let header = self
             .file_entries
             .first()
-            .and_then(|entry| entry.get("timestamp"))
+            .filter(|entry| entry_type(entry) == "session");
+        let Some(header_id) = header
+            .and_then(|header| header.get("id"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|id| *id == self.session_id)
+        else {
+            return Err(invalid(
+                "Cannot persist a session without a matching header",
+            ));
+        };
+        if !is_valid_session_id(header_id) {
+            return Err(invalid("Cannot persist an invalid session id"));
+        }
+        let Some(stamp) = header
+            .and_then(|header| header.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        else {
+            return Err(invalid("Cannot persist an invalid session timestamp"));
+        };
+        let stamp = stamp
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
             .replace([':', '.'], "-");
-        let path = Path::new(&dir)
-            .join(format!("{timestamp}_{}.jsonl", self.session_id))
-            .to_string_lossy()
-            .into_owned();
+        let dir = get_default_session_dir_path(&self.cwd, &get_agent_dir());
+        let candidate = Path::new(&dir).join(format!("{stamp}_{}.jsonl", self.session_id));
+        if candidate.parent() != Some(Path::new(&dir)) {
+            return Err(invalid("Invalid session file location"));
+        }
+        std::fs::create_dir_all(&dir)?;
+        let path = candidate.to_string_lossy().into_owned();
         crate::session_write_reservation::reserve_session_write(&path);
         self.session_dir = dir;
         self.session_file = Some(path);
@@ -3312,22 +3755,27 @@ impl SessionManager {
     /// resident tail. `None` when `skip` exceeds the history or the tail no longer holds every
     /// entry after it (a compaction trim dropped some), so callers fall back to `entries()`.
     pub fn entries_after(&self, skip: usize) -> Option<Vec<Value>> {
+        Some(
+            self.resident_entries_after(skip)?
+                .into_iter()
+                .map(|entry| self.materialize_entry(entry))
+                .collect(),
+        )
+    }
+
+    /// `entries_after(skip)` before materialization: the resident entries it would materialize.
+    fn resident_entries_after(&self, skip: usize) -> Option<Vec<&Value>> {
         if self.mirror_trimmed && skip < self.trimmed_entry_count {
             return None;
         }
         let count = self.full_entry_count.checked_sub(skip)?;
-        let resident: Vec<&Value> = self
+        let mut resident: Vec<&Value> = self
             .file_entries
             .iter()
             .filter(|entry| entry_type(entry) != "session")
             .collect();
         let start = resident.len().checked_sub(count)?;
-        Some(
-            resident[start..]
-                .iter()
-                .map(|entry| self.materialize_entry(entry))
-                .collect(),
-        )
+        Some(resident.split_off(start))
     }
 
     /// Folds the whole history (every branch, append order, like `entries()`) without keeping a
@@ -3341,6 +3789,18 @@ impl SessionManager {
             .reduce(reducer, &ManagerHistory(self))
     }
 
+    /// Folds the path from the root to `branch`, including entries before the latest compaction,
+    /// leaving `reduce_history`'s append-order memo and materialized cache untouched. An unknown
+    /// id yields the initial state.
+    pub fn reduce_history_branch<S: Clone + Send + 'static>(
+        &self,
+        reducer: &'static crate::session_history_reduce::HistoryReducer<S>,
+        branch: &str,
+    ) -> S {
+        self.history_reductions
+            .reduce_branch(reducer, branch, &ManagerHistory(self))
+    }
+
     /// `reduce_history` for a fold the caller keys itself (senpi#7600): an extension-side `'static` reducer is
     /// addressed by its own address, and its state lives in this session for as long as the history does.
     pub(crate) fn reduce_history_keyed<S: Clone + Send + 'static>(
@@ -3351,6 +3811,56 @@ impl SessionManager {
     ) -> S {
         self.history_reductions
             .reduce_keyed(key, initial, add, &ManagerHistory(self))
+    }
+
+    /// `reduce_history_keyed` along the branch to `tip` (senpi `reduceHistory(reducer, { branch })`):
+    /// the branch state folded at the initial load answers when the branch is unchanged, and a verbatim
+    /// tail chain extends it; any other tip folds its path.
+    pub(crate) fn reduce_branch_history_keyed<S: Clone + Send + 'static>(
+        &self,
+        key: usize,
+        tip: &str,
+        initial: fn() -> S,
+        add: fn(&mut S, &Value),
+    ) -> S {
+        self.history_reductions.reduce_branch_keyed(
+            key,
+            initial,
+            add,
+            tip,
+            self.history_generation,
+            self.full_entry_count,
+            |from| self.appended_since(from),
+            |tip: &str, visit: &mut dyn FnMut(&Value)| self.visit_branch_entries(tip, visit),
+        )
+    }
+
+    fn visit_branch_entries(&self, tip: &str, visit: &mut dyn FnMut(&Value)) {
+        let mut by_id: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        self.for_each_entry(&|_| true, &mut |entry| {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                by_id.insert(id.to_owned(), entry);
+            }
+        });
+        let mut path: Vec<&Value> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut current = Some(tip.to_owned());
+        while let Some(id) = current {
+            if !visited.insert(id.clone()) {
+                break;
+            }
+            let Some(entry) = by_id.get(&id) else {
+                break;
+            };
+            current = entry
+                .get("parentId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            path.push(entry);
+        }
+        for entry in path.into_iter().rev() {
+            visit(entry);
+        }
     }
 
     fn appended_since(&self, count: usize) -> Option<Vec<Value>> {
@@ -3511,6 +4021,67 @@ impl SessionManager {
                     && entry.get("customType").and_then(Value::as_str) == Some(custom_type));
         });
         found
+    }
+
+    /// `pick` of the `data` of the newest `custom` entry of `custom_type` (all branches, append
+    /// order) for which `pick` returns `Some`, as the scan of `entries_of_types(&["custom"])`
+    /// newest-first. An untrimmed mirror is the whole history. A trimmed mirror keeps only the
+    /// newest marker per kind on the leaf path before the window
+    /// (`session_loaded_tail::retained_before_window`), so only its verbatim tail
+    /// (`full_entry_count - verbatim_from_count` entries) is searched; a miss falls back to the
+    /// file scan. Only candidates are materialized.
+    pub fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<Value> {
+        let trimmed = self.mirror_trimmed && self.session_file.is_some();
+        let resident = self
+            .file_entries
+            .iter()
+            .rev()
+            .filter(|entry| entry_type(entry) != "session");
+        let searched = if trimmed {
+            self.full_entry_count
+                .saturating_sub(self.verbatim_from_count)
+        } else {
+            usize::MAX
+        };
+        for entry in resident.take(searched) {
+            if entry_type(entry) != "custom" {
+                continue;
+            }
+            let Some(stored) = entry.get("customType") else {
+                continue;
+            };
+            // A spilled type is compared on its materialized text below.
+            if !crate::session_resident_store::contains_resident_token(stored)
+                && stored.as_str() != Some(custom_type)
+            {
+                continue;
+            }
+            let entry = self.materialize_entry(entry);
+            if entry.get("customType").and_then(Value::as_str) != Some(custom_type) {
+                continue;
+            }
+            let Some(data) = entry.get("data") else {
+                continue;
+            };
+            if let Some(found) = pick(data) {
+                return Some(found);
+            }
+        }
+        if !trimmed {
+            return None;
+        }
+        self.entries_of_types(&["custom"])
+            .into_iter()
+            .rev()
+            .filter(|entry| entry.get("customType").and_then(Value::as_str) == Some(custom_type))
+            .find_map(|entry| {
+                let data = entry.get("data")?.clone();
+                pick(&data)
+            })
     }
 
     /// Index-only presence check: unlike `entry`, it never materializes the stored JSON.
@@ -3703,6 +4274,68 @@ impl SessionManager {
                 .and_then(|entry| entry["id"].as_str().map(str::to_owned));
         }
         self.latest_branch_entry_id_by_type(kind, role)
+    }
+
+    /// The newest entry of `current_branch()` whose `type` is `kind`, materializing only that
+    /// entry: the walk of `latest_current_branch_entry_id`, with the same fallback to the
+    /// materialized branch when the leaf is not indexed.
+    pub fn latest_current_branch_entry_of_type(&self, kind: &str) -> Option<Value> {
+        let leaf = self.leaf_id.as_deref()?;
+        if self.entry_order(leaf).is_none() {
+            return self
+                .current_branch()
+                .into_iter()
+                .rev()
+                .find(|entry| entry["type"] == kind);
+        }
+        self.resident_ancestors(self.leaf_entry_ref())
+            .find(|entry| entry_type(entry) == kind)
+            .map(|entry| self.materialize_entry(entry))
+    }
+
+    /// Whether `current_branch()` holds an entry whose `id` (read as a string, `""` when absent)
+    /// is `id`: the ext-api `has_entry` default, which compares `get_branch()` ids, without
+    /// materializing the branch. Walks from the leaf by reference (`id` is never externalized)
+    /// and falls back to the materialized branch when the leaf is not indexed.
+    // PERF-DIVERGENCE(senpi session-manager.ts getBranch): upstream filters its in-memory branch;
+    // the default `has_entry` copied and materialized the whole branch on each pending-reduction
+    // `message_end`.
+    pub fn current_branch_has_entry(&self, id: &str) -> bool {
+        let matches = |entry: &Value| entry["id"].as_str().unwrap_or_default() == id;
+        let mut found = false;
+        if self.walk_current_branch_from_leaf(&mut |entry| {
+            found = matches(entry);
+            found
+        }) {
+            return found;
+        }
+        self.current_branch().iter().any(matches)
+    }
+
+    /// Walks the current branch newest-first, by reference via `parentId` exactly as
+    /// `latest_branch_entry_id_by_type` and `current_branch_tail` do, materializing nothing, until
+    /// `stop` returns `true` for a resident entry. Returns `false` without visiting anything when
+    /// the leaf is set but not indexed (a trimmed mirror): `current_branch()` then comes from the
+    /// full history and the caller must read that instead. A null leaf is an empty branch.
+    pub fn walk_current_branch_from_leaf(&self, stop: &mut dyn FnMut(&Value) -> bool) -> bool {
+        let Some(leaf) = self.leaf_id.as_deref() else {
+            return true;
+        };
+        let Some(order) = self.entry_order(leaf) else {
+            return false;
+        };
+        for entry in self.resident_ancestors(self.file_entries.get(order)) {
+            if stop(entry) {
+                break;
+            }
+        }
+        true
+    }
+
+    /// A resident entry visited by `walk_current_branch_from_leaf`, materialized exactly as
+    /// `current_branch_tail` materializes it (recovered from the JSONL when a string is gone).
+    pub fn materialize_branch_entry(&self, entry: &Value) -> Value {
+        self.materialize_entry(entry)
     }
 
     /// The newest suffix of `current_branch()` plus the TRUE branch length, without materializing
@@ -4030,6 +4663,47 @@ impl SessionManager {
         }
     }
 
+    /// The context entries a transcript replay renders, visited unmaterialized in order, each with
+    /// a materializer that returns that entry exactly as the materialized selection holds it.
+    /// While the resident mirror holds every entry (`entries_after(0)` is `Some`) the selection is
+    /// `current_context_entries()`; otherwise it is `build_context_entries(&entries(), leaf_id())`
+    /// over the full on-disk history. The selection reads only `type`, `id`, `parentId` and
+    /// `firstKeptEntryId`, which are never externalized, so selecting on the resident entries
+    /// picks the same entries.
+    // PERF-DIVERGENCE(senpi interactive-mode.ts renderSessionEntries): upstream reads its in-memory
+    // context entries; the port used to materialize (and clone) every one of them, and to
+    // materialize the whole resident history only to test `entries_after(0)`.
+    pub fn visit_replay_context_entries<F>(&self, visit: &mut F)
+    where
+        F: FnMut(&Value, &dyn Fn(&Value) -> Value) + ?Sized,
+    {
+        if self.resident_entries_after(0).is_some() {
+            let materialize =
+                |entry: &Value| self.materialize_refs(std::iter::once(entry)).remove(0);
+            let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
+            for entry in context_entry_refs(path) {
+                visit(entry, &materialize);
+            }
+            return;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            let all: Vec<Value> = self
+                .load_full_history_entries()
+                .into_iter()
+                .filter(|entry| entry_type(entry) != "session")
+                .collect();
+            let materialize = |entry: &Value| self.resident_store.materialize(entry);
+            for entry in context_entry_refs(session_path_refs(&all, self.leaf_id.as_deref())) {
+                visit(entry, &materialize);
+            }
+            return;
+        }
+        let materialized = |entry: &Value| entry.clone();
+        for entry in build_context_entries(&self.entries(), self.leaf_id.as_deref()) {
+            visit(&entry, &materialized);
+        }
+    }
+
     /// senpi `buildContextEntries()`: compaction-aware entries from the current leaf.
     pub fn current_context_entries(&self) -> Vec<Value> {
         self.context_entries(Some(self.leaf_id.as_deref().unwrap_or_default()))
@@ -4038,6 +4712,32 @@ impl SessionManager {
     /// senpi `buildSessionContext()`: the LLM context from the current leaf (empty when null).
     pub fn current_context(&self) -> SessionContext {
         self.build_context(Some(self.leaf_id.as_deref().unwrap_or_default()))
+    }
+
+    /// `current_context().messages` before materialization: the same entries of the same resident
+    /// path projected as they are held, resident tokens included. Materializing a returned message
+    /// with the resident store gives the message `current_context()` builds, because the
+    /// projection only copies the strings it reads into the message. `None` when the path holds an
+    /// `omit-unsafe-v1` checkpoint, whose retained-message repair rewrites message content.
+    // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the whole context; the admission
+    // estimate reads text only from its trailing and image-bearing messages, so it hydrates those.
+    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Value>> {
+        let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
+        if path
+            .iter()
+            .any(|entry| is_retained_message_checkpoint(entry))
+        {
+            return None;
+        }
+        Some(
+            build_session_context_from_path(path, |selected| {
+                selected
+                    .into_iter()
+                    .map(std::borrow::Cow::Borrowed)
+                    .collect()
+            })
+            .messages,
+        )
     }
 
     /// `current_context().model`: the same settings scan over the same resident path, without
@@ -4242,6 +4942,7 @@ impl SessionManager {
             self.sync_session_file_ownership();
             self.check_session_hold()?;
             self.file_entries = file_entries;
+            self.first_unpersisted_entry = None;
             self.invalidate_entries_cache();
             // The new mirror holds the whole branch (senpi resets `mirrorTrimmed`/`trimmedIds`); a
             // trimmed flag would send whole-history readers to a file not written yet. With it
@@ -4271,6 +4972,7 @@ impl SessionManager {
         }
 
         self.file_entries = file_entries;
+        self.first_unpersisted_entry = None;
         self.invalidate_entries_cache();
         self.session_id = new_session_id;
         self.mirror_trimmed = false;
@@ -4441,13 +5143,60 @@ pub fn serialize_entry(entry: &Value) -> String {
     serde_json::to_string(entry).unwrap_or_else(|_| "null".to_owned())
 }
 
-fn append_line(session_file: &str, entry: &Value) -> std::io::Result<()> {
+fn is_legacy_session_file(file_path: &str) -> bool {
+    let Ok(file) = std::fs::File::open(file_path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => return false,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(header) = serde_json::from_str::<Value>(trimmed) else {
+                    return true;
+                };
+                let version = header.get("version").and_then(Value::as_i64).unwrap_or(1);
+                return !(entry_type(&header) == "session" && version >= CURRENT_SESSION_VERSION);
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+fn hash_file_raw_bytes(file_path: &str) -> std::io::Result<String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(file_path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Appends one entry to a session file that exists. It never creates the file: a vanished one is rewritten whole by
+/// the caller, not recreated here as a fragment holding only this entry.
+fn append_line(session_file: &str, entry: &Value, separator: bool) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
         .open(session_file)?;
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream appendFileSync builds the line once; the port allocated a second String via format!, this appends the newline to the serialized line. Bytes appended are identical.
-    let mut line = serialize_entry(entry);
+    let mut line = if separator {
+        String::from("\n")
+    } else {
+        String::new()
+    };
+    line.push_str(&serialize_entry(entry));
     line.push('\n');
     file.write_all(line.as_bytes())
 }
@@ -4603,11 +5352,351 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
     fn visit_all(&self, visit: &mut dyn FnMut(Value)) {
         self.0.for_each_entry(&|_| true, visit);
     }
+
+    fn visit_branch(&self, tip: &str, visit: &mut dyn FnMut(Value)) {
+        let manager = self.0;
+        if manager.mirror_trimmed
+            && let Some(session_file) = manager.session_file.as_deref()
+        {
+            let mut graph: HashMap<String, (Option<String>, usize)> = HashMap::new();
+            let mut seq = 0usize;
+            visit_persisted_entries(session_file, &mut |entry| {
+                let current = seq;
+                seq += 1;
+                if entry_type(&entry) != "session"
+                    && let Some(id) = entry.get("id").and_then(Value::as_str)
+                {
+                    let parent = entry
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    graph.insert(id.to_owned(), (parent, current));
+                }
+                ControlFlow::Continue(())
+            });
+            // Entries that only reached memory (a failed append after trimming) are part of the
+            // branch graph too, numbered after the ones on disk.
+            let disk_seq = seq;
+            let tail_start = manager.first_unpersisted_entry;
+            if let Some(first) = tail_start {
+                for entry in manager.file_entries.iter().skip(first) {
+                    let current = seq;
+                    seq += 1;
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        let parent = entry
+                            .get("parentId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        graph.insert(id.to_owned(), (parent, current));
+                    }
+                }
+            }
+            if !graph.contains_key(tip) {
+                return;
+            }
+            let mut path_seqs: Vec<usize> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(tip.to_owned());
+            while let Some(id) = cursor {
+                if !seen.insert(id.clone()) {
+                    break;
+                }
+                let Some((parent, order)) = graph.get(&id) else {
+                    break;
+                };
+                path_seqs.push(*order);
+                cursor = parent.clone();
+            }
+            path_seqs.reverse();
+            let ordered_in_file = path_seqs.windows(2).all(|window| window[0] < window[1]);
+            let mut wanted: std::collections::HashSet<usize> = path_seqs.iter().copied().collect();
+            let mut scan = 0usize;
+            if ordered_in_file {
+                visit_persisted_entries(session_file, &mut |entry| {
+                    let current = scan;
+                    scan += 1;
+                    if current >= disk_seq {
+                        return ControlFlow::Break(());
+                    }
+                    if wanted.remove(&current) {
+                        visit(manager.resident_store.materialize(&entry));
+                        if wanted.is_empty() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                for order in path_seqs.iter().copied().filter(|order| *order >= disk_seq) {
+                    if wanted.remove(&order)
+                        && let Some(first) = tail_start
+                        && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
+                    {
+                        visit(manager.materialize_entry(entry));
+                    }
+                }
+            } else {
+                let mut collected: HashMap<usize, Value> = HashMap::with_capacity(path_seqs.len());
+                visit_persisted_entries(session_file, &mut |entry| {
+                    let current = scan;
+                    scan += 1;
+                    if current >= disk_seq {
+                        return ControlFlow::Break(());
+                    }
+                    if wanted.remove(&current) {
+                        collected.insert(current, manager.resident_store.materialize(&entry));
+                        if wanted.is_empty() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                for order in path_seqs.iter().copied().filter(|order| *order >= disk_seq) {
+                    if let Some(first) = tail_start
+                        && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
+                    {
+                        collected.insert(order, manager.materialize_entry(entry));
+                    }
+                }
+                for order in path_seqs {
+                    if let Some(entry) = collected.remove(&order) {
+                        visit(entry);
+                    }
+                }
+            }
+            return;
+        }
+        if !manager.by_id.contains_key(tip) {
+            return;
+        }
+        for entry in manager.resident_path_refs(Some(tip)) {
+            visit(manager.materialize_entry(entry));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static BEFORE_MIGRATION_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_migration_recheck_hook() {
+        let hook = BEFORE_MIGRATION_RECHECK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[test]
+    fn enable_persistence_rejects_invalid_in_memory_header_before_allocating() {
+        for (id, timestamp) in [
+            ("group/subgroup", "1970-01-01T00:00:00.000Z"),
+            ("sdk", "not/a/time"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().to_string_lossy().into_owned();
+            let mut session = SessionManager::in_memory(
+                &dir,
+                None,
+                Some(vec![json!({
+                    "type": "session",
+                    "id": id,
+                    "timestamp": timestamp,
+                    "cwd": dir,
+                    "version": 3,
+                })]),
+            );
+            assert!(session.enable_persistence().is_err());
+            assert!(!session.is_persisted());
+            assert!(session.session_file().is_none());
+        }
+    }
+
+    #[test]
+    fn opening_a_v2_file_refuses_a_same_length_change_before_migration() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        let replacement = fixture.replace("hello", "peer!");
+        assert_eq!(fixture.len(), replacement.len());
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let hook_path = path.clone();
+        let hook_replacement = replacement.clone();
+        BEFORE_MIGRATION_RECHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&hook_path, &hook_replacement).expect("peer write");
+            }));
+        });
+        let err = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
+            .expect_err("migration must refuse changed source");
+        assert!(err.to_lowercase().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), replacement);
+        let entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            entries.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "legacy.jsonl" | "legacy.jsonl.lock" | "session-holders"
+                )
+            }),
+            "unexpected staging or lock artifacts left behind: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn opening_a_v2_file_refuses_migration_when_peer_appends_torn_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy-torn.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy-torn","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        let torn = format!("{fixture}{{\"type\":\"message\",\"id\":\"peer");
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let hook_path = path.clone();
+        let hook_torn = torn.clone();
+        BEFORE_MIGRATION_RECHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&hook_path, &hook_torn).expect("peer torn write");
+            }));
+        });
+        let err = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
+            .expect_err("migration must detect unparseable torn bytes added by a peer");
+        assert!(err.to_lowercase().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), torn);
+    }
+
+    #[test]
+    fn opening_a_locked_v2_file_defers_migration_and_rewrites_whole_v3_on_first_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy-locked.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy-locked","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let path_s = path.to_string_lossy().into_owned();
+
+        let held = crate::session_file_lock::lock_transcript(&path_s).expect("hold lock");
+        let mut manager = SessionManager::open(&path_s, Some(&dir), None, None)
+            .expect("locked v2 file opens with deferred migration");
+        assert!(!manager.flushed);
+        assert!(manager.deferred_migration_hash.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("disk unchanged"),
+            fixture
+        );
+
+        manager.append_message(json!({"role":"user","content":"while-locked","timestamp":2}));
+        assert!(manager.last_write_error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).expect("still v2"), fixture);
+
+        drop(held);
+        manager.append_message(json!({"role":"user","content":"after-unlock","timestamp":3}));
+        assert_eq!(manager.last_write_error, None);
+        assert!(manager.flushed);
+        assert!(manager.deferred_migration_hash.is_none());
+        let rewritten = load_entries_from_file(&path_s);
+        assert_eq!(rewritten[0]["version"], CURRENT_SESSION_VERSION);
+        assert!(
+            rewritten
+                .iter()
+                .any(|e| e["message"]["content"] == "while-locked")
+        );
+        assert!(
+            rewritten
+                .iter()
+                .any(|e| e["message"]["content"] == "after-unlock")
+        );
+    }
+
+    #[test]
+    fn discard_header_only_file_refuses_when_locked_or_modified_by_peer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("header");
+        let file = manager.session_file().expect("file").to_owned();
+
+        let held = crate::session_file_lock::lock_transcript(&file).expect("lock");
+        assert!(!manager.discard_header_only_file());
+        assert!(Path::new(&file).exists());
+        drop(held);
+
+        let peer_line = format!(
+            "{}\n",
+            json!({"type":"message","id":"peer","parentId":null,"timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"from-peer","timestamp":2}})
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open")
+            .write_all(peer_line.as_bytes())
+            .expect("append");
+        assert!(!manager.discard_header_only_file());
+        assert!(
+            std::fs::read_to_string(&file)
+                .expect("read")
+                .contains("from-peer")
+        );
+    }
+
+    #[test]
+    fn deferred_torn_tail_completed_by_peer_adds_newline_separator_without_truncating() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "stopReason": "stop", "timestamp": 2 }),
+        );
+        let file = manager.session_file().expect("file").to_owned();
+        let peer_entry = json!({"type":"custom","customType":"peer-done","id":"p1","parentId":null,"timestamp":"2026-01-01T00:00:03.000Z","data":{"ok":true}});
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open")
+            .write_all(serialize_entry(&peer_entry).as_bytes())
+            .expect("write unterminated peer line");
+        manager.tail_may_be_torn = true;
+        manager.append_message(json!({ "role": "user", "content": "after-peer", "timestamp": 4 }));
+        let text = std::fs::read_to_string(&file).expect("read");
+        let parsed: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+            .collect();
+        assert!(
+            parsed
+                .iter()
+                .any(|entry| entry["customType"] == "peer-done")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|entry| entry["message"]["content"] == "after-peer")
+        );
+    }
 
     fn holder_record(manager: &SessionManager) -> std::path::PathBuf {
         Path::new(manager.session_file().expect("session file"))
@@ -4618,6 +5707,194 @@ mod tests {
                 manager.session_id(),
             ))
             .join(format!("{}.json", std::process::id()))
+    }
+
+    /// A flushed session (a user and an assistant message) in `<tmp>/sessions/project`, so the directory can go
+    /// without taking the temp root with it.
+    fn flushed_session_in(tmp: &Path) -> (SessionManager, PathBuf, PathBuf) {
+        let sessions = tmp.join("sessions").join("project");
+        let mut manager = SessionManager::create(
+            &tmp.to_string_lossy(),
+            Some(&sessions.to_string_lossy()),
+            None,
+        );
+        let path = PathBuf::from(manager.session_file().expect("file"));
+        manager.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 }));
+        manager.append_message(json!({ "role": "assistant", "content": [], "timestamp": 2 }));
+        assert!(manager.is_flushed());
+        (manager, sessions, path)
+    }
+
+    /// Appends to a session whose file is gone and checks it came back as the whole session: the header first,
+    /// every message in order, each parented on the one before, and a single notice for the disappearance.
+    fn assert_vanished_file_rewritten_whole(manager: &mut SessionManager, path: &Path) {
+        manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert_eq!(manager.last_persistence_error(), None);
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .expect("rewritten session file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONL row"))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["type"], "session");
+        assert_eq!(rows[0]["id"], manager.session_id());
+        let contents: Vec<&Value> = rows[1..]
+            .iter()
+            .map(|row| &row["message"]["content"])
+            .collect();
+        assert_eq!(contents, [&json!("a"), &json!([]), &json!("b")]);
+        assert_eq!(rows[1]["parentId"], Value::Null);
+        assert_eq!(rows[2]["parentId"], rows[1]["id"]);
+        assert_eq!(rows[3]["parentId"], rows[2]["id"]);
+        assert_eq!(manager.pending_recoveries.len(), 1);
+        assert_eq!(
+            manager.pending_recoveries[0].cause,
+            crate::session_write_recovery::SessionRecoveryCause::FileMissing
+        );
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("rewrote it from memory")
+        );
+        manager.append_message(json!({ "role": "user", "content": "c", "timestamp": 4 }));
+        assert_eq!(load_entries_from_file(&path.to_string_lossy()).len(), 5);
+        assert_eq!(manager.pending_recoveries.len(), 1);
+    }
+
+    #[test]
+    fn a_session_file_deleted_with_its_directory_is_rewritten_whole_from_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, sessions, path) = flushed_session_in(tmp.path());
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        assert_vanished_file_rewritten_whole(&mut manager, &path);
+    }
+
+    #[test]
+    fn a_session_file_deleted_alone_is_rewritten_whole_from_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        std::fs::remove_file(&path).expect("delete the session file");
+        assert_vanished_file_rewritten_whole(&mut manager, &path);
+    }
+
+    #[test]
+    fn a_locked_append_is_not_lost_when_a_later_append_succeeds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        let file = path.to_string_lossy().into_owned();
+        let held = crate::session_file_lock::lock_transcript(&file).expect("hold lock");
+
+        manager.append_message(json!({"role":"user","content":"while-locked","timestamp":3}));
+        assert!(manager.last_persistence_error().is_some());
+        drop(held);
+        manager.append_message(json!({"role":"user","content":"after-unlock","timestamp":4}));
+
+        let entries = load_entries_from_file(&file);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["message"]["content"] == "while-locked")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["message"]["content"] == "after-unlock")
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_rewrite_refuses_to_replace_a_recreated_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        let peer_contents = "{\"type\":\"session\",\"id\":\"peer\"}\n";
+        std::fs::write(&path, peer_contents).expect("peer recreated file");
+
+        let result = manager.rewrite_history_from_memory(&path.to_string_lossy());
+
+        assert!(
+            result.is_err(),
+            "a recreated transcript must not be replaced"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("peer file"),
+            peer_contents
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_is_not_rewritten_from_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, sessions, path) = flushed_session_in(tmp.path());
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(manager.mirror_trimmed);
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        assert!(
+            manager
+                .last_persistence_error()
+                .expect("refused")
+                .contains("after the last compaction")
+        );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 5 }));
+        assert!(manager.last_persistence_error().is_some());
+        assert!(!path.exists(), "no file posing as the whole session");
+        // The person hears about the disappearance once, not with every refused append.
+        assert_eq!(manager.pending_recoveries.len(), 1);
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("could not be saved")
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_is_not_rewritten_with_spilled_strings_left_as_tokens() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sessions = tmp.path().join("sessions").join("project");
+        let mut manager = SessionManager::create(
+            &tmp.path().to_string_lossy(),
+            Some(&sessions.to_string_lossy()),
+            None,
+        );
+        let path = PathBuf::from(manager.session_file().expect("file"));
+        manager
+            .append_message(json!({ "role": "user", "content": "x".repeat(2048), "timestamp": 1 }));
+        manager.append_message(json!({ "role": "assistant", "content": [], "timestamp": 2 }));
+        // Idle parking moves the long string out to `resident-blobs` beside the session file.
+        assert!(manager.park_idle_memory());
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert!(
+            manager
+                .last_persistence_error()
+                .expect("refused")
+                .contains("kept only in the session directory")
+        );
+        assert!(!path.exists());
+        assert_eq!(manager.pending_recoveries.len(), 1);
+    }
+
+    #[test]
+    fn appending_to_a_missing_session_file_fails_instead_of_creating_a_fragment() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("gone.jsonl");
+        let error = append_line(
+            &path.to_string_lossy(),
+            &json!({ "type": "message" }),
+            false,
+        )
+        .expect_err("nothing to append to");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -4881,6 +6158,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_context_entries_materialize_to_the_old_selection() {
+        let replay = |manager: &SessionManager| {
+            let mut entries = Vec::new();
+            manager.visit_replay_context_entries(&mut |entry, materialize| {
+                entries.push(materialize(entry));
+            });
+            entries
+        };
+        let old = |manager: &SessionManager| {
+            if manager.entries_after(0).is_none() {
+                build_context_entries(&manager.entries(), manager.leaf_id())
+            } else {
+                manager.current_context_entries()
+            }
+        };
+        let big = "x".repeat(64 * 1024);
+        let dir = tempfile::tempdir().expect("session directory");
+        let directory = dir.path().to_string_lossy();
+        let mut manager = SessionManager::create(&directory, Some(&directory), None);
+        assert_eq!(replay(&manager), old(&manager));
+
+        manager.append_message(json!({ "role": "user", "content": big, "timestamp": 0 }));
+        manager.append_custom("note", Some(json!({ "text": big })));
+        let kept = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": big }],
+            "timestamp": 1,
+        }));
+        assert!(manager.entries_after(0).is_some());
+        assert_eq!(replay(&manager), old(&manager));
+        assert_eq!(replay(&manager).len(), 3);
+
+        let kept_id = kept["id"].as_str().expect("kept");
+        manager.append_compaction(&big, kept_id, 10, None, Some(json!({ "input": 1 })), None);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 2 }));
+        assert!(manager.entries_after(0).is_none());
+        assert_eq!(replay(&manager), old(&manager));
+
+        assert!(
+            manager
+                .create_branched_session(kept_id)
+                .expect("fork")
+                .is_some()
+        );
+        assert_eq!(replay(&manager), old(&manager));
+        assert!(!replay(&manager).is_empty());
+    }
+
+    #[test]
     fn latest_branch_entry_id_by_type_matches_materialized_branch_lookup() {
         let mut manager = SessionManager::in_memory("/tmp", None, None);
         assert_eq!(
@@ -4930,6 +6256,60 @@ mod tests {
                 expected(kind, role)
             );
         }
+    }
+
+    #[test]
+    fn latest_current_branch_entry_of_type_matches_the_branch_lookup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let check = |manager: &SessionManager| {
+            for kind in ["compaction", "message", "label"] {
+                let expected = manager
+                    .current_branch()
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["type"] == kind);
+                assert_eq!(
+                    manager.latest_current_branch_entry_of_type(kind),
+                    expected,
+                    "kind {kind}"
+                );
+            }
+        };
+        check(&manager);
+        let user = manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        let user_id = user["id"].as_str().expect("id").to_owned();
+        manager.append_message(json!({ "role": "assistant", "content": [{ "type": "text", "text": "y".repeat(64 * 1024) }], "stopReason": "stop", "timestamp": 2 }));
+        check(&manager);
+        let compaction = manager.append_compaction(
+            &"s".repeat(64 * 1024),
+            &user_id,
+            10,
+            Some(json!({ "files": ["z".repeat(64 * 1024)] })),
+            None,
+            None,
+        );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
+        check(&manager);
+        // The returned entry's spilled strings are read back from their blobs.
+        manager.resident_store.spill_resident();
+        check(&manager);
+        assert_eq!(
+            manager
+                .latest_current_branch_entry_of_type("compaction")
+                .map(|entry| entry["id"].clone()),
+            Some(compaction["id"].clone())
+        );
+        // A leaf moved back before the compaction no longer sees it.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        check(&manager);
+        assert_eq!(
+            manager.latest_current_branch_entry_of_type("compaction"),
+            None
+        );
     }
 
     #[test]
@@ -6819,6 +8199,67 @@ mod tests {
     }
 
     #[test]
+    fn last_entry_timestamp_uses_resident_tail_after_history_is_trimmed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("persist header");
+        assert_eq!(manager.last_entry_timestamp(), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        let leaf = manager.leaf_id().expect("leaf").to_owned();
+        manager.append_entry_raw(json!({
+            "type": "custom",
+            "customType": "marker",
+            "id": "aaaaaaaa",
+            "parentId": leaf,
+            "timestamp": "2025-12-31T23:59:00.000Z"
+        }));
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        std::fs::remove_file(session_file).expect("remove persisted history");
+        assert_eq!(
+            manager.last_entry_timestamp(),
+            Some(&json!("2025-12-31T23:59:00.000Z"))
+        );
+    }
+
+    #[test]
+    fn last_entry_timestamp_follows_reload_branch_and_new_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("persist header");
+        let original = manager.append_message(json!({ "role": "user", "content": "original" }));
+        let original_id = original["id"].as_str().expect("original id").to_owned();
+        let original_time = original["timestamp"].clone();
+        manager.append_entry_raw(json!({
+            "type": "custom",
+            "customType": "marker",
+            "id": "aaaaaaaa",
+            "parentId": original_id,
+            "timestamp": "2025-12-31T23:59:00.000Z"
+        }));
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        manager
+            .set_session_file(&session_file, None)
+            .expect("reload");
+        assert_eq!(
+            manager.last_entry_timestamp(),
+            Some(&json!("2025-12-31T23:59:00.000Z"))
+        );
+        manager
+            .create_branched_session(&original_id)
+            .expect("create branch");
+        assert_eq!(manager.last_entry_timestamp(), Some(&original_time));
+        assert!(manager.new_session(None).is_some());
+        assert_eq!(manager.last_entry_timestamp(), None);
+    }
+
+    #[test]
     fn compaction_trims_the_resident_mirror_while_full_history_stays_readable() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
@@ -7293,6 +8734,125 @@ mod tests {
     }
 
     #[test]
+    fn find_latest_custom_data_matches_the_full_history_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let kind = "compaction.agent-checkpoint";
+        // A type long enough to be spilled to a resident token.
+        let long_kind = "t".repeat(64 * 1024);
+        // The reference is the scan of `entries_of_types(&["custom"])`, which re-reads the session
+        // file once the mirror is trimmed; `pick` takes the newest data or the newest `n`.
+        let check = |manager: &SessionManager| {
+            for custom_type in [kind, long_kind.as_str(), "missing"] {
+                for wanted in [None, Some(1), Some(2), Some(4), Some(5), Some(9)] {
+                    let mut pick =
+                        |data: &Value| wanted.is_none_or(|n| data["n"] == n).then(|| data.clone());
+                    let expected = manager
+                        .entries_of_types(&["custom"])
+                        .into_iter()
+                        .rev()
+                        .filter(|entry| entry["customType"] == custom_type)
+                        .find_map(|entry| pick(entry.get("data")?));
+                    assert_eq!(
+                        manager.find_latest_custom_data(custom_type, &mut pick),
+                        expected,
+                        "type {} wanted {wanted:?}",
+                        custom_type.len()
+                    );
+                }
+            }
+        };
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        check(&manager);
+        manager.append_custom(kind, Some(json!({ "n": 1 })));
+        let user =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let user_id = user["id"].as_str().expect("user id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        manager.append_custom(kind, Some(json!({ "n": 2, "big": "x".repeat(64 * 1024) })));
+        manager.append_custom("other", Some(json!({ "n": 4 })));
+        manager.append_custom(&long_kind, Some(json!({ "n": 5 })));
+        manager.append_custom(kind, Some(json!("scalar")));
+        manager.append_custom(kind, None);
+        check(&manager);
+        // A branch off an older entry: the lookup spans the whole history, not the current branch.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        manager.append_custom(kind, Some(json!({ "n": 4 })));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
+        check(&manager);
+        manager.append_custom(kind, Some(json!({ "n": 9 })));
+        check(&manager);
+        // Spilled strings are read back from their blobs.
+        manager.resident_store.spill_resident();
+        check(&manager);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(
+            reopened.mirror_trimmed,
+            "a load trims to the leaf's latest compaction (senpi#7762)"
+        );
+        check(&reopened);
+        let kept =
+            reopened.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        reopened.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        reopened.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            reopened.mirror_trimmed,
+            "compaction trims the reopened mirror"
+        );
+        check(&reopened);
+        reopened.append_custom(kind, Some(json!({ "n": 1 })));
+        check(&reopened);
+    }
+
+    /// The fast path is the mirror's verbatim tail only: an entry the trim dropped from the mirror is
+    /// found by the file fallback, not in `file_entries`.
+    #[test]
+    fn a_trimmed_mirror_drops_an_off_branch_custom_that_the_lookup_still_finds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let kind = "compaction.agent-checkpoint";
+        manager.append_custom(kind, Some(json!({ "n": 2 })));
+        // A branch off the root: the custom above is not on its path.
+        manager.reset_leaf();
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        assert!(
+            manager
+                .file_entries
+                .iter()
+                .all(|entry| entry.get("data") != Some(&json!({ "n": 2 }))),
+            "the trim drops the newest custom of a path the leaf does not take"
+        );
+        assert_eq!(
+            manager.find_latest_custom_data(kind, &mut |data: &Value| {
+                (data["n"] == 2).then(|| data.clone())
+            }),
+            Some(json!({ "n": 2 }))
+        );
+    }
+
+    #[test]
     fn latest_branch_after_of_types_matches_the_branch_on_a_trimmed_mirror() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
@@ -7340,6 +8900,106 @@ mod tests {
                 .map(|entries| entries.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn current_branch_has_entry_matches_the_default_over_get_branch() {
+        // The ext-api `has_entry` default over `get_branch()` (`SessionEntry.id` is `""` when
+        // the entry has no string id).
+        let default = |manager: &SessionManager, id: &str| {
+            manager
+                .current_branch()
+                .iter()
+                .any(|entry| entry["id"].as_str().unwrap_or_default() == id)
+        };
+        let id = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+        let check = |manager: &SessionManager, ids: &[&str], label: &str| {
+            for &candidate in ids {
+                assert_eq!(
+                    manager.current_branch_has_entry(candidate),
+                    default(manager, candidate),
+                    "{label}: {candidate}"
+                );
+            }
+        };
+
+        let mut plain = SessionManager::in_memory("/tmp", None, None);
+        assert!(!plain.current_branch_has_entry(""));
+        let root =
+            id(&plain.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 })));
+        let off =
+            id(&plain.append_message(json!({ "role": "user", "content": "b", "timestamp": 2 })));
+        plain
+            .set_leaf(Some(root.as_str()))
+            .expect("branch from root");
+        let leaf =
+            id(&plain.append_message(json!({ "role": "user", "content": "c", "timestamp": 3 })));
+        assert!(
+            plain.contains_entry(&off),
+            "off is present but off the branch"
+        );
+        assert!(plain.current_branch_has_entry(&root));
+        assert!(plain.current_branch_has_entry(&leaf));
+        assert!(!plain.current_branch_has_entry(&off));
+        check(
+            &plain,
+            &[root.as_str(), off.as_str(), leaf.as_str(), "missing", ""],
+            "plain",
+        );
+        plain.reset_leaf();
+        assert!(!plain.current_branch_has_entry(&root));
+        check(&plain, &[root.as_str(), leaf.as_str(), ""], "null leaf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut trimmed = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "old", "timestamp": 1 })));
+        let assistant = id(&trimmed.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        ));
+        let kept =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 })));
+        trimmed.append_compaction("digest", &kept, 10, None, None, None);
+        let off =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "off", "timestamp": 3 })));
+        trimmed
+            .set_leaf(Some(kept.as_str()))
+            .expect("branch from kept");
+        let after =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "after", "timestamp": 4 })));
+        assert!(
+            trimmed.mirror_trimmed,
+            "the compaction trims the resident mirror"
+        );
+        assert!(!trimmed.contains_entry(&old), "old is trimmed");
+        assert!(
+            trimmed.contains_entry(&off),
+            "off is present but off the branch"
+        );
+        let ids = [
+            old.as_str(),
+            assistant.as_str(),
+            kept.as_str(),
+            off.as_str(),
+            after.as_str(),
+            "missing",
+            "",
+        ];
+        // An indexed leaf: the trimmed, re-linked branch, which no longer reaches `old`.
+        assert!(!trimmed.current_branch_has_entry(&old));
+        assert!(!trimmed.current_branch_has_entry(&off));
+        assert!(trimmed.current_branch_has_entry(&kept));
+        check(&trimmed, &ids, "trimmed, indexed leaf");
+        // A leaf the mirror does not index: the branch comes from the full on-disk history.
+        trimmed.leaf_id = Some(old.clone());
+        assert!(trimmed.current_branch_has_entry(&old));
+        assert!(!trimmed.current_branch_has_entry(&kept));
+        check(&trimmed, &ids, "trimmed, unindexed leaf");
     }
 
     #[test]
@@ -7634,6 +9294,93 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
     }
 
+    static BRANCH_IDS_FOLD: crate::session_history_reduce::HistoryReducer<Vec<String>> =
+        crate::session_history_reduce::HistoryReducer {
+            initial: Vec::new,
+            add: |ids, entry| {
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    ids.push(id.to_owned());
+                }
+            },
+        };
+
+    #[test]
+    fn reduce_history_branch_keeps_a_selected_path_apart_from_all_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        let id_of = |entry: Value| entry["id"].as_str().expect("id").to_owned();
+        let root = id_of(
+            writer.append_message(json!({ "role": "user", "content": "root", "timestamp": 1 })),
+        );
+        let abandoned = id_of(writer.append_custom("note", Some(json!("abandoned"))));
+        writer.set_leaf(Some(&root)).expect("leaf");
+        let selected = id_of(writer.append_custom("note", Some(json!("selected"))));
+        let kept = id_of(
+            writer.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 })),
+        );
+        let tip = id_of(writer.append_compaction("summary", &kept, 100, None, None, None));
+        let file = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let mut session = SessionManager::open(&file, Some(&dir), None, None).expect("open");
+        assert!(session.mirror_trimmed);
+        assert_eq!(
+            session.reduce_history(&BRANCH_IDS_FOLD),
+            vec![
+                root.clone(),
+                abandoned.clone(),
+                selected.clone(),
+                kept.clone(),
+                tip.clone(),
+            ]
+        );
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &tip),
+            vec![root.clone(), selected.clone(), kept.clone(), tip.clone()]
+        );
+        assert!(!session.has_materialized_view());
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &abandoned),
+            vec![root.clone(), abandoned.clone()]
+        );
+        assert!(!session.has_materialized_view());
+        let next = id_of(session.append_custom("note", Some(json!("next"))));
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &next),
+            vec![
+                root.clone(),
+                selected.clone(),
+                kept.clone(),
+                tip.clone(),
+                next.clone(),
+            ]
+        );
+        assert!(
+            session
+                .reduce_history_branch(&BRANCH_IDS_FOLD, "absent")
+                .is_empty()
+        );
+        assert_eq!(
+            session.reduce_history(&BRANCH_IDS_FOLD),
+            vec![root, abandoned, selected, kept, tip, next]
+        );
+        assert!(!session.has_materialized_view());
+    }
+
+    #[test]
+    fn a_branch_fold_of_a_resident_mirror_leaves_no_cached_mirror() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "root", "timestamp": 1 }));
+        let second = manager.append_custom("note", Some(json!("child")));
+        let tip = second["id"].as_str().expect("id").to_owned();
+        assert!(!manager.mirror_trimmed);
+        let folded = manager.reduce_history_branch(&BRANCH_IDS_FOLD, &tip);
+        assert_eq!(folded.len(), 2);
+        assert!(!manager.has_materialized_view());
+    }
+
     static KEYED_FOLD_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn keyed_fold_initial() -> Value {
@@ -7651,6 +9398,72 @@ mod tests {
         let mut walked = Vec::new();
         manager.for_each_entry(&|_| true, &mut |entry| walked.push(entry));
         walked
+    }
+
+    fn joined_probe_initial() -> Value {
+        json!("")
+    }
+
+    fn joined_probe_add(_: &mut Value, _: &Value) {
+        panic!("the load seeded this branch, so nothing reads the history again");
+    }
+
+    fn joined_probe_project(entry: &Value) -> Option<Value> {
+        (entry["customType"] == "fold-probe").then(|| entry["data"].clone())
+    }
+
+    fn joined_probe_apply(state: &mut Value, fact: Value) {
+        *state = json!(format!(
+            "{}{}",
+            state.as_str().unwrap_or_default(),
+            fact.as_str().unwrap_or_default()
+        ));
+    }
+
+    /// Opens a session file made of `lines` and returns what the load folded for its leaf.
+    fn folded_at_load(lines: &[Value]) -> Value {
+        let key = 0x5eed_0001usize;
+        crate::session_history_reduce::fold_branch_at_load_json(
+            key,
+            joined_probe_initial,
+            joined_probe_add,
+            joined_probe_project,
+            joined_probe_apply,
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("2026-09-24T01-00-00-000Z_sess.jsonl");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, text).expect("write");
+        let opened = SessionManager::open(
+            &path.to_string_lossy(),
+            Some(&tmp.path().to_string_lossy()),
+            None,
+            None,
+        )
+        .expect("open");
+        let leaf = opened.leaf_id().expect("leaf").to_owned();
+        opened.reduce_branch_history_keyed(key, &leaf, joined_probe_initial, joined_probe_add)
+    }
+
+    #[test]
+    fn a_load_fold_sees_the_long_strings_of_the_active_branch() {
+        let long = "x".repeat(4096);
+        let probe = |id: &str, parent: Option<&str>, data: &str| json!({ "type": "custom", "id": id, "parentId": parent, "timestamp": "2026-09-24T01:00:01.000Z", "customType": "fold-probe", "data": data });
+        let folded = folded_at_load(&[
+            header("sess", Some(CURRENT_SESSION_VERSION), "/w"),
+            probe("a", None, &long),
+            probe("sibling", Some("a"), "sibling"),
+            probe("b", Some("a"), "end"),
+        ]);
+        assert_eq!(folded, json!(format!("{long}end")));
+    }
+
+    #[test]
+    fn a_load_fold_runs_over_the_migrated_entries_of_an_old_file() {
+        let long = "x".repeat(4096);
+        let probe = |data: &str| json!({ "type": "custom", "timestamp": "2026-09-24T01:00:01.000Z", "customType": "fold-probe", "data": data });
+        let folded = folded_at_load(&[header("sess", None, "/w"), probe(&long), probe("end")]);
+        assert_eq!(folded, json!(format!("{long}end")));
     }
 
     /// senpi#7600: a fold the caller keys itself keeps its state in the session, so a later call folds only the entries
@@ -7787,7 +9600,7 @@ mod compaction_reply_language_tests {
             summary_note(&context.messages),
             Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
         );
-        let converted = crate::messages::convert_to_llm(&context.messages);
+        let converted = crate::messages::convert_to_llm(context.messages.clone());
         let note = crate::user_language::reply_language_note("Korean", false);
         let noted = converted.iter().filter(|message| {
             message["content"].as_array().is_some_and(|blocks| {

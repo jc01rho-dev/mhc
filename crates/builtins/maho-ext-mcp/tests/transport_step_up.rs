@@ -222,7 +222,8 @@ async fn step_up_reauthorizes_once_renews_and_retries_on_the_renewed_client() {
 async fn failed_reauthorization_never_retries_with_the_stale_token() {
     let rig = rig(Some("fresh"), None).await;
     let error = call(&rig.client).await.expect_err("expected an error");
-    assert_eq!(error.kind, McpErrorKind::Protocol);
+    // Upstream `send`: a 403 `insufficient_scope` that authorization cannot clear throws `UnauthorizedError`.
+    assert_eq!(error.kind, McpErrorKind::Auth);
     assert_eq!(error.cause.as_ref().expect("test fixture")["status"], 403);
     assert_eq!(rig.handler.renews.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -306,5 +307,50 @@ async fn sse_reauthorization_callback_can_replace_its_handler() {
     .expect("reauthorization callback deadlocked");
     assert!(result.is_err());
     assert!(handler.completed.load(Ordering::SeqCst));
+    server.abort();
+}
+
+/// F2 M6: a legacy-SSE 403 `insufficient_scope` that authorization cannot clear is an auth
+/// error carrying the challenge, as on streamable HTTP.
+#[tokio::test]
+async fn legacy_sse_403_insufficient_scope_is_an_auth_error() {
+    let rig = rig(None, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+        url::Url::parse(&format!("http://{}/events", listener.local_addr().unwrap())).unwrap();
+    let app = Router::new().route(
+        "/events",
+        get(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                [(
+                    "www-authenticate",
+                    r#"Bearer error="insufficient_scope", scope="extra""#,
+                )],
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let spec = McpTransportSpec::Http {
+        url,
+        headers: Default::default(),
+    };
+    let client = McpClient::materialize_sse("step-up", &spec, rig.handler.logger.clone())
+        .await
+        .unwrap();
+    client.set_auth(rig.handler.manager.clone()).await;
+    client.set_auth_challenge_handler(rig.handler.clone()).await;
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.initialize(Duration::from_secs(10)),
+    )
+    .await
+    .expect("initialize settled in time")
+    .expect_err("expected an error");
+    assert_eq!(error.kind, McpErrorKind::Auth);
+    let cause = error.cause.expect("test fixture");
+    assert_eq!(cause["status"], 403);
+    assert_eq!(cause["requiredScopes"], json!(["extra"]));
     server.abort();
 }

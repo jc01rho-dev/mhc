@@ -49,6 +49,31 @@ pub fn with_spawned_by(
     true
 }
 
+/// Like [`with_spawned_by`], failing closed with [`crate::provider_request_gate::ancestry_unrecorded_refusal`]
+/// when `spec.require_ancestry` is set and ancestry could not be recorded on `open_session` (omo#16403).
+pub fn require_spawned_by(
+    request: &mut Value,
+    spec: &RpcRunnerSpec,
+    host_engine_version: Option<&str>,
+    socket: &str,
+) -> Result<bool, crate::runners::in_process::runner_error::RunnerError> {
+    let sent = with_spawned_by(request, spec, host_engine_version, socket);
+    if spec.require_ancestry && !sent {
+        let detail = if rpc_child_ancestry(spec).is_none() {
+            "this launch has no parent or root session ID to record as spawnedBy".to_string()
+        } else {
+            format!(
+                "the task host engine ({}) does not accept spawnedBy",
+                host_engine_version.unwrap_or("unknown")
+            )
+        };
+        return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+            &detail,
+        ));
+    }
+    Ok(sent)
+}
+
 /// `assertHostUsable(info, retryFallback)` (omo #12759): under the designated-chain-only policy a host
 /// that does not advertise `retry_fallback_profile` would run the child on its own fallback settings, so
 /// it is refused as incompatible, naming the child's designated models.
@@ -128,5 +153,32 @@ mod tests {
             Some("2026.10.25-2"),
             "sock"
         ));
+    }
+
+    #[test]
+    fn require_spawned_by_refuses_when_ancestry_is_required_and_cannot_be_recorded() {
+        let mut required = RpcRunnerSpec {
+            task_id: "worker-task".into(),
+            parent_session_id: Some("nested-parent".into()),
+            root_session_id: Some("tree-root".into()),
+            require_ancestry: true,
+            ..RpcRunnerSpec::default()
+        };
+        let mut ok_req = json!({"sessionPath": "p", "cwd": "/w"});
+        assert!(
+            require_spawned_by(&mut ok_req, &required, Some("2026.10.25-2"), "sock")
+                .expect("accepted")
+        );
+        let mut old_req = json!({"sessionPath": "p", "cwd": "/w"});
+        let err = require_spawned_by(&mut old_req, &required, Some("2026.10.24-3"), "sock")
+            .expect_err("older host refused");
+        assert!(err.failure.message.contains("does not accept spawnedBy"));
+
+        required.parent_session_id = None;
+        required.root_session_id = None;
+        let mut orphan_req = json!({"sessionPath": "p", "cwd": "/w"});
+        let err = require_spawned_by(&mut orphan_req, &required, Some("2026.10.25-2"), "sock")
+            .expect_err("missing ancestry refused");
+        assert!(err.failure.message.contains("no parent or root session ID"));
     }
 }

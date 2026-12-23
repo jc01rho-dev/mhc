@@ -63,9 +63,12 @@ impl WatchQueueState {
         Some(item)
     }
 
+    /// omo#17199: the newest `session_status` keeps its place after the snapshot or attach end queued before it, so a
+    /// status of a new attach follows that attach's resync instead of running ahead of it.
     fn compact(&mut self) {
+        let mut kept: VecDeque<WatchItem> = VecDeque::new();
         let mut newest_status: Option<WatchItem> = None;
-        let mut others: VecDeque<WatchItem> = VecDeque::new();
+        let mut status_index = 0;
         for item in self.items.drain(..) {
             match item {
                 WatchItem::Records {
@@ -75,6 +78,7 @@ impl WatchQueueState {
                 } => {
                     for (idx, record) in records.into_iter().enumerate() {
                         if record.get("type").and_then(Value::as_str) == Some("session_status") {
+                            status_index = kept.len();
                             let seq = seqs.as_ref().and_then(|s| s.get(idx).copied());
                             newest_status = Some(WatchItem::Records {
                                 attach_id,
@@ -84,17 +88,20 @@ impl WatchQueueState {
                         }
                     }
                 }
-                other => others.push_back(other),
+                // A queued resync is replaced, not kept: one forced read covers every discarded batch, and the
+                // caller still reads once a queued snapshot or attach end already asked for it.
+                WatchItem::Resync => {}
+                other => kept.push_back(other),
             }
         }
-        let reads_anyway = others.iter().any(|item| !matches!(item, WatchItem::Resync));
+        // One forced read covers all discarded batches unless a queued snapshot or attach end handles recovery.
+        if kept.is_empty() {
+            kept.push_back(WatchItem::Resync);
+        }
         self.records = usize::from(newest_status.is_some());
         if let Some(status) = newest_status {
-            self.items.push_back(status);
+            kept.insert(status_index, status);
         }
-        self.items.extend(others);
-        if !reads_anyway {
-            self.items.push_back(WatchItem::Resync);
-        }
+        self.items = kept;
     }
 }

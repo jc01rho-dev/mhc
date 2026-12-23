@@ -153,13 +153,45 @@ mod tests {
             fingerprint: record.signature.clone(),
         };
         escalation.observe_notice(&detection);
-        escalation.observe_notice(&detection);
+        // As at execution start: the attempt is recorded first, then the notice it triggers.
         escalation.observe_attempt("activating", record.clone());
+        escalation.observe_notice(&detection);
         assert_eq!(
             escalation.consume_tool_call("activating"),
             LoopEscalationDecision::Allow
         );
         (escalation, record)
+    }
+    /// Upstream: either discovery scope is blocked once the named scope was warned about twice.
+    #[test]
+    fn a_warned_discovery_loop_blocks_its_unscoped_call() {
+        let mut tracker = ToolCallTracker::default();
+        let named = tracker.record(
+            "mcp_list_resources",
+            Some(&serde_json::json!({"server": "srv"})),
+        );
+        let unscoped = tracker.record("mcp_list_resources", Some(&serde_json::json!({})));
+        let mut escalation = LoopEscalation::default();
+        let detection = LoopGuardDetection::Discovery {
+            tool_name: "mcp_list_resources".into(),
+            count: 3,
+            fingerprint: named.signature,
+        };
+        escalation.observe_notice(&detection);
+        escalation.observe_attempt("activating", unscoped.clone());
+        escalation.observe_notice(&detection);
+        assert_eq!(
+            escalation.consume_tool_call("activating"),
+            LoopEscalationDecision::Allow
+        );
+        escalation.observe_attempt("next", unscoped);
+        assert!(matches!(
+            escalation.consume_tool_call("next"),
+            LoopEscalationDecision::Block {
+                blocked_call_count: 1,
+                ..
+            }
+        ));
     }
     #[test]
     fn block_begins_after_second_notice_call() {
@@ -197,12 +229,26 @@ mod tests {
     }
     #[test]
     fn changed_pattern_resets_episode() {
-        let (mut escalation, _) = armed();
-        let record = ToolCallTracker::default().record("bash", None);
-        let changed = escalation.observe_attempt("new", record);
-        let result = escalation.consume_tool_call("new");
-        assert!(changed);
-        assert_eq!(result, LoopEscalationDecision::Allow);
+        let other = ToolCallTracker::default().record("bash", None);
+        // Reported as a change only once a hard stop was announced: before that there is no hold to lift.
+        for (blocked_calls, expected) in [(0, false), (3, true)] {
+            let (mut escalation, record) = armed();
+            for i in 0..blocked_calls {
+                let id = i.to_string();
+                escalation.observe_attempt(&id, record.clone());
+                escalation.consume_tool_call(&id);
+            }
+            assert_eq!(escalation.observe_attempt("new", other.clone()), expected);
+            assert_eq!(
+                escalation.consume_tool_call("new"),
+                LoopEscalationDecision::Allow
+            );
+            escalation.observe_attempt("again", record);
+            assert_eq!(
+                escalation.consume_tool_call("again"),
+                LoopEscalationDecision::Allow
+            );
+        }
     }
     #[test]
     fn turn_end_discards_pending_attempts() {

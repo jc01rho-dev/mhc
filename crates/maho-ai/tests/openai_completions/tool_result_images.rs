@@ -211,3 +211,54 @@ fn uses_no_tool_output_placeholder_for_empty_tool_results_without_images() {
     assert_eq!(content, "(no tool output)");
     assert!(!content.contains("see attached image"));
 }
+
+#[test]
+fn strips_a_prefixed_tool_result_image_data_url_before_serializing() {
+    let model = image_model();
+    let messages = context(
+        vec![
+            user_message("Read the image"),
+            assistant_with_tool_calls(
+                vec![("tool-1", "read", json!({ "path": "img-1.png" }))],
+                &model.provider,
+                &model.id,
+            ),
+            maho_ai::types::Message::ToolResult(ToolResultMessage {
+                tool_call_id: "tool-1".to_owned(),
+                tool_name: "read".to_owned(),
+                content: vec![ContentBlock::Image(ImageContent {
+                    data: "data:image/png;base64,ZmFrZQ==".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                })],
+                details: None,
+                usage: None,
+                nested_calls: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp: 2,
+            }),
+        ],
+        None,
+    );
+
+    let converted = convert_messages(
+        &model,
+        &messages,
+        &tool_result_images_compat(),
+        &ConvertCompletionsMessagesOptions::default(),
+    )
+    .expect("convert messages");
+
+    let urls: Vec<&str> = converted
+        .iter()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
+        .filter_map(|part| {
+            part.get("image_url")
+                .and_then(|image| image.get("url"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(urls, vec!["data:image/png;base64,ZmFrZQ=="]);
+}

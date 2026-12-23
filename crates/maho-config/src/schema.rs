@@ -342,6 +342,7 @@ fn task() -> Rule {
         f("provider_concurrency", map(int_min(0.0))),
         f("model_concurrency", map(int_min(0.0))),
         d("max_depth", int_min(0.0), json!(1)),
+        f("allowedProviders", array(s1())),
         d(
             "residency_max_children",
             Rule::ByType(vec![int_min(0.0), Rule::Const(json!("unlimited"))]),
@@ -729,6 +730,9 @@ fn sections(include_gateway: bool) -> Vec<Field> {
         // (`*` = any run of characters; task-integration.md §16). Accepted wherever a section is;
         // the view holds the union of every layer's list (spec §9).
         f("exclude_models", array(s())),
+        // QA evidence under the project's `.omo/evidence/`: folders whose newest entry is older than
+        // `retention_days` (default 30, `0` = keep) are deleted at session start (omo #10799).
+        f("evidence", obj(vec![f("retention_days", int_min(0.0))])),
     ];
     if include_gateway {
         out.push(f("gateway", map(Rule::Any)));

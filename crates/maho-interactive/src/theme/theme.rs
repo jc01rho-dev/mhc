@@ -659,6 +659,7 @@ impl Theme {
             "high" => ThemeColor::ThinkingHigh,
             "xhigh" => ThemeColor::ThinkingXhigh,
             "max" => ThemeColor::ThinkingMax,
+            "persistent" => ThemeColor::ThinkingMax,
             _ => ThemeColor::ThinkingOff,
         };
         self.fg(color, text)
@@ -1010,6 +1011,7 @@ impl Theme {
                 ModelThinkingLevel::High => ThemeColor::ThinkingHigh,
                 ModelThinkingLevel::Xhigh => ThemeColor::ThinkingXhigh,
                 ModelThinkingLevel::Max => ThemeColor::ThinkingMax,
+                ModelThinkingLevel::Persistent => ThemeColor::ThinkingMax,
             },
             text,
         )

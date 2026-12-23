@@ -23,7 +23,7 @@ use super::control::prompt_start::{
     FIRST_PROMPT_START_RESERVE_MS, FIRST_PROMPT_START_WAIT_MS, PromptStart, await_prompt_start,
     thread_delay,
 };
-use super::control_tools::{finish, thread_call};
+use super::control_tools::{finish_in, thread_call};
 use super::errors::thread_tool_failure;
 use super::remote::RemoteAddress;
 use super::remote::outcome::{
@@ -318,6 +318,15 @@ pub(crate) async fn create_body(
         Ok(input) => input,
         Err(failure) => return error_json(*failure),
     };
+    create_body_parsed(options, call_id, input, retrying).await
+}
+
+pub(crate) async fn create_body_parsed(
+    options: Arc<ThreadToolsOptions>,
+    call_id: String,
+    input: ThreadCreateInput,
+    retrying: Option<Retrying>,
+) -> Value {
     let call = match thread_call(&options).await {
         Ok(call) => call,
         Err(result) => return result,
@@ -335,7 +344,10 @@ pub(crate) async fn create_body(
         retrying,
     };
     let deadline = call_budget::now_ms() + call_budget::TOOL_CALL_BUDGET_MS;
-    finish(call_budget::with_call_deadline(deadline, create_thread(&call, &input, &surface)).await)
+    finish_in(
+        &options,
+        call_budget::with_call_deadline(deadline, create_thread(&call, &input, &surface)).await,
+    )
 }
 
 /// `thread_create`: a new, an existing or a forked thread on this device, with its first prompt.

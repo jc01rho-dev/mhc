@@ -174,6 +174,35 @@ pub fn stream_anthropic_subscription(
     let stream = create_assistant_message_event_stream();
     let events = stream.clone();
     tokio::spawn(async move {
+        // The lane sends through the Claude Code subprocess, not an HTTP payload, so the request hook sees the turn's
+        // context (read-only) before anything starts and can refuse it (senpi#8465).
+        if let Some(options) = options.as_ref() {
+            let payload = json!({
+                "model": model.id.clone(),
+                "systemPrompt": context.system_prompt.clone(),
+                "messages": context.messages.clone(),
+            });
+            if let Err(error) = options
+                .stream
+                .request
+                .apply_payload_hook(&payload, &model, None)
+                .await
+            {
+                let mut mapper = crate::stream_events::StreamEventContext::new(
+                    model.clone(),
+                    (deps.now)(),
+                    BTreeMap::new(),
+                );
+                mapper.output.stop_reason = StopReason::Error;
+                mapper.output.error_message = Some(error);
+                events.push(Event::Error {
+                    reason: ErrorReason::Error,
+                    error: mapper.output,
+                });
+                events.end(None);
+                return;
+            }
+        }
         let signal = options
             .as_ref()
             .and_then(|options| options.stream.request.signal.clone());
@@ -191,7 +220,6 @@ pub fn stream_anthropic_subscription(
             &deps.environment,
             request,
             &deps.agent_dir,
-            Some(deps.executable.as_path()),
         )
         .await;
         let (mut pool, pool_error) = match pool {
@@ -199,6 +227,36 @@ pub fn stream_anthropic_subscription(
             Err(error) => (None, Some(error)),
         };
         let mut pool_error = pool_error;
+        // senpi#5600: duplicate Claude CLI account dirs left by a re-link are signed out and removed after a
+        // successful pool load, outside its store lock, serialized per `agent_dir` and non-blocking so stream
+        // startup never stalls on `claude auth logout`.
+        if pool_error.is_none() {
+            let retire_store = Arc::clone(&deps.store);
+            let retire_agent_dir = deps.agent_dir.clone();
+            let retire_environment = deps.environment.clone();
+            let retire_executable = deps.executable.clone();
+            let retire_source = deps.source;
+            let retire_signal = signal.clone();
+            tokio::spawn(async move {
+                let retire_resolve: crate::executable::ExecutableResolver = Arc::new(
+                    move || -> anyhow::Result<(
+                        PathBuf,
+                        Option<crate::executable::ExecutableSource>,
+                    )> {
+                        Ok((retire_executable.clone(), retire_source))
+                    },
+                );
+                crate::claude_cli_account_retire::retire_duplicates_in_store(
+                    retire_store.as_ref(),
+                    &retire_agent_dir,
+                    &retire_environment,
+                    &retire_resolve,
+                    retire_signal.as_ref(),
+                    &|message| maho_ext_api::diagnostic(&message),
+                )
+                .await;
+            });
+        }
         let session = options.as_ref().and_then(|options| {
             options
                 .stream
@@ -360,6 +418,7 @@ pub fn stream_anthropic_subscription(
             };
             let mut query = None;
             let mut selected = None;
+            let mut login_probe: Option<crate::auth_lane::LoginProbe> = None;
             let mut visible = false;
             // senpi `onAttemptStart` (senpi#4152): identity and usage belong to the attempt that produced them.
             mapper.begin_attempt();
@@ -399,6 +458,7 @@ pub fn stream_anthropic_subscription(
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
                     selected = Some(slot.clone());
                     let prepared = crate::auth_lane::prepared_environment(&pool.environment, pool.lane, &slot, &deps.agent_dir, (deps.now)() as u64, &deps.linked_boundary, &crate::auth_lane::LinkedRunInput { executable: Some(deps.executable.clone()), model: Some(model.id.clone()), signal: signal.clone() }).await?;
+                    login_probe = prepared.login_probe;
                     // auth-lane.ts: `pinSource: input.pinnedAccount !== undefined ? "cli" : pool.pinSource`.
                     let attempt = crate::account_context::AttemptAccount { account_name: &slot.name, accounts: &failover.accounts, auth_lane: prepared.lane, pin_source: if cli_pin.is_some() { Some(crate::affinity::PinSource::Cli) } else { pool.pin_source } };
                     attempt_account = Some(crate::account_context::attempt_account_context(&attempt));
@@ -605,6 +665,13 @@ pub fn stream_anthropic_subscription(
                 }
                 break Err(error);
             };
+            if classification.kind == crate::errors::SdkErrorKind::AuthError
+                && let Some(probe) = login_probe.as_ref()
+            {
+                let verdict =
+                    crate::auth_lane::login_after_rejection(probe, &deps.linked_boundary).await;
+                failover.note_login_after_rejection(verdict);
+            }
             let step = match failover
                 .on_failure(
                     &slot,

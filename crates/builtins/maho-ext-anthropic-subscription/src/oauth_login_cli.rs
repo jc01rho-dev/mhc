@@ -364,6 +364,17 @@ pub(crate) async fn login(
                     }
                 }
             }
+            // senpi#5600: also retire any duplicate Claude account dirs left behind by earlier
+            // re-links or interrupted cleanups right after login commits, without waiting for a stream.
+            crate::claude_cli_account_retire::retire_duplicates_in_store(
+                oauth.store.as_ref(),
+                &oauth.cli.agent_dir,
+                &oauth.cli.environment,
+                &oauth.cli.resolve,
+                Some(&ui.signal),
+                &|message| progress(ui, message),
+            )
+            .await;
             Ok(credential)
         }
         Err(error) => {

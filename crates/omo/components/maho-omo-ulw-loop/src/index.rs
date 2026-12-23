@@ -69,6 +69,9 @@ struct PendingRun {
 pub struct UlwLoopComponent {
     pub read_status: Option<StatusReader>,
     pub logger: Option<Arc<dyn ComponentLogger>>,
+    /// The environment the session-start evidence retention reads its config and home directory
+    /// from; `None` reads the process environment (upstream `loadSenpiOmoConfig({ cwd }).config`).
+    pub evidence_env: Option<omo_config_core::OmoConfigEnv>,
 }
 
 fn log_info(logger: &Option<Arc<dyn ComponentLogger>>, message: &str, details: Option<JsonValue>) {
@@ -163,22 +166,67 @@ impl Extension for UlwLoopComponent {
         let start_completion = Arc::clone(&completion);
         let start_lifecycle = lifecycle.clone();
         let start_mtime_cache = Arc::clone(&mtime_cache);
+        let start_evidence_env = self.evidence_env.clone();
 
         api.on(
             EventKind::SessionStart,
-            Arc::new(move |_, ctx| {
+            Arc::new(move |event, ctx| {
+                let sizes_only = matches!(
+                    event,
+                    ExtensionEvent::SessionStart(SessionStartEvent {
+                        sizes_only: true,
+                        ..
+                    })
+                );
                 let footer = Arc::clone(&start_footer);
                 let reader = start_reader.clone();
                 let logger = start_logger.clone();
                 let completion = Arc::clone(&start_completion);
                 let lifecycle = start_lifecycle.clone();
                 let mtime_cache = Arc::clone(&start_mtime_cache);
+                let evidence_env = start_evidence_env.clone();
                 Box::pin(async move {
+                    let resolved_logger = ctx.logger.clone().or(logger);
+                    if !sizes_only {
+                        let retention_cwd = ctx.cwd.clone();
+                        let retention_logger = resolved_logger.clone();
+                        let retention_env = evidence_env;
+                        // Upstream `deferUntilAfterFirstPaint`: once the host's deferred tick fires, offload the
+                        // synchronous walk/delete to Tokio's blocking pool so it never stalls the UI or async workers.
+                        let run_retention = move || {
+                            let env = retention_env.unwrap_or_else(omo_config_core::process_env);
+                            crate::evidence_retention::sweep_session_evidence(
+                                &retention_cwd,
+                                &env,
+                                SystemTime::now(),
+                                retention_logger.as_deref(),
+                            );
+                        };
+                        let runtime = tokio::runtime::Handle::try_current().ok();
+                        match ctx.defer_macrotask.clone() {
+                            Some(defer) => defer(Box::new(move || {
+                                if let Some(handle) =
+                                    runtime.or_else(|| tokio::runtime::Handle::try_current().ok())
+                                {
+                                    drop(handle.spawn_blocking(run_retention));
+                                } else {
+                                    run_retention();
+                                }
+                            })),
+                            None => {
+                                if let Some(handle) = runtime {
+                                    let _ = handle.spawn_blocking(run_retention).await;
+                                } else {
+                                    run_retention();
+                                }
+                            }
+                        }
+                    }
                     let active = status(
                         &ctx.cwd,
                         ctx.session_manager.session_id(),
                         reader.as_ref(),
-                        &ctx.logger.clone().or(logger),
+                        &resolved_logger,
                         &completion,
                         lifecycle.as_ref(),
                     )

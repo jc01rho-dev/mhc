@@ -6,8 +6,9 @@ use serde_json::Value;
 
 use maho_ext_api::{
     AbortSource, AgentEvent, AgentSessionEvent, CompactionReason, CompactionRejectionCause,
-    ModelBudget, ModelSelectSource, QueuedInput, ServiceTier, SessionEntry, SkillInvocation,
-    StreamingBehavior, ToolHookLifecycleEvent, ToolHookName, ToolHookPhase, ToolHookStatus,
+    HostShutdownCause, ModelBudget, ModelSelectSource, QueuedInput, ServiceTier, SessionEntry,
+    SkillInvocation, StreamingBehavior, ToolHookLifecycleEvent, ToolHookName, ToolHookPhase,
+    ToolHookStatus,
 };
 
 fn get<T: DeserializeOwned>(record: &Value, key: &str) -> Option<T> {
@@ -203,7 +204,19 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
         }
         "agent_settled" => Some(E::AgentSettled),
         "agent_idle" => Some(E::AgentIdle),
-        "session_abort" => Some(E::SessionAbort),
+        "session_abort" => Some(E::SessionAbort {
+            abort_source: record
+                .get("abortSource")
+                .and_then(Value::as_str)
+                .and_then(abort_source),
+            abort_cause: record
+                .get("abortCause")
+                .and_then(|cause| cause.get("kind"))
+                .and_then(Value::as_str)
+                .and_then(|kind| {
+                    (kind == "host_shutdown").then_some(HostShutdownCause::HostShutdown)
+                }),
+        }),
         "continuation_error" => Some(E::ContinuationError {
             error_message: get(record, "errorMessage")?,
         }),
@@ -291,11 +304,26 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             model: get(record, "model")?,
             thinking_level: get(record, "thinkingLevel")?,
             source: model_source(record.get("source")?.as_str()?)?,
+            effect_id: record
+                .get("effectId")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }),
         "model_change_pending" => Some(E::ModelChangePending {
             model: get(record, "model")?,
             budget: budget(record)?,
             notice: get(record, "notice")?,
+        }),
+        "model_change_cancelled" => Some(E::ModelChangeCancelled {
+            effect_id: record
+                .get("effectId")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+            reason: get(record, "reason")?,
+            detail: record
+                .get("detail")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }),
         "model_change_rejected" => Some(E::ModelChangeRejected {
             model: get(record, "model")?,
@@ -501,10 +529,21 @@ mod tests {
         let events = vec![
             AgentSessionEvent::AgentSettled,
             AgentSessionEvent::AgentIdle,
-            AgentSessionEvent::SessionAbort,
+            AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
+            AgentSessionEvent::SessionAbort {
+                abort_source: Some(AbortSource::System),
+                abort_cause: Some(HostShutdownCause::HostShutdown),
+            },
             AgentSessionEvent::ContinuationError {
                 error_message: "boom".into(),
             },
+            AgentSessionEvent::ProviderWait {
+                silent_since: Some(1_767_225_600_000),
+            },
+            AgentSessionEvent::ProviderWait { silent_since: None },
             AgentSessionEvent::ResumeContextReduced {
                 tokens_before: 10,
                 tokens_after: 4,
@@ -553,6 +592,12 @@ mod tests {
                 model: model(),
                 thinking_level: maho_ai::types::ThinkingLevel::Minimal,
                 source: ModelSelectSource::Cycle,
+                effect_id: Some("eff-1".into()),
+            },
+            AgentSessionEvent::ModelChangeCancelled {
+                effect_id: Some("eff-2".into()),
+                reason: "context-budget".into(),
+                detail: Some("too small".into()),
             },
             AgentSessionEvent::SessionInfoChanged {
                 name: Some("named".into()),

@@ -1,6 +1,61 @@
 //! coding-agent/src/core/extensions/builtin/schedule/types.ts.
 use super::{Result, ScheduleError};
+use maho_ext_api::ChildPermissions;
 use serde::{Deserialize, Serialize};
+
+/// senpi `DeliveryResult` failure: what went wrong delivering a scheduled prompt, and when a usage
+/// limit the delivered turn hit resets (epoch ms). A recurring job waits for that reset instead of
+/// firing into the same limit (senpi#8793).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryFailure {
+    pub error: String,
+    pub usage_limit_resets_at: Option<u64>,
+}
+
+impl DeliveryFailure {
+    pub fn new(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            usage_limit_resets_at: None,
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.error)
+    }
+}
+
+impl From<String> for DeliveryFailure {
+    fn from(error: String) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<&str> for DeliveryFailure {
+    fn from(error: &str) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<ScheduleError> for DeliveryFailure {
+    fn from(error: ScheduleError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for DeliveryFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(ScheduleError::from(error).to_string())
+    }
+}
+
+impl From<serde_json::Error> for DeliveryFailure {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new(ScheduleError::from(error).to_string())
+    }
+}
 
 pub const SCHEDULED_JOB_VERSION: u32 = 1;
 pub const MIN_EVERY_SECONDS: u64 = 60;
@@ -27,6 +82,12 @@ pub struct ScheduledJob {
     pub fire_count: u64,
     pub last_fired_at: Option<u64>,
     pub last_error: Option<String>,
+    /// The creating session's permission mode (`permissionPreset`, `permission`, `excludeTools`).
+    /// A process started to deliver the job runs with the same mode, so a scheduled prompt never
+    /// gets more than its creator had. Absent in records written before it was kept, which read
+    /// as no mode and deliver as before.
+    #[serde(flatten)]
+    pub permissions: ChildPermissions,
 }
 
 pub fn is_scheduled_job_id(id: &str) -> bool {

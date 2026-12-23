@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub const REFLECTION_HEALTH_ENTRY_TYPE: &str = "senpi-memory.health";
+const REFLECTION_HEALTH_ALERT_THRESHOLD: usize = 3;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReflectionHealthEntry {
@@ -68,11 +69,39 @@ pub fn emit_reflection_health_alert(
     once: &mut dyn FnMut(&str) -> bool,
     now: i64,
 ) -> bool {
+    emit_reflection_health_alert_observed(completions, identity, live, once, now, None)
+}
+
+pub fn emit_reflection_health_alert_observed(
+    completions: &Path,
+    identity: &str,
+    live: Option<&mut dyn ReflectionHealthLiveSession>,
+    once: &mut dyn FnMut(&str) -> bool,
+    now: i64,
+    observed_run_ids: Option<&[String]>,
+) -> bool {
     let Some(live) = live.filter(|live| live.has_ui()) else {
         return false;
     };
     let health = super::health::read_reflection_health(completions, 100, now);
-    if health.streak < 3
+    if health.all_dropped_streak >= REFLECTION_HEALTH_ALERT_THRESHOLD
+        && observed_run_ids.is_none_or(|observed| {
+            observed
+                .iter()
+                .any(|run_id| health.all_dropped_run_ids.contains(run_id))
+        })
+        && once(&format!("{}:{identity}:all-dropped", live.session_id()))
+    {
+        live.notify(
+            &format!(
+                "Memory reflection dropped every entry in {} runs in a row.",
+                health.all_dropped_streak
+            ),
+            "warning",
+        );
+        return true;
+    }
+    if health.streak < REFLECTION_HEALTH_ALERT_THRESHOLD
         || health.fingerprint.is_empty()
         || health
             .recent_failure_fingerprints
@@ -80,6 +109,13 @@ pub fn emit_reflection_health_alert(
             .filter(|item| *item == &health.fingerprint)
             .count()
             < 2
+    {
+        return false;
+    }
+    if let Some(observed) = observed_run_ids
+        && !observed
+            .iter()
+            .any(|run_id| health.streak_run_ids.contains(run_id))
     {
         return false;
     }
@@ -211,6 +247,7 @@ mod tests {
         ui: bool,
         entries: Vec<ReflectionHealthEntry>,
         warnings: usize,
+        notifications: Vec<String>,
     }
     impl ReflectionHealthLiveSession for Live {
         fn session_id(&self) -> &str {
@@ -232,9 +269,10 @@ mod tests {
                 recommendation: entry.recommendation.clone(),
             });
         }
-        fn notify(&mut self, _: &str, level: &str) {
+        fn notify(&mut self, message: &str, level: &str) {
             assert_eq!(level, "warning");
             self.warnings += 1;
+            self.notifications.push(message.to_owned());
         }
     }
     fn live(session: &str) -> Live {
@@ -243,6 +281,7 @@ mod tests {
             ui: true,
             entries: vec![],
             warnings: 0,
+            notifications: vec![],
         }
     }
     fn seed(root: &Path, count: usize, different: bool) {
@@ -388,5 +427,101 @@ mod tests {
             now()
         ));
         assert!(live.entries.is_empty());
+    }
+    #[test]
+    fn warns_once_at_three_consecutive_all_dropped_runs_without_changing_failure_streak() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = live("session");
+        let mut seen = std::collections::BTreeSet::new();
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-09-09T12:00:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+        let write_run = |index: i64, outcome: &str, dropped_count: Option<usize>| {
+            let finished = chrono::DateTime::from_timestamp_millis(now_ms - 1000 + index)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let mut payload = serde_json::json!({
+                "runId": format!("run-{index}"),
+                "outcome": outcome,
+                "reason": "child_exit",
+                "detail": "child exit",
+                "finishedAt": finished,
+            });
+            if let Some(count) = dropped_count {
+                payload["droppedCount"] = count.into();
+            }
+            std::fs::write(
+                root.path().join(format!("run-{index}.json")),
+                serde_json::to_vec(&payload).unwrap(),
+            )
+            .unwrap();
+        };
+        write_run(0, "failed", None);
+        write_run(1, "no_changes", Some(2));
+        write_run(2, "no_changes", Some(2));
+
+        assert!(!emit_reflection_health_alert_observed(
+            root.path(),
+            "agent-test",
+            Some(&mut session),
+            &mut |key| seen.insert(key.to_owned()),
+            now_ms,
+            Some(&["run-2".to_owned()]),
+        ));
+        let health = super::super::health::read_reflection_health(root.path(), 100, now_ms);
+        assert_eq!(health.all_dropped_streak, 2);
+        assert_eq!(health.streak, 1);
+
+        write_run(3, "no_changes", Some(1));
+        assert!(!emit_reflection_health_alert_observed(
+            root.path(),
+            "agent-test",
+            Some(&mut session),
+            &mut |key| seen.insert(key.to_owned()),
+            now_ms,
+            Some(&["foreign-run".to_owned()]),
+        ));
+        assert!(emit_reflection_health_alert_observed(
+            root.path(),
+            "agent-test",
+            Some(&mut session),
+            &mut |key| seen.insert(key.to_owned()),
+            now_ms,
+            Some(&["run-3".to_owned()]),
+        ));
+        assert!(!emit_reflection_health_alert_observed(
+            root.path(),
+            "agent-test",
+            Some(&mut session),
+            &mut |key| seen.insert(key.to_owned()),
+            now_ms,
+            Some(&["run-3".to_owned()]),
+        ));
+        assert_eq!(
+            session.notifications,
+            vec!["Memory reflection dropped every entry in 3 runs in a row."]
+        );
+        let stale_health = super::super::health::read_reflection_health(
+            root.path(),
+            100,
+            now_ms + super::super::health::REFLECTION_HEALTH_STALE_MS,
+        );
+        assert_eq!(stale_health.all_dropped_streak, 0);
+        assert_eq!(stale_health.streak, 0);
+
+        // Missing count is the legacy wire shape for a genuine no-op.
+        write_run(4, "no_changes", None);
+        assert!(!emit_reflection_health_alert_observed(
+            root.path(),
+            "agent-test",
+            Some(&mut session),
+            &mut |key| seen.insert(key.to_owned()),
+            now_ms,
+            Some(&["run-4".to_owned()]),
+        ));
+        let cleared = super::super::health::read_reflection_health(root.path(), 100, now_ms);
+        assert_eq!(cleared.all_dropped_streak, 0);
+        assert_eq!(cleared.streak, 0);
+        assert_eq!(session.notifications.len(), 1);
     }
 }

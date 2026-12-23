@@ -31,7 +31,26 @@ pub fn resolve_agent_home(
             return resolved;
         }
     }
-    let branded = home_dir.join(".omo");
+    let branded = if let Some(configured) = env
+        .get("OMO_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let path = cwd.join(configured);
+        let mut resolved = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
+            }
+        }
+        resolved
+    } else {
+        home_dir.join(".omo")
+    };
     let canonical = branded.join("agent");
     if exists(&canonical.join(AGENT_HOME_SENTINEL)) {
         return canonical;

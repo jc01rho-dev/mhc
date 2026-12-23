@@ -7,7 +7,11 @@ use crate::{
     settings::ProviderSettings,
 };
 use sha2::Digest;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 pub const EXPIRING_WITHIN_MS: f64 = 5.0 * 60000.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenInjection {
@@ -41,6 +45,21 @@ pub struct PreparedSlot {
     pub verify_initialization: bool,
     /// senpi `laneFor`: `claude-cli` for a claude CLI account, else the pool's lane.
     pub lane: TokenInjection,
+    /// senpi `PreparedSlot.loginAfterRejection`: the post-rejection login probe for unlinked and
+    /// linked-owner CLI slots; `None` for token and connection-probe slots.
+    pub login_probe: Option<LoginProbe>,
+}
+
+/// The login a CLI slot was prepared with, so a post-rejection re-read can tell a rotated or
+/// engine-opaque login from an unchanged one (senpi#8604, senpi#6511).
+#[derive(Clone)]
+pub struct LoginProbe {
+    pub spellings: Vec<PathBuf>,
+    pub account_dir: PathBuf,
+    pub prepared: crate::claude_cli_keychain::KeychainLogin,
+    pub digest: String,
+    /// `true` for a linked owner store (must supply a readable token); `false` for a regular CLI slot.
+    pub linked: bool,
 }
 const TRANSIENT_REFRESH_FAILURE: &str = r"\bstatus=5\d\d\b|\bTimeoutError\b";
 /// senpi `refreshFailure`: throttling, server errors and timeouts on the token endpoint are not a verdict on the
@@ -208,7 +227,6 @@ pub async fn managed_pool(
     host: &BTreeMap<String, String>,
     request: Option<&BTreeMap<String, String>>,
     agent_dir: &Path,
-    executable: Option<&Path>,
 ) -> anyhow::Result<Option<ManagedPool>> {
     use maho_ai::auth::types::Credential;
     let mut credential = store.read(PROVIDER_ID, None).await?;
@@ -266,15 +284,6 @@ pub async fn managed_pool(
     {
         let _ = crate::claude_cli_account_dir::backfill_account_links(agent_dir, &slots).await;
     }
-    // Duplicate Claude CLI account dirs are signed out and removed after the read, outside its lock (senpi#5600).
-    crate::claude_cli_account_retire::retire_duplicate_account_dirs(
-        agent_dir,
-        store,
-        executable,
-        &environment,
-        &|message: String| maho_ext_api::diagnostic(&message),
-    )
-    .await;
     let mut accounts = crate::accounts::list_accounts(
         credential
             .as_ref()
@@ -448,6 +457,7 @@ pub async fn prepared_environment(
         credential_digest,
         lane,
         verify_initialization: false,
+        login_probe: None,
     })
 }
 /// Prepare a named CLI-store slot without normal turn admission or account selection.
@@ -479,6 +489,7 @@ pub(crate) fn prepare_claude_cli_probe(
         credential_digest: config_dir_digest(&account_dir),
         lane: TokenInjection::ClaudeCli,
         verify_initialization: true,
+        login_probe: None,
     })
 }
 
@@ -507,49 +518,70 @@ async fn prepare_claude_cli_slot(
         slot.dir_id.as_deref().unwrap_or_default(),
         &crate::claude_cli_account_dir::claude_cli_shared_root(environment),
     )?;
-    let env = crate::claude_cli_environment::build_claude_cli_environment(
+    let mut env = crate::claude_cli_environment::build_claude_cli_environment(
         environment,
         &account_dir,
         None,
     );
     let owner = maho_core::linked_sign_in::linked_sign_in_owner(agent_dir.join("auth.json"));
-    let Some(owner) = owner else {
-        // Unlinked: wait out any owner renewal in flight for this account dir before spawning (senpi#8194).
-        crate::claude_cli_owner_refresh::await_login_refresh(
-            &account_dir,
-            run_input.signal.as_ref(),
-            boundary.retry_wait.clone(),
-        )
-        .await?;
-        return Ok(PreparedSlot {
-            env,
-            credential_digest: config_dir_digest(&account_dir),
-            lane: TokenInjection::ClaudeCli,
-            verify_initialization: true,
-        });
-    };
     let dir_id = slot.dir_id.as_deref().unwrap_or_default();
-    let access_token = crate::claude_cli_linked_login::linked_owner_access_token(
-        &owner,
+    let prepared = crate::claude_cli_linked_login::prepare_claude_login(
+        owner.as_ref(),
         dir_id,
         &crate::claude_cli_linked_login::LinkedOwnerRun {
             executable: run_input.executable.clone().unwrap_or_default(),
             model: run_input.model.clone(),
             environment: environment.clone(),
-            cwd: account_dir.clone(),
+            cwd: account_dir,
             signal: run_input.signal.clone(),
         },
         boundary,
     )
     .await?;
-    let mut linked_env = env;
-    linked_env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), access_token.clone());
+    let verify_initialization = prepared.access_token.is_none();
+    if let Some(access_token) = prepared.access_token {
+        env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), access_token);
+    }
+    let login_probe = LoginProbe {
+        spellings: prepared.spellings,
+        account_dir: prepared.account_dir,
+        prepared: prepared.prepared,
+        digest: prepared.credential_digest.clone(),
+        linked: prepared.linked,
+    };
     Ok(PreparedSlot {
-        env: linked_env,
-        credential_digest: format!("{:x}", sha2::Sha256::digest(access_token.as_bytes())),
+        env,
+        credential_digest: prepared.credential_digest,
         lane: TokenInjection::ClaudeCli,
-        verify_initialization: false,
+        verify_initialization,
+        login_probe: Some(login_probe),
     })
+}
+
+/// Re-reads the login after an auth rejection and reports whether it rotated, is opaque to this engine, or is
+/// unchanged (senpi `loginAfterRejection`). The failed attempt's resident is closed on the error path, so a
+/// `replaced`/`opaque` retry spawns a fresh CLI that reads the current login itself.
+pub async fn login_after_rejection(
+    probe: &LoginProbe,
+    boundary: &crate::claude_cli_linked_login::LinkedBoundary,
+) -> crate::claude_cli_linked_login::LoginAfterRejection {
+    let latest = if probe.linked {
+        crate::claude_cli_linked_login::read_linked_login(
+            &probe.spellings,
+            &probe.account_dir,
+            boundary,
+        )
+        .await
+    } else {
+        crate::claude_cli_linked_login::read_cli_login(&probe.account_dir, boundary).await
+    };
+    crate::claude_cli_linked_login::login_after_rejection(
+        &probe.prepared,
+        &probe.digest,
+        &latest,
+        &probe.account_dir,
+        probe.linked,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -627,17 +659,10 @@ mod tests {
             &BTreeMap::new(),
         );
         let agent_dir = tempfile::tempdir().expect("agent dir");
-        let pool = managed_pool(
-            &store,
-            &settings,
-            &environment,
-            None,
-            agent_dir.path(),
-            None,
-        )
-        .await
-        .expect("pool")
-        .expect("managed");
+        let pool = managed_pool(&store, &settings, &environment, None, agent_dir.path())
+            .await
+            .expect("pool")
+            .expect("managed");
         assert_eq!(pool.lane, TokenInjection::OAuthSlots);
         assert_eq!(pool.accounts.len(), 1);
         assert_eq!(pool.pinned_account.as_deref(), Some("env"));
@@ -715,17 +740,10 @@ mod tests {
             )
             .await
             .expect("seed");
-        let pool = managed_pool(
-            &store,
-            &settings_default(),
-            &environment,
-            None,
-            temp.path(),
-            None,
-        )
-        .await
-        .expect("pool")
-        .expect("managed");
+        let pool = managed_pool(&store, &settings_default(), &environment, None, temp.path())
+            .await
+            .expect("pool")
+            .expect("managed");
         assert_eq!(pool.lane, TokenInjection::OAuthSlots);
         assert_eq!(pool.accounts.len(), 2);
         pool.refresh_selected(
@@ -864,7 +882,13 @@ mod tests {
         );
         assert_eq!(
             prepared.credential_digest,
-            format!("{:x}", sha2::Sha256::digest(b"owner-access"))
+            crate::claude_cli_linked_login::login_digest(
+                &owner_seat,
+                &crate::claude_cli_keychain::KeychainLogin {
+                    read: crate::claude_cli_login::ClaudeCliLoginRead::Token("owner-access".into()),
+                    modified_at: None,
+                },
+            )
         );
         assert_eq!(
             std::fs::read(owner_seat.join(".credentials.json")).expect("owner bytes"),
@@ -899,7 +923,6 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
-            None,
         )
         .await
         .err()
@@ -912,7 +935,6 @@ mod tests {
                 &BTreeMap::new(),
                 None,
                 agent_dir.path(),
-                None,
             )
             .await
             .expect("explicit ambient")
@@ -1196,7 +1218,6 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
-            None,
         )
         .await
         .expect("pool")
@@ -1298,7 +1319,6 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
-            None,
         )
         .await
         .expect("pool");
@@ -1334,7 +1354,6 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
-            None,
         )
         .await
         .expect("pool");
@@ -1343,5 +1362,459 @@ mod tests {
         )
         .expect("record json");
         assert_eq!(record["name"], "main");
+    }
+
+    #[cfg(unix)]
+    fn write_cli_credentials(dir: &Path, access: &str, refresh: &str, expires: u64) {
+        std::fs::create_dir_all(dir).expect("seat");
+        let tmp = dir.join(".credentials.json.tmp");
+        std::fs::write(
+            &tmp,
+            format!(
+                "{{\"claudeAiOauth\":{{\"accessToken\":\"{access}\",\"refreshToken\":\"{refresh}\",\"expiresAt\":{expires}}}}}"
+            ),
+        )
+        .expect("write credentials");
+        std::fs::rename(&tmp, dir.join(".credentials.json")).expect("rename credentials");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reattaches_the_existing_thread_when_a_different_login_replaces_the_same_account_dir() {
+        let temp = tempfile::tempdir().expect("temp");
+        let agent_dir = std::fs::canonicalize(temp.path()).expect("agent dir");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let seat =
+            crate::claude_cli_account_dir::account_dir_for(&agent_dir, dir_id).expect("seat");
+        let now = 1_800_000_000_000_u64;
+        let lifetime = 8 * 60 * 60 * 1000_u64;
+        write_cli_credentials(&seat, "access-0", "grant-0", now + lifetime);
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            now: Arc::new(move || now),
+            ..Default::default()
+        };
+        let slot = AccountSlot {
+            name: "owner".into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        };
+        let environment: BTreeMap<String, String> = [("PATH".into(), "/bin".into())].into();
+        let first = prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &agent_dir,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("first prepare");
+        assert!(!first.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        let second = prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &agent_dir,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("second prepare");
+        assert_eq!(first.credential_digest, second.credential_digest);
+        write_cli_credentials(&seat, "access-1", "grant-1", now + lifetime);
+        let next = prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &agent_dir,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("rotated prepare");
+        assert!(!next.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert_ne!(next.credential_digest, first.credential_digest);
+
+        let hashes: Vec<String> = ["a", "b", "c"].into_iter().map(str::to_owned).collect();
+        let entry = crate::session_continuity::Snapshot {
+            sdk_session_id: "original".into(),
+            account_name: "owner".into(),
+            model_id: "claude-test".into(),
+            system_prompt_hash: "prompt".into(),
+            toolset_hash: "tools".into(),
+            sent_count: 2,
+            sent_hashes: vec!["a".into(), "b".into()],
+            last_assistant_uuid: Some("b".into()),
+            assistant_uuid_by_index: [(2, "b".into())].into_iter().collect(),
+            credential_digest: Some(first.credential_digest),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::session_continuity::decide(&crate::session_continuity::ContinuityInput {
+                entry: Some(&entry),
+                binding: None,
+                current_hashes: &hashes,
+                account_name: "owner",
+                model_id: "claude-test",
+                system_prompt_hash: "prompt",
+                toolset_hash: "tools",
+                transcript_available: true,
+                cross_account_resume_supported: true,
+                idle_expired: false,
+                invalidation_reason: None,
+                credential_digest: Some(&next.credential_digest),
+            }),
+            crate::session_continuity::Decision::Reattach {
+                sdk_session_id: "original".into(),
+                from: 2,
+                reason: "credential_refreshed".into(),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_the_owner_and_linked_login_replaced_between_selection_and_rejection_without_blocking()
+     {
+        use maho_ai::auth::{
+            credential_store::InMemoryCredentialStore,
+            types::{Credential, CredentialStore},
+        };
+        for linked in [false, true] {
+            let temp = tempfile::tempdir().expect("temp");
+            let root = std::fs::canonicalize(temp.path()).expect("root");
+            let owner_dir = root.join("owner-agent");
+            let run_dir = root.join("run-agent");
+            std::fs::create_dir_all(&owner_dir).expect("owner");
+            std::fs::create_dir_all(&run_dir).expect("run");
+            if linked {
+                std::fs::write(owner_dir.join("auth.json"), "{}").expect("owner auth");
+                std::os::unix::fs::symlink(owner_dir.join("auth.json"), run_dir.join("auth.json"))
+                    .expect("link auth");
+            }
+            let dir_id = "0123456789abcdef0123456789abcdef";
+            let seat_owner = if linked { &owner_dir } else { &run_dir };
+            let owner_seat =
+                crate::claude_cli_account_dir::account_dir_for(seat_owner, dir_id).expect("seat");
+            let now = 1_800_000_000_000_u64;
+            let lifetime = 8 * 60 * 60 * 1000_u64;
+            write_cli_credentials(&owner_seat, "access-0", "grant-0", now + lifetime);
+            let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+                now: Arc::new(move || now),
+                ..Default::default()
+            };
+            let slot = AccountSlot {
+                name: "owner".into(),
+                store: Some(crate::accounts::AccountStore::ClaudeCli),
+                dir_id: Some(dir_id.into()),
+                ..Default::default()
+            };
+            let store = InMemoryCredentialStore::new();
+            let credential =
+                crate::accounts::add_account(&crate::accounts::empty_credential(), slot.clone())
+                    .expect("account");
+            store
+                .modify(
+                    PROVIDER_ID,
+                    Box::new(move |_| {
+                        Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })
+                    }),
+                    None,
+                )
+                .await
+                .expect("seed");
+            let accounts = [slot.clone()];
+            let mut turn = crate::failover::FailoverTurn::new(
+                &accounts,
+                crate::failover::FailoverTurnOptions {
+                    store: &store,
+                    provider: PROVIDER_ID,
+                    model: Some("claude-test"),
+                    session_key: None,
+                    warm_account: None,
+                    turn_key: None,
+                    account_fallback: Some(true),
+                    base_block_ms: crate::failover::DEFAULT_RATE_LIMIT_BLOCK_MS,
+                    now: now as f64,
+                    persist_blocks: true,
+                    agent_dir: Some(&run_dir),
+                    rechecked_accounts: None,
+                },
+            );
+            let environment: BTreeMap<String, String> = [("PATH".into(), "/bin".into())].into();
+            let first = prepared_environment(
+                &environment,
+                TokenInjection::OAuthSlots,
+                &slot,
+                &run_dir,
+                0,
+                &boundary,
+                &LinkedRunInput::default(),
+            )
+            .await
+            .expect("first prepare");
+            let probe = first.login_probe.expect("probe");
+            write_cli_credentials(&owner_seat, "access-1", "grant-1", now + lifetime);
+            let verdict = login_after_rejection(&probe, &boundary).await;
+            assert_eq!(
+                verdict,
+                crate::claude_cli_linked_login::LoginAfterRejection::Replaced,
+                "linked={linked}"
+            );
+            turn.note_login_after_rejection(verdict);
+            let err = serde_json::json!(
+                "Failed to authenticate. API Error: 401 OAuth access token has been revoked. (authentication_failed)"
+            );
+            let step = turn
+                .on_failure(
+                    &slot,
+                    err.clone(),
+                    crate::errors::classify_sdk_error(&err),
+                    false,
+                    now as f64,
+                )
+                .await
+                .expect("retry step");
+            assert!(
+                matches!(step, crate::failover::FailureStep::RetrySame { .. }),
+                "expected same-account retry for linked={linked}, got {step:?}"
+            );
+            let stored = store
+                .read(PROVIDER_ID, None)
+                .await
+                .expect("read")
+                .expect("credential")
+                .into_oauth()
+                .expect("oauth");
+            let stored_slots = crate::accounts::list_accounts(&stored, None).expect("slots");
+            assert_eq!(stored_slots[0].block_reason, None);
+            let accepted = prepared_environment(
+                &environment,
+                TokenInjection::OAuthSlots,
+                &slot,
+                &run_dir,
+                0,
+                &boundary,
+                &LinkedRunInput::default(),
+            )
+            .await
+            .expect("second prepare");
+            assert_ne!(accepted.credential_digest, first.credential_digest);
+            if linked {
+                assert_eq!(
+                    accepted
+                        .env
+                        .get("CLAUDE_CODE_OAUTH_TOKEN")
+                        .map(String::as_str),
+                    Some("access-1")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renews_owner_and_linked_login_before_a_slow_request_crosses_expiry_twice_in_one_day() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        for linked in [false, true] {
+            let temp = tempfile::tempdir().expect("temp");
+            let root = std::fs::canonicalize(temp.path()).expect("root");
+            let owner_dir = root.join("owner-agent");
+            let run_dir = root.join("run-agent");
+            std::fs::create_dir_all(&owner_dir).expect("owner");
+            std::fs::create_dir_all(&run_dir).expect("run");
+            if linked {
+                std::fs::write(owner_dir.join("auth.json"), "{}").expect("owner auth");
+                std::os::unix::fs::symlink(owner_dir.join("auth.json"), run_dir.join("auth.json"))
+                    .expect("link auth");
+            }
+            let dir_id = "0123456789abcdef0123456789abcdef";
+            let seat_owner = if linked { &owner_dir } else { &run_dir };
+            let owner_seat =
+                crate::claude_cli_account_dir::account_dir_for(seat_owner, dir_id).expect("seat");
+            let lifetime = 8 * 60 * 60 * 1000_u64;
+            let now_clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+            let mut expires = now_clock.load(Ordering::SeqCst) + lifetime;
+            write_cli_credentials(&owner_seat, "access-0", "grant-0", expires);
+
+            let exchanges: Arc<std::sync::Mutex<Vec<String>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let exchanges_ref = Arc::clone(&exchanges);
+            let now_for_boundary = Arc::clone(&now_clock);
+            let now_for_refresh = Arc::clone(&now_clock);
+            let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+                now: Arc::new(move || now_for_boundary.load(Ordering::SeqCst)),
+                run_refresh: Some(Arc::new(
+                    move |config_dir: PathBuf, _signal: maho_ai::utils::abort::AbortSignal| {
+                        let exchanges = Arc::clone(&exchanges_ref);
+                        let now = Arc::clone(&now_for_refresh);
+                        Box::pin(async move {
+                            let raw = std::fs::read_to_string(config_dir.join(".credentials.json"))
+                                .expect("read current");
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&raw).expect("parse");
+                            let grant = parsed["claudeAiOauth"]["refreshToken"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            let next_gen = {
+                                let mut guard = exchanges.lock().expect("exchanges");
+                                guard.push(grant);
+                                guard.len()
+                            };
+                            let ts = now.load(Ordering::SeqCst);
+                            write_cli_credentials(
+                                &config_dir,
+                                &format!("access-{next_gen}"),
+                                &format!("grant-{next_gen}"),
+                                ts + lifetime,
+                            );
+                            Ok(())
+                        })
+                    },
+                )),
+                ..Default::default()
+            };
+            let slot = AccountSlot {
+                name: "owner".into(),
+                store: Some(crate::accounts::AccountStore::ClaudeCli),
+                dir_id: Some(dir_id.into()),
+                ..Default::default()
+            };
+            let environment: BTreeMap<String, String> = [("PATH".into(), "/bin".into())].into();
+            let mut previous = prepared_environment(
+                &environment,
+                TokenInjection::OAuthSlots,
+                &slot,
+                &run_dir,
+                0,
+                &boundary,
+                &LinkedRunInput::default(),
+            )
+            .await
+            .expect("initial prepare");
+            for generation in 1..=2_usize {
+                let check_now = expires - 60_000;
+                now_clock.store(check_now, Ordering::SeqCst);
+                let linked_input = LinkedRunInput::default();
+                let (first, second) = tokio::join!(
+                    prepared_environment(
+                        &environment,
+                        TokenInjection::OAuthSlots,
+                        &slot,
+                        &run_dir,
+                        0,
+                        &boundary,
+                        &linked_input,
+                    ),
+                    prepared_environment(
+                        &environment,
+                        TokenInjection::OAuthSlots,
+                        &slot,
+                        &run_dir,
+                        0,
+                        &boundary,
+                        &linked_input,
+                    ),
+                );
+                let first = first.expect("first concurrent prepare");
+                let second = second.expect("second concurrent prepare");
+                assert_eq!(first.credential_digest, second.credential_digest);
+                assert_ne!(first.credential_digest, previous.credential_digest);
+                let expected_access = format!("access-{generation}");
+                assert_eq!(
+                    first.env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+                    linked.then_some(expected_access.as_str())
+                );
+                expires = check_now + lifetime;
+                let stored: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(owner_seat.join(".credentials.json"))
+                        .expect("stored credentials"),
+                )
+                .expect("json");
+                assert_eq!(stored["claudeAiOauth"]["accessToken"], expected_access);
+                assert_eq!(stored["claudeAiOauth"]["expiresAt"], expires);
+                previous = prepared_environment(
+                    &environment,
+                    TokenInjection::OAuthSlots,
+                    &slot,
+                    &run_dir,
+                    0,
+                    &boundary,
+                    &LinkedRunInput::default(),
+                )
+                .await
+                .expect("follow-up prepare");
+                assert_eq!(previous.credential_digest, first.credential_digest);
+            }
+            assert_eq!(
+                *exchanges.lock().expect("exchanges"),
+                vec!["grant-0".to_owned(), "grant-1".to_owned()]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_start_work_with_an_expired_login_when_the_cli_did_not_save_a_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("temp");
+        let root = std::fs::canonicalize(temp.path()).expect("root");
+        let agent_dir = root.join("owner-agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let seat =
+            crate::claude_cli_account_dir::account_dir_for(&agent_dir, dir_id).expect("seat");
+        let now = 1_800_000_000_000_u64;
+        let lifetime = 8 * 60 * 60 * 1000_u64;
+        write_cli_credentials(&seat, "access-0", "grant-0", now - lifetime);
+
+        let fake_cli = root.join("claude-expired");
+        std::fs::write(
+            &fake_cli,
+            "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{'account':{'apiProvider':'firstParty','tokenSource':'claude.ai','apiKeySource':'none'}}}}),flush=True)\n  continue\n print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['OAuth session expired and could not be refreshed']}),flush=True)\n",
+        )
+        .expect("write fake cli");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake cli");
+
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            now: Arc::new(move || now),
+            ..Default::default()
+        };
+        let slot = AccountSlot {
+            name: "owner".into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        };
+        let environment: BTreeMap<String, String> =
+            [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let error = match prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &agent_dir,
+            0,
+            &boundary,
+            &LinkedRunInput {
+                executable: Some(fake_cli),
+                model: None,
+                signal: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("expired login without saved replacement must refuse before spawn"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("expired"),
+            "unexpected error: {error}"
+        );
     }
 }

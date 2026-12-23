@@ -12,6 +12,7 @@ pub mod account;
 pub mod account_cli;
 pub mod account_devices;
 pub mod account_store;
+pub mod account_usage;
 pub mod args;
 pub mod command;
 pub mod context;

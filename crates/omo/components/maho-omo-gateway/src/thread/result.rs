@@ -2,7 +2,8 @@
 //!
 //! Upstream counterpart: `thread/gateway/result.ts`.
 
-use super::errors::{ThreadToolFailure, pair_loop_guard_next_action, thread_tool_failure};
+use super::errors::{ThreadToolFailure, pair_loop_guard_next_action};
+use super::operation_errors::{ThreadOperationErrorCode, thread_operation_failure};
 use super::types::{
     DeliveryRow, DeliveryState, DeliveryWait, GatewayDeliveryDelivery, GatewayDeliveryResult,
     GatewayEndpointKind,
@@ -47,12 +48,14 @@ fn error(
 ) -> GatewayDeliveryResult {
     GatewayDeliveryResult::Error {
         error: ThreadToolFailure {
-            code: super::errors::ThreadErrorCode::parse(code)
-                .unwrap_or_else(|| panic!("unknown thread error code: {code}")),
+            code: ThreadOperationErrorCode::parse(code)
+                .unwrap_or_else(|| panic!("not a thread operation error code: {code}"))
+                .into(),
             message,
             next_action: next_action.to_owned(),
             details: Some(serde_json::json!({ "delivery_id": delivery_id })),
             uncertain: None,
+            template: None,
         },
     }
 }
@@ -222,7 +225,7 @@ pub fn engine_failure(
         }
         _ => engine_next_action(code).to_owned(),
     };
-    thread_tool_failure(code, message, next_action, details)
+    thread_operation_failure(code, message, next_action, details)
 }
 
 #[cfg(test)]

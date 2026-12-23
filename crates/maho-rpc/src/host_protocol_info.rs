@@ -13,7 +13,14 @@ pub enum SessionRuntimeKind {
 pub struct RpcLaunchProfileCore {
     pub extensions: Vec<String>,
     pub multi_session: bool,
+    /// Serialized only when set, so a discovering host's canonical core and profile digest stay unchanged.
+    #[serde(default, skip_serializing_if = "no_extensions_unset")]
+    pub no_extensions: bool,
     pub session_runtime: SessionRuntimeKind,
+}
+
+fn no_extensions_unset(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,6 +42,8 @@ pub struct HostProtocolInfo {
     pub engine_version: Option<String>,
     pub engine_ordinal: Option<[f64; 5]>,
     pub launch_profile: Option<RpcLaunchProfile>,
+    /// A successor still taking over inherited sessions; absent outside takeover (senpi 45b39cb9e5, ef5aed6b07).
+    pub restoring: Option<bool>,
     pub memory_pressure: Option<bool>,
     /// The agent directory the host reads and writes; absent on older hosts. Only a client of the same dir may
     /// replace it (#3560).
@@ -46,12 +55,28 @@ pub struct HostProtocolInfo {
     pub install_present: Option<bool>,
     /// The runtime build id this host loaded (`runtimeBuildId` on the wire), when it reports one.
     pub runtime_build_id: Option<String>,
+    /// Supervisor observation only, never permission for another process to stop this host (#8645): present exactly
+    /// when `lifecycle` is `ready` and the supervisor lost its owner and sees no remaining lease or work.
+    pub reclaim_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostLifecycle {
     Ready,
     Stopping,
+    /// A supervisor whose child stopped answering new connections (oh-my-openagent#14659): it refuses new work and
+    /// is replaced, and it cannot be asked to admit a handoff.
+    Unresponsive,
+}
+
+/// An engine ordinal on the wire: exactly five numbers, else `None` (never a guessed ordinal).
+pub fn parse_engine_ordinal(value: &Value) -> Option<[f64; 5]> {
+    let parts = value.as_array().filter(|parts| parts.len() == 5)?;
+    let parsed = parts
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<Vec<_>>>()?;
+    parsed.try_into().ok()
 }
 
 pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
@@ -63,12 +88,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         .iter()
         .map(|value| value.as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
-    let engine_ordinal = object
-        .get("engineOrdinal")
-        .and_then(Value::as_array)
-        .filter(|parts| parts.len() == 5)
-        .and_then(|parts| parts.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
-        .and_then(|parts| parts.try_into().ok());
+    let engine_ordinal = object.get("engineOrdinal").and_then(parse_engine_ordinal);
     let launch_profile = object.get("launch_profile").and_then(|value| {
         let profile_id = value.get("profile_id")?.as_str()?.to_owned();
         let core = value.get("core")?.as_object()?;
@@ -79,6 +99,10 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             .map(|value| value.as_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
         let multi_session = core.get("multi_session")?.as_bool()?;
+        let no_extensions = core
+            .get("no_extensions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let session_runtime = match core.get("session_runtime")?.as_str()? {
             "in-process" => SessionRuntimeKind::InProcess,
             "worker" => SessionRuntimeKind::Worker,
@@ -89,14 +113,24 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             core: RpcLaunchProfileCore {
                 extensions,
                 multi_session,
+                no_extensions,
                 session_runtime,
             },
         })
     });
+    let lifecycle = match object.get("lifecycle").and_then(Value::as_str) {
+        Some("ready") => Some(HostLifecycle::Ready),
+        Some("stopping") => Some(HostLifecycle::Stopping),
+        Some("unresponsive") => Some(HostLifecycle::Unresponsive),
+        _ => None,
+    };
     Some(HostProtocolInfo {
-        lifecycle: match object.get("lifecycle").and_then(Value::as_str) {
-            Some("ready") => Some(HostLifecycle::Ready),
-            Some("stopping") => Some(HostLifecycle::Stopping),
+        lifecycle,
+        reclaim_reason: match (
+            lifecycle,
+            object.get("reclaim_reason").and_then(Value::as_str),
+        ) {
+            (Some(HostLifecycle::Ready), Some("owner_gone")) => Some("owner_gone".to_owned()),
             _ => None,
         },
         protocol_version: object
@@ -123,6 +157,8 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             .map(str::to_owned),
         engine_ordinal,
         launch_profile,
+        // Only `restoring: true` is carried: the settled protocol reply never spells out `false` (senpi ef5aed6b07).
+        restoring: (object.get("restoring") == Some(&Value::Bool(true))).then_some(true),
         memory_pressure: object.get("memory_pressure").and_then(Value::as_bool),
         agent_dir: object
             .get("agentDir")
@@ -246,6 +282,36 @@ mod tests {
         assert_eq!(host.handover, None);
     }
 
+    /// senpi#8586: a host that reported `core.no_extensions: true` runs without extension discovery; the field is
+    /// carried only when set, so a discovering host's core keeps its canonical JSON and profile digest.
+    #[test]
+    fn launch_profile_no_extensions_is_kept_only_when_true() {
+        let isolated = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process","no_extensions":true}}})).unwrap();
+        let core = isolated.launch_profile.expect("profile").core;
+        assert!(core.no_extensions);
+        assert_eq!(
+            serde_json::to_value(&core).unwrap(),
+            json!({"extensions":[],"multi_session":true,"no_extensions":true,"session_runtime":"in-process"})
+        );
+        let discovering = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process"}}})).unwrap();
+        let core = discovering.launch_profile.expect("profile").core;
+        assert!(!core.no_extensions);
+        assert!(
+            serde_json::to_value(&core)
+                .unwrap()
+                .get("no_extensions")
+                .is_none()
+        );
+        let malformed = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process","no_extensions":"true"}}})).unwrap();
+        assert!(
+            !malformed
+                .launch_profile
+                .expect("profile")
+                .core
+                .no_extensions
+        );
+    }
+
     /// senpi#7307 `parseHostProtocolInfo`: a string `connectionId` is kept, anything else dropped.
     #[test]
     fn keeps_a_string_connection_id_only() {
@@ -259,5 +325,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(malformed.connection_id, None);
+    }
+
+    /// senpi#8645: `reclaim_reason: "owner_gone"` is read only on a ready lifecycle; anything else is dropped.
+    #[test]
+    fn keeps_reclaim_reason_only_on_a_ready_lifecycle() {
+        let ready = parse_host_protocol_info(
+            &json!({"serverVersion":"v","capabilities":[],"lifecycle":"ready","reclaim_reason":"owner_gone"}),
+        )
+        .unwrap();
+        assert_eq!(ready.reclaim_reason.as_deref(), Some("owner_gone"));
+        for lifecycle in ["stopping", "unknown", "unresponsive"] {
+            let other = parse_host_protocol_info(&json!({
+                "serverVersion": "v",
+                "capabilities": [],
+                "lifecycle": lifecycle,
+                "reclaim_reason": "owner_gone"
+            }))
+            .unwrap();
+            assert_eq!(other.reclaim_reason, None, "{lifecycle}");
+        }
+        let other_reason = parse_host_protocol_info(&json!({
+            "serverVersion": "v",
+            "capabilities": [],
+            "lifecycle": "ready",
+            "reclaim_reason": "somebody_else"
+        }))
+        .unwrap();
+        assert_eq!(other_reason.reclaim_reason, None);
+    }
+    /// senpi ef5aed6b07: only `restoring: true` is carried; `false`, a non-boolean and an absent key all read as
+    /// `None`.
+    #[test]
+    fn restoring_is_carried_only_when_the_reply_says_true() {
+        for (value, expected) in [
+            (json!(true), Some(true)),
+            (json!(false), None),
+            (json!("true"), None),
+        ] {
+            let host = parse_host_protocol_info(
+                &json!({"serverVersion":"v","capabilities":[],"restoring":value}),
+            )
+            .unwrap();
+            assert_eq!(host.restoring, expected, "restoring {value}");
+        }
+        let absent =
+            parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[]})).unwrap();
+        assert_eq!(absent.restoring, None);
     }
 }

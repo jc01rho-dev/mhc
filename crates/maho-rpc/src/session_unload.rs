@@ -177,7 +177,7 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
             by: port.by(),
             session_id: Some(session_id.to_owned()),
         };
-        match begin_effect(&ctx, EffectCommandKind::Unload, command, effect_id).await {
+        match begin_effect(&ctx, EffectCommandKind::Unload, command, effect_id, None).await {
             Err(error) => return failure(command, &error.to_string()),
             Ok(Err(response)) => return response,
             Ok(Ok(EffectBegin::Replay(replay))) => {
@@ -220,6 +220,55 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
         abort_and_settle(port, session_id, &session).await
     };
     claim_and_unload(port, command, handed_back, None).await
+}
+
+/// senpi `dormantUnloadAnswer` (senpi#8554): a dormant session has no runtime work or attachments, but its children
+/// can still be open on this host. `children` are the open rows naming it as parent or root; the answer is the whole
+/// `unload_session` response, and only an `outcome: "unloaded"` one may remove the park.
+pub fn dormant_unload_answer(command: &Value, children: &[String], session_path: &str) -> Value {
+    let standing = if command["graceful"] == true && command["interrupt"] == true {
+        Some(Refusal {
+            reason: "unsupported",
+            detail: "graceful and interrupt exclude each other".into(),
+            action: Some("send one of them"),
+            ..Default::default()
+        })
+    } else if command["children"] == "detach" || children.is_empty() {
+        None
+    } else {
+        Some(Refusal {
+            reason: "children_live",
+            detail: format!("{} child session(s) open on this host", children.len()),
+            action: Some(ACTION_CHILDREN_LIVE),
+            ..Default::default()
+        })
+    };
+    if command["dryRun"] == true {
+        let mut data = match &standing {
+            Some(refusal) => refused(refusal),
+            None => {
+                let mut ready = Map::new();
+                ready.insert("outcome".into(), "ready".into());
+                ready
+            }
+        };
+        data.insert(
+            "blockers".into(),
+            json!(standing.iter().map(blocker).collect::<Vec<_>>()),
+        );
+        data.insert("interruptible".into(), json!([]));
+        return answer(command, data);
+    }
+    if let Some(refusal) = &standing {
+        return answer(command, refused(refusal));
+    }
+    let mut data = Map::new();
+    data.insert("outcome".into(), "unloaded".into());
+    data.insert("sessionPath".into(), json!(session_path));
+    if command["children"] == "detach" {
+        data.insert("detached".into(), json!(children));
+    }
+    answer(command, data)
 }
 
 fn no_effect_ledger() -> Refusal {
@@ -1564,5 +1613,53 @@ mod tests {
         assert!(!port.live.closed_on_request.load(Ordering::SeqCst));
         assert!(port.live.entries.lock().unwrap().is_empty());
         assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+    }
+
+    // senpi#8554: a dormant session has no runtime work, so only children open on this host refuse its unload.
+    #[test]
+    fn a_dormant_unload_is_refused_only_while_children_are_open() {
+        let children = vec!["rpc-7".to_owned()];
+        let command = json!({"id":"u","type":"unload_session"});
+        let refused = dormant_unload_answer(&command, &children, "/s.jsonl");
+        assert_eq!(refused["id"], "u");
+        assert_eq!(refused["data"]["outcome"], "refused");
+        assert_eq!(refused["data"]["reason"], "children_live");
+        assert_eq!(refused["data"]["action"], ACTION_CHILDREN_LIVE);
+
+        let unloaded = dormant_unload_answer(&command, &[], "/s.jsonl");
+        assert_eq!(
+            unloaded["data"],
+            json!({"outcome":"unloaded","sessionPath":"/s.jsonl"})
+        );
+        let detached = dormant_unload_answer(
+            &json!({"id":"u","type":"unload_session","children":"detach"}),
+            &children,
+            "/s.jsonl",
+        );
+        assert_eq!(
+            detached["data"],
+            json!({"outcome":"unloaded","sessionPath":"/s.jsonl","detached":["rpc-7"]})
+        );
+    }
+
+    // Only `unloaded` may remove the park, so a dry run answers `ready` or the refusal and never that outcome.
+    #[test]
+    fn a_dormant_dry_run_and_contradicting_options_never_answer_unloaded() {
+        let dry = json!({"id":"u","type":"unload_session","dryRun":true});
+        let ready = dormant_unload_answer(&dry, &[], "/s.jsonl");
+        assert_eq!(ready["data"]["outcome"], "ready");
+        assert_eq!(ready["data"]["dry_run"], true);
+        assert_eq!(ready["data"]["blockers"], json!([]));
+        let blocked = dormant_unload_answer(&dry, &["rpc-7".to_owned()], "/s.jsonl");
+        assert_eq!(blocked["data"]["outcome"], "refused");
+        assert_eq!(blocked["data"]["blockers"][0]["reason"], "children_live");
+
+        let contradicting = dormant_unload_answer(
+            &json!({"id":"u","type":"unload_session","graceful":true,"interrupt":true}),
+            &[],
+            "/s.jsonl",
+        );
+        assert_eq!(contradicting["data"]["outcome"], "refused");
+        assert_eq!(contradicting["data"]["reason"], "unsupported");
     }
 }

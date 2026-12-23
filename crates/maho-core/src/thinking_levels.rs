@@ -49,6 +49,7 @@ fn non_off(level: ModelThinkingLevel) -> Option<ThinkingLevel> {
         ModelThinkingLevel::High => Some(ThinkingLevel::High),
         ModelThinkingLevel::Xhigh => Some(ThinkingLevel::Xhigh),
         ModelThinkingLevel::Max => Some(ThinkingLevel::Max),
+        ModelThinkingLevel::Persistent => Some(ThinkingLevel::Persistent),
     }
 }
 

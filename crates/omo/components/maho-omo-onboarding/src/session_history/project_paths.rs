@@ -153,9 +153,15 @@ pub fn create_project_path_rules(input: ProjectPathRulesInput) -> ProjectPathRul
     .iter()
     .map(|directory| normalize_project_path_for_comparison(&resolve_path(directory)))
     .collect();
+    let default_omo_home = crate::setup::agent_dir::omo_home_from_env(
+        std::path::Path::new(&home_dir),
+        std::env::var("OMO_HOME").ok().as_deref(),
+    )
+    .to_string_lossy()
+    .into_owned();
     let excluded = input
         .excluded_directories
-        .unwrap_or_else(|| vec![join_path(&home_dir, ".omo")]);
+        .unwrap_or_else(|| vec![default_omo_home]);
     let mut ancestors = vec![
         join_path(&home_dir, "Downloads"),
         join_path(&join_path(&home_dir, "Documents"), "Codex"),

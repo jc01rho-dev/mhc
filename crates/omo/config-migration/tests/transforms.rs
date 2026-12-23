@@ -417,6 +417,7 @@ fn importable_keys_match_the_opencode_contract_minus_the_deliberately_omitted() 
             "sisyphus_agent",
             "skills",
             "start_work",
+            "task",
             "team_mode",
             "telemetry",
             "tmux",
@@ -431,6 +432,129 @@ fn importable_keys_match_the_opencode_contract_minus_the_deliberately_omitted() 
             "{key} is in both lists"
         );
     }
+}
+
+fn allowed_for(document: &Map<String, Value>, profile: Option<&str>) -> Option<Vec<String>> {
+    let layers = [omo_config_core::OmoConfigRawLayer {
+        config: Value::Object(document.clone()),
+        source: omo_config_core::OmoConfigSource {
+            exists: true,
+            loaded: true,
+            path: "/tmp/omo.jsonc".to_string(),
+            scope: "user",
+        },
+    }];
+    omo_config_core::collect_allowed_providers(&omo_config_core::CollectDisabledSkillsOptions {
+        harness: Some("opencode"),
+        layers: &layers,
+        profile,
+    })
+}
+
+#[test]
+fn task_allowed_providers_carry_into_profiles_and_other_task_keys_are_reported() {
+    // given (omo#10378): a root allowlist and a narrower profile allowlist.
+    let root = user_root();
+    let focused = DiscoveredLegacyConfigSource {
+        base_root: root.base_root.clone(),
+        precedence: 1,
+        profile: Some("focused".into()),
+        ..source(
+            LegacyConfigSourceKind::ProfileConfig,
+            "/home/alice/.config/opencode/profiles/focused/oh-my-openagent.jsonc",
+        )
+    };
+
+    // when
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: &[root.clone(), focused.clone()],
+        scope: &OpenCodeTransformScope::User,
+        sources: &[
+            loaded(
+                &root,
+                json!({ "task": { "allowedProviders": [" opencodex ", "anthropic"], "max_depth": 3 } }),
+            ),
+            loaded(
+                &focused,
+                json!({ "task": { "allowedProviders": ["opencodex"] } }),
+            ),
+        ],
+    });
+
+    // then
+    let parsed = safe_parse(
+        &omo_config_schema(),
+        &Value::Object(result.document.clone()),
+    );
+    assert!(parsed.is_ok(), "document parses: {parsed:?}");
+    assert_eq!(
+        result.document["[opencode]"],
+        json!({ "task": { "allowedProviders": ["opencodex", "anthropic"] } })
+    );
+    assert_eq!(
+        result.document["profiles"],
+        json!({ "focused": { "[opencode]": { "task": { "allowedProviders": ["opencodex"] } } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec!["not imported: task.max_depth".to_string()]
+    );
+    assert_eq!(
+        allowed_for(&result.document, None),
+        Some(vec!["opencodex".to_string(), "anthropic".to_string()])
+    );
+    assert_eq!(
+        allowed_for(&result.document, Some("focused")),
+        Some(vec!["opencodex".to_string()])
+    );
+}
+
+#[test]
+fn malformed_task_allowed_providers_carries_as_an_empty_list() {
+    // given: fail closed, so a malformed allowlist still allows no provider.
+    let root = user_root();
+
+    // when
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: std::slice::from_ref(&root),
+        scope: &OpenCodeTransformScope::User,
+        sources: &[loaded(
+            &root,
+            json!({ "task": { "allowedProviders": "opencodex" } }),
+        )],
+    });
+
+    // then
+    let parsed = safe_parse(
+        &omo_config_schema(),
+        &Value::Object(result.document.clone()),
+    );
+    assert!(parsed.is_ok(), "document parses: {parsed:?}");
+    assert_eq!(
+        result.document["[opencode]"],
+        json!({ "task": { "allowedProviders": [] } })
+    );
+    assert_eq!(allowed_for(&result.document, None), Some(Vec::new()));
+}
+
+#[test]
+fn task_without_allowed_providers_imports_nothing_and_reports_its_keys() {
+    // given
+    let root = user_root();
+
+    // when
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: std::slice::from_ref(&root),
+        scope: &OpenCodeTransformScope::User,
+        sources: &[loaded(&root, json!({ "task": { "max_depth": 2 } }))],
+    });
+
+    // then
+    assert!(!result.document.contains_key("[opencode]"));
+    assert_eq!(
+        result.diagnostics,
+        vec!["not imported: task.max_depth".to_string()]
+    );
 }
 
 #[test]

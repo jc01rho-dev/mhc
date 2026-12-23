@@ -695,7 +695,10 @@ mod tests {
             _ => panic!("expected prompt transformation"),
         }
         assert!(matches!(
-            prompt_hook_result(&maho_ext_api::ExtensionEvent::SessionAbort),
+            prompt_hook_result(&maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            }),
             maho_ext_api::EventResult::None
         ));
     }
@@ -1182,6 +1185,8 @@ mod tests {
                     content: maho_ai::types::UserContent::Text("fix the parser".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
                 },
             ))
         }

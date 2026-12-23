@@ -8,7 +8,16 @@ use crate::host_handover_parked::ParkedModel;
 use crate::session_registry::RpcSessionLaunchProfile;
 use serde_json::{Map, Value, json};
 
-const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// Launch choices a caller knows beyond the profile (`promptSurface`, `browserEngine`, `retryFallback`); a value
 /// here overrides the profile's own, an absent one falls back to it.
@@ -326,6 +335,7 @@ mod tests {
             memory_only: false,
             speculative: false,
             telemetry_consent: None,
+            continued: false,
         }
     }
 

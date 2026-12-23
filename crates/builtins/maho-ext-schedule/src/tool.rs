@@ -23,8 +23,8 @@ use maho_core::schedule::{
     },
 };
 use maho_ext_api::{
-    ExtensionApi, ExtensionContext, ExtensionFailure, ToolDefinition, ToolError, ToolExecutionMode,
-    ToolExposure,
+    ChildPermissions, ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionRuntime,
+    ToolDefinition, ToolError, ToolExecutionMode, ToolExposure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -204,6 +204,7 @@ fn job_details(state: ScheduledJobState, job: &ScheduledJob) -> Value {
 async fn create(
     args: &Value,
     ctx: &ExtensionContext,
+    runtime: &ExtensionRuntime,
     now_fn: &NowFn,
     live: &LiveDelivery,
 ) -> Result<AgentToolResult, ExtensionFailure> {
@@ -266,6 +267,9 @@ async fn create(
             prompt,
             due_at,
             every_ms,
+            // The creating session's mode, read live, so the process that later delivers the job
+            // runs with the same mode. A retired runtime fails the call.
+            permissions: ChildPermissions::read(runtime)?,
         },
         now,
     )
@@ -389,13 +393,14 @@ pub fn register_schedule_tool(api: &mut ExtensionApi, now: NowFn, live: LiveDeli
         .to_vec(),
     );
     definition.execution_mode = Some(ToolExecutionMode::Sequential);
+    let runtime = api.runtime.clone();
     if let Err(error) = api.register_tool_with_extension_context(
         definition,
         Arc::new(move |_id, args, _signal, _update, ctx| {
-            let (now, live) = (now.clone(), live.clone());
+            let (now, live, runtime) = (now.clone(), live.clone(), runtime.clone());
             Box::pin(async move {
                 match args.get("action").and_then(Value::as_str) {
-                    Some("create") => create(&args, ctx, &now, &live).await,
+                    Some("create") => create(&args, ctx, &runtime, &now, &live).await,
                     Some("list") => list(ctx),
                     Some("cancel") => cancel(&args, ctx, &live).await,
                     _ => Err(fail("action must be one of create, list, cancel.")),
@@ -447,5 +452,218 @@ mod tests {
         );
         assert!(resolve_due_at(Some(&json!(-1)), None, 10).is_err());
         assert!(resolve_due_at(None, Some("2020-01-01T00:00:00Z"), 1_790_553_600_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_persists_runtime_permission_flags_and_excluded_tools() {
+        use crate::live_delivery::{LiveTimerPort, TimerFire, register_live_delivery};
+        use maho_ext_api::*;
+
+        struct StubActions {
+            excluded: Vec<String>,
+        }
+        impl ExtensionActions for StubActions {
+            fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+                Ok(())
+            }
+            fn send_user_message(
+                &self,
+                _: UserMessageContent,
+                _: SendUserMessageOptions,
+            ) -> Result<(), ExtensionFailure> {
+                Ok(())
+            }
+            fn send_message(
+                &self,
+                _: CustomMessage,
+                _: SendMessageOptions,
+            ) -> Result<(), ExtensionFailure> {
+                Ok(())
+            }
+            fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+                Ok(Vec::new())
+            }
+            fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+                Ok(self.excluded.clone())
+            }
+        }
+        struct StubSession;
+        impl ToolSessionManager for StubSession {
+            fn session_id(&self) -> &str {
+                "sched-perm-session"
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl SessionManager for StubSession {
+            fn get_entries(&self) -> Vec<SessionEntry> {
+                vec![]
+            }
+            fn get_branch(&self) -> Vec<SessionEntry> {
+                vec![]
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+        }
+        struct StubRegistry;
+        impl ModelRegistry for StubRegistry {
+            fn get_all(&self) -> Vec<Model> {
+                vec![]
+            }
+            fn get_available(&self) -> Vec<Model> {
+                vec![]
+            }
+            fn find(&self, _: &str, _: &str) -> Option<Model> {
+                None
+            }
+            fn has_configured_auth(&self, _: &Model) -> bool {
+                false
+            }
+            fn get_api_key_for_provider<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> ExtensionFuture<'a, Option<String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        struct StubUi;
+        impl ExtensionUi for StubUi {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn confirm<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+            fn input<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<&'a str>,
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn notify(&self, _: &str, _: NotificationType) {}
+            fn set_status(&self, _: &str, _: Option<&str>) {}
+            fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+            fn set_header(&self, _: Option<ComponentFactory>) {}
+            fn set_footer(&self, _: Option<ComponentFactory>) {}
+            fn set_title(&self, _: &str) {}
+            fn paste_to_editor(&self, _: &str) {}
+            fn set_editor_text(&self, _: &str) {}
+            fn get_editor_text(&self) -> String {
+                String::new()
+            }
+            fn custom(
+                &self,
+                _: ComponentFactory,
+                _: CustomUiOptions,
+            ) -> ExtensionFuture<'_, JsonValue> {
+                Box::pin(async { Err("unavailable".into()) })
+            }
+            fn theme(&self) -> Theme {
+                Theme::default()
+            }
+        }
+        struct NoTimer;
+        impl LiveTimerPort for NoTimer {
+            fn arm(&self, _: u64, _: TimerFire) {}
+            fn cancel(&self) {}
+        }
+
+        let agent_dir = tempfile::tempdir().expect("tempdir");
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(Arc::new(StubActions {
+            excluded: vec!["bash".into(), "mcp_*".into()],
+        }));
+        runtime.set_flag(
+            maho_ext_api::PERMISSION_PRESET_FLAG,
+            maho_ext_api::FlagValue::String("accept-edits".into()),
+        );
+        runtime.set_flag(
+            maho_ext_api::PERMISSION_RULES_FLAG,
+            maho_ext_api::FlagValue::String("deny:write".into()),
+        );
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new(
+                "schedule",
+                agent_dir.path().to_path_buf(),
+                SourceInfo::default(),
+            ),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime.clone(),
+        );
+        let now: NowFn = Arc::new(|| 1_790_000_000_000);
+        let live = register_live_delivery(
+            &mut api,
+            now.clone(),
+            Arc::new(|| Box::new(NoTimer) as Box<dyn LiveTimerPort>),
+        );
+        let ctx = ExtensionContext {
+            ui: Arc::new(StubUi),
+            mode: ExtensionMode::Print,
+            has_ui: false,
+            cwd: agent_dir.path().to_path_buf(),
+            agent_dir: agent_dir.path().to_path_buf(),
+            session_manager: Arc::new(StubSession),
+            model_registry: Arc::new(StubRegistry),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: vec![],
+            goal_store_file: None,
+            loaded_extension_paths: vec![],
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| true),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(Default::default),
+            registered_mcp_servers: vec![],
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        };
+
+        create(
+            &json!({"action": "create", "prompt": "check status", "delaySeconds": 120}),
+            &ctx,
+            &runtime,
+            &now,
+            &live,
+        )
+        .await
+        .expect("schedule create");
+
+        let listing = list_scheduled_jobs(&schedule_dir(agent_dir.path())).expect("list jobs");
+        assert_eq!(listing.jobs.len(), 1);
+        assert_eq!(
+            listing.jobs[0].job.permissions,
+            ChildPermissions {
+                preset: Some("accept-edits".into()),
+                rules: Some("deny:write".into()),
+                exclude_tools: vec!["bash".into(), "mcp_*".into()],
+            }
+        );
     }
 }

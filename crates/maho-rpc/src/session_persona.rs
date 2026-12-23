@@ -215,6 +215,59 @@ pub const SESSION_PERSONA_ENTRY_TYPE: &str = "session-persona";
 /// HOST capability: a persona session's file holds its persona, so every open of the file restores it (senpi#7982).
 pub const SESSION_PERSONA_DURABLE_CAPABILITY: &str = "session_persona_durable";
 
+/// The first `session-persona` record of the whole history, parsed once while the session's
+/// history loads (`foldAtLoad`): only the first record counts across all branches, and an invalid
+/// record is final too, so a later record cannot replace it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordedPersona {
+    Absent,
+    Invalid,
+    Recorded(SessionPersona, String),
+}
+
+fn parse_recorded_persona(data: Option<&Value>) -> RecordedPersona {
+    let Some(record) = data.and_then(Value::as_object) else {
+        return RecordedPersona::Invalid;
+    };
+    let persona = record.get("persona");
+    let cwd = record
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty());
+    let (Some(persona), Some(cwd)) = (persona, cwd) else {
+        return RecordedPersona::Invalid;
+    };
+    if session_persona_error(Some(persona)).is_some() {
+        return RecordedPersona::Invalid;
+    }
+    match parse_session_persona(Some(persona)) {
+        Some(persona) => RecordedPersona::Recorded(persona, cwd.to_owned()),
+        None => RecordedPersona::Invalid,
+    }
+}
+
+pub static FIRST_PERSONA_RECORD: maho_core::session_history_reduce::HistoryReducer<
+    RecordedPersona,
+> = maho_core::session_history_reduce::HistoryReducer {
+    initial: || RecordedPersona::Absent,
+    add: |state, entry| {
+        if !matches!(state, RecordedPersona::Absent) {
+            return;
+        }
+        if entry.get("type").and_then(Value::as_str) != Some("custom")
+            || entry.get("customType").and_then(Value::as_str) != Some(SESSION_PERSONA_ENTRY_TYPE)
+        {
+            return;
+        }
+        *state = parse_recorded_persona(entry.get("data"));
+    },
+};
+
+/// Registers the persona fold so the session's initial load seeds it.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_reducer_at_load(&FIRST_PERSONA_RECORD);
+}
+
 /// The first `session-persona` record of a session's whole history: `None` without one, `Some(Err)` for one this
 /// engine cannot restore (`persona_record_invalid`), else the persona and the folder it was recorded for.
 pub fn recorded_session_persona(
@@ -254,17 +307,25 @@ pub fn durable_session_persona(
     requested: Option<&SessionPersona>,
     cwd: &str,
 ) -> Result<Option<SessionPersona>, String> {
-    if let Some(recorded) = recorded_session_persona(&manager.entries()) {
-        let (persona, recorded_cwd) = recorded?;
-        if requested.is_some_and(|requested| !same_persona(Some(requested), Some(&persona))) {
-            return Err("persona_mismatch: the session file records another persona".to_owned());
+    match manager.reduce_history(&FIRST_PERSONA_RECORD) {
+        RecordedPersona::Invalid => {
+            return Err(
+                "persona_record_invalid: the session file records a persona this engine cannot restore"
+                    .to_owned(),
+            );
         }
-        if !same_folder(cwd, &recorded_cwd) {
-            return Err(format!(
-                "persona_cwd_mismatch: the session's persona was recorded for {recorded_cwd}, not {cwd}"
-            ));
+        RecordedPersona::Recorded(persona, recorded_cwd) => {
+            if requested.is_some_and(|requested| !same_persona(Some(requested), Some(&persona))) {
+                return Err("persona_mismatch: the session file records another persona".to_owned());
+            }
+            if !same_folder(cwd, &recorded_cwd) {
+                return Err(format!(
+                    "persona_cwd_mismatch: the session's persona was recorded for {recorded_cwd}, not {cwd}"
+                ));
+            }
+            return Ok(Some(persona));
         }
-        return Ok(Some(persona));
+        RecordedPersona::Absent => {}
     }
     let Some(requested) = requested else {
         return Ok(None);

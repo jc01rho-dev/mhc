@@ -79,6 +79,8 @@ pub struct TaskToolItemDetail {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<ResolvedModelRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<crate::manager::task_route::TaskRoute>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -119,10 +121,14 @@ pub struct TaskToolDetails {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<ResolvedModelRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<crate::manager::task_route::TaskRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_attempts: Option<Vec<ResolvedModelRecord>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_in_background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promoted: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

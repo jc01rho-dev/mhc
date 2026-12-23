@@ -360,7 +360,7 @@ impl ExtensionContextActions for Actions {
         Box::pin(async move {
             Ok(ProviderRequestPreparation {
                 messages,
-                transform_payload: Arc::new(|payload| Box::pin(async move { Ok(payload) })),
+                transform_payload: Arc::new(|payload, _model| Box::pin(async move { Ok(payload) })),
                 transform_headers: Arc::new(|headers| Box::pin(async move { Ok(headers) })),
             })
         })
@@ -831,7 +831,8 @@ async fn blocking_compaction_summary_authenticates_as_the_calling_session() {
 }
 
 #[tokio::test]
-async fn sends_only_active_registered_and_mcp_tools_to_blocking_compaction_summarization() {
+async fn omits_active_and_inactive_tool_schemas_from_a_blocking_anthropic_summary_without_tool_history()
+ {
     let order = Arc::new(Mutex::new(Vec::new()));
     let settings = ResolvedCompactionSettings {
         keep_recent_tokens: 1,
@@ -843,10 +844,7 @@ async fn sends_only_active_registered_and_mcp_tools_to_blocking_compaction_summa
         actions: Arc::new(actions),
         branch: branch(),
     });
-    let registry = Arc::new(Registry::new(
-        order,
-        vec![Reply::Summary("summary constrained to active tools")],
-    ));
+    let registry = Arc::new(Registry::new(order, vec![Reply::Summary("text summary")]));
     let ctx = context(
         session,
         Arc::clone(&registry),
@@ -862,10 +860,7 @@ async fn sends_only_active_registered_and_mcp_tools_to_blocking_compaction_summa
 
     dispatch(&api, before_agent_start(), &ctx).await;
 
-    assert_eq!(
-        *lock(&registry.tool_names),
-        [vec!["registered_active".to_owned()]]
-    );
+    assert_eq!(*lock(&registry.tool_names), [Vec::<String>::new()]);
 }
 
 #[tokio::test]

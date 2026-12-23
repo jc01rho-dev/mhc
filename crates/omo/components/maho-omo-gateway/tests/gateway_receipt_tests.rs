@@ -26,7 +26,7 @@ use maho_omo_gateway::thread::store_ops::ReceiptOutcomeRequest;
 use maho_omo_gateway::thread::store_tool_receipts::{
     REMOTE_SEND_OPERATION, ReconcileRemoteReceiptRequest, ToolReceiptBegin,
     ToolReceiptBeginRequest, ToolReceiptReviseRequest, ToolReceiptScope, ToolReceiptSettleRequest,
-    ToolReceiptSettlement, ToolRecovery,
+    ToolReceiptSettlement, ToolRecovery, receipt_digest,
 };
 use maho_omo_gateway::thread::types::{
     ClaimOutcome, ClaimRequest, DeliveryState, EffectiveLane, EnqueueOutcome, EnqueueRequest,
@@ -516,7 +516,7 @@ fn a_retained_receipt_exposes_each_refusal_without_changing_its_original_admissi
             }
             other => panic!("expected a replay, got {other:?}"),
         }
-        let rows = store.list(Some("target"), None).expect("list");
+        let rows = store.list(Some("target"), None, None).expect("list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, DeliveryState::Refused);
         assert_eq!(rows[0].reason.as_deref(), Some(reason.as_str()));
@@ -644,7 +644,10 @@ fn a_queued_row_is_pending_until_its_lifetime_passes_and_then_settles_expired() 
             reason: ReceiptRefusalReason::Expired
         }
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Refused);
     assert_eq!(row.reason.as_deref(), Some("expired"));
     let marker = maho_omo_gateway::gateway_inbox_directory(dir.path(), "target").join("d-1");
@@ -663,6 +666,7 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: "d-1".to_owned(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })
@@ -702,7 +706,10 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         ),
         ReceiptOutcome::Applied
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Applied);
 }
 
@@ -773,6 +780,58 @@ fn device_refusal(
         store
             .refuse_queued(now, &delivery_id, RefusalReason::Expired)
             .expect("refuse")
+    );
+}
+
+#[test]
+fn a_settled_outcome_is_read_without_the_writer_lock_unless_a_session_receipt_needs_refreshing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    let now = clock.load(Ordering::Relaxed);
+    device_refusal(&store, &connection, 0, now);
+    let before = store.stats().transactions;
+    assert_eq!(
+        store
+            .receipt_outcome(&ReceiptOutcomeRequest {
+                now,
+                principal: "device:peer".to_owned(),
+                delivery_id: "d-0".to_owned(),
+                target_durable_id: "target-0".to_owned(),
+                session_path: None,
+            })
+            .expect("outcome"),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before,
+        "a peer's terminal outcome comes from the read snapshot"
+    );
+
+    store
+        .enqueue(&send("d-session", "target", now))
+        .expect("enqueue");
+    assert!(
+        store
+            .refuse_queued(now, "d-session", RefusalReason::Expired)
+            .expect("refuse")
+    );
+    let before = store.stats().transactions;
+    assert_eq!(
+        outcome_of(&store, "d-session", now, None),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before + 1,
+        "a session takes the writer to refresh its saved receipt"
     );
 }
 
@@ -1024,5 +1083,285 @@ fn a_receipt_read_of_a_remote_send_reports_the_outcome_its_retained_receipt_hold
         read("t-2"),
         json!({ "kind": "outcome_unavailable" }),
         "another thread is not that send's target"
+    );
+}
+
+/// omo 033ea2e5fb / 6ca0716463: a keyed repeat of a send to another device answers from that send's own retained
+/// receipt, as `deduplicated`; a success the peer gave no delivery id for is marked repeated with its outcome
+/// unavailable, and nothing is asked of the receipt.
+#[test]
+fn a_remote_send_replay_answers_from_its_retained_receipt_as_deduplicated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    remote_receipt_row(&connection, None);
+    let first = json!({ "kind": "ok", "thread_id": "t-1", "device": "peer", "delivery_id": "d-1" });
+    let reconcile_first = || {
+        maho_omo_gateway::thread::remote::receipt::reconcile_remote_receipt(
+            &*store, "caller", "key-1", &first,
+        )
+        .expect("reconcile")
+    };
+    let repeated = reconcile_first();
+    assert_eq!(repeated["deduplicated"], json!(true));
+    assert_eq!(repeated["delivery_id"], json!("d-1"));
+    assert_eq!(
+        repeated["outcome"],
+        json!({ "kind": "outcome_unavailable" })
+    );
+    store
+        .reconcile_remote_receipt(&reconcile(ReceiptOutcome::Applied, "peer", "key-1"))
+        .expect("the peer's terminal fact");
+    assert_eq!(
+        reconcile_first()["outcome"],
+        json!({ "kind": "applied" }),
+        "a repeat reports the retained terminal outcome"
+    );
+}
+
+#[test]
+fn a_remote_send_replay_without_a_delivery_id_is_marked_repeated_with_its_outcome_unavailable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let first = json!({ "kind": "ok", "thread_id": "t-1", "device": "peer" });
+    let repeated = maho_omo_gateway::thread::remote::receipt::reconcile_remote_receipt(
+        &*store, "caller", "key-1", &first,
+    )
+    .expect("reconcile");
+    assert_eq!(
+        repeated,
+        json!({
+            "kind": "ok",
+            "thread_id": "t-1",
+            "device": "peer",
+            "deduplicated": true,
+            "outcome": { "kind": "outcome_unavailable" },
+        })
+    );
+}
+
+struct RawReceiptRow<'a> {
+    key: &'a str,
+    status: &'a str,
+    owner: &'a str,
+    args_hash: &'a str,
+    result: Option<&'a str>,
+    error_note: Option<&'a str>,
+    now: i64,
+}
+
+fn raw_receipt_row(connection: &rusqlite::Connection, row: RawReceiptRow<'_>) {
+    connection
+        .execute(
+            "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, owner_instance, result, error_note, created_at, updated_at, expires_at) VALUES ('session:caller-1', 'thread_send', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+            params![
+                row.key,
+                row.args_hash,
+                row.status,
+                row.owner,
+                row.result,
+                row.error_note,
+                row.now,
+                row.now + GATEWAY_RECEIPT_RETENTION_MS
+            ],
+        )
+        .expect("a legacy receipt row");
+}
+
+fn receipt_format(connection: &rusqlite::Connection, key: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM receipts WHERE typeof(idempotency_key) = 'text' AND idempotency_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .expect("the key's legacy rows")
+}
+
+#[test]
+fn legacy_receipts_written_under_raw_keys_are_found_and_new_keys_store_scoped_digests() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let now = 1_000_i64;
+    let clock = clock(now);
+    let a = instance(&dir, "instance-a", &clock);
+    let b = instance(&dir, "instance-b", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    raw_receipt_row(
+        &connection,
+        RawReceiptRow {
+            key: "legacy-completed",
+            status: "completed",
+            owner: "instance-a",
+            args_hash: "original",
+            result: Some(r#"{"kind":"ok","thread":"original"}"#),
+            error_note: None,
+            now,
+        },
+    );
+    raw_receipt_row(
+        &connection,
+        RawReceiptRow {
+            key: "legacy-uncertain",
+            status: "uncertain",
+            owner: "instance-a",
+            args_hash: "original",
+            result: None,
+            error_note: Some("unknown outcome"),
+            now,
+        },
+    );
+    raw_receipt_row(
+        &connection,
+        RawReceiptRow {
+            key: "legacy-prepared",
+            status: "prepared",
+            owner: "instance-a",
+            args_hash: "original",
+            result: None,
+            error_note: None,
+            now,
+        },
+    );
+    raw_receipt_row(
+        &connection,
+        RawReceiptRow {
+            key: "legacy-live",
+            status: "prepared",
+            owner: "instance-old",
+            args_hash: "original",
+            result: None,
+            error_note: None,
+            now,
+        },
+    );
+
+    assert_eq!(
+        b.tool_receipt_begin(&begin("legacy-completed", now, "original"))
+            .expect("begin"),
+        ToolReceiptBegin::Replay {
+            result: json!({ "kind": "ok", "thread": "original" })
+        }
+    );
+    assert_eq!(
+        b.tool_receipt_begin(&begin("legacy-completed", now, "other"))
+            .expect("begin"),
+        ToolReceiptBegin::Conflict
+    );
+    assert_eq!(
+        a.tool_receipt_begin(&begin("legacy-prepared", now, "original"))
+            .expect("begin"),
+        ToolReceiptBegin::InProgress { recovery: None }
+    );
+    assert_eq!(
+        b.tool_receipt_begin(&begin("legacy-uncertain", now, "original"))
+            .expect("begin"),
+        uncertain("unknown outcome")
+    );
+    let live = b
+        .tool_receipt_begin(&begin("legacy-live", now, "original"))
+        .expect("begin");
+    assert!(
+        matches!(&live, ToolReceiptBegin::Uncertain { error_note: Some(note) } if note.contains("ended before recording its outcome")),
+        "{live:?}"
+    );
+    connection
+        .execute(
+            "UPDATE receipts SET status = 'completed', result = ?1 WHERE idempotency_key = 'legacy-live'",
+            params![r#"{"kind":"ok","thread":"old-owner-finished"}"#],
+        )
+        .expect("the legacy owner settles its own slot");
+    assert_eq!(
+        b.tool_receipt_begin(&begin("legacy-live", now, "original"))
+            .expect("begin"),
+        ToolReceiptBegin::Replay {
+            result: json!({ "kind": "ok", "thread": "old-owner-finished" })
+        }
+    );
+    assert_eq!(
+        b.tool_receipt_begin(&begin_recovering("legacy-uncertain", now, "original"))
+            .expect("begin"),
+        ToolReceiptBegin::Retry {
+            error_note: Some("unknown outcome".to_owned())
+        }
+    );
+    assert!(
+        b.tool_receipt_settle(&completed(
+            "legacy-uncertain",
+            now,
+            json!({ "kind": "ok", "thread": "recovered" })
+        ))
+        .expect("settle"),
+        "the retry settles the legacy slot"
+    );
+    assert_eq!(
+        receipt_format(&connection, "legacy-uncertain"),
+        1,
+        "a live legacy slot is kept under its raw key"
+    );
+
+    assert_eq!(
+        a.tool_receipt_begin(&begin("private-new-key", now, "a"))
+            .expect("begin"),
+        ToolReceiptBegin::Accepted
+    );
+    assert!(
+        a.tool_receipt_settle(&completed("private-new-key", now, json!({ "kind": "ok" })))
+            .expect("settle")
+    );
+    assert_eq!(
+        receipt_format(&connection, "private-new-key"),
+        0,
+        "a new key never lands on disk raw"
+    );
+    let digest = receipt_digest("session:caller-1", "thread_send", "private-new-key");
+    let stored: (Vec<u8>, String) = connection
+        .query_row(
+            "SELECT idempotency_key, status FROM receipts WHERE principal = 'session:caller-1' AND operation = 'thread_send' AND idempotency_key = ?1",
+            params![digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the digest row");
+    assert_eq!(stored.0.len(), 32);
+    assert_eq!(stored.1, "completed");
+    assert_eq!(
+        a.tool_receipt_begin(&begin("private-new-key", now, "a"))
+            .expect("begin"),
+        ToolReceiptBegin::Replay {
+            result: json!({ "kind": "ok" })
+        }
+    );
+    assert_eq!(
+        a.tool_receipt_begin(&begin("private-new-key", now, "other"))
+            .expect("begin"),
+        ToolReceiptBegin::Conflict
+    );
+
+    let later = now + GATEWAY_RECEIPT_RETENTION_MS;
+    clock.store(later, Ordering::Relaxed);
+    assert_eq!(
+        b.tool_receipt_begin(&begin("legacy-completed", later, "original"))
+            .expect("begin"),
+        ToolReceiptBegin::Accepted
+    );
+    assert_eq!(
+        receipt_format(&connection, "legacy-completed"),
+        1,
+        "the expired legacy row stays until the retention sweep"
+    );
+    let rolled = receipt_digest("session:caller-1", "thread_send", "legacy-completed");
+    let rolled_up: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM receipts WHERE principal = 'session:caller-1' AND operation = 'thread_send' AND idempotency_key = ?1 AND status = 'prepared'",
+            params![rolled],
+            |row| row.get(0),
+        )
+        .expect("the digest row");
+    assert_eq!(
+        rolled_up, 1,
+        "the expired key is a new call under the digest"
     );
 }

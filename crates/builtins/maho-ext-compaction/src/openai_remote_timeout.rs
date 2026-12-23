@@ -1,4 +1,5 @@
 use maho_ai::utils::abort::{AbortController, AbortSignal, ListenerId};
+use maho_core::delivery_timing::{DeliveryOperation, begin_delivery_operation};
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -59,6 +60,7 @@ pub async fn run_with_remote_deadline_report<T, E, F: Future<Output = Result<T, 
         source: signal,
         listener,
     };
+    let _summary = begin_delivery_operation(DeliveryOperation::SummaryRemote);
     let operation = run(controller.signal());
     tokio::pin!(operation);
     let started = Instant::now();

@@ -94,6 +94,13 @@ pub fn account_store_failure(deps: &AccountCommandDependencies, error: &AccountS
             &json!({ "keychain": "locked" }),
             AccountExit::KeychainLocked,
         ),
+        AccountStoreError::DeleteRefused(_, os_status) => {
+            let mut body = json!({ "keychain": "delete-refused" });
+            if let Some(status) = os_status {
+                body["osStatus"] = json!(status);
+            }
+            deps.reply(&body, AccountExit::DeleteRefused)
+        }
         AccountStoreError::KeychainUnavailable(_) => deps.reply(
             &json!({ "keychain": "unavailable" }),
             AccountExit::KeychainUnavailable,
@@ -137,16 +144,24 @@ pub async fn show_account(
     deps: &AccountCommandDependencies,
     flags: &[String],
 ) -> Result<i32, AccountStoreError> {
-    let current = deps.store.read().await?;
-    let account = if let Some(pos) = flags.iter().position(|flag| flag == "--account") {
-        let Some(id) = flags.get(pos + 1).filter(|id| !id.is_empty()) else {
-            (deps.error)("omo account show: --account needs an account id");
-            return Ok(AccountExit::Invalid.code());
-        };
-        Some(id.as_str())
-    } else {
+    // Validate flags before reading the store: an invalid `show` invocation must not touch
+    // credentials (#17043). `--account` is accepted only as the first flag with a non-empty id
+    // that is not itself an option; anything else is the usage error.
+    let account = if flags.is_empty() {
         None
+    } else if flags.len() <= 2 && flags[0] == "--account" {
+        match flags.get(1) {
+            Some(id) if !id.is_empty() && !id.starts_with("--") => Some(id.as_str()),
+            _ => {
+                (deps.error)("omo account show: --account needs an account id");
+                return Ok(AccountExit::Invalid.code());
+            }
+        }
+    } else {
+        (deps.error)("omo account show: use show or show --account <id>");
+        return Ok(AccountExit::Invalid.code());
     };
+    let current = deps.store.read().await?;
     let mut body = match &current {
         None => {
             let mut obj = json!({ "signedIn": false });
@@ -248,6 +263,8 @@ pub enum AccessToken {
     Uncertain(String),
     /// The refresh failed in a way `sessionFailure` answers from the store's own state.
     Failure,
+    /// The account has not accepted the current Terms; restored pre-send record.
+    TermsNotAccepted,
 }
 
 pub async fn access_token(
@@ -293,6 +310,10 @@ pub async fn access_token(
             deps.store.write(&current).await?;
             Ok(AccessToken::Failure)
         }
+        RefreshOutcome::Refused { status: 403, code } if code == "terms_not_accepted" => {
+            deps.store.write(&current).await?;
+            Ok(AccessToken::TermsNotAccepted)
+        }
         RefreshOutcome::Refused { .. } | RefreshOutcome::Failed(_) => Ok(AccessToken::Failure),
     }
 }
@@ -309,6 +330,16 @@ fn token_reply(deps: &AccountCommandDependencies, current: &Credentials) -> i32 
     deps.reply(&reply, AccountExit::Ok)
 }
 
+const TERMS_NOT_ACCEPTED_MESSAGE: &str = "Your OmO account has not accepted the current Terms. Accept them on your OmO account page, then try again.";
+
+pub(crate) fn terms_not_accepted_reply(deps: &AccountCommandDependencies) -> i32 {
+    (deps.error)(TERMS_NOT_ACCEPTED_MESSAGE);
+    deps.reply(
+        &json!({ "terms": "not_accepted" }),
+        AccountExit::TermsNotAccepted,
+    )
+}
+
 async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreError> {
     match access_token(deps).await? {
         AccessToken::Token(current) => Ok(token_reply(deps, current.as_ref())),
@@ -323,6 +354,7 @@ async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreErr
         AccessToken::Failure => {
             session_failure(deps, "omo account token: the refresh failed").await
         }
+        AccessToken::TermsNotAccepted => Ok(terms_not_accepted_reply(deps)),
     }
 }
 
@@ -441,7 +473,7 @@ fn run_account_store(deps: &AccountCommandDependencies, flags: &[String]) -> i32
         return AccountExit::Invalid.code();
     }
     if verb == "status" {
-        let path = deps.home.join(".omo").join("keychain");
+        let path = crate::account_store::omo_home_dir(&deps.home).join("keychain");
         return deps.reply(
             &json!({ "store": "login", "state": "absent", "path": path }),
             AccountExit::Ok,
@@ -458,7 +490,8 @@ pub async fn logout_account_session(deps: &AccountCommandDependencies) -> i32 {
         Err(
             AccountStoreError::StoreUnavailable(_)
             | AccountStoreError::KeychainLocked(_)
-            | AccountStoreError::KeychainUnavailable(_),
+            | AccountStoreError::KeychainUnavailable(_)
+            | AccountStoreError::DeleteRefused(..),
         ) => {
             if let Some(ds) = &deps.device_service {
                 ds.forget().await;
@@ -504,17 +537,45 @@ pub async fn logout_account_session(deps: &AccountCommandDependencies) -> i32 {
 }
 
 pub async fn run_account_verb(deps: &AccountCommandDependencies, args: &[String]) -> i32 {
+    // Help is answered before any credential store, stdin, sync-pin, device-service or network
+    // access (#17043, upstream 1e730e7287). `account_help` is pure and returns `None` when `args`
+    // is not a help request; an unknown verb's `--help` stays on the invalid default arm.
+    if let Some(help) = crate::account_usage::account_help(args) {
+        (deps.output)(&help);
+        return AccountExit::Ok.code();
+    }
     let verb = args.first().map(String::as_str).unwrap_or_default();
     let flags = args.get(1..).unwrap_or_default();
     let outcome = match verb {
         "show" => show_account(deps, flags).await,
-        "adopt" => adopt(deps, flags.iter().any(|flag| flag == "--replace")).await,
-        "token" => token(deps).await,
-        "export" => match deps.store.read().await {
-            Ok(None) => Ok(deps.signed_out()),
-            Ok(Some(cred)) => Ok(deps.reply(&cred.to_value(), AccountExit::Ok)),
-            Err(error) => Err(error),
-        },
+        "adopt" => {
+            if flags.len() > 1 || (flags.len() == 1 && flags[0] != "--replace") {
+                (deps.error)("omo account adopt: use adopt or adopt --replace");
+                Ok(AccountExit::Invalid.code())
+            } else {
+                adopt(deps, flags.len() == 1).await
+            }
+        }
+        "token" => {
+            if !flags.is_empty() {
+                (deps.error)("omo account token: takes no flags");
+                Ok(AccountExit::Invalid.code())
+            } else {
+                token(deps).await
+            }
+        }
+        "export" => {
+            if !flags.is_empty() {
+                (deps.error)("omo account export: takes no flags");
+                Ok(AccountExit::Invalid.code())
+            } else {
+                match deps.store.read().await {
+                    Ok(None) => Ok(deps.signed_out()),
+                    Ok(Some(cred)) => Ok(deps.reply(&cred.to_value(), AccountExit::Ok)),
+                    Err(error) => Err(error),
+                }
+            }
+        }
         "forget" => forget(deps, flags).await,
         "devices" => run_devices_verb(deps, flags).await,
         "store" => Ok(run_account_store(deps, flags)),

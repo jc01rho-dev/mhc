@@ -82,13 +82,26 @@ pub fn create_gateway_thread_component_with_alerts(
     let run = Arc::new(std::sync::Mutex::new(
         super::run_context::RunContext::default(),
     ));
+    // B8 (#14951): an unexpected failure's text goes to this engine's local log only, never into a tool answer.
+    let on_unexpected: super::errors::UnexpectedPort = {
+        let log = options.log.clone();
+        Arc::new(move |error: &str| {
+            let line = format!("thread: unexpected failure: {error}");
+            match &log {
+                Some(log) => log(&line),
+                None => maho_ext_api::diagnostic(&line),
+            }
+            super::errors::UnexpectedLogged::Nothing
+        })
+    };
     let engine = GatewayEngine::new(GatewayEngineOptions {
         sender_provenance: Some(options.caller_provenance.clone()),
         store: options.store.clone(),
         endpoints: options.endpoints.clone(),
         resolve: options.resolve.clone(),
         now: None,
-    });
+    })
+    .with_unexpected_port(Some(on_unexpected.clone()));
     let tool_options = Arc::new(ThreadToolsOptions {
         store: options.store.clone(),
         engine: engine.clone(),
@@ -108,6 +121,8 @@ pub fn create_gateway_thread_component_with_alerts(
             run.clone(),
         ),
         installed_engine_version: options.installed_engine_version.clone(),
+        on_read_failure: options.log.clone(),
+        on_unexpected: Some(on_unexpected),
     });
     let notices = Arc::new(super::tools::notice_deps(
         &tool_options,
@@ -691,6 +706,7 @@ impl GatewayThreadComponent {
         endpoint_socket: Option<&str>,
         endpoint_kind: Option<&str>,
     ) -> Result<(), super::store_ops::StoreError> {
+        self.drain.set_incarnation(incarnation);
         self.store.register_incarnation(
             &self.durable_id,
             incarnation,
@@ -808,6 +824,7 @@ mod tests {
             "thread_list",
             "thread_read",
             "thread_interrupt",
+            "thread_restart",
             "thread_close",
             "thread_rename",
             "thread_set_model",

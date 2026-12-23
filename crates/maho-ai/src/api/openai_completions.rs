@@ -145,6 +145,10 @@ static GLM_53_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PIPELINE_SEPARATORS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_-]").expect("id sanitize pattern"));
 
+/// In stream precedence order: a delta's thinking comes from the first non-empty field.
+const OPENAI_COMPLETIONS_REASONING_FIELDS: [&str; 3] =
+    ["reasoning_content", "reasoning", "reasoning_text"];
+
 #[derive(Clone, Default)]
 pub struct OpenAiCompletionsOptions {
     pub stream: StreamOptions,
@@ -1163,6 +1167,18 @@ pub fn convert_messages(
                                     content.push(json!({
                                         "type": "image_url",
                                         "image_url": { "url": format!("data:{};base64,{}", image.mime_type, image.data) },
+                                    }));
+                                }
+                                ContentBlock::Audio(audio) => {
+                                    content.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:{};base64,{}", audio.mime_type, audio.data) },
+                                    }));
+                                }
+                                ContentBlock::Video(video) => {
+                                    content.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:{};base64,{}", video.mime_type, video.data) },
                                     }));
                                 }
                                 _ => {}
@@ -3017,7 +3033,7 @@ async fn run_stream_inner(
                 .and_then(Value::as_str)
                 .filter(|content| !content.is_empty())
                 .map(str::to_owned);
-            let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
+            let reasoning_fields = OPENAI_COMPLETIONS_REASONING_FIELDS;
             let found_reasoning_field = reasoning_fields.iter().find(|field| {
                 delta
                     .get(**field)
@@ -3372,6 +3388,32 @@ pub fn open_ai_completions_api() -> Arc<dyn ProviderStreams> {
     }))
 }
 
+fn completions_options_from_stream_options(
+    options: Option<StreamOptions>,
+) -> OpenAiCompletionsOptions {
+    OpenAiCompletionsOptions {
+        omit_empty_tools: options
+            .as_ref()
+            .and_then(|options| options.extra.get("omitEmptyTools"))
+            .and_then(Value::as_bool),
+        prefer_disabled_thinking: options
+            .as_ref()
+            .and_then(|options| options.extra.get("preferDisabledThinking"))
+            .and_then(Value::as_bool),
+        reasoning_effort: options
+            .as_ref()
+            .and_then(|options| options.extra.get("reasoningEffort"))
+            .and_then(Value::as_str)
+            .and_then(ModelThinkingLevel::parse),
+        thinking_budgets: options
+            .as_ref()
+            .and_then(|options| options.extra.get("thinkingBudgets"))
+            .and_then(|budgets| serde_json::from_value::<ThinkingBudgets>(budgets.clone()).ok()),
+        stream: options.unwrap_or_default(),
+        ..OpenAiCompletionsOptions::default()
+    }
+}
+
 impl ProviderStreams for OpenAiCompletionsApi {
     fn stream(
         &self,
@@ -3387,18 +3429,7 @@ impl ProviderStreams for OpenAiCompletionsApi {
         stream(
             model,
             context,
-            Some(OpenAiCompletionsOptions {
-                omit_empty_tools: options
-                    .as_ref()
-                    .and_then(|options| options.extra.get("omitEmptyTools"))
-                    .and_then(Value::as_bool),
-                prefer_disabled_thinking: options
-                    .as_ref()
-                    .and_then(|options| options.extra.get("preferDisabledThinking"))
-                    .and_then(Value::as_bool),
-                stream: options.unwrap_or_default(),
-                ..OpenAiCompletionsOptions::default()
-            }),
+            Some(completions_options_from_stream_options(options)),
         )
     }
 
@@ -3830,6 +3861,8 @@ mod audit_compat_tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
                 }),
                 Message::System(system),
             ],
@@ -3948,6 +3981,8 @@ mod audit_compat_tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
                 }),
                 Message::ToolResult(crate::types::ToolResultMessage {
                     tool_call_id: "call_1".into(),
@@ -4033,5 +4068,71 @@ mod audit_compat_tests {
             }
             assert_eq!(params["min_p"], json!(0.1), "{id}");
         }
+    }
+
+    #[test]
+    fn stream_options_extra_maps_compaction_thinking_and_empty_tool_controls() {
+        let mut extra = StreamOptions::default();
+        extra.extra.insert("omitEmptyTools".into(), json!(true));
+        extra
+            .extra
+            .insert("preferDisabledThinking".into(), json!(true));
+        extra.extra.insert("reasoningEffort".into(), json!("low"));
+        extra.extra.insert(
+            "thinkingBudgets".into(),
+            json!({ "low": 2048, "high": 2048 }),
+        );
+        let mapped = completions_options_from_stream_options(Some(extra));
+        assert_eq!(mapped.omit_empty_tools, Some(true));
+        assert_eq!(mapped.prefer_disabled_thinking, Some(true));
+        assert_eq!(mapped.reasoning_effort, Some(ModelThinkingLevel::Low));
+        assert_eq!(
+            mapped
+                .thinking_budgets
+                .as_ref()
+                .and_then(|budgets| budgets.low),
+            Some(2048)
+        );
+
+        // Verify `omitEmptyTools`, `reasoningEffort`, and `thinkingBudgets` on the built payload.
+        let mut openai_model = routed_model("openai", "https://api.openai.com/v1", "o3-mini");
+        openai_model.reasoning = true;
+        let mut openai_compat = get_compat(&openai_model);
+        openai_compat.supports_reasoning_effort = true;
+        openai_compat.thinking_format = crate::types::ThinkingFormat::Openai;
+        openai_compat.thinking_token_budget_field =
+            Some(crate::types::ThinkingTokenBudgetField::ThinkingBudget);
+        let params = build_params(
+            &openai_model,
+            &tool_history_context(),
+            Some(&mapped),
+            &openai_compat,
+            CacheRetention::None,
+            &HashMap::new(),
+        )
+        .expect("params");
+        assert!(!params.contains_key("tools"));
+        assert_eq!(params["reasoning_effort"], json!("low"));
+        assert_eq!(params["thinking_budget"], json!(2048));
+
+        // Verify `preferDisabledThinking` switches off Z.ai thinking and drops `reasoning_effort`.
+        let mut zai_model = routed_model("zai", "https://api.z.ai/api/paas/v4", "glm-4.7");
+        zai_model.reasoning = true;
+        let mut zai_compat = get_compat(&zai_model);
+        zai_compat.thinking_format = crate::types::ThinkingFormat::Zai;
+        zai_compat.supports_disabled_thinking = true;
+        zai_compat.supports_reasoning_effort = true;
+        let zai_params = build_params(
+            &zai_model,
+            &tool_history_context(),
+            Some(&mapped),
+            &zai_compat,
+            CacheRetention::None,
+            &HashMap::new(),
+        )
+        .expect("zai params");
+        assert!(!zai_params.contains_key("tools"));
+        assert_eq!(zai_params["thinking"], json!({ "type": "disabled" }));
+        assert!(!zai_params.contains_key("reasoning_effort"));
     }
 }

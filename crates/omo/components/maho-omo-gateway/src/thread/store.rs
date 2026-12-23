@@ -33,9 +33,10 @@ use super::store_tool_receipts::{
     ToolReceiptReviseRequest, ToolReceiptScope, ToolReceiptSettleRequest,
 };
 use super::types::{
-    ClaimOutcome, ClaimRequest, DeliveryRow, EnqueueOutcome, EnqueueRequest, GatewayStoreConfig,
-    GatewayStoreStats, IntakeOutcome, IntakeRequest, ProcessIdentity, ReceiptOutcome,
-    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
+    ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, EnqueueOutcome, EnqueueRequest,
+    GatewayStoreConfig, GatewayStoreStats, IntakeOutcome, IntakeRequest, ProcessIdentity,
+    ReceiptOutcome, ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice,
+    RefusalReason,
 };
 use crate::paths::gateway_database_path;
 
@@ -467,8 +468,11 @@ impl GatewayStoreApi for SqliteGatewayStore {
         &self,
         target_durable_id: Option<&str>,
         root_id: Option<&str>,
+        states: Option<&[DeliveryState]>,
     ) -> Result<Vec<DeliveryRow>, StoreError> {
-        self.checked(|ctx| super::store_ops::list_deliveries(ctx, target_durable_id, root_id))
+        self.checked(|ctx| {
+            super::store_ops::list_deliveries(ctx, target_durable_id, root_id, states)
+        })
     }
 
     fn is_referenced(&self, durable_id: &str) -> Result<bool, StoreError> {

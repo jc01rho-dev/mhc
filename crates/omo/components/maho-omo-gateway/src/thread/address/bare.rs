@@ -11,11 +11,10 @@ use std::sync::Arc;
 use maho_thread_address_core::{
     DeviceListing, SilentDevice, SilentReason, devices_silent, is_thread_id,
 };
-use serde_json::json;
 
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadStatus;
-use crate::thread::errors::thread_tool_failure;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::remote::address_book::relay_address_entry;
 use crate::thread::remote::ports::{RemoteSessionRow, RemoteThreadSurface};
 
@@ -23,7 +22,9 @@ use super::account::{Account, AccountAttempt, Reads};
 use super::holder::{RemoteTarget, holder_target};
 use super::ladder::ladder;
 use super::probe::probe_across;
-use super::refusals::{ThreadRefusal, refusal, tool_refusal, with_addresses};
+use super::refusals::{
+    LISTING_UNREACHABLE, ThreadRefusal, as_refusal, listing_failure, tool_refusal, with_addresses,
+};
 use super::types::{Found, Resolution, ResolveContext, ResolveOptions};
 
 /// A bare resolution's answer, and the account it read (when it read one).
@@ -79,12 +80,11 @@ async fn account_book(remote: &RemoteThreadSurface, text: &str, read: &AccountAt
     let account = match read {
         AccountAttempt::Failed(message) => {
             return Book {
-                unavailable: Some(refusal(
-                    "device_unavailable",
-                    "The account's session listing could not be reached.",
-                    "Retry when the device service is reachable.",
-                    Some(json!({ "reason": message })),
-                )),
+                unavailable: Some(as_refusal(listing_failure(
+                    message,
+                    LISTING_UNREACHABLE,
+                    None,
+                ))),
                 ..Book::default()
             };
         }
@@ -170,7 +170,7 @@ pub async fn resolve_bare(
 ) -> BareResolved {
     if opts.fuzzy && !opts.all_scope && ctx.caller_workspace_root.trim().is_empty() {
         return BareResolved {
-            result: Err(Box::new(thread_tool_failure(
+            result: Err(Box::new(thread_operation_failure(
                 "caller_context_missing",
                 "Scoping a fuzzy handoff needs the caller's workspace root, which this call did not provide.",
                 "Set all_scope to search every workspace, or hand off from a session that knows its workspace.",

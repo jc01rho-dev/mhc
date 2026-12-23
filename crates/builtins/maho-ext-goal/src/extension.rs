@@ -135,6 +135,16 @@ impl GoalExtension {
                                             maho_ai::types::ImageContent { data, mime_type },
                                         )
                                     }
+                                    maho_ext_api::ToolContent::Audio { data, mime_type } => {
+                                        maho_ext_api::ContentBlock::Audio(
+                                            maho_ai::types::AudioContent { data, mime_type },
+                                        )
+                                    }
+                                    maho_ext_api::ToolContent::Video { data, mime_type } => {
+                                        maho_ext_api::ContentBlock::Video(
+                                            maho_ai::types::VideoContent { data, mime_type },
+                                        )
+                                    }
                                 })
                                 .collect(),
                             details: result.details.unwrap_or(serde_json::Value::Null),
@@ -202,7 +212,13 @@ impl GoalExtension {
                         let reference = reference(context);
                         // Abort before clearing: the abort path may persist/refresh goal state.
                         runtime
-                            .event(&ExtensionEvent::SessionAbort, context)
+                            .event(
+                                &ExtensionEvent::SessionAbort {
+                                    abort_source: None,
+                                    abort_cause: None,
+                                },
+                                context,
+                            )
                             .await?;
                         let cleared = crate::store::clear_goal(&reference)
                             .await
@@ -701,7 +717,10 @@ mod tests {
         .unwrap();
         clock.store(1500, std::sync::atomic::Ordering::SeqCst);
         api.registered.handlers[&EventKind::SessionAbort][0](
-            &mut ExtensionEvent::SessionAbort,
+            &mut ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             &context,
         )
         .await

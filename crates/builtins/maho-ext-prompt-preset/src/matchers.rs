@@ -137,7 +137,8 @@ pub fn is_kimi_k28_model(model: ModelWithPromptPresetMetadata<'_>) -> bool {
 pub fn has_kimi_k3_signal(value: &str) -> bool {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[/@._-])kimi-k3(?:$|[/@._:-])"));
     let normalized = normalize_model_id(value);
-    normalized == "k3" || PATTERN.is_match(&normalized)
+    let model_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    normalized == "k3" || model_name == "k3-256k" || PATTERN.is_match(&normalized)
 }
 pub fn is_kimi_k3_model(model: ModelWithPromptPresetMetadata<'_>) -> bool {
     has_kimi_k3_signal(model.id) || model.name.is_some_and(has_kimi_k3_signal)
@@ -360,6 +361,10 @@ mod tests {
         assert!(has_kimi_k27_signal("kimi-for-coding-highspeed"));
         assert!(!has_kimi_k28_signal("kimi-for-coding-highspeed"));
         assert!(has_kimi_k3_signal("K3"));
+        assert!(has_kimi_k3_signal("k3-256k"));
+        assert!(has_kimi_k3_signal("K3-256K"));
+        assert!(has_kimi_k3_signal("kimi-coding/k3-256k"));
+        assert!(!has_kimi_k3_signal("k2-256k"));
     }
 
     #[test]

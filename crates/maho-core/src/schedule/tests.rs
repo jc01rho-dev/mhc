@@ -1,4 +1,5 @@
 use super::{Result, occurrences::*, runner_lease::*, store::*, types::*};
+use maho_ext_api::ChildPermissions;
 use std::collections::BTreeMap;
 
 fn input(every_ms: Option<u64>) -> NewScheduledJob {
@@ -9,6 +10,7 @@ fn input(every_ms: Option<u64>) -> NewScheduledJob {
         prompt: "stretch".into(),
         due_at: 1_000_000,
         every_ms,
+        permissions: ChildPermissions::default(),
     }
 }
 struct Probes {
@@ -66,6 +68,36 @@ fn validates_wire_fields_and_utf8_size() -> Result<()> {
     raw["everyMs"] = serde_json::json!(59_999);
     assert!(parse_scheduled_job(raw).is_err());
     assert_eq!(next_recurring_due_at(100, 60_000, 180_100), 240_100);
+    Ok(())
+}
+#[test]
+fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let permissions = ChildPermissions {
+        preset: Some("read-only".into()),
+        rules: Some("bash=deny".into()),
+        exclude_tools: vec!["computer".into()],
+    };
+    let job = create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            permissions: permissions.clone(),
+            ..input(None)
+        },
+        10,
+    )?;
+    let path = dir.path().join("pending").join(format!("{}.json", job.id));
+    assert_eq!(read_job_file(&path, &job.id)?.permissions, permissions);
+
+    let old = create_scheduled_job(dir.path(), input(None), 10)?;
+    let raw = serde_json::to_value(&old)?;
+    for key in ["permissionPreset", "permission", "excludeTools"] {
+        assert!(raw.get(key).is_none(), "{key} must be omitted");
+    }
+    assert_eq!(
+        parse_scheduled_job(raw)?.permissions,
+        ChildPermissions::default()
+    );
     Ok(())
 }
 #[test]
@@ -221,7 +253,7 @@ impl super::runner::Delivery for NoDelivery {
         _lock: &mut DeliveryLock,
         _probes: &dyn ProcessProbes,
         _timeout_ms: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         panic!("another session's job must not be delivered");
     }
 }

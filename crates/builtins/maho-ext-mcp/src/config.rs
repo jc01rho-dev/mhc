@@ -24,11 +24,7 @@ pub fn validate_raw(mut raw: Value) -> Result<RawConfig, McpConfigValidationErro
     }
     let mut config: RawConfig = serde_path_to_error::deserialize(raw).map_err(|e| {
         let path = e.path().to_string();
-        let message = if e.inner().to_string().contains("expected a sequence") {
-            "Expected array".into()
-        } else {
-            e.inner().to_string()
-        };
+        let message = value_free_serde_reason(&e.inner().to_string());
         McpConfigValidationError(format!(
             "Invalid MCP config at {}: {message}",
             if path == "." { "$" } else { &path }
@@ -72,6 +68,23 @@ pub fn validate_raw(mut raw: Value) -> Result<RawConfig, McpConfigValidationErro
         }
     }
     Ok(config)
+}
+/// DIVERGENCE: a serde message quotes the rejected value (`invalid type: string "Bearer <redacted>",
+/// expected a map`), so a token put in a wrong-typed field would reach the UI and diagnostics. Only
+/// the expected kind is kept, the part after the value; a message without one becomes a fixed text.
+fn value_free_serde_reason(message: &str) -> String {
+    if message.contains("expected a sequence") {
+        return "Expected array".into();
+    }
+    if let Some(index) = message.rfind(", expected ") {
+        return message[index + 2..].to_owned();
+    }
+    if message.starts_with("missing field `")
+        || message.starts_with("data did not match any variant")
+    {
+        return message.to_owned();
+    }
+    "invalid value".into()
 }
 fn schema_error(path: &str, message: &str) -> McpConfigValidationError {
     McpConfigValidationError(format!("Invalid MCP config at {path}: {message}"))
@@ -1525,6 +1538,155 @@ pub fn merge_extension_mcp_servers_in(
         );
     }
     Ok(())
+}
+
+/// Values longer than this are taken for inline content, not a path.
+const MCP_CONFIG_PATH_MAX_BYTES: usize = 4096;
+
+/// The file a `--mcp-config` value names; a relative path resolves against the process cwd. A bare
+/// flag is refused, and a value that looks like inline content is refused without being echoed. A
+/// value that cannot be resolved (no working directory) or names no file
+/// ([`merge_flag_mcp_servers`]) is not echoed either, so a token pasted in place of the path never
+/// reaches stderr or a notify record.
+pub fn mcp_config_file(
+    value: &maho_ext_api::FlagValue,
+) -> Result<std::path::PathBuf, McpConfigValidationError> {
+    let path = match value {
+        maho_ext_api::FlagValue::String(path) if !path.trim().is_empty() => path,
+        maho_ext_api::FlagValue::String(_) | maho_ext_api::FlagValue::Boolean(_) => {
+            return Err(McpConfigValidationError(
+                "--mcp-config requires a file path".into(),
+            ));
+        }
+    };
+    if path.contains('{') || path.contains('\n') || path.len() > MCP_CONFIG_PATH_MAX_BYTES {
+        return Err(McpConfigValidationError(
+            "--mcp-config <inline value omitted>: expected a file path".into(),
+        ));
+    }
+    std::path::absolute(path)
+        .map_err(|error| McpConfigValidationError(format!("--mcp-config <value omitted>: {error}")))
+}
+
+/// Reads a `--mcp-config` file; the service passes `std::fs::read_to_string`.
+pub type McpConfigReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
+
+/// The session's `--mcp-config` step of an attach: without a flag value it returns before any I/O.
+/// `Ok` carries one error per server of the file that was skipped; `Err` is a file that merged nothing.
+pub fn merge_session_mcp_config(
+    result: &mut ResolvedMcpConfig,
+    flag: Option<&maho_ext_api::FlagValue>,
+    env: &BTreeMap<String, String>,
+    agent_dir: &Path,
+    read: McpConfigReader<'_>,
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
+    let Some(flag) = flag else {
+        return Ok(Vec::new());
+    };
+    merge_flag_mcp_servers(result, &mcp_config_file(flag)?, env, agent_dir, read)
+}
+
+/// Merges the servers of the session's `--mcp-config` file into `result`. The file is the user's own
+/// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
+/// references); each of its servers replaces a same-named server of any source and trust state, so an
+/// untrusted project server of that name is never spawned. The servers live only in this session's
+/// config: nothing is written. A file that is unreadable, not JSON, invalid outside its servers or
+/// without an `mcpServers` object merges nothing, and the error names it; a value that names no
+/// existing file is not shown, since it may be a secret pasted in place of a path. An invalid server
+/// costs only itself, as in a Claude Code config: it is returned as one error naming the file and the
+/// server, and the other servers still merge.
+pub fn merge_flag_mcp_servers(
+    result: &mut ResolvedMcpConfig,
+    file: &Path,
+    env: &BTreeMap<String, String>,
+    agent_dir: &Path,
+    read: McpConfigReader<'_>,
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
+    let flag_error = |reason: &str| {
+        McpConfigValidationError(format!("--mcp-config {}: {reason}", file.display()))
+    };
+    let mut raw = read(file)
+        .map_err(|error| {
+            if file.exists() {
+                flag_error(&error.to_string())
+            } else {
+                McpConfigValidationError(format!("--mcp-config <value omitted>: {error}"))
+            }
+        })
+        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| flag_error(&e.to_string())))?;
+    let declared = match raw.get_mut("mcpServers").map(Value::take) {
+        Some(Value::Object(declared)) => declared,
+        _ => return Err(flag_error("no mcpServers object")),
+    };
+    // Everything but the servers is checked as a whole, with the servers left out.
+    raw["mcpServers"] = Value::Object(serde_json::Map::new());
+    let config = trusted_config(Some(raw), env, file)
+        .map_err(|error| flag_error(&error.0))?
+        .unwrap_or_default();
+    if config.settings.is_some() {
+        result.diagnostics.push(format!(
+            "--mcp-config {}: settings are ignored; only mcpServers apply to the session.",
+            file.display()
+        ));
+    }
+    let mut skipped = Vec::new();
+    for (name, declaration) in declared {
+        let alone = serde_json::json!({ "mcpServers": { name.clone(): declaration } });
+        let server = trusted_config(Some(alone), env, file).and_then(|config| {
+            let declaration = config
+                .and_then(|config| config.mcp_servers)
+                .and_then(|mut servers| servers.remove(&name))
+                .ok_or_else(|| McpConfigValidationError("no server declaration".into()))?;
+            resolved_server(
+                name.clone(),
+                McpServerSource::Flag,
+                file.to_path_buf(),
+                normalize_server(declaration),
+                Some(agent_dir),
+            )
+        });
+        let server = match server {
+            Ok(server) => server,
+            Err(error) => {
+                skipped.push(flag_error(&format!(
+                    "skipped MCP server '{name}': {}",
+                    error.0
+                )));
+                continue;
+            }
+        };
+        if let Some(existing) = result.servers.get(&server.name) {
+            result.diagnostics.push(format!(
+                "MCP server '{}' from --mcp-config {} overrides {} config at {}.",
+                server.name,
+                file.display(),
+                existing.source,
+                existing.source_path.display()
+            ));
+        }
+        result.servers.insert(server.name.clone(), server);
+    }
+    Ok(skipped)
+}
+
+#[cfg(test)]
+mod value_free_serde_reason_tests {
+    #[test]
+    fn a_wrong_typed_value_keeps_only_the_expected_kind() {
+        let token = "Bearer sk-synthetic-token-abc";
+        let error = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+            serde_json::json!(token),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(token), "{error}");
+        assert_eq!(super::value_free_serde_reason(&error), "expected a map");
+        let error = serde_json::from_value::<bool>(serde_json::json!(token))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(super::value_free_serde_reason(&error), "expected a boolean");
+        assert_eq!(super::value_free_serde_reason(token), "invalid value");
+    }
 }
 
 #[cfg(test)]

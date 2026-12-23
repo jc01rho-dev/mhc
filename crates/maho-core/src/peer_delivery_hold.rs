@@ -8,7 +8,11 @@ use std::collections::BTreeSet;
 
 use crate::engine_turn_hold::{HoldKind, SessionHold};
 
-pub fn holds_keeping_peer_delivery(holds: &[SessionHold], interrupted_run: bool) -> Vec<String> {
+pub fn holds_keeping_peer_delivery(
+    holds: &[SessionHold],
+    interrupted_run: bool,
+    draining: bool,
+) -> Vec<String> {
     let mut kinds: BTreeSet<&'static str> = holds
         .iter()
         .filter(|hold| hold.kind != HoldKind::RunFence)
@@ -17,9 +21,10 @@ pub fn holds_keeping_peer_delivery(holds: &[SessionHold], interrupted_run: bool)
     if interrupted_run {
         kinds.insert(HoldKind::SessionHold.as_str());
     }
-    if kinds
-        .iter()
-        .any(|kind| *kind != HoldKind::Unattended.as_str())
+    if draining
+        || kinds
+            .iter()
+            .any(|kind| *kind != HoldKind::Unattended.as_str())
     {
         kinds.into_iter().map(str::to_owned).collect()
     } else {
@@ -44,9 +49,9 @@ mod tests {
 
     #[test]
     fn unattended_and_run_fence_holds_alone_do_not_keep_a_peer_delivery_held() {
-        assert!(holds_keeping_peer_delivery(&[], false).is_empty());
+        assert!(holds_keeping_peer_delivery(&[], false, false).is_empty());
         assert!(
-            holds_keeping_peer_delivery(&[hold(HoldKind::Unattended, "unattended")], false)
+            holds_keeping_peer_delivery(&[hold(HoldKind::Unattended, "unattended")], false, false)
                 .is_empty()
         );
         assert!(
@@ -56,8 +61,13 @@ mod tests {
                     hold(HoldKind::RunFence, "run:1"),
                 ],
                 false,
+                false,
             )
             .is_empty()
+        );
+        assert_eq!(
+            holds_keeping_peer_delivery(&[hold(HoldKind::Unattended, "host-drain")], false, true),
+            vec!["unattended".to_owned()]
         );
     }
 
@@ -71,15 +81,16 @@ mod tests {
                     hold(HoldKind::RunFence, "run:1"),
                 ],
                 false,
+                false,
             ),
             vec!["session_hold".to_owned(), "unattended".to_owned()]
         );
         assert_eq!(
-            holds_keeping_peer_delivery(&[hold(HoldKind::Unattended, "unattended")], true),
+            holds_keeping_peer_delivery(&[hold(HoldKind::Unattended, "unattended")], true, false),
             vec!["session_hold".to_owned(), "unattended".to_owned()]
         );
         assert_eq!(
-            holds_keeping_peer_delivery(&[hold(HoldKind::InheritedHold, "parent")], false),
+            holds_keeping_peer_delivery(&[hold(HoldKind::InheritedHold, "parent")], false, false),
             vec!["inherited_hold".to_owned()]
         );
     }

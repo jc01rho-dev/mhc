@@ -1,5 +1,11 @@
 //! The store's record of woken sessions, session waits and intake marks (the `woken_*` ops of
 //! `thread/gateway/store-worker.ts` and `store-session-wait.test.ts`, omo#13037).
+//!
+//! The row phase fence and generation floor of `store-woken-fence.test.ts` (omo:aef7274632) are ported below, with two
+//! upstream cases left out because the fork has nothing to exercise:
+//! - `waitForPerson` (#15290) is not ported, so the lease-release case runs its `retryLater` variant only.
+//! - `store._test.busy` does not exist on the fork's SQLite store, so the busy-takeover timing case is omitted rather
+//!   than faked with sleeps or a mocked store.
 
 use maho_omo_gateway::paths::gateway_wake_marker_path;
 use maho_omo_gateway::thread::constants::WAKE_LEASE_MS;
@@ -8,7 +14,9 @@ use maho_omo_gateway::thread::session_wait_types::{
     DrainedMark, IntakeMark, IntakePair, OpenIntakeSession, QueuedWaitingOn, QueuedWaitingOnKind,
     SessionWaitKind, SessionWaitWrite, SessionWork,
 };
+use maho_omo_gateway::thread::store::SqliteGatewayStore;
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
+use maho_omo_gateway::thread::store_ops::StoreError;
 use maho_omo_gateway::thread::store_woken_ops::{WAKE_MAX_ATTEMPTS, WAKE_RETRY_DELAY_MS};
 use maho_omo_gateway::thread::types::{ClaimOutcome, ClaimRequest, EffectiveLane, RefusalReason};
 use maho_omo_gateway::thread::woken_types::{
@@ -268,7 +276,7 @@ fn given_intake_marks_when_their_rows_settle_then_the_pair_drains_once_with_its_
     );
     assert_eq!(marks.drained(&pair).expect("drained"), DrainedMark::Pending);
 
-    for row in h.store.list(Some("t"), None).expect("rows") {
+    for row in h.store.list(Some("t"), None, None).expect("rows") {
         if row.ledger_id.is_some() {
             h.store
                 .refuse_queued(h.now(), &row.delivery_id, RefusalReason::SenderNotAdmitted)
@@ -318,6 +326,7 @@ fn given_queued_and_claimed_rows_when_the_session_work_is_read_then_each_open_st
         .claim(&ClaimRequest {
             now: h.now(),
             delivery_id: "d-1".into(),
+            incarnation: None,
             self_identity: h.store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })
@@ -373,4 +382,211 @@ fn given_ledger_ids_when_their_device_is_read_then_only_a_named_device_counts() 
     assert_eq!(ledger_device("device:/d-1"), None);
     assert_eq!(ledger_device("device:dev-b").as_deref(), Some("dev-b"));
     assert_eq!(ledger_device("d-1"), None);
+}
+
+const KEY: &str = "s1";
+const WAKE_FILE: &str = "/sessions/s1.jsonl";
+
+/// Requests `s1` and starts it, answering the fence of the lease the start took.
+fn start(store: &SqliteGatewayStore) -> WokenSessionFence {
+    store.woken().request(KEY, WAKE_FILE).expect("request");
+    let WakeStartOutcome::Started { row } = store.woken().start(KEY).expect("start") else {
+        panic!("not started");
+    };
+    fence(KEY, row.generation)
+}
+
+/// Every write a lease could still make is refused, and the row list is untouched. Upstream takes the store too: a
+/// case checks the store that lost the lease and the one that holds it.
+fn rejects_stale_writes(store: &SqliteGatewayStore, stale: &WokenSessionFence) {
+    let before = store.woken().list().expect("list");
+    assert_eq!(store.woken().renew(stale).expect("renew"), Err(LostLease));
+    assert_eq!(
+        store
+            .woken()
+            .set_state(stale, WokenSessionState::Open, None)
+            .expect("set state"),
+        Err(LostLease)
+    );
+    assert_eq!(
+        store.woken().record_waiting(stale).expect("record waiting"),
+        Err(LostLease)
+    );
+    assert_eq!(
+        store.woken().clear_waiting(stale).expect("clear waiting"),
+        Err(LostLease)
+    );
+    assert_eq!(
+        store.woken().retry_later(stale).expect("retry"),
+        WakeRetryOutcome::LostLease
+    );
+    assert_eq!(store.woken().end(stale).expect("end"), Err(LostLease));
+    assert_eq!(store.woken().list().expect("list"), before);
+}
+
+#[test]
+fn given_a_lease_returned_by_retry_later_when_stale_writes_arrive_then_the_requested_row_keeps_its_deadline()
+ {
+    let h = WakeHarness::new();
+    let lease = start(&h.store);
+    let WakeRetryOutcome::Deferred { row } = h.store.woken().retry_later(&lease).expect("retry")
+    else {
+        panic!("not deferred");
+    };
+    rejects_stale_writes(&h.store, &lease);
+    let requested = WokenSessionFence::queued(KEY, row.generation);
+    let other = h.other_store();
+    assert_eq!(
+        other.woken().renew(&requested).expect("renew"),
+        Err(LostLease)
+    );
+    h.set_now(row.next_attempt_at.expect("a next attempt"));
+    let next = start(&other);
+    assert_eq!(next.generation, lease.generation + 1);
+    assert_eq!(
+        h.store.woken().end(&requested).expect("end"),
+        Err(LostLease)
+    );
+    assert_eq!(other.woken().end(&next).expect("end"), Ok(()));
+}
+
+#[test]
+fn given_a_takeover_followed_by_end_or_last_retry_when_the_same_session_is_reopened_then_all_earlier_leases_stay_retired()
+ {
+    for exit in ["end", "last retry"] {
+        let h = WakeHarness::new();
+        let stale = start(&h.store);
+        h.advance(WAKE_LEASE_MS);
+        let second = h.other_store();
+        let WakeTakeOverOutcome::TakenOver { row, .. } =
+            second.woken().take_over(KEY).expect("take over")
+        else {
+            panic!("not taken over");
+        };
+        let mut last = fence(KEY, row.generation);
+        if exit == "end" {
+            assert_eq!(second.woken().end(&last).expect("end"), Ok(()));
+        } else {
+            for attempt in 1..WAKE_MAX_ATTEMPTS {
+                let WakeRetryOutcome::Deferred { row } =
+                    second.woken().retry_later(&last).expect("retry")
+                else {
+                    panic!("not deferred");
+                };
+                assert_eq!(row.attempts, attempt);
+                h.set_now(row.next_attempt_at.expect("a next attempt"));
+                last = start(&second);
+            }
+            assert_eq!(
+                second.woken().retry_later(&last).expect("retry"),
+                WakeRetryOutcome::Failed {
+                    attempts: WAKE_MAX_ATTEMPTS
+                }
+            );
+        }
+        let reopened = h.other_store();
+        let current = start(&reopened);
+        rejects_stale_writes(&h.store, &stale);
+        rejects_stale_writes(&reopened, &last);
+        assert!(current.generation > last.generation);
+        assert!(reopened.woken().gated(KEY).expect("gated"));
+        assert!(reopened.woken().renew(&current).expect("renew").is_ok());
+    }
+}
+
+#[test]
+fn given_a_reused_request_object_when_the_current_lease_exhausts_its_retries_then_the_row_is_retired()
+ {
+    let h = WakeHarness::new();
+    let store = &h.store;
+    let queued = WokenSessionFence::queued(KEY, 0);
+    for attempt in 1..=WAKE_MAX_ATTEMPTS {
+        let started = start(store);
+        let lease = WokenSessionFence {
+            generation: started.generation,
+            ..queued.clone()
+        };
+        let retry = store.woken().retry_later(&lease).expect("retry");
+        if attempt == WAKE_MAX_ATTEMPTS {
+            assert_eq!(
+                retry,
+                WakeRetryOutcome::Failed {
+                    attempts: WAKE_MAX_ATTEMPTS
+                }
+            );
+        } else {
+            let WakeRetryOutcome::Deferred { row } = retry else {
+                panic!("not deferred");
+            };
+            assert_eq!(row.attempts, attempt);
+            h.set_now(row.next_attempt_at.expect("a next attempt"));
+        }
+    }
+    assert!(store.woken().list().expect("list").is_empty());
+}
+
+#[test]
+fn given_a_requested_row_when_cleanup_is_repeated_after_recreation_then_only_the_new_request_can_be_ended()
+ {
+    let h = WakeHarness::new();
+    let store = &h.store;
+    let first = store.woken().request(KEY, WAKE_FILE).expect("request");
+    let old = WokenSessionFence::queued(KEY, first.row.generation);
+    assert_eq!(store.woken().end(&old).expect("end"), Ok(()));
+    let next = store.woken().request(KEY, WAKE_FILE).expect("request");
+    assert_eq!(store.woken().end(&old).expect("end"), Err(LostLease));
+    let current = WokenSessionFence::queued(KEY, next.row.generation);
+    assert_eq!(store.woken().end(&current).expect("end"), Ok(()));
+}
+
+#[test]
+fn given_a_later_deletion_of_an_older_generation_when_a_session_is_recreated_then_the_generation_floor_cannot_regress()
+ {
+    let h = WakeHarness::new();
+    let store = &h.store;
+    let other = store
+        .woken()
+        .request("s2", "/sessions/s2.jsonl")
+        .expect("request");
+    start(store);
+    h.advance(WAKE_LEASE_MS);
+    let successor = h.other_store();
+    let WakeTakeOverOutcome::TakenOver { row, .. } =
+        successor.woken().take_over(KEY).expect("take over")
+    else {
+        panic!("not taken over");
+    };
+    let retired = fence(KEY, row.generation);
+    assert_eq!(successor.woken().end(&retired).expect("end"), Ok(()));
+    assert_eq!(
+        store
+            .woken()
+            .end(&WokenSessionFence::queued("s2", other.row.generation))
+            .expect("end"),
+        Ok(())
+    );
+    let fresh = start(store);
+    assert!(fresh.generation > retired.generation);
+    rejects_stale_writes(store, &retired);
+}
+
+#[test]
+fn given_a_failure_publishing_the_wake_marker_when_deletion_rolls_back_then_both_the_row_and_its_generation_floor_roll_back()
+ {
+    let h = WakeHarness::new();
+    let store = &h.store;
+    let lease = start(store);
+    let marker = gateway_wake_marker_path(h.dir.path());
+    std::fs::remove_file(&marker).expect("the requested wake wrote its marker");
+    std::fs::create_dir_all(&marker).expect("a directory where the marker goes");
+    let ended = store.woken().end(&lease);
+    std::fs::remove_dir_all(&marker).expect("the marker directory");
+    assert!(matches!(&ended, Err(StoreError::Message(_))), "{ended:?}");
+    assert!(store.woken().renew(&lease).expect("renew").is_ok());
+    let other = store
+        .woken()
+        .request("s2", "/sessions/s2.jsonl")
+        .expect("request");
+    assert_eq!(other.row.generation, 0);
+    assert_eq!(store.woken().end(&lease).expect("end"), Ok(()));
 }

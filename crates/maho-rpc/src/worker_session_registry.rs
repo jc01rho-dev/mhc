@@ -77,6 +77,29 @@ fn valid_session_id(id: &str) -> bool {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
+fn assert_durable_id_available_in(
+    entries: &std::collections::BTreeMap<String, WorkerSessionEntry>,
+    id: &str,
+    opening_handle: Option<&str>,
+) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+    for (handle, entry) in entries {
+        if opening_handle == Some(handle.as_str()) {
+            continue;
+        }
+        if entry.close.state == crate::session_registry::RpcSessionState::Closed {
+            continue;
+        }
+        if entry.durable_session_id.as_deref() == Some(id) {
+            return Err(crate::session_registry::RpcSessionRegistryError::new(
+                "session_id_in_use",
+                None,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn set_state(
     state: &mut RegistryState,
     handle: &str,
@@ -224,6 +247,7 @@ impl WorkerSessionRegistry {
                     retain_on_disconnect: false,
                     reservation_key: profile.session_path.clone(),
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,
@@ -386,21 +410,39 @@ impl WorkerSessionRegistry {
         }
         Ok(())
     }
+    /// senpi `assertDurableIdAvailable` for the worker's own entries.
+    pub fn assert_durable_id_available(
+        &self,
+        id: &str,
+        opening_handle: Option<&str>,
+    ) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+        let state = lock(&self.state);
+        assert_durable_id_available_in(&state.entries, id, opening_handle)
+    }
+
     pub async fn open_session(
         &self,
         profile: RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
         attach_only: bool,
+        admitted_session_id: Option<String>,
         routes: impl FnOnce(&str) -> WorkerRoutes,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
         crate::session_registry::validate_profile_paths(&profile)?;
         let (handle, worker) = {
             let mut state = lock(&self.state);
             // Both checks run before the first await, so a concurrent open naming the same durable id
-            // finds this one recorded; re-opening the SAME path is an attach, not a collision.
-            if let Some(id) = &profile.durable_session_id {
-                if !valid_session_id(id) {
+            // finds this one recorded; re-opening the SAME path is an attach, not a collision. The
+            // profile id wins over the admitted header, as the in-process registry decides.
+            let opening_durable_id = profile
+                .durable_session_id
+                .clone()
+                .or_else(|| admitted_session_id.clone());
+            if let Some(id) = &opening_durable_id {
+                if let Some(requested_id) = &profile.durable_session_id
+                    && !valid_session_id(requested_id)
+                {
                     return Err(RpcSessionRegistryError::new(
                         "invalid_session_id",
                         None,
@@ -497,10 +539,11 @@ impl WorkerSessionRegistry {
                         retain_on_disconnect: retain,
                         reservation_key: None,
                         writing: true,
+                        close_cause: None,
                     },
                     identity: crate::session_registry::session_identity(&stored),
                     cwd: profile.runtime.cwd.clone(),
-                    durable_session_id: profile.durable_session_id.clone(),
+                    durable_session_id: opening_durable_id.clone(),
                     session_path: None,
                     profile: stored,
                     worker: Arc::clone(&worker),
@@ -521,7 +564,14 @@ impl WorkerSessionRegistry {
             (handle, worker)
         };
         match self
-            .commit_open(&handle, &worker, &profile, retain, now)
+            .commit_open(
+                &handle,
+                &worker,
+                &profile,
+                retain,
+                now,
+                admitted_session_id.clone(),
+            )
             .await
         {
             Ok(open) => Ok(open),
@@ -568,6 +618,7 @@ impl WorkerSessionRegistry {
         profile: &RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
+        admitted_session_id: Option<String>,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
         let path = worker
             .prepare(&self.configuration, profile)
@@ -582,11 +633,24 @@ impl WorkerSessionRegistry {
                 worker.quarantine();
                 return attached;
             }
+            // The worker resolved any alias and did not attach. Check and publish the durable id
+            // (profile first, then the admitted header) atomically under the same lock before
+            // reserving or committing (senpi#3107), as the in-process registry does.
+            let opening_durable_id = profile
+                .durable_session_id
+                .clone()
+                .or_else(|| admitted_session_id.clone());
+            if let Some(opening) = &opening_durable_id {
+                assert_durable_id_available_in(&state.entries, opening, Some(handle))?;
+            }
             let grant = state.reserve(handle, &path);
             if let Some(code) = grant.denial_code() {
                 return Err(RpcSessionRegistryError::new(code, None, None));
             }
             if let Some(entry) = state.entries.get_mut(handle) {
+                if let Some(opening) = &opening_durable_id {
+                    entry.durable_session_id = Some(opening.clone());
+                }
                 entry.close.reservation_key = Some(path.clone());
                 entry.requested_path_key = profile.session_path.as_ref().map(|_| path.clone());
                 entry.session_path = Some(path.clone());
@@ -597,6 +661,15 @@ impl WorkerSessionRegistry {
             .await
             .map_err(|error| self.open_error(handle, &error))?;
         let mut state = lock(&self.state);
+        let snapshot_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
+        if state
+            .entries
+            .get(handle)
+            .is_some_and(|entry| entry.close.state == RpcSessionState::Opening)
+            && let Some(id) = snapshot_id.as_deref()
+        {
+            assert_durable_id_available_in(&state.entries, id, Some(handle))?;
+        }
         let entry = state
             .entries
             .get_mut(handle)
@@ -611,7 +684,7 @@ impl WorkerSessionRegistry {
                 |failure| RpcSessionRegistryError::new("open_failed", Some(&failure), None),
             ));
         };
-        entry.durable_session_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
+        entry.durable_session_id = snapshot_id;
         if let Some(cwd) = snapshot.state["cwd"].as_str() {
             entry.cwd = cwd.to_owned();
         }
@@ -681,12 +754,24 @@ impl WorkerSessionRegistry {
             output: Box::new(move |record, connection| (output_routes.output)(record, connection)),
             request_close: Box::new(move || (close_routes.request_close)()),
             failure: Box::new(move |error| {
-                if let Some(state) = failure.upgrade() {
+                let closing = if let Some(state) = failure.upgrade() {
                     let mut state = lock(&state);
+                    let closing = state
+                        .entries
+                        .get(&failure_handle)
+                        .is_some_and(|entry| entry.close.state == RpcSessionState::Closing);
                     if let Some(entry) = state.entries.get_mut(&failure_handle) {
                         entry.failure = Some(error.to_owned());
                     }
-                    set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    if !closing {
+                        set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    }
+                    closing
+                } else {
+                    false
+                };
+                if closing {
+                    return;
                 }
                 eprintln!("senpi rpc session {failure_handle} quarantined: {error}");
                 (failure_routes.failure)(error);
@@ -701,7 +786,11 @@ impl WorkerSessionRegistry {
                     {
                         hook(state.entries.len());
                     }
-                    entry.and_then(|entry| entry.failure)
+                    entry.and_then(|entry| {
+                        (entry.close.state != RpcSessionState::Closing)
+                            .then_some(entry.failure)
+                            .flatten()
+                    })
                 });
                 if let Some(error) = failure {
                     (exit_routes.terminal_failure)(&error);
@@ -747,17 +836,17 @@ impl WorkerSessionRegistry {
     }
     /// Asks the worker to leave and waits for its actual exit; the grace deadline quarantines it.
     pub async fn close_marked(&self, handle: &str) -> Result<(), RpcSessionRegistryError> {
-        let worker = {
+        let close = {
             let state = lock(&self.state);
             state
                 .entries
                 .get(handle)
                 .filter(|entry| entry.close.state == RpcSessionState::Closing)
-                .map(|entry| Arc::clone(&entry.worker))
+                .map(|entry| (Arc::clone(&entry.worker), entry.close.close_cause))
         };
-        let worker =
-            worker.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
-        worker.close(self.close_grace_ms).await;
+        let (worker, cause) =
+            close.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+        worker.close(self.close_grace_ms, cause).await;
         Ok(())
     }
     pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
@@ -880,6 +969,7 @@ mod tests {
                     retain_on_disconnect: true,
                     reservation_key: None,
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,
@@ -957,7 +1047,7 @@ mod tests {
         profile.runtime.cwd = cwd;
         profile.session_path = Some(session_path.clone());
         let error = registry
-            .open_session(profile.clone(), false, 0., false, |_| {
+            .open_session(profile.clone(), false, 0., false, None, |_| {
                 panic!("a quarantined session refusal must not allocate routes")
             })
             .await
@@ -983,7 +1073,7 @@ mod tests {
         let spawn: SpawnSessionWorker = Arc::new(|| panic!("attach-only must not spawn"));
         let registry = WorkerSessionRegistry::new(serde_json::json!({}), spawn, 0);
         let error = registry
-            .open_session(profile, false, 0., true, |_| {
+            .open_session(profile, false, 0., true, None, |_| {
                 panic!("attach-only must not allocate routes")
             })
             .await
@@ -1070,5 +1160,93 @@ mod tests {
         registry.states.insert("one".into(), RpcSessionState::Open);
         registry.reconcile("one", &live);
         assert_eq!(registry.reservations.count("one"), 0);
+    }
+    #[tokio::test]
+    async fn an_open_by_an_admitted_id_colliding_with_a_live_session_is_refused_before_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry_with_entry(RpcSessionState::Open, 1);
+        lock(&registry.state)
+            .entries
+            .get_mut("rpc-1")
+            .expect("rpc-1")
+            .durable_session_id = Some("dup-id".into());
+        let mut profile = RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = root.path().to_string_lossy().into_owned();
+        let error = registry
+            .open_session(profile, false, 0., false, Some("dup-id".into()), |_| {
+                panic!("a colliding admitted id must not allocate routes")
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "session_id_in_use");
+        assert_eq!(registry.size(), 1);
+        assert_eq!(lock(&registry.state).serial, 0);
+    }
+    #[test]
+    fn assert_durable_id_available_rejects_live_collision_and_ignores_self_or_closed() {
+        let registry = registry_with_entry(RpcSessionState::Open, 1);
+        lock(&registry.state)
+            .entries
+            .get_mut("rpc-1")
+            .expect("rpc-1")
+            .durable_session_id = Some("dup-id".into());
+        assert_eq!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-2"))
+                .expect_err("live collision refused")
+                .code,
+            "session_id_in_use"
+        );
+        assert!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-1"))
+                .is_ok()
+        );
+        set_state(&mut lock(&registry.state), "rpc-1", RpcSessionState::Closed);
+        assert!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-2"))
+                .is_ok()
+        );
+    }
+
+    // A worker that fails while its session is closing dies as part of that close: it is not quarantined and no client
+    // hears a failure. The same failure of an open session is both.
+    #[test]
+    fn a_worker_failure_is_reported_only_when_its_session_is_not_closing() {
+        for (state, after, reported) in [
+            (RpcSessionState::Closing, RpcSessionState::Closing, false),
+            (RpcSessionState::Open, RpcSessionState::Quarantined, true),
+        ] {
+            let registry = registry_with_entry(state, 1);
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let (failed, ended) = (Arc::clone(&heard), Arc::clone(&heard));
+            let callbacks = registry.callbacks(
+                "rpc-1",
+                WorkerRoutes {
+                    output: Box::new(|_, _| {}),
+                    request_close: Box::new(|| {}),
+                    failure: Box::new(move |error| {
+                        lock(&failed).push(format!("failure: {error}"));
+                    }),
+                    terminal_failure: Box::new(move |error| {
+                        lock(&ended).push(format!("terminal: {error}"));
+                    }),
+                    security: None,
+                    presenters: None,
+                },
+            );
+            (callbacks.failure)("boom");
+            assert_eq!(lock(&registry.state).entries["rpc-1"].close.state, after);
+            (callbacks.exit)();
+            assert_eq!(registry.size(), 0);
+            let expected: &[&str] = if reported {
+                &["failure: boom", "terminal: boom"]
+            } else {
+                &[]
+            };
+            assert_eq!(*lock(&heard), expected);
+        }
     }
 }

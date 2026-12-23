@@ -35,7 +35,10 @@ use bytes::Bytes;
 use prost::Message as _;
 use serde_json::{Map, Value, json};
 
-use crate::cursor::composer_prompt::{CURSOR_COMPOSER_PROMPT, is_cursor_composer_model};
+use crate::cursor::composer_prompt::{
+    CURSOR_MCP_PROVIDER_IDENTIFIER, CURSOR_NATIVE_TOOL_NAMES, build_cursor_operating_prefix,
+    is_cursor_composer_model,
+};
 use crate::models::calculate_cost;
 use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
@@ -413,8 +416,17 @@ impl ConversationBlobStore {
     }
 }
 
+/// A conversation's cached server state plus the prompt layout that produced it.
+#[derive(Clone)]
+struct CachedConversation {
+    state: ConversationStateStructure,
+    /// The host follows the optional tool map, whose presence can change between turns.
+    host_prompt_index: usize,
+    composer: bool,
+}
+
 struct ConversationCaches {
-    state: HashMap<String, ConversationStateStructure>,
+    state: HashMap<String, CachedConversation>,
     blobs: HashMap<String, Arc<Mutex<ConversationBlobStore>>>,
     key_sessions: HashMap<String, String>,
     live_keys: HashMap<String, u32>,
@@ -679,6 +691,20 @@ fn store_cursor_blob(blob_store: &Arc<Mutex<ConversationBlobStore>>, data: Vec<u
     blob_id
 }
 
+/// Upstream maps user and tool-result blocks through `textOrImage` before every Cursor
+/// conversion, so audio and video become their omitted placeholder text.
+fn text_or_image_content(content: &crate::types::UserContent) -> crate::types::UserContent {
+    match content {
+        crate::types::UserContent::Text(text) => crate::types::UserContent::Text(text.clone()),
+        crate::types::UserContent::Blocks(blocks) => crate::types::UserContent::Blocks(
+            blocks
+                .iter()
+                .map(crate::utils::text::text_or_image)
+                .collect(),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool-result helpers
 // ---------------------------------------------------------------------------
@@ -690,6 +716,8 @@ fn tool_result_to_text(tool_result: &ToolResultMessage) -> String {
         .map(|item| match item {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::Image(image) => format!("[{} image]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[{} image]", audio.mime_type),
+            ContentBlock::Video(video) => format!("[{} image]", video.mime_type),
             ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => "[undefined image]".to_owned(),
@@ -1622,7 +1650,8 @@ fn build_mcp_result_from_tool_result(tool_result: &ToolResultMessage) -> McpResu
     let content = tool_result
         .content
         .iter()
-        .map(|item| match item {
+        .map(crate::utils::text::text_or_image)
+        .map(|item| match &item {
             ContentBlock::Image(image) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Image(
                     McpImageContent {
@@ -1643,6 +1672,8 @@ fn build_mcp_result_from_tool_result(tool_result: &ToolResultMessage) -> McpResu
                 )),
             },
             ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Text(
@@ -2410,10 +2441,6 @@ fn apply_checkpoint_token_details(
     usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
 }
 
-/// Local tools Cursor already drives natively over the exec channel.
-const CURSOR_NATIVE_TOOL_NAMES: &[&str] =
-    &["bash", "read", "write", "delete", "ls", "grep", "todo"];
-
 const CURSOR_UNSUPPORTED_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf", "allOf"];
 
 pub fn sanitize_cursor_tool_schema(schema: &Value) -> Value {
@@ -2457,7 +2484,7 @@ pub fn build_mcp_tool_definitions(tools: Option<&[Tool]>) -> Vec<McpToolDefiniti
             };
             McpToolDefinition {
                 name: tool.name.clone(),
-                provider_identifier: "pi-agent".to_owned(),
+                provider_identifier: CURSOR_MCP_PROVIDER_IDENTIFIER.to_owned(),
                 tool_name: tool.name.clone(),
                 description: tool.description.clone(),
                 input_schema: value_to_bytes(&schema_value).into(),
@@ -2620,8 +2647,9 @@ fn extract_user_message_text(message: &Message) -> String {
         crate::types::UserContent::Text(text) => text.trim().to_owned(),
         crate::types::UserContent::Blocks(blocks) => blocks
             .iter()
+            .map(crate::utils::text::text_or_image)
             .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
+                ContentBlock::Text(text) => Some(text.text),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2647,7 +2675,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
         }
         crate::types::UserContent::Blocks(blocks) => {
             let mut parts = Vec::new();
-            for block in blocks {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
                 match block {
                     ContentBlock::Text(text) => {
                         let text = text.text.trim();
@@ -2660,9 +2688,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
                         "image": format!("data:{};base64,{}", image.mime_type, image.data),
                         "mediaType": image.mime_type,
                     })),
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         parts.push(json!({
                             "type": "image",
                             "image": "data:undefined;base64,undefined",
@@ -2690,8 +2716,8 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
             use sha2::Digest as _;
             // PERF-DIVERGENCE(senpi cursor-agent.ts): upstream concatenates every block (incl. base64 images) into one string before hashing; this port feeds the hasher piecewise. The digest input bytes are identical.
             let mut hasher = sha2::Sha256::new();
-            for block in blocks {
-                match block {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
+                match &block {
                     ContentBlock::Text(text) => {
                         hasher.update(b"text");
                         hasher.update(text.text.as_bytes());
@@ -2701,9 +2727,7 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
                         hasher.update(image.mime_type.as_bytes());
                         hasher.update(image.data.as_bytes());
                     }
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         hasher.update(b"imageundefinedundefined");
                     }
                 }
@@ -2717,10 +2741,8 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
     let mut content = Vec::new();
     for item in &message.content {
         match item {
-            ContentBlock::Text(text) => {
-                if !text.text.is_empty() {
-                    content.push(json!({ "type": "text", "text": text.text }));
-                }
+            ContentBlock::Text(text) if !text.text.is_empty() => {
+                content.push(json!({ "type": "text", "text": text.text }));
             }
             ContentBlock::ToolCall(call) => content.push(json!({
                 "type": "tool-call",
@@ -2728,9 +2750,7 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
                 "toolName": call.name,
                 "args": call.arguments,
             })),
-            ContentBlock::Thinking(_)
-            | ContentBlock::Image(_)
-            | ContentBlock::ProviderNative(_) => {}
+            _ => {}
         }
     }
     content
@@ -2739,6 +2759,7 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
 pub fn build_cursor_system_prompt_jsons(
     system_prompt: Option<&str>,
     model_id: Option<&str>,
+    tools: &[Tool],
 ) -> Vec<String> {
     let trimmed = system_prompt
         .map(str::trim)
@@ -2747,14 +2768,14 @@ pub fn build_cursor_system_prompt_jsons(
         Some(prompt) => json!({ "role": "system", "content": prompt }).to_string(),
         None => json!({ "role": "system", "content": "You are a helpful assistant." }).to_string(),
     }];
-    match model_id {
-        Some(model_id) if is_cursor_composer_model(model_id) => {
-            let mut result =
-                vec![json!({ "role": "system", "content": CURSOR_COMPOSER_PROMPT }).to_string()];
+    let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    match build_cursor_operating_prefix(model_id, &tool_names) {
+        Some(prefix) => {
+            let mut result = vec![json!({ "role": "system", "content": prefix }).to_string()];
             result.extend(host);
             result
         }
-        _ => host,
+        None => host,
     }
 }
 
@@ -2852,7 +2873,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
     let content = result
         .content
         .iter()
-        .map(|item| match item {
+        .map(crate::utils::text::text_or_image)
+        .map(|item| match &item {
             ContentBlock::Image(image) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Image(
                     McpImageContent {
@@ -2873,6 +2895,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
                 )),
             },
             ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Text(
@@ -2901,7 +2925,7 @@ fn create_cursor_tool_call_step(
             name: tool_call.name.clone(),
             args: encode_cursor_mcp_arguments(tool_call)?,
             tool_call_id: tool_call.id.clone(),
-            provider_identifier: "pi-agent".to_owned(),
+            provider_identifier: CURSOR_MCP_PROVIDER_IDENTIFIER.to_owned(),
             tool_name: tool_call.name.clone(),
             ..McpArgs::default()
         }),
@@ -2955,13 +2979,14 @@ fn build_conversation_turns(
             index += 1;
             continue;
         }
+        let user_content = text_or_image_content(&user.content);
         let user_message = create_cursor_user_message(
-            &user.content,
+            &user_content,
             &user_text,
             deterministic_uuid(&format!(
                 "u:{}:{}",
                 turns.len(),
-                cursor_user_content_key(&user.content)
+                cursor_user_content_key(&user_content)
             )),
         );
         let user_message_blob_id = store_cursor_blob(blob_store, user_message.encode_to_vec());
@@ -2989,7 +3014,10 @@ fn build_conversation_turns(
                                 call,
                                 tool_results.get(&call.id).copied(),
                             )?,
-                            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => continue,
+                            ContentBlock::Image(_)
+                            | ContentBlock::Audio(_)
+                            | ContentBlock::Video(_)
+                            | ContentBlock::ProviderNative(_) => continue,
                         };
                         step_blob_ids.push(store_cursor_blob(blob_store, step.encode_to_vec()));
                     }
@@ -3113,7 +3141,7 @@ fn extract_text(content: &[ContentBlock]) -> String {
 struct GrpcRequestState {
     conversation_id: String,
     blob_store: Arc<Mutex<ConversationBlobStore>>,
-    conversation_state: Option<ConversationStateStructure>,
+    cached: Option<CachedConversation>,
     force_resume_action: bool,
     pinned_requested_model: Option<RequestedModel>,
     pinned_model_details: Option<ModelDetails>,
@@ -3121,7 +3149,7 @@ struct GrpcRequestState {
 
 struct GrpcRequestOutput {
     request_bytes: Vec<u8>,
-    conversation_state: ConversationStateStructure,
+    cache_entry: CachedConversation,
     requested_model: RequestedModel,
     model_details: ModelDetails,
 }
@@ -3133,11 +3161,14 @@ async fn build_grpc_request(
     state: GrpcRequestState,
 ) -> Result<GrpcRequestOutput, String> {
     let blob_store = state.blob_store.clone();
-    let system_prompt_ids: Vec<Vec<u8>> =
-        build_cursor_system_prompt_jsons(context.system_prompt.as_deref(), Some(&model.id))
-            .into_iter()
-            .map(|json| store_cursor_blob(&blob_store, json.into_bytes()))
-            .collect();
+    let system_prompt_ids: Vec<Vec<u8>> = build_cursor_system_prompt_jsons(
+        context.system_prompt.as_deref(),
+        Some(&model.id),
+        context.tools.as_deref().unwrap_or_default(),
+    )
+    .into_iter()
+    .map(|json| store_cursor_blob(&blob_store, json.into_bytes()))
+    .collect();
 
     let active_user_message_index = context.messages.len().checked_sub(1);
     let active_user_message = active_user_message_index
@@ -3146,19 +3177,21 @@ async fn build_grpc_request(
             Message::User(user) => Some(user),
             _ => None,
         });
-    let mut user_content: Option<&crate::types::UserContent> = None;
+    let mut active_content: Option<crate::types::UserContent> = None;
     let mut user_text = String::new();
     let mut user_has_images = false;
     if let Some(active_user_message) = active_user_message {
-        user_content = Some(&active_user_message.content);
-        match &active_user_message.content {
+        let content = text_or_image_content(&active_user_message.content);
+        match &content {
             crate::types::UserContent::Text(text) => user_text = text.trim().to_owned(),
             crate::types::UserContent::Blocks(blocks) => {
                 user_text = extract_text(blocks);
                 user_has_images = has_images(blocks);
             }
         }
+        active_content = Some(content);
     }
+    let user_content: Option<&crate::types::UserContent> = active_content.as_ref();
 
     let send_user_message = !state.force_resume_action
         && user_content.is_some_and(|_| !user_text.trim().is_empty() || user_has_images);
@@ -3197,25 +3230,25 @@ async fn build_grpc_request(
         },
     );
 
-    let cached_prompt_head: Vec<Vec<u8>> = state
-        .conversation_state
-        .as_ref()
-        .map(|cached| {
-            cached
-                .root_prompt_messages_json
-                .iter()
-                .take(system_prompt_ids.len())
-                .map(|bytes| bytes.to_vec())
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_matching_prompt = cached_prompt_head.len() == system_prompt_ids.len()
-        && system_prompt_ids
-            .iter()
-            .zip(cached_prompt_head.iter())
-            .all(|(id, cached)| id == cached);
-    let base_state = match &state.conversation_state {
-        Some(cached) if has_matching_prompt => cached.clone(),
+    // Tool discovery changes the leading blob, not the host instructions. Compare the
+    // host in each turn's own layout and keep Composer's operating rules as a boundary.
+    let host_prompt_index = system_prompt_ids.len().saturating_sub(1);
+    let composer = is_cursor_composer_model(&model.id);
+    let cached = state.cached.as_ref();
+    let cached_host_id = cached.and_then(|cached| {
+        cached
+            .state
+            .root_prompt_messages_json
+            .get(cached.host_prompt_index)
+    });
+    let host_matches = cached.is_some_and(|cached| {
+        cached.composer == composer
+            && cached_host_id
+                .zip(system_prompt_ids.get(host_prompt_index))
+                .is_some_and(|(cached_host, host)| &cached_host[..] == host.as_slice())
+    });
+    let base_state = match cached {
+        Some(cached) if host_matches => cached.state.clone(),
         _ => ConversationStateStructure {
             root_prompt_messages_json: system_prompt_ids
                 .iter()
@@ -3302,7 +3335,11 @@ async fn build_grpc_request(
 
     Ok(GrpcRequestOutput {
         request_bytes,
-        conversation_state,
+        cache_entry: CachedConversation {
+            state: conversation_state,
+            host_prompt_index,
+            composer,
+        },
         requested_model,
         model_details,
     })
@@ -6151,7 +6188,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
         GrpcRequestState {
             conversation_id: conversation_id.clone(),
             blob_store: blob_store.clone(),
-            conversation_state: cached_state,
+            cached: cached_state,
             force_resume_action: ctx.force_resume_action,
             pinned_requested_model: ctx.pinned.requested_model.clone(),
             pinned_model_details: ctx.pinned.model_details.clone(),
@@ -6168,11 +6205,23 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
     if ctx.pinned.model_details.is_none() {
         ctx.pinned.model_details = Some(request_output.model_details.clone());
     }
-    conversations().state.insert(
-        conversation_id.clone(),
-        request_output.conversation_state.clone(),
-    );
+    conversations()
+        .state
+        .insert(conversation_id.clone(), request_output.cache_entry.clone());
     enforce_conversation_total_blob_limit();
+
+    let checkpoint_conversation_id = conversation_id.clone();
+    let checkpoint_entry = request_output.cache_entry.clone();
+    let on_conversation_checkpoint = move |checkpoint: &ConversationStateStructure| {
+        conversations().state.insert(
+            checkpoint_conversation_id.clone(),
+            CachedConversation {
+                state: checkpoint.clone(),
+                host_prompt_index: checkpoint_entry.host_prompt_index,
+                composer: checkpoint_entry.composer,
+            },
+        );
+    };
 
     let request_context_tools = build_mcp_tool_definitions(ctx.context.tools.as_deref());
 
@@ -6367,7 +6416,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
                 on_tool_result.as_ref(),
                 ctx.usage_state,
                 &request_context_tools,
-                None,
+                Some(&on_conversation_checkpoint),
             )
             .await;
             if is_turn_ended {
@@ -6880,6 +6929,8 @@ mod tests {
                 content: crate::types::UserContent::Text("read the file".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             }),
             Message::Assistant(std::sync::Arc::new(AssistantMessage {
                 content: vec![
@@ -6903,6 +6954,8 @@ mod tests {
                 content: crate::types::UserContent::Text("now summarize".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             }),
         ];
 
@@ -6940,6 +6993,8 @@ mod tests {
                 content: crate::types::UserContent::Text("hi".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             }),
             Message::ToolResult(tool_result_message(
                 "orphan-1",
@@ -6952,6 +7007,8 @@ mod tests {
                 content: crate::types::UserContent::Text("next".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             }),
         ];
         let history = build_cursor_history_for_test(&messages, None).expect("history");
@@ -6962,15 +7019,104 @@ mod tests {
     #[test]
     fn builds_one_default_system_prompt_blob_when_none_is_provided() {
         assert_eq!(
-            build_cursor_system_prompt_jsons(None, None),
+            build_cursor_system_prompt_jsons(None, None, &[]),
             vec![
                 json!({ "role": "system", "content": "You are a helpful assistant." }).to_string()
             ]
         );
         assert_eq!(
-            build_cursor_system_prompt_jsons(Some("Be terse."), None),
+            build_cursor_system_prompt_jsons(Some("Be terse."), None, &[]),
             vec![json!({ "role": "system", "content": "Be terse." }).to_string()]
         );
+    }
+
+    fn host_tool(name: &str) -> Tool {
+        tool(
+            name,
+            &format!("{name} tool"),
+            json!({ "type": "object", "properties": { "value": { "type": "string" } } }),
+        )
+    }
+
+    fn host_tools() -> Vec<Tool> {
+        ["read", "bash", "grep", "todo", "edit", "eval", "task"]
+            .into_iter()
+            .map(host_tool)
+            .collect()
+    }
+
+    fn contents_of(jsons: &[String]) -> Vec<String> {
+        jsons
+            .iter()
+            .map(|json| {
+                serde_json::from_str::<Value>(json).expect("system prompt json")["content"]
+                    .as_str()
+                    .expect("content string")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn assert_tool_map(prefix: &str) {
+        let mcp_names: Vec<String> = build_mcp_tool_definitions(Some(&host_tools()))
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            mcp_names,
+            vec!["edit".to_owned(), "eval".to_owned(), "task".to_owned()]
+        );
+        for name in &mcp_names {
+            assert!(prefix.contains(name.as_str()), "{prefix}");
+        }
+        let lines: Vec<&str> = prefix.split('\n').collect();
+        for (host_name, native_name) in [
+            ("read", "read"),
+            ("bash", "shell"),
+            ("grep", "grep"),
+            ("todo", "todo"),
+        ] {
+            let lead = format!("- {host_name} ");
+            let line = lines
+                .iter()
+                .find(|candidate| candidate.starts_with(&lead))
+                .unwrap_or_else(|| panic!("missing stand-in line for {host_name}"));
+            assert!(line[lead.len()..].contains(native_name), "{line}");
+        }
+        for absent in ["ls", "write", "delete"] {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&format!("- {absent} ")))
+            );
+        }
+    }
+
+    #[test]
+    fn gives_a_non_composer_cursor_model_a_tool_map_built_from_the_advertised_tools() {
+        let contents = contents_of(&build_cursor_system_prompt_jsons(
+            Some("Host system prompt."),
+            Some("claude-4.5-sonnet"),
+            &host_tools(),
+        ));
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[1], "Host system prompt.");
+        assert_tool_map(&contents[0]);
+    }
+
+    #[test]
+    fn puts_the_same_tool_map_ahead_of_the_composer_operating_rules() {
+        let contents = contents_of(&build_cursor_system_prompt_jsons(
+            Some("Host system prompt."),
+            Some("composer-2.6"),
+            &host_tools(),
+        ));
+        let prefix = &contents[0];
+        assert_tool_map(prefix);
+        let composer_prompt = crate::cursor::composer_prompt::CURSOR_COMPOSER_PROMPT;
+        let composer_rules =
+            &composer_prompt[composer_prompt.find("\n\n").expect("rules separator") + 2..];
+        assert!(prefix.ends_with(composer_rules), "{prefix}");
     }
 
     #[test]
@@ -7339,6 +7485,8 @@ mod tests {
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             })],
             tools: None,
         };
@@ -7349,7 +7497,7 @@ mod tests {
             GrpcRequestState {
                 conversation_id: "conv-1".to_owned(),
                 blob_store: Arc::new(Mutex::new(ConversationBlobStore::new())),
-                conversation_state: None,
+                cached: None,
                 force_resume_action: false,
                 pinned_requested_model: None,
                 pinned_model_details: None,
@@ -7384,6 +7532,8 @@ mod tests {
                 content: crate::types::UserContent::Text("hello".to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
+                details: None,
             })],
             tools: None,
         };
@@ -7394,7 +7544,7 @@ mod tests {
             GrpcRequestState {
                 conversation_id: "conv-1".to_owned(),
                 blob_store: Arc::new(Mutex::new(ConversationBlobStore::new())),
-                conversation_state: None,
+                cached: None,
                 force_resume_action: true,
                 pinned_requested_model: None,
                 pinned_model_details: None,

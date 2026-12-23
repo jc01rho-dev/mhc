@@ -1,5 +1,6 @@
 //! Per-attempt extension state capture and redeliverable restoration.
-use super::bundle::parse_move_id;
+use super::bundle::{is_plain_id_str, parse_move_id};
+use super::landing_target::{EVERY_FOLDING, folded_name};
 use super::ownership::{SESSION_MOVED_IN, SESSION_RELEASED};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -81,6 +82,53 @@ pub struct PendingMovedState {
     pub move_id: String,
     pub dir: PathBuf,
 }
+pub(crate) fn fold_malformed_move_id(malformed: &mut bool, entry: &Value) {
+    if entry.get("type").and_then(Value::as_str) != Some("custom")
+        || entry.get("customType").and_then(Value::as_str) != Some(SESSION_MOVED_IN)
+    {
+        return;
+    }
+    *malformed = entry
+        .get("data")
+        .and_then(|data| data.get("move_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !is_plain_id_str(id));
+}
+
+async fn may_have_incoming_state(session_file: &Path) -> bool {
+    let Some(session_dir) = session_file.parent() else {
+        return true;
+    };
+    let root = session_dir.join(MOVE_STATE).join("in");
+    let stem = session_file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let prefix = folded_name(&format!("{stem}."), EVERY_FOLDING);
+    let mut entries = match tokio::fs::read_dir(&root).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            return !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            );
+        }
+    };
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if folded_name(&name, EVERY_FOLDING).starts_with(&prefix) {
+                    return true;
+                }
+            }
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub async fn pending_moved_state(file: &Path) -> Result<Option<PendingMovedState>, String> {
     if !super::path_exists(file).await {
         return Ok(None);
@@ -160,7 +208,7 @@ where
     F: FnOnce(MovedStateDelivery) -> Fut,
     Fut: std::future::Future<Output = Result<bool, String>>,
 {
-    restore_moved_state_with(file, deliver, |data| async move {
+    restore_moved_state_with(file, None, deliver, |data| async move {
         super::append_custom(file, MOVED_STATE_RESTORED, data).await
     })
     .await
@@ -169,6 +217,7 @@ where
 /// `restore_moved_state` with the caller's own (synchronous) restored mark, e.g. the live session manager.
 pub async fn restore_moved_state_with_mark<F, Fut, Mark>(
     file: &Path,
+    malformed_move_id: Option<bool>,
     deliver: F,
     mark: Mark,
 ) -> Result<(), String>
@@ -177,11 +226,15 @@ where
     Fut: std::future::Future<Output = Result<bool, String>>,
     Mark: FnOnce(Value) -> Result<(), String>,
 {
-    restore_moved_state_with(file, deliver, |data| std::future::ready(mark(data))).await
+    restore_moved_state_with(file, malformed_move_id, deliver, |data| {
+        std::future::ready(mark(data))
+    })
+    .await
 }
 
 async fn restore_moved_state_with<F, Fut, Mark, MarkFut>(
     file: &Path,
+    malformed_move_id: Option<bool>,
     deliver: F,
     mark: Mark,
 ) -> Result<(), String>
@@ -191,7 +244,13 @@ where
     Mark: FnOnce(Value) -> MarkFut,
     MarkFut: std::future::Future<Output = Result<(), String>>,
 {
-    let Some(pending) = pending_moved_state(file).await? else {
+    let check_file = malformed_move_id != Some(false) || may_have_incoming_state(file).await;
+    let pending = if check_file {
+        pending_moved_state(file).await?
+    } else {
+        None
+    };
+    let Some(pending) = pending else {
         return remove_dead_deliveries(file).await;
     };
     let bookkeeping = pending

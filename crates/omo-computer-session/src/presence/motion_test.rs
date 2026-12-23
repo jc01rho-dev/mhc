@@ -5,6 +5,9 @@ use super::super::look::{Action, CursorLook};
 use super::super::units::{InvalidDisplay, PixelPoint, Points, RefreshRate, Scale};
 use super::{Display, MotionTable, Plan, Report, Travel};
 
+#[path = "motion_sheet_test.rs"]
+mod sheet;
+
 /// A 2x display at 60 Hz: report positions are backing pixels, two per point.
 fn display(reduced_motion: bool) -> Display {
     let scale = Scale::new(2.0).unwrap_or_else(|error| panic!("{error}"));

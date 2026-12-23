@@ -1,5 +1,6 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
+use crate::identity::Identities;
 use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
@@ -73,19 +74,63 @@ fn open_candidate(path: &Path) -> io::Result<File> {
 /// an oversized single line into a search error instead of an OOM.
 pub(super) const SEARCH_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 
+fn identity_refused(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("IDENTITY_FILE_REFUSED {}", path.display()),
+    )
+}
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    // Compared again with what each identity path names now: one rotated in after the search began is refused too.
+    for path in identities.paths() {
+        match same_identity(&file, &metadata, path) {
+            Ok(true) => return Err(identity_refused(path)),
+            Ok(false) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::NotADirectory => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
+    }
+    // The descriptor is what gets read, so it is what is checked: a candidate swapped for a hard link to an identity
+    // after the walk is refused here, whatever its name (senpi#7528). The caller skips it with a warning.
+    if let Some(identity) = identities.of_open_file(&file, &metadata)? {
+        return Err(identity_refused(identity));
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
+}
+
+#[cfg(unix)]
+fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let protected = std::fs::metadata(path)?;
+    Ok((protected.dev(), protected.ino()) == (info.dev(), info.ino()))
+}
+
+#[cfg(windows)]
+fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let protected = std::fs::File::options().access_mode(0).open(path)?;
+    Ok(same_file::Handle::from_file(protected)? == same_file::Handle::from_file(file.try_clone()?)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_identity(_: &std::fs::File, _: &std::fs::Metadata, _: &Path) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(super) fn search_one(
@@ -93,8 +138,9 @@ pub(super) fn search_one(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
-    match search_file(candidate, options, regex, cancel) {
+    match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
         Err(error) => Ok(FileResult {
@@ -108,14 +154,16 @@ pub(super) fn search_one(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
+    #[cfg(unix)]
     #[test]
     fn candidate_replaced_by_fifo_returns_without_a_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("candidate");
         std::fs::write(&path, "regular file").expect("candidate");
@@ -136,7 +184,13 @@ mod tests {
                 ..Default::default()
             };
             let regex = crate::matcher::compile(&options).expect("regex");
-            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None));
+            let result = search_file(
+                &candidate,
+                &options,
+                &regex,
+                &CancelToken::new(None),
+                &Identities::new::<&Path>(&[]),
+            );
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });
         let observed = rx.recv_timeout(Duration::from_secs(5));
@@ -156,5 +210,47 @@ mod tests {
             observed.expect("FIFO open must not block"),
             Some(io::ErrorKind::Other)
         );
+    }
+
+    fn candidate(path: &Path) -> Candidate {
+        Candidate {
+            path: path.to_path_buf(),
+            display: "candidate".into(),
+        }
+    }
+
+    #[test]
+    fn a_candidate_that_is_an_identity_when_opened_is_skipped_unread() {
+        // Given: the walk saw alias.txt as an ordinary file; opened now, it is a hard link to the identity
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("device-identity.json");
+        std::fs::write(&identity, "needle in the identity\n").unwrap();
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&identity, &alias).unwrap();
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "needle in a normal file\n").unwrap();
+        let identities = Identities::new(&[identity.to_str().unwrap().to_owned()]);
+        let options = GrepOptions {
+            pattern: "needle".into(),
+            ..GrepOptions::default()
+        };
+        let regex = crate::matcher::compile(&options).unwrap();
+        let cancel = CancelToken::new(None);
+
+        // When
+        let refused = search_one(&candidate(&alias), &options, &regex, &cancel, &identities).unwrap();
+        let control = search_one(&candidate(&plain), &options, &regex, &cancel, &identities).unwrap();
+
+        // Then: nothing of the identity is read and the skip is reported; a normal file is still searched
+        assert_eq!(refused.matching, 0);
+        assert!(refused.rows.is_empty());
+        let warning = refused.warning.expect("a refused file is reported");
+        assert!(
+            warning.message.starts_with("IDENTITY_FILE_REFUSED"),
+            "{}",
+            warning.message
+        );
+        assert_eq!(control.matching, 1);
+        assert!(control.warning.is_none());
     }
 }

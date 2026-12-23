@@ -3,7 +3,7 @@
 //!
 //! senpi's `presenterBootstrap` / `mcpPresenterEnforcement` ride the request's presenter scope here
 //! (`mcp_presenter_bootstrap::with_presenter_launch`) instead of the options, because the enrollment channel is
-//! an owned stream that the one spawn it enrolls consumes; `_test` hooks are not ported.
+//! an owned stream that the one spawn it enrolls consumes; of senpi's `_test` hooks only `engine` is ported.
 use std::collections::HashMap;
 
 /// What an ensure may do to a host that is already running.
@@ -30,6 +30,10 @@ pub struct EnsureHostOptions {
     pub host_args: Vec<String>,
     /// Extensions the spawned host loads; they form its launch profile.
     pub extensions: Vec<String>,
+    /// senpi#8586: the host this ensure starts runs `--no-extensions` (a task host). The ensure declares the
+    /// requirement, so a running host that discovers extensions is refused `profile_isolation_unmet` instead of
+    /// attached to.
+    pub no_extensions: bool,
     /// Environment for the spawned host; a `None` value removes an inherited variable.
     pub env: HashMap<String, Option<String>>,
     /// Whether a newer build may take the socket over from the running host. Defaults to `Never`.
@@ -42,6 +46,9 @@ pub struct EnsureHostOptions {
     pub owner: bool,
     /// Maximum wait for an already-stopping generation; capped by the normal stop budget.
     pub stopping_timeout_ms: Option<u64>,
+    /// senpi `_test.engine`: this ensure's own build as the host decision sees it, so a test can be the newer client
+    /// of a real host. `None` is this build.
+    pub engine: Option<maho_core::engine_build_identity::EngineBuildIdentity>,
 }
 impl Default for EnsureHostOptions {
     fn default() -> Self {
@@ -51,12 +58,14 @@ impl Default for EnsureHostOptions {
             policy: None,
             host_args: vec![],
             extensions: vec![],
+            no_extensions: false,
             env: HashMap::new(),
             upgrade: HostUpgradePolicy::Never,
             readiness_ms: 10_000,
             key_root: None,
             owner: false,
             stopping_timeout_ms: None,
+            engine: None,
         }
     }
 }
@@ -86,5 +95,6 @@ mod tests {
             options.agent_dir.is_none() && options.policy.is_none() && options.key_root.is_none()
         );
         assert!(options.host_args.is_empty() && options.env.is_empty());
+        assert!(!options.no_extensions);
     }
 }

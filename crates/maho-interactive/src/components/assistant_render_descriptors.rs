@@ -1,3 +1,4 @@
+use super::assistant_thinking_run::read_thinking_run;
 use super::handoff_fold::{AssistantTextSegment, HandoffSegment, split_handoff_blocks};
 use crate::theme::{Theme, ThemeColor};
 use maho_ai::utils::{
@@ -162,6 +163,41 @@ fn push_handoff_descriptors(
     }
 }
 
+/// Emits the buffered answer text: kept raw until we know a brief thought did not interrupt it.
+fn flush_text(
+    pending_text: &mut String,
+    descriptors: &mut Vec<AssistantRenderDescriptor>,
+    handoff_block_index: &mut usize,
+    options: &AssistantRenderDescriptorOptions<'_>,
+    theme: &Theme,
+) {
+    let raw = std::mem::take(pending_text);
+    let text = raw.trim();
+    if text.is_empty() {
+        return;
+    }
+    for (at, segment) in split_handoff_blocks(text).into_iter().enumerate() {
+        if at > 0 {
+            descriptors.push(spacer());
+        }
+        match segment {
+            AssistantTextSegment::Text(text) => {
+                descriptors.push(descriptor(DescriptorKind::TextMarkdown, text, None));
+            }
+            AssistantTextSegment::Handoff(segment) => {
+                let handoff_block = *handoff_block_index;
+                *handoff_block_index += 1;
+                let open = options
+                    .handoff_open_overrides
+                    .get(&handoff_block)
+                    .copied()
+                    .unwrap_or(options.expanded);
+                push_handoff_descriptors(descriptors, &segment, handoff_block, open, theme);
+            }
+        }
+    }
+}
+
 pub fn create_assistant_render_descriptors(
     message: &Value,
     options: &AssistantRenderDescriptorOptions<'_>,
@@ -175,91 +211,68 @@ pub fn create_assistant_render_descriptors(
     let mut index = 0;
     let mut thinking_run = 0;
     let mut handoff_block_index = 0;
+    // Keep the original whitespace until we know whether a brief thought interrupted a text stream.
+    let mut pending_text = String::new();
     while let Some(part) = content.get(index) {
+        if part["type"] != "thinking" {
+            flush_text(
+                &mut pending_text,
+                &mut descriptors,
+                &mut handoff_block_index,
+                options,
+                theme,
+            );
+        }
         match part["type"].as_str() {
-            Some("text") => {
-                let text = part["text"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() {
-                    for (at, segment) in split_handoff_blocks(text).into_iter().enumerate() {
-                        if at > 0 {
-                            descriptors.push(spacer());
-                        }
-                        match segment {
-                            AssistantTextSegment::Text(text) => descriptors.push(descriptor(
-                                DescriptorKind::TextMarkdown,
-                                text,
-                                None,
-                            )),
-                            AssistantTextSegment::Handoff(segment) => {
-                                let handoff_block = handoff_block_index;
-                                handoff_block_index += 1;
-                                let open = options
-                                    .handoff_open_overrides
-                                    .get(&handoff_block)
-                                    .copied()
-                                    .unwrap_or(options.expanded);
-                                push_handoff_descriptors(
-                                    &mut descriptors,
-                                    &segment,
-                                    handoff_block,
-                                    open,
-                                    theme,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            Some("text") => pending_text = part["text"].as_str().unwrap_or_default().to_owned(),
             Some("thinking") => {
-                let mut blocks = Vec::new();
-                let mut timing = false;
-                let mut done = true;
-                let mut start = f64::INFINITY;
-                let mut end = f64::NEG_INFINITY;
-                while let Some(part) = content.get(index).filter(|part| part["type"] == "thinking")
-                {
-                    if let Some(started) = part["startedAt"].as_f64() {
-                        timing = true;
-                        start = start.min(started);
-                        if let Some(ended) = part["endedAt"].as_f64() {
-                            end = end.max(ended);
-                        } else {
-                            done = false;
-                        }
+                let run = read_thinking_run(content, index);
+                index = run.next;
+                match content.get(index).filter(|p| p["type"] == "text") {
+                    // Paint the reasoning above one intact Markdown answer, without editing the message.
+                    Some(following) if run.compact && !pending_text.is_empty() => {
+                        pending_text.push_str(following["text"].as_str().unwrap_or_default());
+                        index += 1;
                     }
-                    let text = part["thinking"].as_str().unwrap_or_default().trim();
-                    if !text.is_empty() {
-                        blocks.push(text);
-                    }
-                    index += 1;
+                    _ => flush_text(
+                        &mut pending_text,
+                        &mut descriptors,
+                        &mut handoff_block_index,
+                        options,
+                        theme,
+                    ),
                 }
-                if blocks.is_empty() {
+                if run.body.is_empty() {
                     continue;
                 }
-                let run = thinking_run;
+                let thinking_run_index = thinking_run;
                 thinking_run += 1;
                 let hidden = options
                     .thinking_visibility_overrides
-                    .get(&run)
+                    .get(&thinking_run_index)
                     .copied()
                     .unwrap_or(options.hide_thinking_block);
-                let label = if timing && done {
-                    format!("Thought: {}", duration((end - start).max(0.)))
-                } else {
-                    options.hidden_thinking_label.to_owned()
-                };
-                let label = theme.italic(&theme.fg(ThemeColor::ThinkingText, &label));
-                if hidden || timing {
-                    descriptors.push(descriptor(DescriptorKind::ThinkingLabel, label, Some(run)));
+                // A hidden run still needs its clickable label to reopen it.
+                if hidden || run.active || (run.duration.is_some() && !run.compact) {
+                    let label = match run.duration {
+                        Some(ms) => format!("Thought: {}", duration(ms)),
+                        None => options.hidden_thinking_label.to_owned(),
+                    };
+                    let label = theme.italic(&theme.fg(ThemeColor::ThinkingText, &label));
+                    descriptors.push(descriptor(
+                        DescriptorKind::ThinkingLabel,
+                        label,
+                        Some(thinking_run_index),
+                    ));
                 }
                 if !hidden {
                     descriptors.push(descriptor(
                         DescriptorKind::ThinkingMarkdown,
-                        blocks.join("\n\n"),
-                        Some(run),
+                        run.body,
+                        Some(thinking_run_index),
                     ));
                 }
-                if content[index..].iter().any(|c| visible(c, false)) {
+                if !pending_text.is_empty() || content[index..].iter().any(|c| visible(c, false)) {
                     descriptors.push(spacer());
                 }
                 continue;
@@ -303,6 +316,13 @@ pub fn create_assistant_render_descriptors(
         }
         index += 1;
     }
+    flush_text(
+        &mut pending_text,
+        &mut descriptors,
+        &mut handoff_block_index,
+        options,
+        theme,
+    );
     // senpi#8286: a refused account pool is a wait, not a fault, so it reads as a muted notice.
     if let Some(pool) = maho_ai::provider_diagnostic_account_pool::parse_account_pool_diagnostic(
         &message["providerDiagnostic"]["accountPool"],

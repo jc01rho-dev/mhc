@@ -2,12 +2,15 @@
 //! registers every thread tool, the tools reach this device's session host over the bound wire (create, list, read,
 //! fork, send), and the receiver half registers with the session's `pi.session` and admits a queued delivery through it.
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use maho_ext_api::ExtensionMode;
 use maho_ext_host::loader::NativeExtensionFactory;
 use maho_omo_gateway::thread::adapter::{BoxFuture, EndpointLiveness, GatewayEndpointPort};
 use maho_omo_gateway::thread::attachment_fence::RpcTransport;
@@ -108,6 +111,18 @@ struct SessionControl {
     admitted: Mutex<Vec<Value>>,
     registered: Mutex<Vec<(String, ControlEndpointDrain)>>,
     passes: tokio::sync::Notify,
+    calls: Arc<Mutex<Vec<String>>>,
+    header_file: Mutex<Option<PathBuf>>,
+    socket: Option<String>,
+}
+
+impl SessionControl {
+    fn with_header_file(path: PathBuf) -> Self {
+        Self {
+            header_file: Mutex::new(Some(path)),
+            ..Default::default()
+        }
+    }
 }
 
 impl SessionControlActionsPort for SessionControl {
@@ -127,7 +142,20 @@ impl SessionControlActionsPort for SessionControl {
     }
 
     fn persist_header_now(&self) -> BoxFuture<Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        self.calls.lock().expect("calls").push("persist".to_owned());
+        let header = self.header_file.lock().expect("header_file").clone();
+        Box::pin(async move {
+            if let Some(path) = header {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|error| error.to_string())?;
+                file.write_all(b"{\"type\":\"session\",\"id\":\"unused\"}\n")
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     fn register_control_endpoint(
@@ -138,16 +166,117 @@ impl SessionControlActionsPort for SessionControl {
             .lock()
             .expect("registered")
             .push((options.inbox_dir, options.drain));
-        Box::pin(async {
+        let missing_header = self
+            .header_file
+            .lock()
+            .expect("header_file")
+            .as_ref()
+            .is_some_and(|path| !path.exists());
+        self.calls.lock().expect("calls").push(
+            if missing_header {
+                "missing header"
+            } else {
+                "register"
+            }
+            .to_owned(),
+        );
+        let calls = Arc::clone(&self.calls);
+        let socket = self
+            .socket
+            .clone()
+            .unwrap_or_else(|| CONTROL_SOCKET.to_owned());
+        Box::pin(async move {
             SessionControlRegistration::Registered {
-                socket: CONTROL_SOCKET.to_owned(),
-                dispose: Arc::new(|| Box::pin(async { Ok(()) })),
+                socket,
+                dispose: Arc::new(move || -> BoxFuture<Result<(), String>> {
+                    let calls = Arc::clone(&calls);
+                    Box::pin(async move {
+                        calls.lock().expect("calls").push("dispose".to_owned());
+                        Ok(())
+                    })
+                }),
             }
         })
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_skips_the_turn_heartbeat_and_a_real_turn_publishes_and_removes_it() {
+    use maho_ext_api::{PromptCachePrefixRequestOptions, PromptCachePrefixResult};
+    use maho_omo_gateway::thread::tui_turn::read_tui_turn;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("socket directory");
+    let socket = dir.path().join("t-0123456789abcdef.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind control socket");
+    let socket = socket.to_str().expect("socket path").to_owned();
+    std::fs::write(format!("{socket}.secret"), [7u8; 32]).expect("write socket secret");
+    let turn = PathBuf::from(format!("{socket}.turn"));
+    let host = Arc::new(DeviceHost::default());
+    let control = Arc::new(SessionControl {
+        socket: Some(socket.clone()),
+        ..Default::default()
+    });
+    let live = boot(&host, &control).await;
+    tokio::time::timeout(BOUND, control.passes.notified())
+        .await
+        .expect("registration and first drain complete");
+
+    let preview = tokio::time::timeout(
+        BOUND,
+        live.agent_session()
+            .prompt_cache_prefix_request(PromptCachePrefixRequestOptions {
+                sizes_only: true,
+                signal: None,
+            }),
+    )
+    .await
+    .expect("preview completes");
+    assert!(matches!(preview, PromptCachePrefixResult::Ready(_)));
+    assert!(!turn.exists());
+
+    tokio::time::timeout(BOUND, live.emit_before_agent_start("hello", "system"))
+        .await
+        .expect("before-agent-start completes")
+        .expect("before-agent-start succeeds");
+    assert!(turn.exists());
+    let raw = std::fs::read_to_string(&turn).expect("turn heartbeat");
+    let (_, payload) = raw.split_once('\n').expect("heartbeat framing");
+    let payload: Value = serde_json::from_str(payload).expect("heartbeat payload");
+    let at = payload["at"].as_i64().expect("heartbeat timestamp");
+    let proof = read_tui_turn(&socket, at, |path| {
+        std::fs::read(format!("{path}.secret")).ok()
+    })
+    .expect("valid turn heartbeat");
+    assert_eq!(proof.session_id, live.agent_session().session_id());
+
+    let gate = live.hold_next_response();
+    let prompt = live.prompt("hello".to_owned());
+    tokio::time::timeout(BOUND, gate.entered())
+        .await
+        .expect("provider enters the running turn");
+    assert!(turn.exists());
+    gate.release();
+    tokio::time::timeout(BOUND, prompt)
+        .await
+        .expect("prompt settles in time")
+        .expect("prompt task joins")
+        .expect("prompt succeeds");
+    assert!(!turn.exists());
+    live.close().await;
+}
+
 async fn boot(host: &Arc<DeviceHost>, control: &Arc<SessionControl>) -> NativeSession {
+    boot_in(host, control, ExtensionMode::Tui, None).await
+}
+
+async fn boot_in(
+    host: &Arc<DeviceHost>,
+    control: &Arc<SessionControl>,
+    mode: ExtensionMode,
+    host_socket: Option<&str>,
+) -> NativeSession {
     let provided = control.clone();
     let component = NativeThreadComponent {
         host: NativeThreadHost {
@@ -161,12 +290,18 @@ async fn boot(host: &Arc<DeviceHost>, control: &Arc<SessionControl>) -> NativeSe
             })),
         },
     };
+    let mut session_context = BTreeMap::new();
+    if let Some(socket) = host_socket {
+        session_context.insert("host_socket".to_owned(), socket.to_owned());
+    }
     let session = FauxSession::new(load_script("hello").expect("shared faux script"))
         .with_native_extension(NativeExtensionFactory {
             path: "<thread>".into(),
             source_info: Default::default(),
             extension: Box::new(component),
-        });
+        })
+        .with_extension_mode(mode)
+        .with_session_context(session_context);
     tokio::time::timeout(BOUND, session.run_native_handle())
         .await
         .expect("the session boots in time")
@@ -199,6 +334,7 @@ async fn a_session_registers_every_thread_tool_and_reaches_its_device_host_over_
         "thread_list",
         "thread_read",
         "thread_interrupt",
+        "thread_restart",
         "thread_close",
         "thread_rename",
         "thread_set_model",
@@ -370,4 +506,52 @@ async fn the_session_registers_its_control_endpoint_and_admits_a_queued_delivery
             .is_some_and(|text| text.contains("review the diff")),
         "{admitted:?}"
     );
+}
+
+/// Upstream `component.test.ts` `#given %o #when an unused session closes during startup #then only reachable sessions
+/// persist a header and register`. `FauxSession` boots an in-memory session manager, so the fake `persist_header_now`
+/// writes the header file at the path configured on the `SessionControl`; an unreachable session never calls it.
+#[tokio::test]
+async fn only_reachable_sessions_persist_a_header_and_register() {
+    for (mode, hosted, reachable) in [
+        (ExtensionMode::Print, false, false),
+        (ExtensionMode::Json, false, false),
+        (ExtensionMode::Rpc, false, false),
+        (ExtensionMode::Rpc, true, true),
+        (ExtensionMode::Tui, false, true),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let header = dir.path().join("unused.jsonl");
+        let host = Arc::new(DeviceHost::default());
+        let control = Arc::new(SessionControl::with_header_file(header.clone()));
+        let live = boot_in(&host, &control, mode, hosted.then_some(SOCKET)).await;
+        // Registration runs off the session_start path on the runtime; let a wrongly spawned task run
+        // before asserting that an unreachable session never persisted a header or registered.
+        tokio::task::yield_now().await;
+        if reachable {
+            tokio::time::timeout(BOUND, control.passes.notified())
+                .await
+                .expect("the first drain pass runs once the endpoint is recorded");
+        }
+        live.close().await;
+        assert_eq!(
+            header.exists(),
+            reachable,
+            "{mode:?} hosted={hosted}: header file persisted"
+        );
+        let expected: Vec<String> = if reachable {
+            vec![
+                "persist".to_owned(),
+                "register".to_owned(),
+                "dispose".to_owned(),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            control.calls.lock().expect("calls").clone(),
+            expected,
+            "{mode:?} hosted={hosted}: control endpoint calls"
+        );
+    }
 }

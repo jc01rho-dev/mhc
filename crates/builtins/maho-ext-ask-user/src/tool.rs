@@ -140,6 +140,10 @@ fn publish(
             }),
             expand_prompt_templates: false,
             ahead: true,
+            // The origin marks the frame as an engine answer, unlike identical text a user typed (senpi#3888).
+            details: Some(
+                json!({"origin": "ask-user-answer", "requestId": request.request_id.clone()}),
+            ),
         };
         // Release held wakes once, before delivery, so the answer is admitted as attended input.
         if matches!(
@@ -462,7 +466,7 @@ pub(crate) async fn start_question(
         emit_wake(&sender.events, &session);
     }
     emit_asked(&sender.events, &ctx, &request, variant);
-    sender.events.emit("herdr:blocked", &json!({"active":true,"id":id,"label":request.questions.first().map(|q|format!("{} - {}",q.header,q.question)).unwrap_or_else(||"Question".into())}));
+    sender.events.emit("herdr:blocked", &json!({"active":true,"id":id,"kind":"question","label":request.questions.first().map(|q|format!("{} - {}",q.header,q.question)).unwrap_or_else(||"Question".into())}));
     let owner_request = request.clone();
     let work_completion = terminal_response;
     let context_signal = if resuming { ctx.signal.clone() } else { None };

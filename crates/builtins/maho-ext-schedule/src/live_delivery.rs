@@ -14,6 +14,7 @@ use maho_core::schedule::{
         DeliveryLock, ProcessProbes, RunnerHolder, remove_runner_lease, write_runner_lease_as,
     },
     store::{ensure_dir, schedule_dir},
+    types::DeliveryFailure,
 };
 use maho_ext_api::{
     EventKind, EventResult, ExtensionApi, ExtensionFailure, ExtensionMode, NotificationType,
@@ -204,7 +205,7 @@ impl Delivery for SteerDelivery {
         _: &mut DeliveryLock,
         _: &dyn ProcessProbes,
         _: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliveryFailure> {
         self.sender
             .send_user_message(
                 UserMessageContent::Text(event.message.clone()),
@@ -214,7 +215,7 @@ impl Delivery for SteerDelivery {
                     ..Default::default()
                 },
             )
-            .map_err(|error| error.message)
+            .map_err(|error| DeliveryFailure::new(error.message))
     }
 }
 
@@ -499,6 +500,7 @@ mod tests {
             prompt: "stretch".into(),
             due_at,
             every_ms,
+            permissions: Default::default(),
         };
         let created = (now)();
         create_scheduled_job(dir.path(), job(created, None), created).expect("due job");

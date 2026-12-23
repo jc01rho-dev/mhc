@@ -81,6 +81,7 @@ pub fn build_opening_entry(input: OpeningInput<'_>) -> OpeningEntry {
             retain_on_disconnect,
             reservation_key: session_path.clone(),
             writing: false,
+            close_cause: None,
         },
         identity: session_identity(&stored_profile),
         profile: stored_profile.clone(),
@@ -91,6 +92,7 @@ pub fn build_opening_entry(input: OpeningInput<'_>) -> OpeningEntry {
         // the header's id, not the requested one.
         durable_session_id: requested_durable_id,
         session_path,
+        session_file_key: None,
         last_command_at: now,
         context_overlay: None,
         acceptance: None,

@@ -148,6 +148,7 @@ pub const QUEUED_MESSAGE_REVISION_CAPABILITY: &str = "queued_message_revision";
 pub const USER_ACTIVITY_CAPABILITY: &str = "user_activity";
 /// Capability: `set_model` honours `scope: "session"` and leaves the default model alone (senpi#5933).
 pub const SESSION_MODEL_SCOPE_CAPABILITY: &str = "session_model_scope";
+pub const SESSION_MODEL_APPLY_CAPABILITY: &str = "session_model_apply_v1";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,9 +174,13 @@ pub enum RpcCommandBody {
     Prompt {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         images: Option<Vec<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         streaming_behavior: Option<StreamingBehavior>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,6 +226,10 @@ pub enum RpcCommandBody {
         enqueue_order: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
+        #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
+        when_idle: Option<String>,
     },
     FollowUp {
         message: String,
@@ -230,6 +239,10 @@ pub enum RpcCommandBody {
         enqueue_order: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
+        #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
+        when_idle: Option<String>,
     },
     HoldInput {
         input_id: String,
@@ -242,6 +255,11 @@ pub enum RpcCommandBody {
         input_id: String,
     },
     PauseForRun {
+        parent_session_id: String,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    },
+    CancelForRun {
         parent_session_id: String,
         parent_pause_seq: u64,
         run_ref: maho_core::run_holds::RunRef,
@@ -324,6 +342,14 @@ pub enum RpcCommandBody {
     SetModel {
         provider: String,
         model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect_id: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_revision: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_durable_session_id: Option<Value>,
     },
     SetFavoriteModels {
         models: Vec<Value>,

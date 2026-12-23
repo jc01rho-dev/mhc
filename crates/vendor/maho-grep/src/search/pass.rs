@@ -1,10 +1,12 @@
 use super::read::{search_one, FileResult};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
+use crate::identity::Identities;
 use crate::matcher;
 use crate::walk::{self, Candidate};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
 use rayon::prelude::*;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const SEARCH_CHUNK: usize = 256;
@@ -80,12 +82,38 @@ fn commit_file(result: &mut GrepResult, mut file: FileResult, candidate: &Candid
 /// ignore and rayon create search workers. Results cross the commit boundary
 /// in path order, never in worker completion order.
 pub fn search(options: &GrepOptions, cancel: &CancelToken) -> Result<GrepResult, GrepError> {
+    search_guarded(options, cancel, &[], &[])
+}
+
+/// [`search`] that never walks into `excluded_directories` and never reads one of `identities` (senpi#7528).
+pub fn search_guarded(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[String],
+    excluded_directories: &[String],
+) -> Result<GrepResult, GrepError> {
+    let identities: Vec<PathBuf> = identities.iter().map(PathBuf::from).collect();
+    let directories: Vec<PathBuf> = excluded_directories.iter().map(PathBuf::from).collect();
+    search_filtered(options, cancel, &identities, &directories)
+}
+
+/// `search_guarded` for paths that need not be UTF-8.
+pub fn search_filtered(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[PathBuf],
+    excluded_directories: &[PathBuf],
+) -> Result<GrepResult, GrepError> {
     let start = Instant::now();
     if cancel.is_aborted() {
         return Err(GrepError::Aborted);
     }
     let regex = matcher::compile(options)?;
-    let candidates = walk::collect(options, cancel)?;
+    let identities = Identities::new(identities);
+    let mut candidates = walk::collect(options, cancel, excluded_directories)?;
+    candidates
+        .files
+        .retain(|candidate| !identities.is_identity(&candidate.path));
     let mut result = GrepResult::empty(options);
     result.missing_paths = candidates.missing;
     result.warnings = candidates.warnings;
@@ -107,7 +135,7 @@ pub fn search(options: &GrepOptions, cancel: &CancelToken) -> Result<GrepResult,
     'chunks: for chunk in remaining.chunks(chunk_size) {
         let files: Vec<_> = chunk
             .par_iter()
-            .map(|candidate| search_one(candidate, options, &regex, cancel))
+            .map(|candidate| search_one(candidate, options, &regex, cancel, &identities))
             .collect();
         let mut committed = 0u32;
         for (candidate, file) in chunk.iter().zip(files) {
