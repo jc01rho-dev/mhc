@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Verify the current checkout on GitHub Actions (.github/workflows/ci.yml).
-# Usage: scripts/gh-verify.sh [--keep] [--no-wait]
+# Usage: scripts/gh-verify.sh [--quick] [--keep] [--no-wait]
 #   Snapshots HEAD plus staged, unstaged and untracked changes into one commit on a temporary
 #   `verify/<user>-<timestamp>` branch, pushes it, waits for the ci run and exits with its result.
 #   The local branch, index and working tree are never touched. The remote branch is deleted
 #   afterwards unless --keep is given.
+#   --quick runs only cargo fmt and clippy over every target (compile + lint, no tests), on a
+#   `verify/quick/...` branch. It does not replace the full run before a merge.
 set -euo pipefail
 
 keep=false
 wait=true
+prefix=verify
 for arg in "$@"; do
   case "$arg" in
+    --quick) prefix=verify/quick ;;
     --keep) keep=true ;;
     --no-wait) wait=false; keep=true ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
@@ -33,8 +37,9 @@ owner=$(gh api "repos/$slug" --jq .owner.login 2>/dev/null || true)
 # Push and query against the resolved owner: an anonymous redirect to a renamed account does not
 # carry the token, so `git push` to the stale name fails with "Invalid username or token".
 slug="$owner/${slug##*/}"
-# Push and query as the repository owner's gh account, never the globally active one.
-export GH_TOKEN=${GH_TOKEN:-$(gh auth token --hostname github.com --user "$owner")}
+# Push and query as the repository owner's gh account when it is logged in here. An organization
+# owner has no gh login, so fall back to the active account.
+export GH_TOKEN=${GH_TOKEN:-$(gh auth token --hostname github.com --user "$owner" 2>/dev/null || gh auth token --hostname github.com)}
 
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
@@ -49,7 +54,7 @@ else
     | git -c user.name=gh-verify -c user.email=gh-verify@example.invalid commit-tree "$tree" -p "$head")
 fi
 
-branch="verify/$(whoami)-$(date +%Y%m%d-%H%M%S)"
+branch="$prefix/$(whoami)-$(date +%Y%m%d-%H%M%S)"
 echo "== push $commit -> $branch"
 git push -q "https://x-access-token:${GH_TOKEN}@github.com/${slug}.git" "$commit:refs/heads/$branch"
 
@@ -80,10 +85,17 @@ fi
 status=0
 gh run watch -R "$slug" "$run_id" --exit-status --interval 30 >/dev/null || status=$?
 gh run view -R "$slug" "$run_id" --json jobs \
-  -q '.jobs[] | "\(.conclusion // .status)\t\(.name)\t\((.completedAt | fromdate) - (.startedAt | fromdate))s"'
+  -q '.jobs[] | select(.conclusion != "skipped") | "\(.conclusion // .status)\t\(.name)\t\((.completedAt | fromdate) - (.startedAt | fromdate))s"'
 if [[ $status -ne 0 ]]; then
   echo "== failed steps"
-  gh run view -R "$slug" "$run_id" --log-failed 2>/dev/null | tail -n 80 || true
+  # Not `--log-failed`: clippy cancels its own run, so its job ends "cancelled" and gh prints nothing for it.
+  while IFS=$'\t' read -r job name; do
+    echo "-- $name"
+    curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$slug/actions/jobs/$job/logs" \
+      | sed -E 's/^[^ ]+Z //; s/\x1b\[[0-9;]*m//g; /^ +(Compiling|Checking|Downloaded) /d' \
+      | sed '/^##\[error\]Process completed/q' | tail -n 80 || true
+  done < <(gh run view -R "$slug" "$run_id" --json jobs \
+    -q '.jobs[] | select(any(.steps[]; .conclusion == "failure")) | "\(.databaseId)\t\(.name)"')
 fi
 echo "== $( [[ $status -eq 0 ]] && echo PASS || echo FAIL ) $url"
 delete_branch

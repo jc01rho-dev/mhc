@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "verify/**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   workflow_dispatch:
 
@@ -39,13 +40,20 @@ jobs:
   # Runner slots, not run time, are the bottleneck here: the free-plan queue held
   # PR runs for an hour or more (2026-12-14), and a job gated by `needs` waits for
   # a slot twice (once for deny/pins, again once they pass). So no job needs
-  # another; every job asks for its slot at once. Merge-queue runs (merge_group)
-  # only repeat the four required checks (build, clippy, deny, pins): the PR head
+  # another (except the seconds-long `tests`); every job asks for its slot at once. Merge-queue runs (merge_group)
+  # only repeat the required checks (build, clippy, deny, pins, and `tests` as a no-op): the PR head
   # already ran the tests and the push to main runs the full set again (and
   # saves the Rust caches, which only main may do).
+  #
+  # Two kinds of run skip the slot-heavy jobs (build, mit-profile, test): a draft PR runs clippy and
+  # the light checks, and a `verify/quick/**` push (scripts/gh-verify.sh --quick) runs clippy alone.
+  # Marking the PR ready fires `ready_for_review`, which runs the full set on the same head.
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write # cancel this run when clippy fails
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -60,10 +68,19 @@ jobs:
       - name: disk usage
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
+      # Half of the failed PR runs of 2026-12-21..23 had a compile or lint error, and their other jobs
+      # held 11 slots to the end. main keeps running: its jobs save the caches. A fork PR's token
+      # cannot cancel, and then the run just finishes.
+      - name: cancel the rest of the run
+        if: failure() && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || echo "::warning::could not cancel the run"
 
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    if: ${{ !github.event.pull_request.draft && !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -82,7 +99,7 @@ jobs:
   mit-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    if: ${{ github.event_name != 'merge_group' }}
+    if: ${{ github.event_name != 'merge_group' && !github.event.pull_request.draft && !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     env:
       CARGO_DENY_VERSION: "0.20.2"
     steps:
@@ -122,6 +139,7 @@ jobs:
   deny:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: ${{ !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -133,7 +151,7 @@ jobs:
   repo-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    if: ${{ github.event_name != 'merge_group' }}
+    if: ${{ github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -151,7 +169,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    if: ${{ github.event_name != 'merge_group' }}
+    if: ${{ github.event_name != 'merge_group' && !github.event.pull_request.draft && !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -186,6 +204,23 @@ jobs:
       - name: disk usage
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
+
+  # Required check. GitHub counts a skipped job as passed, so a draft run's skipped `test` would let a
+  # PR merge untested in the seconds between "ready" and the full run. This job reports `tests` only
+  # for a run that had to test; other runs report another name, and the missing check blocks the merge.
+  tests:
+    name: ${{ (github.event.pull_request.draft || startsWith(github.ref, 'refs/heads/verify/quick/')) && 'tests-not-run' || 'tests' }}
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every test shard passed (or this run has none)
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test: $RESULT"
+          [[ $RESULT == success || $RESULT == skipped ]]
 
   macos:
     # Native runners bill at 10x (macOS) and 2x (Windows). A single PR round used to cost about
@@ -284,6 +319,7 @@ jobs:
   pins:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    if: ${{ !startsWith(github.ref, 'refs/heads/verify/quick/') }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2

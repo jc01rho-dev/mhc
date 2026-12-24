@@ -84,3 +84,8 @@ produced them.
 
 ## CI, INSTALL, RELEASE
 Verification runs on GitHub Actions, not locally. Use `scripts/gh-verify.sh` to verify, `scripts/gh-install.sh` to install a dev build, and push a `v<version>` tag to release. Full procedure (cache notes, shard layout, release assets): `docs/ci-install-release.md`. Read it before touching CI, installing, or releasing.
+
+Keep the cycle short:
+- One PR carries one behavior or one small group of upstream rows, about 1,500 added lines at most. Split a larger port slice into PRs that merge one after another; go over only when the change does not compile in parts, and say so in the PR body.
+- Run `scripts/gh-verify.sh --quick` until compile and lint are clean, then open the PR. Keep it a draft while you are still pushing, and mark it ready once for the full run.
+- Collect the fixes of one review or CI round into one push; every push restarts the run.
