@@ -538,6 +538,7 @@ async fn prepare_claude_cli_slot(
         boundary,
     )
     .await?;
+    crate::sign_in_end::note_sign_in_end(&slot.name, prepared.sign_in_ends_at, (boundary.now)());
     let verify_initialization = prepared.access_token.is_none();
     if let Some(access_token) = prepared.access_token {
         env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), access_token);
@@ -887,6 +888,7 @@ mod tests {
                 &crate::claude_cli_keychain::KeychainLogin {
                     read: crate::claude_cli_login::ClaudeCliLoginRead::Token("owner-access".into()),
                     modified_at: None,
+                    sign_in_ends_at: None,
                 },
             )
         );

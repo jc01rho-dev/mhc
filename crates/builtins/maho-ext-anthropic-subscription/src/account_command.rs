@@ -45,6 +45,7 @@ fn list_message(
     environment: &BTreeMap<String, String>,
     session: &str,
     now: f64,
+    sign_in_ends: &BTreeMap<String, u64>,
 ) -> anyhow::Result<String> {
     let accounts =
         crate::accounts::list_accounts(credential, Some(&|key| environment.get(key).cloned()))?;
@@ -101,7 +102,38 @@ fn list_message(
             .map(|slot| slot.name.as_str()),
         affinity_error: error.as_deref(),
         now,
+        sign_in_ends,
     }))
+}
+
+/// Each claude CLI account's sign-in end, read from its store; an account whose store says nothing is left out.
+async fn read_sign_in_ends(
+    agent_dir: &std::path::Path,
+    accounts: &[crate::accounts::AccountSlot],
+    boundary: &crate::claude_cli_linked_login::LinkedBoundary,
+) -> BTreeMap<String, u64> {
+    let owner = maho_core::linked_sign_in::linked_sign_in_owner(agent_dir.join("auth.json"));
+    let mut ends = BTreeMap::new();
+    for account in accounts.iter().filter(|account| account.is_claude_cli()) {
+        let Some(dir_id) = account.dir_id.as_deref() else {
+            continue;
+        };
+        let Ok(account_dir) = crate::claude_cli_account_dir::account_dir_for(agent_dir, dir_id)
+        else {
+            continue;
+        };
+        if let Some(ends_at) = crate::claude_cli_linked_login::read_claude_sign_in_end(
+            owner.as_ref(),
+            dir_id,
+            &account_dir,
+            boundary,
+        )
+        .await
+        {
+            ends.insert(account.name.clone(), ends_at);
+        }
+    }
+    ends
 }
 
 /// senpi `accountStatus`: an account-wide block, an auth block saying when it is re-checked.
@@ -235,7 +267,9 @@ pub fn register(
                         let stored = store.read(PROVIDER, None).await?;
                         let empty = crate::accounts::empty_credential();
                         let credential = stored.as_ref().and_then(|value| value.as_oauth()).unwrap_or(&empty);
-                        let message = list_message(credential, &(oauth.settings)(), &environment, ctx.session_manager.session_id(), now)?;
+                        let accounts = crate::accounts::list_accounts(credential, Some(&|key| environment.get(key).cloned()))?;
+                        let sign_in_ends = read_sign_in_ends(std::path::Path::new(&ctx.agent_dir), &accounts, &crate::claude_cli_linked_login::LinkedBoundary::default()).await;
+                        let message = list_message(credential, &(oauth.settings)(), &environment, ctx.session_manager.session_id(), now, &sign_in_ends)?;
                         runtime.assert_active()?;
                         ctx.ui.notify(&message, NotificationType::Info);
                     },
@@ -311,6 +345,7 @@ mod tests {
             &BTreeMap::new(),
             "missing-pin-fixture",
             0.0,
+            &BTreeMap::new(),
         )
         .expect("empty list");
         assert_eq!(
@@ -335,6 +370,7 @@ mod tests {
             &BTreeMap::new(),
             "missing-pin-fixture",
             0.0,
+            &BTreeMap::new(),
         )
         .expect("nonempty list");
         assert!(output.contains("Pinned account: gone (settings) - not in this list"));
@@ -372,7 +408,14 @@ mod tests {
             .lock()
             .expect("pins")
             .insert(session.into(), "cli".into());
-        let output = list_message(&credential, &settings, &BTreeMap::new(), session, 0.0);
+        let output = list_message(
+            &credential,
+            &settings,
+            &BTreeMap::new(),
+            session,
+            0.0,
+            &BTreeMap::new(),
+        );
         SESSION_PINS.lock().expect("pins").remove(session);
         let output = output.expect("list");
         assert!(
@@ -442,6 +485,7 @@ mod tests {
             &BTreeMap::new(),
             "session-01",
             0.0,
+            &BTreeMap::new(),
         )
         .expect("list");
         assert!(

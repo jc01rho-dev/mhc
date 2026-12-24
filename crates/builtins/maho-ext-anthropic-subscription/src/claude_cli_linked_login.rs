@@ -210,18 +210,21 @@ pub async fn read_cli_login(account_dir: &Path, boundary: &LinkedBoundary) -> Ke
         return KeychainLogin {
             read: file,
             modified_at: None,
+            sign_in_ends_at: None,
         };
     }
     let Some(keychain) = (boundary.read_keychain_login)(account_dir, deadline).await else {
         return KeychainLogin {
             read: ClaudeCliLoginRead::Missing,
             modified_at: None,
+            sign_in_ends_at: None,
         };
     };
     if matches!(keychain.read, ClaudeCliLoginRead::Missing) {
         return KeychainLogin {
             read: ClaudeCliLoginRead::Missing,
             modified_at: None,
+            sign_in_ends_at: None,
         };
     }
     keychain
@@ -410,6 +413,8 @@ pub struct PreparedClaudeLogin {
     pub credential_digest: String,
     pub access_token: Option<String>,
     pub linked: bool,
+    /// When the account's sign-in itself ends; only reported for a usable login (senpi#5350).
+    pub sign_in_ends_at: Option<u64>,
 }
 
 /// Re-reads a linked slot's owner login under its stored spellings (senpi#6511).
@@ -429,6 +434,7 @@ pub async fn read_linked_login(
     KeychainLogin {
         read: owner_login.read,
         modified_at: None,
+        sign_in_ends_at: None,
     }
 }
 
@@ -442,6 +448,7 @@ async fn read_login_for_preparation(
         let keychain_login = KeychainLogin {
             read: owner_login.read.clone(),
             modified_at: None,
+            sign_in_ends_at: None,
         };
         (owner_login, keychain_login)
     } else {
@@ -590,6 +597,7 @@ async fn prepare_owner_login(
             let keychain_login = KeychainLogin {
                 read: renewed_kind,
                 modified_at: None,
+                sign_in_ends_at: None,
             };
             (owner_login, keychain_login)
         });
@@ -623,6 +631,39 @@ async fn prepare_owner_login(
     Ok((owner_login, keychain_login))
 }
 
+/// When an account's sign-in itself ends (its refresh grant), as its store reads now; never refreshes anything
+/// (senpi `readClaudeSignInEnd`). `account_dir` is used when no owner store is linked.
+pub async fn read_claude_sign_in_end(
+    owner: Option<&maho_core::linked_sign_in::LinkedSignInOwner>,
+    dir_id: &str,
+    account_dir: &Path,
+    boundary: &LinkedBoundary,
+) -> Option<u64> {
+    let dir = match owner {
+        Some(owner) => owner_account_dir(owner, dir_id).ok()?,
+        None => OwnerAccountDir {
+            spellings: vec![account_dir.to_path_buf()],
+            resolved: account_dir.to_path_buf(),
+        },
+    };
+    sign_in_end_of(&dir, boundary).await
+}
+
+async fn sign_in_end_of(dir: &OwnerAccountDir, boundary: &LinkedBoundary) -> Option<u64> {
+    let deadline = (boundary.now)().saturating_add(TURN_EXPIRY_MARGIN_MS);
+    let file = crate::claude_cli_login::read_claude_cli_login(&dir.resolved, deadline);
+    if !matches!(file, ClaudeCliLoginRead::Missing) {
+        return crate::claude_cli_login::read_claude_cli_sign_in_end(&dir.resolved, deadline);
+    }
+    for config_dir in &dir.spellings {
+        let keychain = (boundary.read_keychain_login)(config_dir, deadline).await?;
+        if !matches!(keychain.read, ClaudeCliLoginRead::Missing) {
+            return keychain.sign_in_ends_at;
+        }
+    }
+    None
+}
+
 /// A regular account only hands the CLI its directory. A linked one needs a live access token from the
 /// owner's store. Both renew a login near expiry and retire a resident process when the login changes in
 /// place (senpi#6511).
@@ -649,6 +690,7 @@ pub async fn prepare_claude_login(
                 let keychain_login = KeychainLogin {
                     read: initial.read.clone(),
                     modified_at: None,
+                    sign_in_ends_at: None,
                 };
                 (initial, keychain_login)
             };
@@ -668,7 +710,13 @@ pub async fn prepare_claude_login(
         (Some(_), ClaudeCliLoginRead::Token(access)) => Some(access.clone()),
         _ => None,
     };
+    let sign_in_ends_at = match (&prepared_login.read, prepared_login.sign_in_ends_at) {
+        (ClaudeCliLoginRead::Token(_), Some(ends_at)) => Some(ends_at),
+        (ClaudeCliLoginRead::Token(_), None) => sign_in_end_of(&dir, boundary).await,
+        _ => None,
+    };
     Ok(PreparedClaudeLogin {
+        sign_in_ends_at,
         spellings: dir.spellings,
         account_dir: dir.resolved,
         prepared: prepared_login,
@@ -783,6 +831,7 @@ mod tests {
                         read.map(|read| crate::claude_cli_keychain::KeychainLogin {
                             read,
                             modified_at: None,
+                            sign_in_ends_at: None,
                         })
                     })
                 }),
@@ -1199,6 +1248,7 @@ mod tests {
         KeychainLogin {
             read: ClaudeCliLoginRead::Token(access.into()),
             modified_at: None,
+            sign_in_ends_at: None,
         }
     }
 
@@ -1206,6 +1256,7 @@ mod tests {
         KeychainLogin {
             read: ClaudeCliLoginRead::Unreadable,
             modified_at: modified_at.map(str::to_owned),
+            sign_in_ends_at: None,
         }
     }
 

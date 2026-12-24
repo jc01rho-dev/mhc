@@ -6,7 +6,7 @@
 //! at 5 s, so a prompt nobody answers ends as `unreadable`, never as an expired login. The pure parsing and
 //! decision logic below (`claude_cli_keychain_service`, `keychain_account`, `parse_item`, `read_login`) runs on
 //! any platform; only the `security` spawn is macOS-gated.
-use crate::claude_cli_login::{ClaudeCliLoginRead, parse_claude_cli_login};
+use crate::claude_cli_login::{ClaudeCliLoginRead, claude_cli_sign_in_end, parse_claude_cli_login};
 use sha2::Digest;
 use std::path::Path;
 use std::time::Duration;
@@ -106,6 +106,8 @@ fn parse_item(raw: &str) -> Option<serde_json::Value> {
 pub struct KeychainLogin {
     pub read: ClaudeCliLoginRead,
     pub modified_at: Option<String>,
+    /// When the item's refresh grant runs out (senpi#5350).
+    pub sign_in_ends_at: Option<u64>,
 }
 
 /// The login a Keychain read gives, after the two-phase `security` protocol (senpi `readClaudeCliKeychainToken`).
@@ -141,6 +143,7 @@ pub async fn read_claude_cli_keychain(
                     ClaudeCliLoginRead::Unreadable
                 },
                 modified_at: None,
+                sign_in_ends_at: None,
             });
         }
     };
@@ -148,9 +151,9 @@ pub async fn read_claude_cli_keychain(
         .chain(item.iter().cloned())
         .chain(["-w".to_owned()])
         .collect();
-    let login = match (deps.run)(&with_secret, KEYCHAIN_READ_TIMEOUT).await {
+    let (login, sign_in_ends_at) = match (deps.run)(&with_secret, KEYCHAIN_READ_TIMEOUT).await {
         Ok(raw) => read_login(&raw, now),
-        Err(_) => ClaudeCliLoginRead::Unreadable,
+        Err(_) => (ClaudeCliLoginRead::Unreadable, None),
     };
     // Only an unreadable secret needs the metadata hint; a usable token or a stale one stands on its own value.
     let modified_at = if login == ClaudeCliLoginRead::Unreadable {
@@ -161,6 +164,7 @@ pub async fn read_claude_cli_keychain(
     Some(KeychainLogin {
         read: login,
         modified_at,
+        sign_in_ends_at,
     })
 }
 
@@ -188,8 +192,12 @@ fn keychain_modified_at(metadata: &str) -> Option<String> {
 }
 
 /// The login read of a Keychain item's raw text (senpi `parseItem` then `parseClaudeCliLogin`).
-fn read_login(raw: &str, now: u64) -> ClaudeCliLoginRead {
-    parse_claude_cli_login(parse_item(raw).as_ref(), now)
+fn read_login(raw: &str, now: u64) -> (ClaudeCliLoginRead, Option<u64>) {
+    let record = parse_item(raw);
+    (
+        parse_claude_cli_login(record.as_ref(), now),
+        claude_cli_sign_in_end(record.as_ref(), now),
+    )
 }
 
 /// The injection point of the Keychain read (senpi `KeychainReaderDeps`): the platform gate, the user name, and
