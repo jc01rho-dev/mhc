@@ -563,8 +563,9 @@ fn defer_tracked_model(
     });
     let resume_ledger = Arc::downgrade(ledger);
     let resume_session = Arc::clone(session);
+    let resume_runtime = runtime.clone();
     let on_idle: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |waiting_id| {
-        let Some(handle) = runtime
+        let Some(handle) = resume_runtime
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
