@@ -179,13 +179,55 @@ fn skip_wrapper<'a>(exe: &str, argv: &'a [String]) -> &'a [String] {
     }
 }
 
-/// Upstream `ghOnly`: the first two words after `gh` with its flags skipped.
+/// The gh and `gh api` flags whose value is the next token. The attached forms (`-XPOST`,
+/// `--repo=o/r`) are one token and need no entry.
+fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-R" | "--repo"
+            | "--hostname"
+            | "-X"
+            | "--method"
+            | "-f"
+            | "--raw-field"
+            | "-F"
+            | "--field"
+            | "-H"
+            | "--header"
+            | "-q"
+            | "--jq"
+            | "-t"
+            | "--template"
+            | "--input"
+            | "--cache"
+            | "-p"
+            | "--preview"
+    )
+}
+
+/// The words after `gh` that name the command: flags and the values they consume are skipped.
+/// Upstream skips the flags only, so `gh api -X POST graphql` reads as `api POST` there.
+fn command_words(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut is_value = false;
+    args.iter().map(String::as_str).filter(move |arg| {
+        if std::mem::take(&mut is_value) {
+            return false;
+        }
+        if arg.starts_with('-') {
+            is_value = takes_value(arg);
+            return false;
+        }
+        true
+    })
+}
+
+/// Upstream `ghOnly`: the first two command words after `gh`.
 fn gh_only(args: &[String]) -> bool {
-    let mut words = args.iter().filter(|arg| !arg.starts_with('-'));
+    let mut words = command_words(args);
     let Some(command) = words.next() else {
         return false;
     };
-    let subcommand = words.next().map_or("", String::as_str);
+    let subcommand = words.next().unwrap_or("");
     is_gh_only_command(command) || is_gh_only_subcommand(command, subcommand)
 }
 
@@ -223,10 +265,7 @@ fn gh_invocations_in_argv(argv: &[String], depth: usize) -> Vec<Vec<String>> {
             if deliberate_identity || depth >= MAX_DEPTH {
                 return Vec::new();
             }
-            return shell_segments(script)
-                .iter()
-                .flat_map(|nested| gh_invocations_in_argv(nested, depth + 1))
-                .collect();
+            return gh_invocations_in_line(script, depth + 1);
         }
         if exe != "gh" && exe != "gh.exe" {
             return Vec::new();
@@ -290,23 +329,13 @@ pub fn tool_call_runs_gh(tool_name: &str, input: &JsonValue) -> bool {
     !tool_call_gh_invocations(tool_name, input).is_empty()
 }
 
-/// Upstream `githubSdkGuidanceData`: the first `gh` invocation's command and the typed SDK call
-/// that replaces it. A group without a mapped verb still gets guidance if the group has an SDK
-/// surface, with [`GENERAL_GUIDANCE`] standing in for the operation.
-#[must_use]
-pub fn github_sdk_guidance_data(
-    tool_name: &str,
-    input: &JsonValue,
-) -> Option<GithubSdkGuidanceData> {
-    let invocations = tool_call_gh_invocations(tool_name, input);
-    let invocation = invocations.first()?;
-    let words: Vec<&str> = invocation
-        .iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .map(String::as_str)
-        .collect();
+/// One `gh` invocation's command and the typed SDK call that replaces it. A group without a mapped
+/// verb still gets guidance if the group has an SDK surface, with [`GENERAL_GUIDANCE`] standing in
+/// for the operation.
+fn invocation_guidance(args: &[String]) -> Option<GithubSdkGuidanceData> {
+    let words: Vec<&str> = command_words(args).take(2).collect();
     let group = words.first().copied().unwrap_or("");
-    let key = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let key = words.join(" ");
     if let Some(operation) = github_sdk_operation(&key) {
         return Some(GithubSdkGuidanceData {
             command: key,
@@ -327,4 +356,23 @@ pub fn github_sdk_guidance_data(
         command: group.to_owned(),
         replacements: vec![GENERAL_GUIDANCE.to_owned()],
     })
+}
+
+/// Upstream `githubSdkGuidanceData`, over every `gh` invocation of the call: the first one with a
+/// typed SDK call, else the first with general guidance. Upstream reads the first invocation only,
+/// so `gh auth status && gh pr view 1` gets nothing there.
+#[must_use]
+pub fn github_sdk_guidance_data(
+    tool_name: &str,
+    input: &JsonValue,
+) -> Option<GithubSdkGuidanceData> {
+    let guidance: Vec<GithubSdkGuidanceData> = tool_call_gh_invocations(tool_name, input)
+        .iter()
+        .filter_map(|args| invocation_guidance(args))
+        .collect();
+    guidance
+        .iter()
+        .find(|data| data.replacements != [GENERAL_GUIDANCE])
+        .or_else(|| guidance.first())
+        .cloned()
 }

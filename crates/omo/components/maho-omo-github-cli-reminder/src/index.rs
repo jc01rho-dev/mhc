@@ -104,7 +104,16 @@ fn github_skill_path(ctx: &maho_ext_api::ExtensionContext) -> Option<String> {
         .iter()
         .find(|skill| skill.name == "github")
         .map(|skill| skill.source_info.path.clone())
-        .filter(|path| path.starts_with('/'))
+        .filter(|path| is_absolute_skill_path(path))
+}
+
+/// Absolute on POSIX (`/`), on a Windows drive (`C:\`, `C:/`) or on a UNC share (`\\host`), read
+/// from the text so every host knows every form. Upstream accepts `/` only, which leaves Windows
+/// without any reminder.
+fn is_absolute_skill_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Upstream `runsInsideCell`: a tool call spawned by an eval cell is covered by the cell's own
@@ -158,8 +167,9 @@ fn build_reminder(skill_path: &str, command: &str, replacements: &[String]) -> S
         .strip_suffix('/')
         .or_else(|| after_skill_md.strip_suffix('\\'))
         .unwrap_or(after_skill_md);
-    let import_line =
-        format!("const {{ client, surface }} = await import(\"{skill_dir}/scripts/sdk.ts\")");
+    // A JSON string is a JS string literal, so backslashes and quotes in the path survive.
+    let specifier = JsonValue::String(format!("{skill_dir}/scripts/sdk.ts")).to_string();
+    let import_line = format!("const {{ client, surface }} = await import({specifier})");
     let replacement = if replacements.first().map(String::as_str) == Some(GENERAL_GUIDANCE) {
         None
     } else {
@@ -202,18 +212,16 @@ impl Extension for GithubCliReminderComponent {
                     let Some((tool_name, input)) = as_shell_tool_result(event) else {
                         return Ok(EventResult::None);
                     };
+                    // Parse first: a call with nothing to say never reads the settings from disk.
+                    let Some(data) = github_sdk_guidance_data(tool_name, input) else {
+                        return Ok(EventResult::None);
+                    };
                     let Some(skill_path) = github_skill_path(ctx) else {
                         return Ok(EventResult::None);
                     };
                     if !load_enabled(&ctx.cwd) {
                         return Ok(EventResult::None);
                     }
-                    if !tool_call_runs_gh(tool_name, input) {
-                        return Ok(EventResult::None);
-                    }
-                    let Some(data) = github_sdk_guidance_data(tool_name, input) else {
-                        return Ok(EventResult::None);
-                    };
                     if let Some(logger) = ctx.logger.as_ref() {
                         let details = JsonValue::Object(
                             [("sessionId".to_owned(), JsonValue::String(session_key(ctx)))]

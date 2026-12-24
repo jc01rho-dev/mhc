@@ -419,6 +419,153 @@ async fn a_gh_call_inside_an_eval_cell_skips_the_inner_result_and_reminds_the_ce
 }
 
 #[tokio::test]
+async fn a_later_gh_call_with_a_typed_operation_is_named() {
+    let api = with_enabled(true);
+    for command in [
+        "gh auth status && gh pr view 1",
+        "gh --version && gh pr view 1",
+        "gh pr status && gh pr view 1",
+    ] {
+        let mut event = bash_result(command);
+        let text = appended_text(&dispatch(&api, &mut event).await).expect("reminder");
+        assert!(
+            text.contains("client.pr.view({ repo, number })"),
+            "{command}: {text}"
+        );
+    }
+
+    let mut cell = eval_result(
+        "await tool.bash({ command: \"gh auth status\" }); await tool.bash({ command: \"gh pr view 1\" })",
+    );
+    let text = appended_text(&dispatch(&api, &mut cell).await).expect("reminder");
+    assert!(text.contains("client.pr.view({ repo, number })"), "{text}");
+}
+
+#[tokio::test]
+async fn flag_values_are_not_read_as_command_words() {
+    let api = with_enabled(true);
+    for (command, operation) in [
+        (
+            "gh api graphql -f query='query{viewer{login}}'",
+            "client.api.graphql({ query, variables })",
+        ),
+        (
+            "gh api -X POST graphql",
+            "client.api.graphql({ query, variables })",
+        ),
+        (
+            "gh api -f query=x graphql",
+            "client.api.graphql({ query, variables })",
+        ),
+        (
+            "gh api --hostname ghe.example.com graphql",
+            "client.api.graphql({ query, variables })",
+        ),
+        ("gh pr -R o/r view 1", "client.pr.view({ repo, number })"),
+        (
+            "gh pr --repo=o/r view 1",
+            "client.pr.view({ repo, number })",
+        ),
+        (
+            "gh --repo o/r pr view 1",
+            "client.pr.view({ repo, number })",
+        ),
+    ] {
+        let mut event = bash_result(command);
+        let text = appended_text(&dispatch(&api, &mut event).await).expect("reminder");
+        assert!(
+            text.contains(operation),
+            "{command}: expected {operation} in {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deliberate_token_or_a_non_sdk_group_appends_nothing() {
+    let api = with_enabled(true);
+    for command in [
+        "GH_TOKEN=t gh pr view 1",
+        "GH_TOKEN=t bash -lc 'gh pr view 1'",
+        "bash -lc 'GITHUB_TOKEN=t gh pr view 1'",
+        "gh auth status",
+        "gh codespace list",
+    ] {
+        let mut event = bash_result(command);
+        assert!(
+            matches!(dispatch(&api, &mut event).await, EventResult::None),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_are_read_only_for_a_call_with_guidance() {
+    let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&loads);
+    let api = registered(GithubCliReminderComponent::with_load_enabled(
+        std::sync::Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }),
+    ));
+
+    for command in ["echo \"gh\"", "gh auth token", "gh auth status"] {
+        let mut event = bash_result(command);
+        assert!(matches!(
+            dispatch(&api, &mut event).await,
+            EventResult::None
+        ));
+    }
+    assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut event = bash_result("gh pr view 1");
+    assert!(appended_text(&dispatch(&api, &mut event).await).is_some());
+    assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_absolute_skill_path_of_any_platform_yields_an_escaped_import() {
+    let api = with_enabled(true);
+    for (path, import) in [
+        (
+            r"C:\Users\u\skills\github\SKILL.md",
+            r#"await import("C:\\Users\\u\\skills\\github/scripts/sdk.ts")"#,
+        ),
+        (
+            "D:/mhc/skills/github/SKILL.md",
+            r#"await import("D:/mhc/skills/github/scripts/sdk.ts")"#,
+        ),
+        (
+            r"\\host\share\skills\github\SKILL.md",
+            r#"await import("\\\\host\\share\\skills\\github/scripts/sdk.ts")"#,
+        ),
+        (
+            r#"/tmp/a"b/skills/github/SKILL.md"#,
+            r#"await import("/tmp/a\"b/skills/github/scripts/sdk.ts")"#,
+        ),
+    ] {
+        let mut skill = support::listed_skill("github");
+        skill.source_info.path = path.into();
+        let mut event = bash_result("gh pr view 12");
+        let text = appended_text(&dispatch_with_skills(&api, &mut event, vec![skill]).await)
+            .expect("reminder");
+        assert!(text.contains(import), "{path}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_drive_relative_skill_path_gets_no_reminder() {
+    let api = with_enabled(true);
+    let mut skill = support::listed_skill("github");
+    skill.source_info.path = r"C:skills\github\SKILL.md".into();
+    let mut event = bash_result("gh pr view 12");
+    assert!(matches!(
+        dispatch_with_skills(&api, &mut event, vec![skill]).await,
+        EventResult::None
+    ));
+}
+
+#[tokio::test]
 async fn every_emitted_reminder_is_ascii() {
     let api = with_enabled(true);
     for command in [
@@ -516,6 +663,8 @@ fn gh_only_command_lines_are_not_detected() {
         "GH_TOKEN=token gh pr view 1",
         "GITHUB_TOKEN=token gh issue list",
         "GH_TOKEN=x timeout 30 gh run watch 5",
+        "gh release -R o/r verify v1",
+        "gh auth --hostname ghe.example.com token",
     ] {
         assert!(!line_runs_gh(line), "{line}");
     }
@@ -530,6 +679,8 @@ fn command_lines_that_only_mention_gh_are_not_detected() {
         "grep -rn 'gh api' src",
         "bun ~/.omo/plugin/skills/github/scripts/cli.ts pr view 12",
         "bun ~/.omo/plugin/skills/github/scripts/cli.ts pr view 12 || gh pr view 12",
+        // Only the unquoted `bash -c` script spells the skill path.
+        "bash -c 'cd ~/.omo/skills/'github'/scripts && gh pr view 1'",
     ] {
         assert!(!line_runs_gh(line), "{line}");
     }
