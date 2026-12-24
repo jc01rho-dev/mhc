@@ -161,6 +161,20 @@ mod tests {
             block_reason: None,
         }
     }
+    #[test]
+    fn a_credential_at_the_stale_path_itself_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let auth_path = root.path().join("auth.json");
+        remove_stale_credential(&root.path().join("missing"), &auth_path).unwrap();
+        std::fs::write(&auth_path, "current").unwrap();
+        // macOS keeps the credential where earlier versions wrote it on every system.
+        remove_stale_credential(&auth_path, &auth_path).unwrap();
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), "current");
+        let stale = root.path().join("stale.json");
+        std::fs::write(&stale, "stale").unwrap();
+        remove_stale_credential(&stale, &auth_path).unwrap();
+        assert!(!stale.exists());
+    }
     #[tokio::test]
     #[cfg(unix)]
     async fn private_tree_and_credentials() {

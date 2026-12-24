@@ -56,7 +56,13 @@ fn resolve_cursor_agent_executable(
     ]
     .into_iter()
     .flatten()
-    .find_map(|path| find_program(path, &search));
+    .find_map(|path| {
+        find_program(path, &search).or_else(|| {
+            windows
+                .then(|| configured_entry_point(path, &cwd))
+                .flatten()
+        })
+    });
     if !windows {
         return configured
             .or_else(|| find_program("cursor-agent", &search))
@@ -103,6 +109,16 @@ fn skip_windows_launcher(program: PathBuf) -> PathBuf {
                 .or_else(|| newest_windows_version(&directory.join("versions")))
         })
         .unwrap_or(program)
+}
+/// The `index.js` of a version folder named by its path, the form [`resolve_default`] returns: it is
+/// no program of its own, so [`find_program`] does not find it.
+fn configured_entry_point(path: &str, cwd: &Path) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let directory = path.parent().filter(|path| !path.as_os_str().is_empty())?;
+    if !path.file_name()?.eq_ignore_ascii_case("index.js") {
+        return None;
+    }
+    windows_entry_point(&cwd.join(directory))
 }
 fn windows_entry_point(directory: &Path) -> Option<PathBuf> {
     let entry_point = directory.join("index.js");
@@ -360,6 +376,38 @@ mod tests {
             invocation(&newest, true),
             (newest.with_file_name("node.exe"), Some(newest.as_path()))
         );
+    }
+    #[test]
+    fn a_resolved_windows_entry_point_can_be_configured_again() {
+        let root = tempfile::tempdir().expect("root");
+        let entry_point = install_windows_version(root.path(), "2026.10.19-6bbf2c4");
+        let without_node = install(root.path().join("elsewhere/index.js"));
+        for name in [
+            "SENPI_CURSOR_CLI_OAUTH_EXECUTABLE",
+            "CURSOR_AGENT_EXECUTABLE",
+        ] {
+            assert_eq!(
+                resolve_cursor_agent_executable(
+                    &environment(&[(name, &entry_point)]),
+                    None,
+                    root.path(),
+                    true
+                ),
+                Some(entry_point.clone()),
+                "{name}"
+            );
+        }
+        let configured = |path: &Path, windows: bool| {
+            resolve_cursor_agent_executable(
+                &BTreeMap::new(),
+                Some(text(path)),
+                root.path(),
+                windows,
+            )
+        };
+        assert_eq!(configured(&entry_point, true), Some(entry_point.clone()));
+        assert_eq!(configured(&without_node, true), None);
+        assert_eq!(configured(Path::new("index.js"), true), None);
     }
     #[test]
     fn windows_default_install_is_found_without_local_app_data() {

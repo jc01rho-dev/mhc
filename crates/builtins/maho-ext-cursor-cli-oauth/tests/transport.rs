@@ -151,6 +151,26 @@ cat > received
     assert!(!arguments.contains("second line"));
 }
 #[tokio::test]
+async fn a_child_that_exits_without_reading_its_prompt_reports_its_own_status() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = executable(root.path(), "echo 'not signed in' >&2\nexit 3");
+    // More than a pipe holds, so the write is still pending when the child exits.
+    let handle = start(root.path(), &binary, &"x".repeat(129_999));
+    let outcome = tokio::time::timeout(Duration::from_secs(30), handle.completed)
+        .await
+        .expect("the exit ends the run")
+        .unwrap()
+        .expect("a broken pipe is not the failure");
+    let TransportOutcome::Completed {
+        exit_code, stderr, ..
+    } = outcome
+    else {
+        panic!("the child completed");
+    };
+    assert_eq!(exit_code, Some(3));
+    assert!(stderr.contains("not signed in"), "{stderr}");
+}
+#[tokio::test]
 async fn abort_after_exact_ready_event_reaps_group() {
     let root = tempfile::tempdir().unwrap();
     let binary = executable(
