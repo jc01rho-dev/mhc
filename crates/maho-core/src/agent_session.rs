@@ -16086,10 +16086,11 @@ impl AgentSession {
                     }
                 }
                 if !switched && hint_delay.is_none() {
+                    // A wait slept through below still announces `error`, so the terminal text is its own copy.
                     let error = if quota_exhausted {
-                        self.append_cursor_quota_exhaustion_hint(&message, error)
+                        self.append_cursor_quota_exhaustion_hint(&message, error.clone())
                     } else {
-                        error
+                        error.clone()
                     };
                     let previous_attempt = self.state().retry_attempt;
                     let mut terminal: Option<(u32, Option<String>)> = None;

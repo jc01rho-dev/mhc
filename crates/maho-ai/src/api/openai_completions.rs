@@ -2759,6 +2759,7 @@ struct RequestTarget<'a> {
     activity: Option<&'a AssistantMessageEventStream>,
 }
 
+#[cfg(test)]
 async fn create_request(
     model: &Model,
     transport: &Arc<dyn ChatTransport>,

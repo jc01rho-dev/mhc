@@ -3851,9 +3851,8 @@ async fn drive(
         // keeps the agent's idle bound from cancelling a stream the provider is still answering.
         sink.note_provider_chunk();
         for sse in decoder.push_bytes(&chunk) {
-            let Some(event) = decode_anthropic_event(&sse).map_err(|error| {
+            let Some(event) = decode_anthropic_event(&sse).inspect_err(|_| {
                 tracking.provider_stream_error = true;
-                error
             })?
             else {
                 continue;
@@ -3867,9 +3866,8 @@ async fn drive(
             } else if is_anthropic_message_stop(&event) {
                 saw_message_end = true;
             }
-            handle_event(state, model, &event, &sent_model, sink).map_err(|error| {
+            handle_event(state, model, &event, &sent_model, sink).inspect_err(|_| {
                 tracking.provider_stream_error = true;
-                error
             })?;
             if state.server_fallback_receipt.is_some() && state.abort_controller.signal().aborted()
             {
@@ -3878,9 +3876,8 @@ async fn drive(
         }
     }
     for sse in decoder.finish() {
-        let Some(event) = decode_anthropic_event(&sse).map_err(|error| {
+        let Some(event) = decode_anthropic_event(&sse).inspect_err(|_| {
             tracking.provider_stream_error = true;
-            error
         })?
         else {
             continue;
@@ -3894,9 +3891,8 @@ async fn drive(
         } else if is_anthropic_message_stop(&event) {
             saw_message_end = true;
         }
-        handle_event(state, model, &event, &sent_model, sink).map_err(|error| {
+        handle_event(state, model, &event, &sent_model, sink).inspect_err(|_| {
             tracking.provider_stream_error = true;
-            error
         })?;
     }
 
@@ -3913,9 +3909,8 @@ async fn drive(
             "Anthropic stream ended before message_stop".into(),
         ));
     }
-    finish_stream(state, options, sink, None).map_err(|error| {
+    finish_stream(state, options, sink, None).inspect_err(|_| {
         tracking.provider_stream_error = true;
-        error
     })
 }
 
