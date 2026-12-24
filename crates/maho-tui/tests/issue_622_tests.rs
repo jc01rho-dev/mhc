@@ -604,9 +604,9 @@ fn image_render_cache_does_not_leak_between_terminal_capabilities() {
     let kitty = kitty_caps();
     let no_images = TerminalCapabilities {
         images: None,
-        ..kitty.clone()
+        ..kitty
     };
-    let kitty_lines = with_capabilities(kitty.clone(), || image.render(20));
+    let kitty_lines = with_capabilities(kitty, || image.render(20));
     assert!(kitty_lines.iter().any(|line| line.contains("\x1b_G")));
     let fallback = with_capabilities(no_images, || image.render(20));
     assert!(fallback.iter().all(|line| !line.contains("\x1b_G")));

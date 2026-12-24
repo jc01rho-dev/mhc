@@ -225,7 +225,7 @@ fn regular_image_guard_keeps_explicit_capabilities_when_released() {
         image_probe: None,
     };
     reset_capabilities_cache();
-    set_capabilities(explicit.clone());
+    set_capabilities(explicit);
     {
         let outer = activate_regular_images();
         {

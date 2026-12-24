@@ -271,7 +271,7 @@ mod tests {
         };
         let plain = TerminalCapabilities {
             images: None,
-            ..kitty.clone()
+            ..kitty
         };
         let mut image = Image::new(
             "AAAA".to_string(),
@@ -283,13 +283,13 @@ mod tests {
                 height_px: 10,
             }),
         );
-        let kitty_lines = with_capabilities(kitty.clone(), || image.render(20));
+        let kitty_lines = with_capabilities(kitty, || image.render(20));
         assert!(
             kitty_lines.iter().any(|line| line.contains("\x1b_G")),
             "{kitty_lines:?}"
         );
         // A cached Kitty frame must not leak when the capability changes.
-        let fallback = with_capabilities(plain.clone(), || image.render(20));
+        let fallback = with_capabilities(plain, || image.render(20));
         assert!(
             fallback.iter().all(|line| !line.contains("\x1b_G")),
             "{fallback:?}"
