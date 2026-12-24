@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::identity_access::{identity_directories, refused};
+use crate::files::identity_access::{
+    IdentitySnapshot, canonicalize_answered, identity_directories, identity_names,
+    is_symlink_loop_error, refused, shared_home, variant,
+};
 use crate::files::mount_table::unescape_octal;
 use crate::node_path::resolve;
 use crate::policy::filesystem::canonicalize_filesystem_path;
@@ -175,30 +179,123 @@ impl IdentityWalk {
         self.dirs.iter().any(|dir| inside(dir, path))
     }
 
-    /// Rooted, glob-escaped paths relative to `start` for every protected directory below `start`
-    /// (senpi `identityWalk().globs`).
+    /// Rooted, glob-escaped paths relative to `start` for every protected directory and loose identity file
+    /// below `start` (senpi `identityWalk().globs`).
     pub fn globs(&self) -> Vec<String> {
-        self.dirs
-            .iter()
-            .filter(|dir| inside(&self.start, dir))
-            .map(|dir| (dir, rest_after(&self.start, dir)))
-            .filter(|(_, rest)| !rest.as_os_str().is_empty())
-            .map(|(_, rest)| {
-                let mut escaped = String::from("/");
-                for (index, component) in rest.components().enumerate() {
-                    if index > 0 {
-                        escaped.push('/');
+        let loose = loose_identity_files(&self.dirs);
+        let mut globs: Vec<String> = Vec::new();
+        for path in self.dirs.iter().chain(loose.iter()) {
+            if !inside(&self.start, path) {
+                continue;
+            }
+            let rest = rest_after(&self.start, path);
+            if rest.as_os_str().is_empty() {
+                continue;
+            }
+            let mut escaped = String::from("/");
+            for (index, component) in rest.components().enumerate() {
+                if index > 0 {
+                    escaped.push('/');
+                }
+                for ch in component.as_os_str().to_string_lossy().chars() {
+                    if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+                        escaped.push('\\');
                     }
-                    for ch in component.as_os_str().to_string_lossy().chars() {
-                        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
-                            escaped.push('\\');
-                        }
-                        escaped.push(ch);
+                    escaped.push(ch);
+                }
+            }
+            if !globs.contains(&escaped) {
+                globs.push(escaped);
+            }
+        }
+        globs
+    }
+}
+
+/// Identity names outside the protected directories (the loose files of `~/.omo`), including their rotation
+/// siblings and canonical directory spellings, so a native search can exclude them without hiding the directory.
+fn loose_identity_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for base in identity_names() {
+        let resolved = resolve(Path::new(""), &base);
+        let (Some(dir), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+            continue;
+        };
+        let dir = dir.to_path_buf();
+        let name = name.to_os_string();
+        let base_name = name.to_string_lossy().into_owned();
+        let mut candidates = vec![dir.join(&name)];
+        if base_name.eq_ignore_ascii_case("device-identity.json") {
+            candidates.push(dir.join("device-identity.pending"));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name();
+                if variant(&entry_name.to_string_lossy(), &base_name) {
+                    let candidate = dir.join(entry_name);
+                    if !candidates.contains(&candidate) {
+                        candidates.push(candidate);
                     }
                 }
-                escaped
-            })
-            .collect()
+            }
+        }
+        for candidate in candidates {
+            if dirs.iter().any(|dir| inside(dir, &candidate)) {
+                continue;
+            }
+            if !files.contains(&candidate) {
+                files.push(candidate.clone());
+            }
+            if let (Ok(canonical_dir), Some(file_name)) =
+                (std::fs::canonicalize(&dir), candidate.file_name())
+            {
+                let canonical = canonical_dir.join(file_name);
+                if !files.contains(&canonical) {
+                    files.push(canonical);
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Whether an enumerated entry must not be named: it lies in a protected directory, or it is an identity file,
+/// by name, through a link or as a hard link. Unreadable entries are left out, while circular links are kept as
+/// ordinary entries, matching the walkers' tolerance of a looping symlink.
+pub(crate) async fn hides_entry(
+    walk: &IdentityWalk,
+    snapshot: &IdentitySnapshot,
+    search_path: &Path,
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<bool, MachineOpError> {
+    if walk.hidden(path) || walk.hidden(&walked(&walk.start, search_path, path)) {
+        return Ok(true);
+    }
+    match canonicalize_answered(path, signal, deadline_ms).await {
+        Ok(canonical) => {
+            if walk.hidden(&canonical) {
+                return Ok(true);
+            }
+        }
+        Err(error) if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted => {
+            return Err(error);
+        }
+        Err(error) if is_symlink_loop_error(&error) => return Ok(false),
+        Err(_) => return Ok(true),
+    }
+    match snapshot
+        .check_path_with_signal(path, signal, deadline_ms)
+        .await
+    {
+        Ok(()) => Ok(false),
+        Err(error) if error.code == OpErrorCode::PolicyDenied => Ok(true),
+        Err(error) if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted => {
+            Err(error)
+        }
+        Err(error) if is_symlink_loop_error(&error) => Ok(false),
+        Err(_) => Ok(true),
     }
 }
 
@@ -210,15 +307,33 @@ pub(crate) fn walked(start: &Path, root: &Path, full: &Path) -> PathBuf {
 }
 
 /// The protected identity directories as written, canonical, and (on Linux) through every bind mount.
+///
+/// SAFETY-DIVERGENCE(packages/machine-ops/src/files/identity-walk.ts): upstream protects the whole parent of every
+/// identity file, `~/.omo` included, which refuses ls, find and grep in the isolated worktrees below it. That one
+/// directory is shared, so only its identity files are hidden, entry by entry (`hides_entry`); an override that
+/// names it changes nothing.
 pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
-    let originals = identity_directories();
-    let mut canonical: Vec<PathBuf> = Vec::new();
-    for dir in &originals {
-        match canonicalize_filesystem_path(dir).await {
-            Ok(path) => canonical.push(path),
-            Err(error) if error.code == OpErrorCode::PermissionDenied => {}
+    let shared = match shared_home() {
+        Some(home) => match canonicalize_filesystem_path(&home).await {
+            Ok(path) => Some(path),
+            Err(error) if error.code == OpErrorCode::PermissionDenied => None,
             Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    let mut originals: Vec<PathBuf> = Vec::new();
+    let mut canonical: Vec<PathBuf> = Vec::new();
+    for dir in identity_directories() {
+        let resolved = match canonicalize_filesystem_path(&dir).await {
+            Ok(path) => path,
+            Err(error) if error.code == OpErrorCode::PermissionDenied => continue,
+            Err(error) => return Err(error),
+        };
+        if shared.as_ref() == Some(&resolved) {
+            continue;
         }
+        originals.push(dir);
+        canonical.push(resolved);
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in originals.into_iter().chain(canonical.iter().cloned()) {

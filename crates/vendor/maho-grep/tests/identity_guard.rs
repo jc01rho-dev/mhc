@@ -1,8 +1,9 @@
 //! senpi#7528: a recursive search neither reports nor counts a protected identity file or a hard link to it.
 #![cfg(unix)]
 
-use maho_grep::{search_guarded, CancelToken, GrepOptions};
+use maho_grep::{CancelToken, GrepOptions, search_guarded, walk_entries};
 use std::fs;
+use std::ops::ControlFlow;
 
 #[test]
 fn search_guarded_drops_an_identity_and_its_hard_link_before_it_counts_the_walk() {
@@ -72,4 +73,36 @@ fn protected_directory_is_pruned_through_real_and_aliased_roots_and_refused_as_r
         let error = search_guarded(&options, &CancelToken::new(None), &[], &excluded).unwrap_err();
         assert!(error.to_string().contains("IDENTITY_FILE_REFUSED"));
     }
+}
+
+#[test]
+fn walk_entries_leaves_out_excluded_directories_through_a_link_to_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let real = base.join("real");
+    for name in ["svc", ".git", "out"] {
+        fs::create_dir_all(real.join(name)).unwrap();
+        fs::write(real.join(name).join("inner.txt"), "").unwrap();
+    }
+    fs::write(real.join(".ignore"), "out/\n").unwrap();
+    fs::write(real.join("plain.txt"), "").unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let walked = |limit: usize| {
+        let mut seen = Vec::new();
+        walk_entries(&link, &[real.join("svc")], true, |path, is_dir| {
+            seen.push((path.to_path_buf(), is_dir));
+            if seen.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+        seen
+    };
+
+    let all = [(link.join(".ignore"), false), (link.join("plain.txt"), false)];
+    assert_eq!(walked(usize::MAX), all);
+    assert_eq!(walked(1), all[..1]);
 }

@@ -1,25 +1,69 @@
-//! Glob matching and the built-in walker (senpi `files/glob.ts`). senpi shells out to `fd` when it is on
-//! `PATH` and walks in-process otherwise; this crate only has the walker, so results never depend on an
-//! `fd` binary and `.gitignore` is not read. The walk never enters an identity directory (senpi#7528).
+//! Glob matching and the built-in walker (senpi `files/glob.ts`). It walks in-process with the same walker native grep
+//! uses, so ignore files, hidden entries and `.git` follow `fd`'s rules. The walk never enters an identity or
+//! privacy-protected directory (senpi#7528, senpi#7562).
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
-use crate::files::identity_access::{
-    IdentitySnapshot, canonicalize_answered, is_symlink_loop_error,
-};
-use crate::files::identity_walk::{identity_walk, walked};
+use crate::files::identity_access::IdentitySnapshot;
+use crate::files::identity_walk::{hides_entry, identity_walk};
 use crate::files::smallest::Smallest;
 use crate::types::{GlobEntry, GlobOrder, GlobResult};
 
 const DEFAULT_LIMIT: usize = 1000;
+/// Matches the walk may find ahead of the identity check.
+const WALK_AHEAD: usize = 256;
 pub(crate) const WALK_SKIP: [&str; 2] = [".git", "node_modules"];
+
+async fn path_exists(file_path: &Path) -> bool {
+    tokio::fs::try_exists(file_path).await.unwrap_or(false)
+}
+
+/// Whether `search_path` is inside a git repository. The walk asks for one before it applies `.gitignore` files,
+/// except outside any repository, where those files apply on their own.
+async fn inside_git_repo(search_path: &Path) -> bool {
+    for dir in search_path.ancestors() {
+        if path_exists(&dir.join(".git")).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// A pattern with a separator, to be matched against whole paths: a relative one matches at any depth.
+fn full_path_glob(pattern: &str) -> String {
+    if pattern.starts_with('/') || pattern.starts_with("**/") || pattern == "**" {
+        pattern.to_owned()
+    } else {
+        format!("**/{pattern}")
+    }
+}
+
+/// The arguments that have fd match `pattern`, which holds a separator, against whole Windows paths. As a regular
+/// expression, because fd's globs differ by release there: up to 10.5.0 they are matched against the `\` path as it is,
+/// so that `/` never matches and `*` runs over directories, and from 10.5.1 on against the path rewritten with `/`.
+pub fn windows_path_args(pattern: &str) -> Result<Vec<String>, MachineOpError> {
+    let case = if pattern.chars().any(char::is_uppercase) {
+        "--case-sensitive"
+    } else {
+        "--ignore-case"
+    };
+    Ok(vec![
+        "--regex".to_owned(),
+        case.to_owned(),
+        "--full-path".to_owned(),
+        "--".to_owned(),
+        glob_regex(&full_path_glob(pattern), r"/\\")?
+            .as_str()
+            .to_owned(),
+    ])
+}
 
 fn push_class(source: &mut String, body: &[char]) {
     source.push('[');
@@ -39,6 +83,11 @@ fn push_class(source: &mut String, body: &[char]) {
 /// Glob syntax (`**`, `*`, `?`, `{a,b}`, `[...]`) to a whole-string regular expression over
 /// `/`-separated paths. A pattern whose brace or class cannot compile is `invalid_pattern`.
 pub fn glob_to_regex(glob: &str) -> Result<Regex, MachineOpError> {
+    glob_regex(glob, "/")
+}
+
+/// [`glob_to_regex`] over paths separated by any of `separators`, written as inside a character class.
+pub fn glob_regex(glob: &str, separators: &str) -> Result<Regex, MachineOpError> {
     let chars: Vec<char> = glob.chars().collect();
     let mut source = String::new();
     let mut brace_depth = 0usize;
@@ -49,13 +98,18 @@ pub fn glob_to_regex(glob: &str) -> Result<Regex, MachineOpError> {
             '*' => {
                 if chars.get(index + 1) == Some(&'*') {
                     let slash_follows = chars.get(index + 2) == Some(&'/');
-                    source.push_str(if slash_follows { "(?:.*/)?" } else { ".*" });
+                    source.push_str(&if slash_follows {
+                        format!("(?:.*[{separators}])?")
+                    } else {
+                        ".*".to_owned()
+                    });
                     index += if slash_follows { 2 } else { 1 };
                 } else {
-                    source.push_str("[^/]*");
+                    source.push_str(&format!("[^{separators}]*"));
                 }
             }
-            '?' => source.push_str("[^/]"),
+            '?' => source.push_str(&format!("[^{separators}]")),
+            '/' => source.push_str(&format!("[{separators}]")),
             '{' => {
                 brace_depth += 1;
                 source.push_str("(?:");
@@ -147,19 +201,51 @@ impl Collector {
     }
 }
 
-fn relative_slash_path(base: &Path, full: &Path) -> String {
-    let relative = full.strip_prefix(base).unwrap_or(full);
-    relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+/// The test an entry's path must pass to match `pattern`, by the rules fd applies to it: the name alone for a pattern
+/// without a separator, else the whole path, and ignoring case unless the pattern holds an upper-case letter. A
+/// pattern starting with `./` matches from `search_path` down only.
+fn entry_matcher(
+    pattern: &str,
+    search_path: &Path,
+) -> Result<impl Fn(&Path) -> bool + Send + 'static, MachineOpError> {
+    let anchored = pattern.strip_prefix("./");
+    let by_name = !pattern.contains('/');
+    let glob = match anchored {
+        Some(rest) => rest.to_owned(),
+        None if by_name => pattern.to_owned(),
+        None => full_path_glob(pattern),
+    };
+    let regex = RegexBuilder::new(glob_to_regex(&glob)?.as_str())
+        .case_insensitive(!pattern.chars().any(char::is_uppercase))
+        .build()
+        .map_err(|err| {
+            MachineOpError::new(
+                OpErrorCode::InvalidPattern,
+                format!("invalid glob pattern '{pattern}': {err}"),
+            )
+        })?;
+    let base = anchored.map(|_| search_path.to_path_buf());
+    Ok(move |path: &Path| {
+        let candidate = if by_name {
+            path.file_name().map_or(path, Path::new)
+        } else {
+            base.as_ref()
+                .and_then(|base| path.strip_prefix(base).ok())
+                .unwrap_or(path)
+        };
+        regex.is_match(
+            &candidate
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        )
+    })
 }
 
-/// Walk `search_path` breadth first and collect entries whose name (pattern without `/`) or
-/// `/`-separated relative path matches `pattern`. Skips `.git` and `node_modules`, does not follow
-/// symlinked directories, never enters a privacy-protected folder below `search_path` (senpi#7562) or an
-/// identity directory (senpi#7528), and stops at `limit` (default 1000) in walk order.
+/// Walk `search_path` and collect entries whose name (pattern without `/`) or `/`-separated relative path matches
+/// `pattern`, under the same ignore rules as fd: hidden entries are included, `.git` and what `.gitignore`/`.ignore`
+/// exclude are not, and links are not followed. Never enters a privacy-protected folder below `search_path`
+/// (senpi#7562) or an identity directory (senpi#7528), hides identity entries, and stops at `limit` (default 1000)
+/// in walk order.
 pub async fn local_glob(
     pattern: &str,
     search_path: &Path,
@@ -215,10 +301,8 @@ pub(crate) async fn local_glob_guarded_with_deadline(
     }
     let guard = crate::files::privacy_protected::walk_guard(search_path, protected);
     let effective_limit = limit.unwrap_or(DEFAULT_LIMIT);
-    let matcher = glob_to_regex(pattern.strip_prefix("./").unwrap_or(pattern))?;
-    let match_basename = !pattern.contains('/');
+    let matches = entry_matcher(pattern, search_path)?;
     let mut out = Collector::new(effective_limit, order);
-    let mut pending = VecDeque::from([search_path.to_path_buf()]);
     let walk = identity_walk(search_path).await?;
     let snapshot = IdentitySnapshot::load_with_signal(Some(signal), deadline_ms).await?;
     filesystem_answer_ms(
@@ -228,111 +312,66 @@ pub(crate) async fn local_glob_guarded_with_deadline(
         deadline_ms,
     )
     .await?;
-    'walk: while !out.full() {
-        let Some(dir) = pending.pop_front() else {
+    if out.full() {
+        return Ok(out.result());
+    }
+    let require_git = inside_git_repo(search_path).await;
+    let (found, mut matched) = tokio::sync::mpsc::channel(WALK_AHEAD);
+    let (root, protected) = (search_path.to_path_buf(), walk.dirs.clone());
+    // Dropping `matched`, at the limit or on abort, ends the walk at its next entry.
+    let walker = tokio::task::spawn_blocking(move || {
+        maho_grep::walk_entries_with_filter(
+            &root,
+            &protected,
+            require_git,
+            move |path| !guard.skips(path),
+            |path, is_dir| {
+                if found.is_closed() {
+                    return ControlFlow::Break(());
+                }
+                if !matches(path) {
+                    return ControlFlow::Continue(());
+                }
+                let path = if is_dir {
+                    path.join("")
+                } else {
+                    path.to_path_buf()
+                };
+                match found.blocking_send(path) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(_) => ControlFlow::Break(()),
+                }
+            },
+        )
+    });
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = signal.cancelled() => return Err(MachineOpError::aborted()),
+            next = matched.recv() => next,
+        };
+        let Some(path) = next else {
+            walker
+                .await
+                .unwrap_or_else(|join_error| Err(std::io::Error::other(join_error)))
+                .map_err(MachineOpError::from)?;
             break;
         };
-        if signal.is_cancelled() {
-            return Err(MachineOpError::aborted());
+        if hides_entry(
+            &walk,
+            &snapshot,
+            search_path,
+            &path,
+            Some(signal),
+            deadline_ms,
+        )
+        .await?
+        {
+            continue;
         }
-        let mut read_dir =
-            match filesystem_answer_ms(tokio::fs::read_dir(&dir), &dir, Some(signal), deadline_ms)
-                .await
-            {
-                Ok(read_dir) => read_dir,
-                Err(error)
-                    if error.is_filesystem_not_answering()
-                        || error.code == OpErrorCode::Aborted =>
-                {
-                    return Err(error);
-                }
-                Err(_) => continue,
-            };
-        loop {
-            let dirent =
-                match filesystem_answer_ms(read_dir.next_entry(), &dir, Some(signal), deadline_ms)
-                    .await
-                {
-                    Ok(Some(dirent)) => dirent,
-                    Ok(None) => break,
-                    Err(error)
-                        if error.is_filesystem_not_answering()
-                            || error.code == OpErrorCode::Aborted =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => break,
-                };
-            let name = dirent.file_name();
-            if name.to_str().is_some_and(|text| WALK_SKIP.contains(&text)) {
-                continue;
-            }
-            let full = dir.join(&name);
-            if walk.hidden(&walked(&walk.start, search_path, &full)) {
-                continue;
-            }
-            let kind =
-                match filesystem_answer_ms(dirent.file_type(), &full, Some(signal), deadline_ms)
-                    .await
-                {
-                    Ok(kind) => kind,
-                    Err(error)
-                        if error.is_filesystem_not_answering()
-                            || error.code == OpErrorCode::Aborted =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => continue,
-                };
-            let mut symlink_loop = false;
-            if kind.is_symlink() {
-                match canonicalize_answered(&full, Some(signal), deadline_ms).await {
-                    Ok(target) if walk.hidden(&target) => continue,
-                    Ok(_) => {}
-                    Err(error)
-                        if error.is_filesystem_not_answering()
-                            || error.code == OpErrorCode::PolicyDenied
-                            || error.code == OpErrorCode::Aborted =>
-                    {
-                        return Err(error);
-                    }
-                    Err(error) if is_symlink_loop_error(&error) => {
-                        symlink_loop = true;
-                    }
-                    Err(_) => continue,
-                }
-            }
-            let candidate = if match_basename {
-                name.to_string_lossy().into_owned()
-            } else {
-                relative_slash_path(search_path, &full)
-            };
-            if matcher.is_match(&candidate) {
-                if !symlink_loop {
-                    match snapshot
-                        .check_path_with_signal(&full, Some(signal), deadline_ms)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
-                        Err(error)
-                            if error.is_filesystem_not_answering()
-                                || error.code == OpErrorCode::Aborted =>
-                        {
-                            return Err(error);
-                        }
-                        Err(error) if is_symlink_loop_error(&error) => {}
-                        Err(_) => continue,
-                    }
-                }
-                out.add(full.clone());
-                if out.full() {
-                    break 'walk;
-                }
-            }
-            if kind.is_dir() && !guard.skips(&full) {
-                pending.push_back(full);
-            }
+        out.add(path);
+        if out.full() {
+            break;
         }
     }
     Ok(out.result())
@@ -403,15 +442,40 @@ mod tests {
         assert_eq!(error.code, OpErrorCode::InvalidPattern);
     }
 
+    #[test]
+    fn windows_separator_patterns_match_backslash_paths() {
+        let regex = glob_regex("src/*.rs", r"/\\").expect("valid separator glob");
+        assert!(regex.is_match("src\\a.rs"));
+        assert!(regex.is_match("src/a.rs"));
+        assert!(!regex.is_match("src\\deep\\a.rs"));
+        let args = windows_path_args("src/*.rs").expect("windows fd arguments");
+        assert_eq!(
+            args,
+            vec![
+                "--regex",
+                "--ignore-case",
+                "--full-path",
+                "--",
+                r"^(?:.*[/\\])?src[/\\][^/\\]*\.rs$"
+            ]
+        );
+        let full = Regex::new(&args[4]).expect("compiled regex");
+        assert!(full.is_match("C:\\work\\src\\a.rs"));
+    }
+
     #[tokio::test]
     async fn the_walker_matches_basenames_without_a_slash_and_paths_with_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/deep")).unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
         std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+        std::fs::write(dir.path().join(".hidden.rs"), "h").unwrap();
         std::fs::write(dir.path().join("src/b.rs"), "b").unwrap();
         std::fs::write(dir.path().join("src/deep/c.rs"), "c").unwrap();
         std::fs::write(dir.path().join("node_modules/pkg/d.rs"), "d").unwrap();
+        std::fs::write(dir.path().join(".git/ignored.rs"), "g").unwrap();
         let signal = CancellationToken::new();
 
         let mut by_name = local_glob("*.rs", dir.path(), None, &signal)
@@ -425,6 +489,7 @@ mod tests {
         assert_eq!(
             by_name,
             vec![
+                dir.path().join(".hidden.rs"),
                 dir.path().join("a.rs"),
                 dir.path().join("src/b.rs"),
                 dir.path().join("src/deep/c.rs"),

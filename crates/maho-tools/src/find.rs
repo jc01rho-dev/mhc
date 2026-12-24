@@ -1,3 +1,4 @@
+use crate::grep::roots::IdentityGuard;
 use crate::{definition::*, filesystem_policy::*, model_only_text::model_only_text, truncate::*};
 use serde::Deserialize;
 use serde_json::json;
@@ -5,6 +6,27 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+const NO_FILES: &str = "No files found matching pattern";
+
+async fn hidden_identity_path(
+    guard: &IdentityGuard,
+    path: &Path,
+) -> Result<Option<PathBuf>, ToolError> {
+    let Ok(canonical) = tokio::fs::canonicalize(path).await else {
+        return Ok(None);
+    };
+    let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
+        return Ok(None);
+    };
+    match guard.hides(&canonical, &metadata) {
+        Ok(true) => Ok(Some(canonical)),
+        Ok(false) => Ok(None),
+        Err(error) => Err(ToolError::Message(format!(
+            "identity guard failed: {error}"
+        ))),
+    }
+}
 pub trait FindOperations: Send + Sync {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool>;
     fn glob<'a>(
@@ -85,6 +107,18 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
             )
             .await?;
             call.signal.check()?;
+            maho_machine_ops::check_identity_access(&root)
+                .await
+                .map_err(|error| ToolError::Message(error.message))?;
+            let identity = IdentityGuard::load()
+                .await
+                .map_err(|error| ToolError::Message(error.to_string()))?;
+            if let Some(refused) = hidden_identity_path(&identity, &root).await? {
+                return Err(ToolError::Message(format!(
+                    "IDENTITY_FILE_REFUSED {}",
+                    refused.display()
+                )));
+            }
             let custom = options.operations.is_some();
             let results = if let Some(ops) = &options.operations {
                 if !ops.exists(&root).await? {
@@ -111,10 +145,16 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 let fd_path = fd_path.ok_or_else(|| {
                     ToolError::Message("fd is not available and could not be downloaded".into())
                 })?;
+                let identity_walk = maho_machine_ops::identity_walk(&root)
+                    .await
+                    .map_err(|error| ToolError::Message(error.message))?;
                 let mut command = tokio::process::Command::new(fd_path);
                 command
                     .kill_on_drop(true)
-                    .args(["--glob", "--color=never", "--hidden"]);
+                    .args(["--color=never", "--hidden"]);
+                for glob in identity_walk.globs() {
+                    command.arg("--exclude").arg(glob);
+                }
                 let mut inside_git = false;
                 for parent in root.ancestors() {
                     if crate::path_utils::path_exists(&parent.join(".git")).await? {
@@ -130,17 +170,24 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     command.args(["--max-results", &limit.to_string()]);
                 }
                 let mut pattern = input.pattern;
-                if pattern.contains('/') {
-                    command.arg("--full-path");
+                #[cfg(windows)]
+                {
+                    pattern = pattern.replace('\\', "/");
+                }
+                if !pattern.contains('/') {
+                    command.args(["--glob", "--"]).arg(&pattern);
+                } else if cfg!(windows) {
+                    let args = maho_machine_ops::windows_path_args(&pattern)
+                        .map_err(|error| ToolError::Message(error.message))?;
+                    command.args(args);
+                } else {
+                    command.args(["--glob", "--full-path"]);
                     if !pattern.starts_with('/') && !pattern.starts_with("**/") && pattern != "**" {
                         pattern = format!("**/{pattern}");
                     }
-                    #[cfg(windows)]
-                    {
-                        pattern = pattern.replace('/', "[/\\]");
-                    }
+                    command.arg("--").arg(&pattern);
                 }
-                command.arg("--").arg(pattern).arg(&root);
+                command.arg(&root);
                 let output = tokio::select! {
                     result = command.output() => result.map_err(|e| ToolError::Message(format!("Failed to run fd: {e}")))?,
                     () = call.signal.cancelled() => return Err(ToolError::Aborted),
@@ -164,9 +211,25 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 // file name that begins or ends with whitespace.
                 fd_result_lines(&text).map(str::to_owned).collect()
             };
+            let listed = results.len();
+            let mut visible = Vec::with_capacity(listed);
+            for result in results {
+                let path = Path::new(&result);
+                let candidate = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    root.join(path)
+                };
+                // SAFETY-DIVERGENCE(packages/tools/src/tools/find.ts): a hard link, alias or identity file met by the
+                // search is left out instead of failing the whole search. Named as the root it is refused above.
+                if hidden_identity_path(&identity, &candidate).await?.is_some() {
+                    continue;
+                }
+                visible.push(result);
+            }
             let results: Vec<String> = match &walk {
-                None => results,
-                Some(walk) => results
+                None => visible,
+                Some(walk) => visible
                     .into_iter()
                     .filter(|result| {
                         let entry = lexical_walk_path(&root.join(result));
@@ -175,16 +238,29 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     .take(limit)
                     .collect(),
             };
-            if results.is_empty() {
-                return Ok(ToolResult::text("No files found matching pattern"));
+            // Entries left out by the identity guard still used the search's result slots, so a walk capped before
+            // filtering reports the limit even when it left nothing visible. With a filtered walk the cap applies
+            // after filtering instead.
+            let limited = if walk.is_some() {
+                results.len() >= limit
+            } else {
+                listed > 0 && listed >= limit
+            };
+            if results.is_empty() && !limited {
+                return Ok(ToolResult::text(NO_FILES));
             }
             let results: Vec<_> = results
                 .iter()
                 .map(|r| relativize_find_result_path(r, &root))
                 .collect();
-            let limited = results.len() >= limit;
+            // The search can stop at its limit with every match left out: say both.
+            let listing = if results.is_empty() {
+                NO_FILES.to_owned()
+            } else {
+                results.join("\n")
+            };
             let truncated = truncate_head(
-                &results.join("\n"),
+                &listing,
                 TruncationOptions {
                     max_lines: usize::MAX,
                     ..Default::default()
@@ -273,5 +349,15 @@ mod find_input_tests {
         let text = " a.txt \nplain.txt\n\n";
         let lines: Vec<&str> = super::fd_result_lines(text).collect();
         assert_eq!(lines, vec![" a.txt ", "plain.txt"]);
+    }
+
+    #[test]
+    fn windows_separator_patterns_match_backslash_paths() {
+        let args = maho_machine_ops::windows_path_args("src/*.rs").expect("windows fd args");
+        assert_eq!(args[0], "--regex");
+        assert_eq!(args[2], "--full-path");
+        let regex = regex::Regex::new(&args[4]).expect("compiled regex");
+        assert!(regex.is_match(r"C:\work\src\a.rs"));
+        assert!(!regex.is_match(r"C:\work\src\deep\a.rs"));
     }
 }

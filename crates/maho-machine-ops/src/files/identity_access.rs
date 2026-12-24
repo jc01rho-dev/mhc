@@ -84,6 +84,11 @@ fn home_directory() -> Option<PathBuf> {
     )
 }
 
+/// `~/.omo`: it holds an identity file among the settings, skills, plans and worktrees every session works with.
+pub(crate) fn shared_home() -> Option<PathBuf> {
+    home_directory().map(|home| crate::node_path::resolve(Path::new(""), &home.join(".omo")))
+}
+
 /// Every spelling of an identity file for this process: the home config, the vault config, the device
 /// service state dir and the task-local service dir.
 pub fn identity_names() -> Vec<PathBuf> {
@@ -161,7 +166,7 @@ fn variant_regexes() -> &'static (Regex, Regex, Regex) {
 
 /// Whether `name` is a rotation, backup or temporary sibling of an identity file called `base`.
 /// Compared ASCII-case-insensitively so differently cased siblings on APFS/NTFS never slip past.
-fn variant(name: &str, base: &str) -> bool {
+pub(crate) fn variant(name: &str, base: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let base = base.to_ascii_lowercase();
     let device = base == "device-identity.json";
@@ -331,18 +336,41 @@ async fn protected_names_with_mountinfo(
     Ok(names)
 }
 
-/// Every identity-shaped name, for a native search helper that takes path globs.
+/// Every identity-shaped name, for a native search helper that takes path globs: each as written and by its
+/// canonical directory, the spelling a walk meets when the home is reached through a link.
 pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
     let signal: Option<&CancellationToken> = None;
-    let mountinfo = read_linux_mountinfo(signal, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
-    protected_names_with_mountinfo(
+    let deadline_ms = FILESYSTEM_ANSWER_DEADLINE_MS;
+    let mountinfo = read_linux_mountinfo(signal, deadline_ms).await?;
+    let mut files = protected_names_with_mountinfo(
         Path::new(""),
         true,
         mountinfo.as_deref(),
         signal,
-        FILESYSTEM_ANSWER_DEADLINE_MS,
+        deadline_ms,
     )
-    .await
+    .await?;
+    let count = files.len();
+    for index in 0..count {
+        let (Some(dir), Some(name)) = (files[index].parent(), files[index].file_name()) else {
+            continue;
+        };
+        let dir = dir.to_path_buf();
+        let name = name.to_os_string();
+        let canonical = canonicalize_answered(&dir, signal, deadline_ms)
+            .await?
+            .join(name);
+        if !files.contains(&canonical) {
+            files.push(canonical);
+        }
+    }
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for file in files {
+        if !unique.contains(&file) {
+            unique.push(file);
+        }
+    }
+    Ok(unique)
 }
 
 /// Platform file identity: `(dev, ino)` on Unix, `(volume_serial_number, file_index)` via
