@@ -51,7 +51,7 @@ pub fn annotate_window(window: &mut WindowInfo, reader: &mut impl PlacementReade
 
 #[cfg(test)]
 mod tests {
-    use super::{annotate_window, placement, PlacementReadError, PlacementReader};
+    use super::{PlacementReadError, PlacementReader, annotate_window, placement};
     use omo_computer_core::listing::{Placement, Rect, WindowIdentity, WindowInfo};
     use omo_computer_core::untrusted::UntrustedText;
 
@@ -151,8 +151,9 @@ mod tests {
 #[cfg(windows)]
 pub struct WindowsPlacementReader {
     manager: windows::Win32::UI::Shell::IVirtualDesktopManager,
-    // The COM apartment must be uninitialized on the same thread that initialized it.
-    _com: ComApartment,
+    // The COM apartment must be uninitialized on the same thread that initialized it. `None` when
+    // the thread already had an apartment of another kind, which its owner uninitializes.
+    _com: Option<ComApartment>,
     // Keep the reader on its creating thread; the native manager is an apartment-bound
     // dependency even though the policy seam itself is thread-agnostic.
     _thread_affinity: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -172,29 +173,33 @@ impl Drop for ComApartment {
 
 #[cfg(windows)]
 impl WindowsPlacementReader {
-    /// Creates the manager and owns a balanced MTA COM apartment for the current thread.
+    /// Creates the manager in the current thread's COM apartment: the one it already has, or a
+    /// balanced MTA initialization this reader owns.
     #[allow(unsafe_code)] // FFI: each unsafe block states its SAFETY contract.
     pub fn new() -> windows::core::Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         };
         use windows::Win32::UI::Shell::VirtualDesktopManager;
-        // SAFETY: COM initialization and object construction are thread-local system calls.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        // SAFETY: a thread-local system call; a success is balanced by `ComApartment`'s drop.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // The thread is already in a single-threaded apartment: the manager works there too, and
+        // a refused initialization must not be balanced.
+        let com = if initialized == RPC_E_CHANGED_MODE {
+            None
+        } else {
+            initialized.ok()?;
+            Some(ComApartment)
+        };
+        // SAFETY: this thread is in a COM apartment (above), and the class id is a static GUID.
         let manager =
-            unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) };
-        match manager {
-            Ok(manager) => Ok(Self {
-                manager,
-                _com: ComApartment,
-                _thread_affinity: std::marker::PhantomData,
-            }),
-            Err(error) => {
-                // SAFETY: this balances the successful initialization above on this thread.
-                unsafe { windows::Win32::System::Com::CoUninitialize() };
-                Err(error)
-            }
-        }
+            unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }?;
+        Ok(Self {
+            manager,
+            _com: com,
+            _thread_affinity: std::marker::PhantomData,
+        })
     }
 }
 
@@ -212,6 +217,7 @@ fn validated_hwnd(hwnd: u32) -> Result<windows::Win32::Foundation::HWND, Placeme
     // not prove object identity for a recycled numeric HWND and cannot remove the check/use
     // TOCTOU window. The surrounding UIA owner read records pid/process_start separately, but
     // that process-generation identity does not make this HWND validation race-free.
+    // SAFETY: `IsWindow` only looks the handle value up; it never dereferences it.
     if !unsafe { IsWindow(Some(native)) }.as_bool() {
         return Err(PlacementReadError::InvalidHandle);
     }
@@ -232,7 +238,11 @@ impl PlacementReader for WindowsPlacementReader {
 
 #[cfg(all(test, windows))]
 mod windows_handle_tests {
-    use super::{validated_hwnd, PlacementReadError};
+    use super::{PlacementReadError, PlacementReader, WindowsPlacementReader, validated_hwnd};
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
 
     #[test]
     fn invalid_and_null_hwnds_are_rejected_before_com() {
@@ -241,5 +251,32 @@ mod windows_handle_tests {
             validated_hwnd(u32::MAX),
             Err(PlacementReadError::InvalidHandle)
         );
+    }
+
+    /// A host without a virtual desktop service refuses the manager; the apartment never does.
+    #[test]
+    #[allow(unsafe_code)] // FFI: each unsafe block states its SAFETY contract.
+    fn a_thread_in_a_single_threaded_apartment_keeps_it() {
+        std::thread::spawn(|| {
+            // SAFETY: a thread-local system call, balanced below on this thread.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .expect("single-threaded apartment");
+            match WindowsPlacementReader::new() {
+                Ok(mut reader) => assert_eq!(
+                    reader.is_on_current_desktop(0),
+                    Err(PlacementReadError::InvalidHandle)
+                ),
+                Err(error) => assert_ne!(error.code(), RPC_E_CHANGED_MODE),
+            }
+            // The reader is gone and the thread's own apartment is still there.
+            // SAFETY: a thread-local system call that is refused, so there is nothing to balance.
+            let other = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert_eq!(other, RPC_E_CHANGED_MODE);
+            // SAFETY: balances the initialization at the top of this thread.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .expect("apartment thread");
     }
 }

@@ -1,12 +1,12 @@
 //! The SkyLight Space reads (hosted probe rows `copy-spaces` and `display-spaces`). They are
 //! read-only: nothing here moves a window or changes a Space.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::ptr;
 
+use super::Os;
 use super::cf::{self, CfRef, Owned};
 use super::symbols;
-use super::Os;
 use crate::capture::placement::{ManagedDisplay, SpaceFault, SpaceReader};
 
 /// Every kind of Space: the current one, the others, and full-screen ones.
@@ -92,7 +92,9 @@ fn display(record: CfRef) -> Option<ManagedDisplay> {
 }
 
 fn space_record(record: CfRef) -> Option<u64> {
-    space_id(field(record, c"id64").or_else(|| field(record, c"ManagedSpaceID"))?)
+    [c"id64", c"ManagedSpaceID"]
+        .into_iter()
+        .find_map(|name| field(record, name).and_then(space_id))
 }
 
 fn space_id(value: CfRef) -> Option<u64> {
@@ -129,7 +131,113 @@ fn typed(value: CfRef, id: usize) -> Option<CfRef> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cf, elements, space_id, symbol, window_array, MainConnection, Owned, SpaceFault};
+    use std::ffi::{CStr, c_void};
+    use std::ptr;
+
+    use super::{
+        CFArrayCreate, CFNumberCreate, CfRef, MainConnection, Owned, SpaceFault, cf, display,
+        elements, kCFTypeArrayCallBacks, space_id, space_record, symbol, window_array,
+    };
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryCreate(
+            allocator: CfRef,
+            keys: *const CfRef,
+            values: *const CfRef,
+            count: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CfRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+    }
+
+    fn number(value: i64) -> Owned {
+        // SAFETY: `value` is the signed 64-bit integer the kind names; the call copies it.
+        Owned::new(unsafe {
+            CFNumberCreate(ptr::null(), cf::NUMBER_SINT64, (&raw const value).cast())
+        })
+        .expect("number")
+    }
+
+    fn array(values: &[&Owned]) -> Owned {
+        let values: Vec<CfRef> = values.iter().map(|value| value.get()).collect();
+        // SAFETY: live CF values, which the array retains through the CFType callbacks.
+        Owned::new(unsafe {
+            CFArrayCreate(
+                ptr::null(),
+                values.as_ptr(),
+                values.len().cast_signed(),
+                &raw const kCFTypeArrayCallBacks,
+            )
+        })
+        .expect("array")
+    }
+
+    fn dictionary(entries: &[(&CStr, &Owned)]) -> Owned {
+        let names: Vec<Owned> = entries
+            .iter()
+            .map(|(name, _)| cf::cf_string(name).expect("key"))
+            .collect();
+        let keys: Vec<CfRef> = names.iter().map(Owned::get).collect();
+        let values: Vec<CfRef> = entries.iter().map(|(_, value)| value.get()).collect();
+        // SAFETY: two arrays of `count` live CF values, retained through the CFType callbacks.
+        Owned::new(unsafe {
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len().cast_signed(),
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        })
+        .expect("dictionary")
+    }
+
+    #[test]
+    fn a_space_record_falls_back_past_an_unusable_id() {
+        let (zero, three, seven) = (number(0), number(3), number(7));
+        let text = cf::cf_string(c"7").expect("string");
+        let read = |entries: &[(&CStr, &Owned)]| space_record(dictionary(entries).get());
+        assert_eq!(
+            read(&[(c"id64", &three), (c"ManagedSpaceID", &seven)]),
+            Some(3)
+        );
+        assert_eq!(read(&[(c"ManagedSpaceID", &seven)]), Some(7));
+        assert_eq!(
+            read(&[(c"id64", &zero), (c"ManagedSpaceID", &seven)]),
+            Some(7)
+        );
+        assert_eq!(
+            read(&[(c"id64", &text), (c"ManagedSpaceID", &seven)]),
+            Some(7)
+        );
+        assert_eq!(read(&[(c"id64", &zero)]), None);
+    }
+
+    #[test]
+    fn an_unreadable_current_space_costs_less_than_an_unreadable_entry() {
+        let (three, seven) = (number(3), number(7));
+        let first = dictionary(&[(c"id64", &three)]);
+        let second = dictionary(&[(c"id64", &seven)]);
+        let empty = dictionary(&[]);
+        let spaces = array(&[&first, &second]);
+        let read = |entries: &[(&CStr, &Owned)]| {
+            display(dictionary(entries).get()).map(|display| (display.current, display.spaces))
+        };
+        assert_eq!(
+            read(&[(c"Current Space", &second), (c"Spaces", &spaces)]),
+            Some((Some(7), vec![3, 7]))
+        );
+        assert_eq!(read(&[(c"Spaces", &spaces)]), Some((None, vec![3, 7])));
+        let broken = array(&[&first, &empty]);
+        assert_eq!(
+            read(&[(c"Current Space", &second), (c"Spaces", &broken)]),
+            None
+        );
+    }
 
     #[test]
     fn an_absent_symbol_is_a_typed_fault() {
