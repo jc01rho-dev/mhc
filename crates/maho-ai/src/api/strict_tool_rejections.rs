@@ -97,6 +97,7 @@ static REJECTED_STRICT_TOOLS_CLEANUP: LazyLock<()> = LazyLock::new(|| {
                 sessions.order.clear();
             }
         }
+        Ok(())
     }));
 });
 

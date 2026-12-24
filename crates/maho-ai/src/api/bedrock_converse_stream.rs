@@ -1447,6 +1447,7 @@ async fn drive(
         break (response, request_id);
     };
     let (response, request_id) = response;
+    let status = response.status().as_u16();
     let mut blocks: Vec<BlockMeta> = Vec::new();
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();

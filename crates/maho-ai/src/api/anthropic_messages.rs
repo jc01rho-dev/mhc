@@ -3543,7 +3543,7 @@ async fn attempt_request(
     let mut federation_client = None;
     let mut disable_preferred_strict_tools =
         have_strict_tools_been_rejected(options.session_id.as_deref());
-    let mut sent_preferred_strict_tools = false;
+    let mut sent_preferred_strict_tools;
     let mut thinking_recovery =
         crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
             fallback_key.map(str::to_owned),
