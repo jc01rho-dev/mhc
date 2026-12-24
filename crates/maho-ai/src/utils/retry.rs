@@ -107,6 +107,7 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
 static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     let mut patterns = owned(&[
         "Credential store is busy: lock",
+        "schema_enforcement_failed",
         "overloaded",
         "rate.?limit",
         "too many requests",

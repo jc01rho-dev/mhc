@@ -3481,3 +3481,54 @@ async fn cancel_deferred_resolves_the_provider_and_rejects_unknown_or_incapable_
         "{title}"
     );
 }
+
+#[test]
+fn claude_5_6_catalog_rows_keep_the_adaptive_thinking_contract() {
+    for (id, name) in [
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        let model = builtin("anthropic", id);
+        assert_eq!(model.name, name);
+        assert!(model.reasoning);
+        assert_eq!(
+            (model.context_window, model.max_tokens),
+            (1_000_000, 128_000)
+        );
+        assert_eq!(
+            model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&L::Xhigh)),
+            Some(&Some("xhigh".to_owned()))
+        );
+        let compat = model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.anthropic_messages());
+        assert_eq!(
+            compat.and_then(|compat| compat.supports_strict_tools),
+            Some(true)
+        );
+        assert_eq!(
+            compat.and_then(|compat| compat.force_adaptive_thinking),
+            Some(true)
+        );
+        assert_eq!(
+            compat.and_then(|compat| compat.supports_disabled_thinking),
+            Some(false)
+        );
+    }
+    let opus = builtin("anthropic", "claude-opus-5-6");
+    let compat = opus
+        .compat
+        .as_ref()
+        .map(|compat| compat.anthropic_messages())
+        .expect("anthropic compat");
+    let fallbacks = compat.allowed_fallback_models.unwrap_or_default();
+    let fallback_ids: Vec<&str> = fallbacks
+        .iter()
+        .map(|fallback| fallback.model.as_str())
+        .collect();
+    assert_eq!(fallback_ids, ["claude-opus-5", "claude-opus-5-5"]);
+}

@@ -56,7 +56,7 @@ pub fn supports_anthropic_cache_warming(model: &Model) -> bool {
 }
 
 static FORCED_TOOL_CHOICE_REJECTING_MODEL_ID: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"^claude-(?:(?:fable|mythos)(?:-|$)|opus-5[.-]5(?:[.-]|$))")
+    RegexBuilder::new(r"^claude-(?:(?:fable|mythos)(?:-|$)|(?:opus|sonnet)-5[.-][56](?:[.-]|$))")
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|e| panic!("{e}"))

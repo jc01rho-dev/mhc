@@ -66,7 +66,7 @@ fn assert_plain_api_key_request(key: &str) {
     let options = StreamOptions::default();
     let client = create_client(&model, &context, &options, Some(key), None, None);
     let headers = request_headers(&client, &model, Some(key));
-    let body = build_params(&model, &context, &options, "text").expect("API key payload");
+    let body = build_params(&model, &context, &options, "text", false).expect("API key payload");
 
     assert_eq!(headers["x-api-key"], key);
     assert!(!headers.contains_key("authorization"));
