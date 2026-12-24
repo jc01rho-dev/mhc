@@ -1098,6 +1098,9 @@ struct AgentSessionState {
     /// The named hold of the prompt currently starting, shared with abort listeners; `None` when no
     /// prompt start claim is held (senpi#9470).
     prompt_start_hold: Option<crate::idle_hold_watch::IdleHold>,
+    /// The latest prompt start claim. A prompt that was abandoned unwinds later than its abort releases it, so
+    /// only the claim's own id may touch `prompt_start_pending` and `prompt_start_hold`.
+    prompt_start_id: u64,
     prompt_prep_abort: Option<maho_ai::utils::abort::AbortController>,
     prompt_prep_done: Option<tokio::sync::watch::Sender<bool>>,
     had_cleared_queued_messages: bool,
@@ -2796,18 +2799,19 @@ struct PendingCompactionAdmission {
 
 struct PromptStartGuard<'a> {
     session: &'a AgentSession,
+    id: u64,
     started: bool,
 }
 
 impl PromptStartGuard<'_> {
     fn at(&self, stage: &str) {
-        self.session.prompt_start_at(stage);
+        self.session.prompt_start_at(self.id, stage);
     }
 
     /// The run is starting: the named hold ends here, so a long turn is never reported as held without one.
     fn mark_started(&mut self) {
         if !self.started {
-            self.session.end_prompt_start_hold();
+            self.session.end_prompt_start_hold(self.id);
             self.started = true;
         }
     }
@@ -2818,6 +2822,8 @@ impl PromptStartGuard<'_> {
 #[derive(Default)]
 struct PreflightAbortState {
     aborted: bool,
+    /// The prompt start this preflight claimed.
+    prompt_start: Option<u64>,
     work: Option<std::sync::Weak<SessionWorkRelease>>,
 }
 
@@ -2921,10 +2927,10 @@ impl Drop for MessagePersistenceGuard<'_> {
 }
 impl Drop for PromptStartGuard<'_> {
     fn drop(&mut self) {
-        if !self.started {
-            self.session.end_prompt_start_hold();
+        // A later prompt holds the claim now: this one released its own when it was abandoned.
+        if !self.session.release_prompt_start(self.id) {
+            return;
         }
-        self.session.state().prompt_start_pending = false;
         // An accepted input ended its own hold while this claim still counted as work, so nothing else
         // reports the end (senpi#9470).
         if !self.started && !self.session.external_admission.has_input_work() {
@@ -6119,6 +6125,7 @@ impl AgentSession {
             post_compaction_deferred_follow_up_messages: Vec::new(),
             prompt_start_pending: false,
             prompt_start_hold: None,
+            prompt_start_id: 0,
             prompt_prep_abort: None,
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
@@ -9504,15 +9511,18 @@ impl AgentSession {
                     outcome.settle(false);
                 }
                 let inputs_settled = abort_hold.upgrade().is_some_and(|hold| hold.end_quietly());
-                let work = {
+                let (work, prompt_start) = {
                     let mut state = lock(&abort_state);
                     state.aborted = true;
-                    state.work.as_ref().and_then(std::sync::Weak::upgrade)
+                    (
+                        state.work.as_ref().and_then(std::sync::Weak::upgrade),
+                        state.prompt_start,
+                    )
                 };
-                if let Some(inner) = weak.upgrade() {
-                    let session = AgentSession { inner };
-                    session.state().prompt_start_pending = false;
-                    session.end_prompt_start_hold();
+                if let Some(id) = prompt_start
+                    && let Some(inner) = weak.upgrade()
+                {
+                    AgentSession { inner }.release_prompt_start(id);
                 }
                 if let Some(work) = work {
                     work.release();
@@ -9763,17 +9773,53 @@ impl AgentSession {
         }
     }
 
-    fn prompt_start_at(&self, stage: &str) {
-        if let Some(hold) = &self.state().prompt_start_hold {
+    fn claim_prompt_start(&self, state: &mut AgentSessionState) -> PromptStartGuard<'_> {
+        state.prompt_start_pending = true;
+        state.prompt_start_id += 1;
+        state.prompt_start_hold = Some(
+            self.idle_holds
+                .begin(crate::idle_hold_watch::IdleHoldKind::PromptStart),
+        );
+        PromptStartGuard {
+            session: self,
+            id: state.prompt_start_id,
+            started: false,
+        }
+    }
+
+    fn prompt_start_at(&self, id: u64, stage: &str) {
+        let state = self.state();
+        if state.prompt_start_id == id
+            && let Some(hold) = &state.prompt_start_hold
+        {
             hold.at(stage);
         }
     }
 
-    fn end_prompt_start_hold(&self) {
-        let hold = self.state().prompt_start_hold.take();
+    fn end_prompt_start_hold(&self, id: u64) {
+        let hold = {
+            let mut state = self.state();
+            if state.prompt_start_id != id {
+                return;
+            }
+            state.prompt_start_hold.take()
+        };
         if let Some(hold) = hold {
             hold.end();
         }
+    }
+
+    /// Gives the prompt start claim `id` back; `false` when a later prompt claimed since.
+    fn release_prompt_start(&self, id: u64) -> bool {
+        {
+            let mut state = self.state();
+            if state.prompt_start_id != id {
+                return false;
+            }
+            state.prompt_start_pending = false;
+        }
+        self.end_prompt_start_hold(id);
+        true
     }
 
     /// A person's input (prompt, steer, follow-up, answer) attends the session and releases what it holds.
@@ -10577,20 +10623,16 @@ impl AgentSession {
             let already_pending = state.prompt_start_pending;
             let guard =
                 if !waits_for_manual_compaction && !streaming && !compacting && !already_pending {
-                    state.prompt_start_pending = true;
-                    state.prompt_start_hold = Some(
-                        self.idle_holds
-                            .begin(crate::idle_hold_watch::IdleHoldKind::PromptStart),
-                    );
-                    Some(PromptStartGuard {
-                        session: self,
-                        started: false,
-                    })
+                    Some(self.claim_prompt_start(&mut state))
                 } else {
                     None
                 };
             (already_pending, guard)
         };
+        let prompt_start_id = _prompt_start.as_ref().map(|guard| guard.id);
+        if let Some(preflight) = &preflight {
+            lock(&preflight.abort).prompt_start = prompt_start_id;
+        }
         // senpi `prompt()`: a prompt that cannot queue waits for the running turn, auto-compaction and
         // other settled session work instead of failing. Native extension prompts are delivered by a
         // task that already holds a work guard, so they keep the queue route below.
@@ -10784,9 +10826,6 @@ impl AgentSession {
                     .is_some_and(|signal| signal.aborted())
             {
                 state.aborted = true;
-                drop(state);
-                self.state().prompt_start_pending = false;
-                self.end_prompt_start_hold();
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
             let work = Arc::new(SessionWorkRelease {
@@ -10814,17 +10853,15 @@ impl AgentSession {
                         work.release();
                     }
                     // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
-                    if let Some(inner) = weak.upgrade() {
-                        let session = AgentSession { inner };
-                        session.state().prompt_start_pending = false;
-                        session.end_prompt_start_hold();
+                    if let Some(id) = prompt_start_id
+                        && let Some(inner) = weak.upgrade()
+                    {
+                        AgentSession { inner }.release_prompt_start(id);
                     }
                 });
                 // An already-aborted signal never fires a listener added after it: fail here instead.
                 if signal.aborted() {
                     work.release();
-                    self.state().prompt_start_pending = false;
-                    self.end_prompt_start_hold();
                     return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
                 }
             }
@@ -12539,8 +12576,11 @@ impl AgentSession {
             .or(fallback)
             .or_else(|| tokio::runtime::Handle::try_current().ok());
         if let Some(runtime) = runtime {
-            let work_guard =
-                self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
+            // The hold's timer needs a runtime, and this caller may be outside one.
+            let work_guard = {
+                let _runtime = runtime.enter();
+                self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation)
+            };
             let session = self.clone();
             runtime.spawn(async move {
                 let _work_guard = work_guard;
@@ -20044,14 +20084,22 @@ impl AgentSession {
         // `modelRuntime.reloadConfig()`: the registry's runtime shares its config/provider state, so
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
-        self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
         // Each reload starts from no allow-list (senpi#7777).
-        self.state().skill_allow_list = None;
+        let (discovered_resources, skill_allow_list) = {
+            let mut state = self.state();
+            (
+                std::mem::take(&mut state.discovered_resources),
+                state.skill_allow_list.take(),
+            )
+        };
         let mut next: Option<ExtensionRunner> = None;
         let mut retired = false;
         let stale = "This extension ctx is stale after session replacement or reload.";
         let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
+            if self.state().disposed {
+                return Ok(());
+            }
             // The next extensions are loaded before the running ones shut down (senpi#9485): a load that
             // fails here leaves them untouched, with their terminals, work and API providers in place.
             if let Some(old) = old.as_ref() {
@@ -20065,7 +20113,9 @@ impl AgentSession {
                 // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not
                 // leave the session with what the previous trust allowed; load again until the trust stops
                 // moving. Nothing is installed until a load matches the trust at install time.
-                while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
+                while !self.state().disposed
+                    && self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch
+                {
                     trust_epoch = self.with_settings_manager_mut(|manager| {
                         manager.reload();
                         manager.trust_epoch()
@@ -20074,6 +20124,9 @@ impl AgentSession {
                         candidate.invalidate(stale);
                     }
                     self.load_resources_with_refresh(true).await?;
+                    if self.state().disposed {
+                        return Ok(());
+                    }
                     if let Some(old) = old.as_ref() {
                         next = Some(
                             old.recreate_with_context(crate::sdk::extension_context::create(self))
@@ -20106,7 +20159,13 @@ impl AgentSession {
                 if let Some(candidate) = next.take() {
                     candidate.invalidate(stale);
                 }
-                return Err(error);
+                return Ok(maho_ext_api::ReloadVetoDecision::default());
+            }
+            // The old extensions stay, and so does what they contributed and the skills they hid.
+            {
+                let mut state = self.state();
+                state.discovered_resources = discovered_resources;
+                state.skill_allow_list = skill_allow_list;
             }
             // Only a load repeated after the shutdown can fail with the old extensions already shut down:
             // they start again on the same instances (senpi#8095, senpi#9487). A failure before the

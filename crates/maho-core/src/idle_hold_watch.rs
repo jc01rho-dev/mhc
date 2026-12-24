@@ -108,6 +108,8 @@ struct OpenHold {
 }
 
 struct IdleHoldWatchState {
+    /// Set for good by `stop`: the session is disposed.
+    stopped: bool,
     holds: HashMap<u64, OpenHold>,
     next_id: u64,
     timer: Option<(u64, tokio::task::AbortHandle)>,
@@ -129,6 +131,7 @@ impl IdleHoldWatch {
     pub fn new(limit_ms: u64, run_active: IdleHoldRunActive, report: IdleHoldReportSink) -> Self {
         Self {
             state: Mutex::new(IdleHoldWatchState {
+                stopped: false,
                 holds: HashMap::new(),
                 next_id: 1,
                 timer: None,
@@ -167,7 +170,20 @@ impl IdleHoldWatch {
         }
     }
 
+    /// The run ended: what is still held counts from here. Upstream keeps the older start and relies on the
+    /// run's own holders ending before its timer callback can run; here the timer runs on another thread and
+    /// would report them first.
     pub fn run_settled(self: &Arc<Self>) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            for hold in state.holds.values_mut() {
+                hold.since = now;
+            }
+        }
         self.arm();
     }
 
@@ -176,6 +192,8 @@ impl IdleHoldWatch {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stopped = true;
+        state.holds.clear();
         self.stop_timer(&mut state);
     }
 
@@ -190,7 +208,7 @@ impl IdleHoldWatch {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.timer.is_some() || (self.run_active)() {
+        if state.stopped || state.timer.is_some() || (self.run_active)() {
             return;
         }
         let Some(oldest) = state
@@ -338,8 +356,22 @@ mod tests {
         assert!(reports.lock().expect("reports").is_empty());
         run_active.store(false, Ordering::SeqCst);
         watch.run_settled();
+        tokio::time::advance(Duration::from_millis(59_999)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            reports.lock().expect("reports").is_empty(),
+            "the time under the run does not count"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
         yield_until_reports(&reports, 1).await;
-        assert_eq!(reports.lock().expect("reports").len(), 1);
+        assert_eq!(
+            *reports.lock().expect("reports"),
+            [IdleHoldReport {
+                kind: IdleHoldKind::KeptRun,
+                stage: None,
+                age_ms: 60_000,
+            }]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -355,6 +387,8 @@ mod tests {
 
         let _held = watch.begin(IdleHoldKind::Continuation);
         watch.stop();
+        watch.run_settled();
+        let _late = watch.begin(IdleHoldKind::Reload);
         tokio::time::advance(Duration::from_millis(60_000)).await;
         tokio::task::yield_now().await;
         assert!(reports.lock().expect("reports").is_empty());

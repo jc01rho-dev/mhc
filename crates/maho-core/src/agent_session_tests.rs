@@ -13193,6 +13193,8 @@ async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retr
     );
     let retained = extension.clone();
     let traced_load = lifecycle.clone();
+    let refuse_load = Arc::new(AtomicBool::new(false));
+    let refused = refuse_load.clone();
     let mut runner = maho_ext_host::ExtensionRunner::new(
         vec![extension],
         Default::default(),
@@ -13202,7 +13204,13 @@ async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retr
     runner.set_runtime_factory(Arc::new(move |context| {
         let extension = retained.clone();
         let traced_load = traced_load.clone();
+        let refused = refused.clone();
         Box::pin(async move {
+            if refused.load(Ordering::SeqCst) {
+                return Err(maho_ext_api::ExtensionFailure::new(
+                    "next generation refused",
+                ));
+            }
             lock(&traced_load).push("load".to_owned());
             Ok(maho_ext_host::ExtensionRunner::new(
                 vec![extension],
@@ -13240,6 +13248,35 @@ async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retr
             .is_some()
     );
 
+    let contributed = maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["listed".to_owned()]),
+        ..Default::default()
+    };
+    {
+        let mut state = session.state();
+        state.discovered_resources = contributed.clone();
+        state.skill_allow_list = Some(vec!["listed".to_owned()]);
+    }
+    let assert_old_generation_kept = || {
+        assert!(lock(&reasons).is_empty());
+        assert!(lock(&lifecycle).is_empty());
+        assert!(
+            session
+                .model_runtime()
+                .get_model("fixture", "old")
+                .is_some(),
+            "a failed reload keeps the running generation's providers"
+        );
+        assert!(old_runner.runtime.assert_active().is_ok());
+        let state = session.state();
+        assert_eq!(state.discovered_resources, contributed);
+        assert_eq!(
+            state.skill_allow_list.as_deref(),
+            Some(["listed".to_owned()].as_slice()),
+            "a failed reload keeps the skills hidden"
+        );
+    };
+
     // An npm source whose name climbs out of the package install root is refused while its path is
     // computed (no network, no npm), so the resource load fails before the replacement load and the
     // old extensions never shut down.
@@ -13249,18 +13286,17 @@ async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retr
     });
     let error = session.reload().await.expect_err("resource load fails");
     assert!(!error.is_empty());
-    assert!(lock(&reasons).is_empty());
-    assert!(lock(&lifecycle).is_empty());
-    assert!(
-        session
-            .model_runtime()
-            .get_model("fixture", "old")
-            .is_some(),
-        "a failed reload keeps the running generation's providers"
-    );
-    assert!(old_runner.runtime.assert_active().is_ok());
+    assert_old_generation_kept();
 
     session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs::default());
+    refuse_load.store(true, Ordering::SeqCst);
+    let error = session
+        .reload()
+        .await
+        .expect_err("the next generation fails to load");
+    assert!(error.contains("next generation refused"), "{error}");
+    assert_old_generation_kept();
+    refuse_load.store(false, Ordering::SeqCst);
     assert!(!session.reload().await.expect("reload").cancelled);
     assert_eq!(
         *lock(&lifecycle),
@@ -13277,6 +13313,30 @@ async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retr
     );
     assert!(old_runner.runtime.assert_active().is_err());
     session.dispose().await;
+}
+
+/// An abandoned prompt gives its claim back at the abort and unwinds later: by then another prompt may be starting.
+#[tokio::test]
+async fn an_abandoned_prompt_start_leaves_the_next_ones_claim_alone() {
+    let session = test_session();
+    let first = session.claim_prompt_start(&mut session.state());
+    assert!(session.release_prompt_start(first.id));
+    assert!(!session.state().prompt_start_pending);
+
+    let second = session.claim_prompt_start(&mut session.state());
+    assert!(!session.release_prompt_start(first.id));
+    session.end_prompt_start_hold(first.id);
+    drop(first);
+    {
+        let state = session.state();
+        assert!(state.prompt_start_pending);
+        assert!(state.prompt_start_hold.is_some());
+    }
+
+    drop(second);
+    let state = session.state();
+    assert!(!state.prompt_start_pending);
+    assert!(state.prompt_start_hold.is_none());
 }
 
 #[tokio::test]
