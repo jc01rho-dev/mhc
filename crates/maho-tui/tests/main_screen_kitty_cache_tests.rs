@@ -95,6 +95,15 @@ fn initial_lines(image: String) -> Vec<String> {
     lines
 }
 
+/// Changes a row above the viewport and inserts one there, which replays the scrollback. Appending
+/// at the bottom instead takes the scroll-region path (senpi `planViewportInsertScroll`) and leaves
+/// the rows above the viewport alone.
+fn grow_above_viewport(lines: &RefCell<Vec<String>>) {
+    let mut current = lines.borrow_mut();
+    current[0] = "top2".to_string();
+    current.insert(2, "inserted".to_string());
+}
+
 #[test]
 fn scrollback_replay_reuses_uploaded_kitty_images_and_recovers_after_enoent() {
     with_capabilities(
@@ -118,13 +127,8 @@ fn scrollback_replay_reuses_uploaded_kitty_images_and_recovers_after_enoent() {
                 terminal.out
             );
 
-            // Change rows above the viewport and grow the document, which replays the scrollback.
             let before = terminal.out.len();
-            {
-                let mut current = lines.borrow_mut();
-                current[0] = "top2".to_string();
-                current.push("line 10".to_string());
-            }
+            grow_above_viewport(&lines);
             base.do_render(&mut terminal);
             let replay = &terminal.out[before..];
             assert!(
@@ -180,11 +184,7 @@ fn scrollback_replay_retransmits_without_reuse_in_tmux_passthrough() {
             let mut terminal = RecordingTerminal::new(40, 6);
             base.do_render(&mut terminal);
             let before = terminal.out.len();
-            {
-                let mut current = lines.borrow_mut();
-                current[0] = "top2".to_string();
-                current.push("line 10".to_string());
-            }
+            grow_above_viewport(&lines);
             base.do_render(&mut terminal);
             let replay = &terminal.out[before..];
             assert!(
