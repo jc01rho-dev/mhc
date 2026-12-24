@@ -4,6 +4,14 @@ pub use maho_process_env::env_scrub::{
     EnvMap, engine_only_names, is_secret_key, scrub_secrets, set_engine_only_env, withhold_names,
     withhold_names_on, withhold_registered,
 };
+pub use maho_process_env::host_identity_env::{
+    HOST_CLEANUP_PATHS_ENV, HOST_DAEMON_DIR_ENV, HOST_EXPECTED_RUNTIME_BUILD_ID_ENV,
+    HOST_GENERATION_ENV, HOST_INSTANCE_ID_ENV, HOST_PUBLIC_SOCKET_ENV, HOST_SCRATCH_DIR_ENV,
+    HOST_STARTUP_EVENTS_ENV, HOST_WATCH_ENV_NAMES, HOST_WATCH_FD_ENV, HOST_WATCH_LIFETIME_FIFO_ENV,
+    HOST_WATCH_PPID_ENV, HOST_WATCH_PSTART_ENV, HOST_WATCH_PSTART_TICKS_ENV, INTERNAL_KEY_FD_ENV,
+    ORIGIN_HOST_INSTANCE_ENV, RPC_CLIENT_CAPABILITIES_ENV, SOCKET_SECRET_FILE_ENV,
+    child_environment_of, is_host_handoff_env_name, present_host_handoff_env_names,
+};
 
 #[cfg(test)]
 mod tests {

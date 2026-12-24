@@ -226,6 +226,8 @@ pub async fn execute_configured_bash_with_launch(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
     }
+    // senpi#5635: both PTY launch paths filter host hand-off variables and unset them explicitly.
+    super::spawn::withhold_host_handoff_env(&mut options);
     let mut options = options.size(
         dimension("cols", settings.default_cols as u16),
         dimension("rows", settings.default_rows as u16),

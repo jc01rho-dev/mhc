@@ -23,6 +23,8 @@ pub fn scrub_host_env(
     env: &mut std::collections::HashMap<String, String>,
     env_passthrough: Option<&[String]>,
 ) {
+    // senpi#5635: a host hand-off variable never reaches a model-run eval kernel.
+    maho_process_env::host_identity_env::child_environment_of(env);
     if let Some(passthrough) = env_passthrough {
         let mut scrubbed: std::collections::BTreeMap<_, _> = env.drain().collect();
         maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
@@ -209,6 +211,40 @@ impl WorkerHost {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_host_env;
+
+    /// senpi `kernel-host-handoff-env.test.ts` (senpi#5635): a kernel's environment drops the host's hand-off
+    /// names, carries the origin instead and keeps the rest, with or without secret scrubbing.
+    #[test]
+    fn a_kernel_environment_carries_the_origin_and_no_host_handoff() {
+        for passthrough in [None, Some(&[] as &[String])] {
+            let mut env = std::collections::HashMap::from(
+                [
+                    ("SENPI_RPC_HOST_DAEMON_DIR", "/synthetic/daemon"),
+                    ("SENPI_RPC_HOST_INSTANCE_ID", "synthetic-host"),
+                    ("SENPI_RPC_INTERNAL_KEY_FD", "5"),
+                    ("SENPI_RPC_CLIENT_CAPABILITIES", "extension_events"),
+                    ("ISSUE_5635_KEEP", "keep"),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+            );
+            scrub_host_env(&mut env, passthrough);
+            let mut left: Vec<_> = env.into_iter().collect();
+            left.sort();
+            assert_eq!(
+                left,
+                [
+                    ("ISSUE_5635_KEEP", "keep"),
+                    ("SENPI_RPC_ORIGIN_HOST_INSTANCE", "synthetic-host"),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            );
         }
     }
 }

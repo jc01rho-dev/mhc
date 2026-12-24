@@ -12900,6 +12900,9 @@ async fn run_socket_host(
     signals: HostShutdownSignals,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
+    crate::protocol_identity::publish_host_instance_id(
+        crate::protocol_identity::host_instance_id(),
+    );
     #[cfg(unix)]
     let path = crate::host_ensure::normalize_socket_path(&listen).to_owned();
     #[cfg(windows)]

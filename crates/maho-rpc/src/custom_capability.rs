@@ -127,7 +127,7 @@ pub const OWNER_MEMORY_REQUESTS: [&str; 3] = ["memory_receipts", "memory_forget"
 pub const MEMORY_UNAVAILABLE_ERROR_CODE: &str = "memory_unavailable";
 /// `account_reset`: reset one named account's local health, keeping its credentials (senpi#4879, senpi#5698).
 pub const ACCOUNT_RESET_CAPABILITY: &str = "account_reset";
-pub const RPC_CLIENT_CAPABILITIES_ENV: &str = "SENPI_RPC_CLIENT_CAPABILITIES";
+pub const RPC_CLIENT_CAPABILITIES_ENV: &str = maho_tools::env_scrub::RPC_CLIENT_CAPABILITIES_ENV;
 pub const DEFAULT_CUSTOM_EXTENSION_LABEL: &str = "custom UI component";
 
 pub fn parse_client_capabilities(value: Option<&str>) -> Vec<String> {

@@ -18,6 +18,9 @@ pub fn get_shell_env() -> BTreeMap<String, String> {
 pub fn get_user_shell_env() -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> =
         maho_tools::credential_proxy_holds::with_credential_proxy(maho_ext_api::process_env::vars());
+    // senpi#5635: a session command never inherits the host's hand-off variables; a published
+    // host instance remains visible through ORIGIN_HOST_INSTANCE.
+    maho_tools::env_scrub::child_environment_of(&mut env);
     maho_tools::env_scrub::withhold_registered(&mut env);
     let key = env
         .keys()

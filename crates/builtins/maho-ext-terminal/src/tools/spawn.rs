@@ -83,6 +83,9 @@ fn command_options_withholding(
     options.env = maho_core::utils::shell::get_shell_env()
         .into_iter()
         .collect();
+    // senpi#5635: host hand-off names never reach a session's terminal. Because a native PTY
+    // inherits the process environment, they must also be named for explicit removal.
+    withhold_host_handoff_env(&mut options);
     // senpi#7901: a native PTY backend starts its child from the real process environment, so an absent env
     // entry is not enough - every name the launch declared engine-only is unset explicitly.
     withhold_engine_only_env(&mut options, engine_only);
@@ -96,6 +99,25 @@ fn command_options_withholding(
 fn withhold_engine_only_env(options: &mut maho_pty::PtySessionOptions, names: &[String]) {
     options.env.retain(|(key, _)| !names.contains(key));
     options.env_remove.extend(names.iter().cloned());
+}
+
+/// senpi#5635/#7034: removes every host hand-off variable from a PTY child's environment and names for
+/// explicit removal every one the options, this process or its recorded environment writes hold.
+pub(super) fn withhold_host_handoff_env(options: &mut maho_pty::PtySessionOptions) {
+    let windows = cfg!(windows);
+    let inherited = std::env::vars_os().map(|(key, _)| key.to_string_lossy().into_owned());
+    let present = inherited
+        .chain(maho_ext_api::process_env::vars().into_keys())
+        .chain(options.env.iter().map(|(key, _)| key.clone()));
+    let names = maho_tools::env_scrub::present_host_handoff_env_names(present, windows);
+    options
+        .env
+        .retain(|(key, _)| !maho_tools::env_scrub::is_host_handoff_env_name(key, windows));
+    for name in names {
+        if !options.env_remove.contains(&name) {
+            options.env_remove.push(name);
+        }
+    }
 }
 pub fn describe_exit(exit: Option<&PtyExit>) -> Option<String> {
     let exit = exit?;
@@ -154,6 +176,34 @@ mod tests {
         assert!(path.split(delimiter).any(|entry| entry == bin));
         Ok(())
     }
+    /// senpi#5635/#7034: a PTY session never sees a host hand-off variable, including the
+    /// internal-key namespace and the `MAHO_` brand aliases.
+    #[test]
+    fn host_handoff_names_are_removed_and_unset_from_the_pty_child() {
+        let mut options = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
+        options.env = vec![
+            ("SENPI_RPC_HOST_GENERATION".to_owned(), "7".to_owned()),
+            ("SENPI_RPC_HOST_INSTANCE_ID".to_owned(), "host-1".to_owned()),
+            ("SENPI_RPC_INTERNAL_KEY_EXTRA".to_owned(), "9".to_owned()),
+            ("MAHO_RPC_HOST_DAEMON_DIR".to_owned(), "/daemon".to_owned()),
+            ("KEEP".to_owned(), "keep".to_owned()),
+        ];
+        withhold_host_handoff_env(&mut options);
+        assert_eq!(options.env, [("KEEP".to_owned(), "keep".to_owned())]);
+        for removed in [
+            "SENPI_RPC_HOST_GENERATION",
+            "SENPI_RPC_HOST_INSTANCE_ID",
+            "SENPI_RPC_INTERNAL_KEY_EXTRA",
+            "MAHO_RPC_HOST_DAEMON_DIR",
+        ] {
+            assert!(
+                options.env_remove.iter().any(|name| name == removed),
+                "{removed} must be unset explicitly: {:?}",
+                options.env_remove
+            );
+        }
+    }
+
     /// senpi#7901: a native PTY backend builds its child from the real process environment, so withholding a
     /// name from the options' env map cannot unset it; the options must also name it for removal.
     #[test]

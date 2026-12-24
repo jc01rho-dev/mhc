@@ -28,7 +28,8 @@ use std::{
 
 /// Set on a successor launched by an idle handover: the runtime it must report. A successor that computes
 /// another id exits before it listens, so the socket never moves to the wrong runtime.
-pub const EXPECTED_RUNTIME_BUILD_ID_ENV: &str = "SENPI_RPC_HOST_EXPECTED_RUNTIME_BUILD_ID";
+pub const EXPECTED_RUNTIME_BUILD_ID_ENV: &str =
+    maho_tools::env_scrub::HOST_EXPECTED_RUNTIME_BUILD_ID_ENV;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoverState {

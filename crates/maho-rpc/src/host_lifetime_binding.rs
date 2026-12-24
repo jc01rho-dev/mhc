@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 /// The FIFO path the supervisor passes to its host.
-pub const HOST_WATCH_LIFETIME_FIFO_ENV: &str = "SENPI_RPC_HOST_LIFETIME_FIFO";
+pub const HOST_WATCH_LIFETIME_FIFO_ENV: &str = maho_tools::env_scrub::HOST_WATCH_LIFETIME_FIFO_ENV;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LifetimeBinding {

@@ -94,6 +94,8 @@ impl CodemodeSessionManager {
             &std::env::vars().collect(),
             options.session_env.as_ref(),
         );
+        // senpi#5635: an eval kernel never inherits the host's hand-off variables.
+        maho_process_env::host_identity_env::child_environment_of(&mut environment);
         // senpi#7901: an eval kernel environment never carries a name the launch declared engine-only.
         maho_process_env::env_scrub::withhold_registered(&mut environment);
         // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the final eval kernel env after the overlay merge.

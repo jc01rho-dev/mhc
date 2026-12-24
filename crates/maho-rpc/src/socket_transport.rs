@@ -3,7 +3,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const SOCKET_SECRET_BYTES: usize = maho_socket_secret::SOCKET_SECRET_BYTES;
 pub const SOCKET_SECRET_SUFFIX: &str = ".secret";
-pub const SOCKET_SECRET_FILE_ENV: &str = "SENPI_RPC_SOCKET_SECRET_FILE";
+pub const SOCKET_SECRET_FILE_ENV: &str = maho_tools::env_scrub::SOCKET_SECRET_FILE_ENV;
 pub const SOCKET_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
 
 /// The supervisor's bound on its engine answering a client's challenge (senpi#7055). The supervisor's loop stays
