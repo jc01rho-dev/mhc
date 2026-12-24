@@ -1,6 +1,6 @@
 //! Port of omo-senpi `components/github-cli-reminder/detect.ts` at omo
-//! `f266518aa656bc0cd2ba5bf1bcfa2a673f36d94e` (v5.1.101): whether a tool call runs the `gh`
-//! executable itself.
+//! `c51872786ef640cf78891a02993d959c366bd72d` (v5.1.188): which tool call runs the `gh`
+//! executable itself and the typed github SDK call that replaces it.
 //!
 //! The shell parsing is the claim-receipt crate's ([`shell_segments`] and [`cell_command_lines`]),
 //! exactly as upstream imports `shellSegments` and `cellCommandLines` from that component, so a
@@ -27,6 +27,18 @@ static GITHUB_SKILL_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static SHELL_COMMAND_FLAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^-[a-z]*c$").expect("valid shell flag regex"));
 
+/// The sentinel replacement for a gh group without a mapped verb: the reminder still names the
+/// command but offers no typed call to replace it with.
+pub const GENERAL_GUIDANCE: &str = "__github_sdk_general__";
+
+/// Upstream `githubSdkGuidanceData`: the command the reminder names and the typed github SDK call
+/// that replaces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubSdkGuidanceData {
+    pub command: String,
+    pub replacements: Vec<String>,
+}
+
 fn is_shell_tool(tool_name: &str) -> bool {
     matches!(tool_name, "bash" | "powershell")
 }
@@ -47,6 +59,96 @@ fn is_wrapper(exe: &str) -> bool {
 
 fn is_shell(exe: &str) -> bool {
     matches!(exe, "bash" | "sh" | "zsh")
+}
+
+fn is_gh_only_command(command: &str) -> bool {
+    matches!(
+        command,
+        "alias" | "completion" | "config" | "extension" | "skill" | "copilot" | "agent-task"
+    )
+}
+
+fn is_gh_only_subcommand(command: &str, subcommand: &str) -> bool {
+    matches!(
+        (command, subcommand),
+        ("auth", "login")
+            | ("auth", "logout")
+            | ("auth", "refresh")
+            | ("auth", "switch")
+            | ("auth", "setup-git")
+            | ("auth", "token")
+            | ("repo", "set-default")
+            | ("codespace", "ssh")
+            | ("codespace", "cp")
+            | ("codespace", "code")
+            | ("codespace", "jupyter")
+            | ("codespace", "ports")
+            | ("codespace", "logs")
+            | ("codespace", "rebuild")
+            | ("attestation", "verify")
+            | ("release", "verify")
+            | ("release", "verify-asset")
+    )
+}
+
+fn is_general_sdk_group(group: &str) -> bool {
+    matches!(
+        group,
+        "pr" | "issue"
+            | "run"
+            | "workflow"
+            | "release"
+            | "repo"
+            | "search"
+            | "api"
+            | "label"
+            | "secret"
+            | "variable"
+    )
+}
+
+fn github_sdk_operation(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "pr view" => "client.pr.view({ repo, number })",
+        "pr checks" => "client.pr.checks({ repo, number })",
+        "pr list" => "client.pr.list({ repo })",
+        "pr create" => "client.pr.create({ repo, title, head })",
+        "pr merge" => "client.pr.merge({ repo, number, matchHeadSha })",
+        "pr comment" => "client.pr.comment({ repo, number, body })",
+        "pr edit" => "client.pr.edit({ repo, number })",
+        "pr ready" => "client.pr.ready({ repo, number })",
+        "pr diff" => "client.pr.diff({ repo, number })",
+        "pr close" => "client.pr.close({ repo, number })",
+        "pr review" => "client.pr.review({ repo, number, event })",
+        "issue view" => "client.issue.view({ repo, number })",
+        "issue list" => "client.issue.list({ repo })",
+        "issue create" => "client.issue.create({ repo, title })",
+        "issue comment" => "client.issue.comment({ repo, number, body })",
+        "issue edit" => "client.issue.edit({ repo, number })",
+        "issue close" => "client.issue.close({ repo, number })",
+        "run view" => "client.run.view({ repo, id })",
+        "run list" => "client.run.list({ repo })",
+        "run rerun" => "client.run.rerun({ repo, id })",
+        "run watch" => "client.run.wait({ repo, id })",
+        "run cancel" => "client.run.cancel({ repo, id })",
+        "run download" => "client.run.download({ repo, id })",
+        "workflow run" => "client.run.dispatch({ repo, workflow })",
+        "release view" => "client.release.view({ repo, tag })",
+        "release list" => "client.release.list({ repo })",
+        "release create" => "client.release.create({ repo, tag })",
+        "repo view" => "client.repo.view({ repo })",
+        "repo clone" => "client.repo.clone({ repo, dir })",
+        "search issues" => "client.search.issues({ repo, query, type: \"issue\" })",
+        "search prs" => "client.search.issues({ repo, query, type: \"pr\" })",
+        "search code" => "client.search.code({ repo, query })",
+        "api" => "client.api.rest({ path })",
+        "api graphql" => "client.api.graphql({ query, variables })",
+        "label list" => "client.label.list({ repo })",
+        "label create" => "client.label.create({ repo, name })",
+        "secret set" => "client.secret.set({ repo, name, value })",
+        "variable set" => "client.variable.set({ repo, name, value })",
+        _ => return None,
+    })
 }
 
 /// Upstream `basename`: everything after the last `/` or `\`.
@@ -77,12 +179,31 @@ fn skip_wrapper<'a>(exe: &str, argv: &'a [String]) -> &'a [String] {
     }
 }
 
-/// Upstream `argvRunsGh`: the first word that is neither an assignment, a shell keyword nor a
-/// wrapper decides the answer; a shell decides it by the script after its `-c` flag.
-fn argv_runs_gh(argv: &[String], depth: usize) -> bool {
+/// Upstream `ghOnly`: the first two words after `gh` with its flags skipped.
+fn gh_only(args: &[String]) -> bool {
+    let mut words = args.iter().filter(|arg| !arg.starts_with('-'));
+    let Some(command) = words.next() else {
+        return false;
+    };
+    let subcommand = words.next().map_or("", String::as_str);
+    is_gh_only_command(command) || is_gh_only_subcommand(command, subcommand)
+}
+
+/// Upstream `ghInvocationsInArgv`: the arguments of every `gh` invocation in one shell segment.
+///
+/// A deliberate token assignment (`GH_TOKEN=... gh ...`) hands a token to the skill's own SDK and
+/// never counts; the gh commands the github skill leaves to gh are skipped too.
+fn gh_invocations_in_argv(argv: &[String], depth: usize) -> Vec<Vec<String>> {
     let mut rest = argv;
+    let mut deliberate_identity = false;
     while let Some((word, tail)) = rest.split_first() {
-        if ASSIGNMENT.is_match(word) || is_shell_keyword(word) {
+        if ASSIGNMENT.is_match(word) {
+            deliberate_identity |=
+                word.starts_with("GH_TOKEN=") || word.starts_with("GITHUB_TOKEN=");
+            rest = tail;
+            continue;
+        }
+        if is_shell_keyword(word) {
             rest = tail;
             continue;
         }
@@ -96,50 +217,114 @@ fn argv_runs_gh(argv: &[String], depth: usize) -> bool {
                 .iter()
                 .enumerate()
                 .find(|(index, arg)| *index > 0 && SHELL_COMMAND_FLAG.is_match(arg));
-            let Some((index, _)) = flag else {
-                return false;
+            let Some(script) = flag.and_then(|(index, _)| rest.get(index + 1)) else {
+                return Vec::new();
             };
-            let Some(script) = rest.get(index + 1) else {
-                return false;
-            };
-            return depth < MAX_DEPTH && line_runs_gh_at(script, depth + 1);
+            if deliberate_identity || depth >= MAX_DEPTH {
+                return Vec::new();
+            }
+            return shell_segments(script)
+                .iter()
+                .flat_map(|nested| gh_invocations_in_argv(nested, depth + 1))
+                .collect();
         }
-        return exe == "gh" || exe == "gh.exe";
+        if exe != "gh" && exe != "gh.exe" {
+            return Vec::new();
+        }
+        let args = &rest[1..];
+        return if deliberate_identity || gh_only(args) {
+            Vec::new()
+        } else {
+            vec![args.to_vec()]
+        };
     }
-    false
+    Vec::new()
+}
+
+fn gh_invocations_in_line(line: &str, depth: usize) -> Vec<Vec<String>> {
+    if GITHUB_SKILL_PATH.is_match(line) {
+        return Vec::new();
+    }
+    shell_segments(line)
+        .iter()
+        .flat_map(|argv| gh_invocations_in_argv(argv, depth))
+        .collect()
+}
+
+fn tool_call_lines(tool_name: &str, input: &JsonValue) -> Vec<String> {
+    if is_shell_tool(tool_name) {
+        return input
+            .get("command")
+            .and_then(JsonValue::as_str)
+            .map(|command| vec![command.to_owned()])
+            .unwrap_or_default();
+    }
+    if tool_name == "eval"
+        && let Some(code) = input.get("code").and_then(JsonValue::as_str)
+    {
+        return cell_command_lines(code)
+            .into_iter()
+            .flat_map(|entry| entry.lines)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn tool_call_gh_invocations(tool_name: &str, input: &JsonValue) -> Vec<Vec<String>> {
+    tool_call_lines(tool_name, input)
+        .iter()
+        .flat_map(|line| gh_invocations_in_line(line, 0))
+        .collect()
 }
 
 /// Whether a shell command line runs the `gh` executable itself in any segment; a mention of `gh`
 /// never counts.
 #[must_use]
 pub fn line_runs_gh(line: &str) -> bool {
-    line_runs_gh_at(line, 0)
-}
-
-fn line_runs_gh_at(line: &str, depth: usize) -> bool {
-    if GITHUB_SKILL_PATH.is_match(line) {
-        return false;
-    }
-    shell_segments(line)
-        .iter()
-        .any(|argv| argv_runs_gh(argv, depth))
+    !gh_invocations_in_line(line, 0).is_empty()
 }
 
 /// Whether a bash/powershell command or an eval cell's shell strings ran `gh`.
 #[must_use]
 pub fn tool_call_runs_gh(tool_name: &str, input: &JsonValue) -> bool {
-    if is_shell_tool(tool_name) {
-        return input
-            .get("command")
-            .and_then(JsonValue::as_str)
-            .is_some_and(line_runs_gh);
+    !tool_call_gh_invocations(tool_name, input).is_empty()
+}
+
+/// Upstream `githubSdkGuidanceData`: the first `gh` invocation's command and the typed SDK call
+/// that replaces it. A group without a mapped verb still gets guidance if the group has an SDK
+/// surface, with [`GENERAL_GUIDANCE`] standing in for the operation.
+#[must_use]
+pub fn github_sdk_guidance_data(
+    tool_name: &str,
+    input: &JsonValue,
+) -> Option<GithubSdkGuidanceData> {
+    let invocations = tool_call_gh_invocations(tool_name, input);
+    let invocation = invocations.first()?;
+    let words: Vec<&str> = invocation
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let group = words.first().copied().unwrap_or("");
+    let key = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    if let Some(operation) = github_sdk_operation(&key) {
+        return Some(GithubSdkGuidanceData {
+            command: key,
+            replacements: vec![operation.to_owned()],
+        });
     }
-    if tool_name == "eval"
-        && let Some(code) = input.get("code").and_then(JsonValue::as_str)
-    {
-        return cell_command_lines(code)
-            .iter()
-            .any(|entry| entry.lines.iter().any(|line| line_runs_gh(line)));
+    if group == "api" {
+        return Some(GithubSdkGuidanceData {
+            command: group.to_owned(),
+            replacements: vec![
+                github_sdk_operation("api")
+                    .expect("api operation is mapped")
+                    .to_owned(),
+            ],
+        });
     }
-    false
+    is_general_sdk_group(group).then(|| GithubSdkGuidanceData {
+        command: group.to_owned(),
+        replacements: vec![GENERAL_GUIDANCE.to_owned()],
+    })
 }
