@@ -22,6 +22,8 @@ maho-ai = { path = "../../maho-ai" }
 maho-agent = { path = "../../maho-agent" }
 maho-core = { path = "../../maho-core" }
 maho-process-env = { path = "../../maho-process-env" }
+maho-support = { path = "../../maho-support" }
+maho-tools = { path = "../../maho-tools" }
 serde_path_to_error = "=0.1.20"
 tempfile = "=3.27.0"
 getrandom = "=0.4.2"
