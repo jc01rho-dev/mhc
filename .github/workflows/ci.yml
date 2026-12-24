@@ -40,8 +40,8 @@ jobs:
   # Runner slots, not run time, are the bottleneck here: the free-plan queue held
   # PR runs for an hour or more (2026-12-14), and a job gated by `needs` waits for
   # a slot twice (once for deny/pins, again once they pass). So no job needs
-  # another; every job asks for its slot at once. Merge-queue runs (merge_group)
-  # only repeat the four required checks (build, clippy, deny, pins): the PR head
+  # another (except the seconds-long `tests`); every job asks for its slot at once. Merge-queue runs (merge_group)
+  # only repeat the required checks (build, clippy, deny, pins, and `tests` as a no-op): the PR head
   # already ran the tests and the push to main runs the full set again (and
   # saves the Rust caches, which only main may do).
   #
@@ -204,6 +204,23 @@ jobs:
       - name: disk usage
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
+
+  # Required check. GitHub counts a skipped job as passed, so a draft run's skipped `test` would let a
+  # PR merge untested in the seconds between "ready" and the full run. This job reports `tests` only
+  # for a run that had to test; other runs report another name, and the missing check blocks the merge.
+  tests:
+    name: ${{ (github.event.pull_request.draft || startsWith(github.ref, 'refs/heads/verify/quick/')) && 'tests-not-run' || 'tests' }}
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every test shard passed (or this run has none)
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test: $RESULT"
+          [[ $RESULT == success || $RESULT == skipped ]]
 
   macos:
     # Native runners bill at 10x (macOS) and 2x (Windows). A single PR round used to cost about

@@ -14,7 +14,7 @@ scripts/gh-verify.sh --no-wait   # print the run URL and return
 
 - It snapshots HEAD plus staged, unstaged and untracked files into one commit with a temporary index; the local branch and working tree are untouched. It exits non-zero when any job fails and prints the failed step logs.
 - Fix compile and lint errors with `--quick` first: one job instead of twelve. The full run stays required before a merge.
-- A draft PR runs clippy and the light checks only; marking it ready (`gh pr ready`) starts the full run on the same head. Wait for that new run before merging: the draft run reports the tests as skipped.
+- A draft PR runs clippy and the light checks only; marking it ready (`gh pr ready`) starts the full run on the same head. The required `tests` check appears only in a run that ran the tests, so a draft run alone never makes the PR mergeable.
 - When clippy fails on a PR or a `verify/**` branch, it cancels the rest of the run. Fix clippy first; a cancelled test job says nothing about the tests.
 - CodeQL runs from `.github/workflows/codeql.yml`: Rust weekly on `main` (about 2.5 hours; on demand with `gh workflow run codeql.yml`), the other languages on every PR. Keep CodeQL default setup disabled in the repository settings, or GitHub rejects this workflow's uploads.
 - Pushes use the repo owner's gh account (`Indosaram`, the globally active gh account).
