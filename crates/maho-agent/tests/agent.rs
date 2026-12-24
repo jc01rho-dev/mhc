@@ -548,6 +548,46 @@ async fn steering_and_follow_ups_queued_before_a_prompt_reach_the_prompt_in_subm
     );
 }
 
+#[tokio::test]
+async fn a_claimed_run_takes_only_the_follow_ups_queued_at_its_claim_ahead_of_itself() {
+    let requests: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let stream_fn: StreamFn = Arc::new(move |_model, context, _options| {
+        recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(user_texts(context));
+        message_stream(assistant(vec![text_block("ok")], StopReason::Stop))
+    });
+    let agent = agent_with(stream_fn);
+    agent.follow_up(user_message("queued before the claim"));
+    let at_claim = agent.queued_messages(PendingQueue::FollowUp);
+    agent.follow_up(user_message("queued after the claim"));
+
+    agent
+        .prompt_ahead_of_later_follow_ups(AgentPromptInput::text("claimed prompt"), at_claim)
+        .await;
+
+    assert!(!agent.has_queued_messages());
+    assert_eq!(
+        *requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![
+            vec![
+                "queued before the claim".to_owned(),
+                "claimed prompt".to_owned(),
+            ],
+            vec![
+                "queued before the claim".to_owned(),
+                "claimed prompt".to_owned(),
+                "queued after the claim".to_owned(),
+            ],
+        ]
+    );
+}
+
 /// A queued-input port that writes what it claims, commits and releases to one log.
 struct LoggingPort {
     log: Arc<std::sync::Mutex<Vec<String>>>,

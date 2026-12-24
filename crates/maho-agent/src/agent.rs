@@ -274,6 +274,26 @@ impl PendingMessageQueue {
         self.messages.drain(..end).collect()
     }
 
+    /// `drain`, or with `only` every message it names, each name taking one; the rest keep their places.
+    fn drain_named(&mut self, only: Option<&Mutex<Vec<AgentMessage>>>) -> Vec<AgentMessage> {
+        let Some(only) = only else {
+            return self.drain();
+        };
+        let mut only = lock(only);
+        let (taken, kept) = std::mem::take(&mut self.messages)
+            .into_iter()
+            .partition(|message| {
+                if let Some(index) = only.iter().position(|named| named == message) {
+                    only.remove(index);
+                    true
+                } else {
+                    false
+                }
+            });
+        self.messages = kept;
+        taken
+    }
+
     fn peek(&self) -> Vec<AgentMessage> {
         let mut snapshot = Self {
             messages: self.messages.clone(),
@@ -1096,7 +1116,31 @@ impl Agent {
         }
         let messages = self.normalize_prompt_input(input);
         crate::heap_future::heap_future(|| {
-            self.run_prompt_messages(messages, PromptRunOptions::default())
+            self.run_prompt_messages(messages, PromptRunOptions::default(), None)
+        })
+        .await;
+    }
+
+    /// `prompt` for a run whose start was claimed earlier: of the queued follow-ups only `follow_ups_ahead`, the
+    /// ones already waiting at the claim, go ahead of it. Later ones wait for the run's follow-up polls, so they get
+    /// their own turn (senpi#9274). Steering is taken as in `prompt`.
+    pub async fn prompt_ahead_of_later_follow_ups(
+        &self,
+        input: AgentPromptInput,
+        follow_ups_ahead: Vec<AgentMessage>,
+    ) {
+        if lock(&self.inner.active_run).is_some() {
+            panic!(
+                "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
+            );
+        }
+        let messages = self.normalize_prompt_input(input);
+        crate::heap_future::heap_future(|| {
+            self.run_prompt_messages(
+                messages,
+                PromptRunOptions::default(),
+                Some(follow_ups_ahead),
+            )
         })
         .await;
     }
@@ -1238,13 +1282,18 @@ impl Agent {
         }
     }
 
-    async fn run_prompt_messages(&self, messages: Vec<AgentMessage>, options: PromptRunOptions) {
+    async fn run_prompt_messages(
+        &self,
+        messages: Vec<AgentMessage>,
+        options: PromptRunOptions,
+        follow_ups_ahead: Option<Vec<AgentMessage>>,
+    ) {
         self.run_with_lifecycle(|signal| {
             let messages = messages.clone();
             async move {
                 // Input queued before this prompt (a stopped or error-ended run left it) goes
                 // first, in submit order: steering, then follow-ups (senpi#6308).
-                let queued = match self.take_every_queued_message().await {
+                let queued = match self.take_every_queued_message(follow_ups_ahead).await {
                     Ok(queued) => queued,
                     Err(error) => {
                         let config = self.create_loop_config(options);
@@ -1625,17 +1674,19 @@ impl Agent {
             .map(crate::local_failure::local_failure_port)
     }
 
-    /// One drain of `queue`, claimed through the owner's port when there is one.
+    /// One drain of `queue`, claimed through the owner's port when there is one. `only` limits the drain to the
+    /// messages it names.
     async fn claim_queued_batch(
         &self,
         port: Option<&crate::local_failure::LocalFailurePort>,
         queue: PendingQueue,
+        only: Option<Arc<Mutex<Vec<AgentMessage>>>>,
     ) -> ClaimedBatch {
         let Some(port) = port else {
             let mut pending = lock(self.pending_queue(queue));
             return ClaimedBatch {
                 queue,
-                messages: pending.drain(),
+                messages: pending.drain_named(only.as_deref()),
                 generation: pending.clear_generation(),
             };
         };
@@ -1650,7 +1701,7 @@ impl Agent {
                 Arc::new(move || {
                     let mut pending = lock(agent.pending_queue(queue));
                     *lock(&drain_generation) = pending.clear_generation();
-                    pending.drain()
+                    pending.drain_named(only.as_deref())
                 }),
             )
             .await;
@@ -1725,7 +1776,7 @@ impl Agent {
         queue: PendingQueue,
     ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
         let port = self.local_queued_input_port();
-        let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+        let batch = self.claim_queued_batch(port.as_deref(), queue, None).await;
         self.commit_claimed_batches(port.as_deref(), vec![batch])
             .await
             .map(|committed| committed.messages)
@@ -1734,15 +1785,25 @@ impl Agent {
     /// Every message still queued when new input starts a run, steering first: it was submitted
     /// before that input, so the model reads it first (senpi#6308). Each queue drains whole,
     /// whatever its mode, so none of it lands behind the prompt. Every drain is claimed before any
-    /// commit, so a refused commit never strands input an earlier commit already consumed.
+    /// commit, so a refused commit never strands input an earlier commit already consumed. With
+    /// `follow_ups_ahead`, only those follow-ups are taken.
     async fn take_every_queued_message(
         &self,
+        follow_ups_ahead: Option<Vec<AgentMessage>>,
     ) -> Result<CommittedInput, crate::local_failure::LocalFailure> {
         let port = self.local_queued_input_port();
+        let follow_ups_ahead = follow_ups_ahead.map(|messages| Arc::new(Mutex::new(messages)));
         let mut batches = Vec::new();
         for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
-            while lock(self.pending_queue(queue)).has_items() {
-                let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+            let only = follow_ups_ahead
+                .as_ref()
+                .filter(|_| queue == PendingQueue::FollowUp);
+            while lock(self.pending_queue(queue)).has_items()
+                && only.is_none_or(|only| !lock(only).is_empty())
+            {
+                let batch = self
+                    .claim_queued_batch(port.as_deref(), queue, only.cloned())
+                    .await;
                 if batch.messages.is_empty() {
                     break;
                 }

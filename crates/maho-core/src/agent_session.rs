@@ -5700,6 +5700,11 @@ type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 struct WakeTurnClaim {
     ended: AtomicBool,
     joined: AtomicBool,
+    /// Set once the wake's own run starts.
+    started: AtomicBool,
+    /// The follow-ups already queued when the wake was claimed: only they go ahead of its run. Input that joined
+    /// the wake gets its turn after it.
+    follow_ups_ahead: Vec<AgentMessage>,
 }
 
 impl WakeTurnClaim {
@@ -26924,7 +26929,18 @@ impl AgentSession {
         {
             return None;
         }
-        let claim = Arc::new(WakeTurnClaim::default());
+        // The same wake claims again when its turn is admitted: until a run starts, the first claim's cut holds.
+        let active = self.state().active_wake_turn_claim.clone();
+        let follow_ups_ahead = match active.filter(|claim| !claim.started.load(Ordering::SeqCst)) {
+            Some(claim) => claim.follow_ups_ahead.clone(),
+            None => self
+                .agent
+                .queued_messages(maho_agent::types::PendingQueue::FollowUp),
+        };
+        let claim = Arc::new(WakeTurnClaim {
+            follow_ups_ahead,
+            ..Default::default()
+        });
         self.state().active_wake_turn_claim = Some(claim.clone());
         Some(WakeTurnGuard {
             session: self.clone(),
@@ -26991,7 +27007,7 @@ impl AgentSession {
             }
             return Ok(false);
         }
-        let _wake_turn = self.claim_wake_turn(&message.custom_type);
+        let wake_turn = self.claim_wake_turn(&message.custom_type);
         {
             let mut state = self.state();
             state.user_aborted = false;
@@ -27144,11 +27160,20 @@ impl AgentSession {
         }
         // Boxed: the agent run and its retry/compaction recovery futures are large enough that
         // holding them inline in this frame overflows a 2 MiB runtime thread stack.
-        Box::pin(
-            self.agent
-                .prompt(maho_agent::agent::AgentPromptInput::Messages(messages)),
-        )
-        .await;
+        let input = maho_agent::agent::AgentPromptInput::Messages(messages);
+        match &wake_turn {
+            Some(wake) => {
+                wake.claim.started.store(true, Ordering::SeqCst);
+                Box::pin(
+                    self.agent.prompt_ahead_of_later_follow_ups(
+                        input,
+                        wake.claim.follow_ups_ahead.clone(),
+                    ),
+                )
+                .await;
+            }
+            None => Box::pin(self.agent.prompt(input)).await,
+        }
         let finish_error = Box::pin(self.finish_provider_turn()).await.err();
         if finish_error.is_none() {
             self.flush_pending_bash_messages();
