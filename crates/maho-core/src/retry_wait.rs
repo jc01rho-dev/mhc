@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 const ERROR_CHARS: usize = 200;
+/// From here on a clock time says more than a count of seconds.
+pub const CLOCK_WAIT_MS: u64 = 60_000;
+
+/// `Waiting until 14:35` in local time for a wait of a minute or more (senpi#9495).
+pub fn waiting_until_text(delay_ms: u64, now_ms: i64) -> Option<String> {
+    if delay_ms < CLOCK_WAIT_MS {
+        return None;
+    }
+    let until_ms = now_ms.saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+    let until = chrono::DateTime::from_timestamp_millis(until_ms)?.with_timezone(&chrono::Local);
+    Some(format!("Waiting until {}", until.format("%H:%M")))
+}
 
 static RATE_LIMITED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -135,5 +147,23 @@ mod tests {
             1_700_000_002_500,
         );
         assert!(cleared_on_end.is_none());
+    }
+
+    #[test]
+    fn waiting_until_text_names_the_local_clock_from_a_minute_on() {
+        assert_eq!(waiting_until_text(59_999, 0), None);
+        let now = chrono::DateTime::from_timestamp_millis(0)
+            .expect("epoch")
+            .with_timezone(&chrono::Local)
+            .timestamp_millis();
+        let expected = chrono::DateTime::from_timestamp_millis(600_000)
+            .expect("until")
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        assert_eq!(
+            waiting_until_text(600_000, now),
+            Some(format!("Waiting until {expected}"))
+        );
     }
 }

@@ -80,7 +80,8 @@ use crate::utils::server_fallback_receipt::{
 };
 use crate::utils::tool_call_id::normalize_tool_call_id;
 use crate::utils::tool_choice_fallback::{
-    ForcedToolChoiceFailure, HttpFailure, send_with_forced_tool_choice_fallback_classified,
+    ForcedToolChoiceFailure, ForcedToolChoiceStreamTracking, HttpFailure,
+    record_forced_tool_choice_stream_error, send_with_forced_tool_choice_fallback_classified,
 };
 use crate::utils::tool_schema_compat::resolve_root_object_schema;
 use anthropic_web_search_expiry::{
@@ -3663,6 +3664,7 @@ async fn drive(
     options: &StreamOptions,
     state: &mut StreamState,
     sink: &AssistantMessageEventStream,
+    tracking: &mut ForcedToolChoiceStreamTracking,
 ) -> Result<(), AnthropicStreamError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
         context,
@@ -3804,6 +3806,8 @@ async fn drive(
         }
     };
     sent_model.clone_from(&prepared.sent_model);
+    tracking.sent_forced_tool_choice =
+        is_forced_anthropic_tool_choice(prepared.params.get("tool_choice"));
 
     options
         .request
@@ -3833,35 +3837,27 @@ async fn drive(
         {
             return Err(AnthropicStreamError::Message("Request was aborted".into()));
         }
-        let chunk = chunk.map_err(|error| AnthropicStreamError::Network {
-            message: error.to_string(),
-            timeout: false,
-        })?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                tracking.provider_stream_error = true;
+                return Err(AnthropicStreamError::Network {
+                    message: error.to_string(),
+                    timeout: false,
+                });
+            }
+        };
         // A keepalive frame carries no content, so it leaves no public event; counting the chunk
         // keeps the agent's idle bound from cancelling a stream the provider is still answering.
         sink.note_provider_chunk();
         for sse in decoder.push_bytes(&chunk) {
-            if let Some(event) = decode_anthropic_event(&sse)? {
-                options
-                    .observe_provider_stream_event(&event, model)
-                    .await
-                    .map_err(AnthropicStreamError::Message)?;
-                if is_anthropic_message_start(&event) {
-                    saw_message_start = true;
-                } else if is_anthropic_message_stop(&event) {
-                    saw_message_end = true;
-                }
-                handle_event(state, model, &event, &sent_model, sink)?;
-                if state.server_fallback_receipt.is_some()
-                    && state.abort_controller.signal().aborted()
-                {
-                    return finish_stream(state, options, sink, None);
-                }
-            }
-        }
-    }
-    for sse in decoder.finish() {
-        if let Some(event) = decode_anthropic_event(&sse)? {
+            let Some(event) = decode_anthropic_event(&sse).map_err(|error| {
+                tracking.provider_stream_error = true;
+                error
+            })?
+            else {
+                continue;
+            };
             options
                 .observe_provider_stream_event(&event, model)
                 .await
@@ -3871,8 +3867,37 @@ async fn drive(
             } else if is_anthropic_message_stop(&event) {
                 saw_message_end = true;
             }
-            handle_event(state, model, &event, &sent_model, sink)?;
+            handle_event(state, model, &event, &sent_model, sink).map_err(|error| {
+                tracking.provider_stream_error = true;
+                error
+            })?;
+            if state.server_fallback_receipt.is_some() && state.abort_controller.signal().aborted()
+            {
+                return finish_stream(state, options, sink, None);
+            }
         }
+    }
+    for sse in decoder.finish() {
+        let Some(event) = decode_anthropic_event(&sse).map_err(|error| {
+            tracking.provider_stream_error = true;
+            error
+        })?
+        else {
+            continue;
+        };
+        options
+            .observe_provider_stream_event(&event, model)
+            .await
+            .map_err(AnthropicStreamError::Message)?;
+        if is_anthropic_message_start(&event) {
+            saw_message_start = true;
+        } else if is_anthropic_message_stop(&event) {
+            saw_message_end = true;
+        }
+        handle_event(state, model, &event, &sent_model, sink).map_err(|error| {
+            tracking.provider_stream_error = true;
+            error
+        })?;
     }
 
     if options
@@ -3888,7 +3913,10 @@ async fn drive(
             "Anthropic stream ended before message_stop".into(),
         ));
     }
-    finish_stream(state, options, sink, None)
+    finish_stream(state, options, sink, None).map_err(|error| {
+        tracking.provider_stream_error = true;
+        error
+    })
 }
 
 fn map_retry_error(error: ProviderRetryError<AnthropicStreamError>) -> AnthropicStreamError {
@@ -3994,7 +4022,8 @@ async fn run_stream(
         abort_server_side_fallback: options.request.abort_server_side_fallback == Some(true),
     };
 
-    let outcome = drive(&model, &context, &options, &mut state, &sink).await;
+    let mut tracking = ForcedToolChoiceStreamTracking::default();
+    let outcome = drive(&model, &context, &options, &mut state, &sink, &mut tracking).await;
     combined.cleanup();
     if let Err(error) = outcome {
         strip_streaming_scratch(&mut state);
@@ -4009,13 +4038,21 @@ async fn run_stream(
             StopReason::Error
         };
         let mut error_message = error.to_string();
-        if error.status() == Some(429)
+        // When a 429 or 503 carries response headers, extract the server's retry-after hint and
+        // append the canonical marker so the orchestration layer can recover the full delay. A
+        // 503 names its wait only in the headers; its text is not rate-limit prose (senpi#9495).
+        let status = error.status();
+        if matches!(status, Some(429) | Some(503))
             && let Some(headers) = error.headers()
             && let Some(hint_ms) = extract_429_retry_after_ms(
                 &RetryHintInput {
                     status: Some(429),
                     headers: Some(headers),
-                    body_text: &error_message,
+                    body_text: if status == Some(429) {
+                        error_message.as_str()
+                    } else {
+                        ""
+                    },
                 },
                 None,
             )
@@ -4049,6 +4086,20 @@ async fn run_stream(
                 error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
                 now_ms(),
             );
+        if tracking.provider_stream_error {
+            let error_value = match &error {
+                AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref().cloned(),
+                AnthropicStreamError::Message(message) => {
+                    serde_json::from_str::<Value>(message).ok()
+                }
+                AnthropicStreamError::Network { .. } | AnthropicStreamError::Aborted => None,
+            };
+            record_forced_tool_choice_stream_error(
+                &mut state.output,
+                tracking.sent_forced_tool_choice,
+                error_value.as_ref(),
+            );
+        }
         let error_message =
             crate::utils::github_copilot_tool_limit::format_github_copilot_tool_limit_error(
                 &state.output,

@@ -1,6 +1,9 @@
 //! Port of senpi packages/ai/src/utils/tool-choice-fallback.ts.
 
-use crate::types::Model;
+use crate::types::{AssistantMessage, ContentBlock, Model, ProviderDiagnosticCategory, StopReason};
+use crate::utils::diagnostics::{
+    AssistantMessageDiagnostic, append_assistant_message_diagnostic, now_ms,
+};
 use futures::{Stream, StreamExt};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -131,6 +134,26 @@ impl From<HttpFailure> for ForcedToolChoiceFailure {
 static REFUSALS: LazyLock<Mutex<HashSet<[String; 4]>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// The wire target whose forced tool_choice refusal is remembered (senpi `ForcedToolChoiceTarget`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedToolChoiceTarget {
+    pub api: String,
+    pub provider: String,
+    pub base_url: String,
+    pub id: String,
+}
+
+impl ForcedToolChoiceTarget {
+    pub fn from_model(model: &Model) -> Self {
+        Self {
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            base_url: model.base_url.clone(),
+            id: model.id.clone(),
+        }
+    }
+}
+
 fn refusal_key(model: &Model) -> [String; 4] {
     [
         model.api.clone(),
@@ -145,6 +168,120 @@ pub fn has_refused_forced_tool_choice(model: &Model) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .contains(&refusal_key(model))
+}
+
+pub fn has_refused_forced_tool_choice_target(target: &ForcedToolChoiceTarget) -> bool {
+    REFUSALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&[
+            target.api.clone(),
+            target.provider.clone(),
+            target.base_url.clone(),
+            target.id.clone(),
+        ])
+}
+
+pub fn remember_forced_tool_choice_refusal_target(target: &ForcedToolChoiceTarget) {
+    REFUSALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert([
+            target.api.clone(),
+            target.provider.clone(),
+            target.base_url.clone(),
+            target.id.clone(),
+        ]);
+}
+
+/// Per-request stream error tracking the adapters carry from the sent params to their error path.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForcedToolChoiceStreamTracking {
+    pub sent_forced_tool_choice: bool,
+    pub provider_stream_error: bool,
+}
+
+/// Diagnostics stamped on a forced tool_choice stream error after content (senpi#9386).
+pub const FORCED_TOOL_CHOICE_STREAM_ERROR_DIAGNOSTIC: &str = "forced_tool_choice_stream_error";
+
+pub fn has_forced_tool_choice_stream_error(message: &AssistantMessage) -> bool {
+    message.diagnostics.as_ref().is_some_and(|diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == FORCED_TOOL_CHOICE_STREAM_ERROR_DIAGNOSTIC)
+    })
+}
+
+static NON_FORCED_TOOL_CHOICE_ERROR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:rate_limit_(?:error|exceeded)|usage_limit_(?:error|reached)|usage_not_included|insufficient_quota|exceeded_current_quota_error|authentication_error|invalid_api_key|permission_error|billing_error|context_length_exceeded)$").unwrap_or_else(|error| panic!("{error}"))
+});
+
+fn has_non_forced_tool_choice_error_token(error: Option<&Value>) -> bool {
+    let Some(error) = error else {
+        return false;
+    };
+    let nested = error.get("error");
+    [
+        error.get("type"),
+        error.get("code"),
+        nested.and_then(|nested| nested.get("type")),
+        nested.and_then(|nested| nested.get("code")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .any(|candidate| NON_FORCED_TOOL_CHOICE_ERROR_TOKEN.is_match(candidate))
+}
+
+/// `recordForcedToolChoiceStreamError` (senpi#9386): a forced request whose stream failed after
+/// partial non-tool content is a candidate for one unforced same-model retry.
+pub fn record_forced_tool_choice_stream_error(
+    output: &mut AssistantMessage,
+    sent_forced_tool_choice: bool,
+    error: Option<&Value>,
+) {
+    if !sent_forced_tool_choice || output.stop_reason != StopReason::Error {
+        return;
+    }
+    let category = output
+        .provider_diagnostic
+        .as_ref()
+        .map(|diagnostic| diagnostic.category);
+    if matches!(
+        category,
+        Some(
+            ProviderDiagnosticCategory::Network
+                | ProviderDiagnosticCategory::Auth
+                | ProviderDiagnosticCategory::Quota
+                | ProviderDiagnosticCategory::RateLimit
+                | ProviderDiagnosticCategory::ContextLimit
+        )
+    ) {
+        return;
+    }
+    if has_non_forced_tool_choice_error_token(error) {
+        return;
+    }
+    let has_non_tool_output = output
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Text(_) | ContentBlock::Thinking(_)));
+    let has_tool_call = output
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+    if !has_non_tool_output || has_tool_call {
+        return;
+    }
+    append_assistant_message_diagnostic(
+        &mut output.diagnostics,
+        AssistantMessageDiagnostic {
+            kind: FORCED_TOOL_CHOICE_STREAM_ERROR_DIAGNOSTIC.into(),
+            timestamp: now_ms(),
+            error: None,
+            details: None,
+        },
+    );
 }
 
 pub fn clear_forced_tool_choice_refusals() {
@@ -484,5 +621,91 @@ mod tests {
         params.insert("tool_choice".into(), Value::from("any"));
         params.insert("model".into(), Value::from("m"));
         assert_eq!(omit_tool_choice_param(&params).len(), 1);
+    }
+    fn stream_error(content: Vec<ContentBlock>, error: Option<Value>) -> AssistantMessage {
+        AssistantMessage {
+            error_cause: None,
+            prompt_cache_breakpoint: None,
+            prompt_cache_diagnostics: None,
+            thinking_level: None,
+            provider_diagnostic: None,
+            content,
+            api: "openai-responses".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            diagnostics: None,
+            usage: crate::types::Usage::default(),
+            stop_reason: StopReason::Error,
+            stop_details: None,
+            deferred: None,
+            error_message: Some(error.map_or_else(|| "stream failed".into(), |v| v.to_string())),
+            abort_source: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 0,
+            failure_source: None,
+            credential_served_recently: None,
+            timing: None,
+        }
+    }
+
+    #[test]
+    fn forced_stream_error_is_recorded_only_after_partial_non_tool_output() {
+        let mut output = stream_error(vec![ContentBlock::text("partial")], None);
+        record_forced_tool_choice_stream_error(&mut output, true, None);
+        assert!(has_forced_tool_choice_stream_error(&output));
+
+        let mut unforced = stream_error(vec![ContentBlock::text("partial")], None);
+        record_forced_tool_choice_stream_error(&mut unforced, false, None);
+        assert!(!has_forced_tool_choice_stream_error(&unforced));
+
+        let mut no_output = stream_error(Vec::new(), None);
+        record_forced_tool_choice_stream_error(&mut no_output, true, None);
+        assert!(!has_forced_tool_choice_stream_error(&no_output));
+
+        let mut tool_call = stream_error(
+            vec![
+                ContentBlock::text("partial"),
+                ContentBlock::ToolCall(crate::types::ToolCall::default()),
+            ],
+            None,
+        );
+        record_forced_tool_choice_stream_error(&mut tool_call, true, None);
+        assert!(!has_forced_tool_choice_stream_error(&tool_call));
+    }
+
+    #[test]
+    fn forced_stream_error_excludes_rate_limit_and_usage_limit_errors() {
+        let mut rate_limit = stream_error(vec![ContentBlock::text("partial")], None);
+        rate_limit.provider_diagnostic = Some(crate::types::ProviderDiagnostic {
+            category: ProviderDiagnosticCategory::RateLimit,
+            http_status: Some(429),
+            code: None,
+            evidence: crate::types::ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at: None,
+            account_pool: None,
+        });
+        record_forced_tool_choice_stream_error(&mut rate_limit, true, None);
+        assert!(!has_forced_tool_choice_stream_error(&rate_limit));
+
+        let usage_body =
+            serde_json::json!({"error":{"type":"usage_limit_reached","message":"limit"}});
+        let mut usage_limit = stream_error(
+            vec![ContentBlock::text("partial")],
+            Some(usage_body.clone()),
+        );
+        record_forced_tool_choice_stream_error(&mut usage_limit, true, Some(&usage_body));
+        assert!(!has_forced_tool_choice_stream_error(&usage_limit));
+
+        let server_body = serde_json::json!({"error":{"type":"server_error","message":"boom"}});
+        let mut upstream_server = stream_error(
+            vec![ContentBlock::text("partial")],
+            Some(server_body.clone()),
+        );
+        record_forced_tool_choice_stream_error(&mut upstream_server, true, Some(&server_body));
+        assert!(has_forced_tool_choice_stream_error(&upstream_server));
     }
 }

@@ -486,6 +486,23 @@ pub fn retry_fallback_error(value: Option<&Value>) -> Option<String> {
     {
         return Some(shape);
     }
+    // senpi#9073: `retryReasons` narrows which failures may switch models; an unknown reason is refused.
+    if let Some(reasons) = record.get("retryReasons")
+        && (!reasons.is_array()
+            || reasons.as_array().is_some_and(|reasons| {
+                reasons.len() > 3
+                    || reasons.iter().any(|reason| {
+                        !reason.as_str().is_some_and(|reason| {
+                            matches!(reason, "rate_limit" | "overloaded" | "server_error")
+                        })
+                    })
+            }))
+    {
+        return Some(
+            "retryFallback.retryReasons must list rate_limit, overloaded or server_error."
+                .to_owned(),
+        );
+    }
     let Some(chains) = record.get("fallbackChains").and_then(Value::as_object) else {
         return Some(shape);
     };
@@ -914,6 +931,38 @@ mod tests {
         }
         assert!(session_context_error(Some(&json!({"effect_tools":"allow"}))).is_some());
     }
+    /// senpi#9073: `retryFallback.retryReasons` accepts only the three known reasons.
+    #[test]
+    fn retry_fallback_retry_reasons_are_validated() {
+        let base = json!({
+            "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+        });
+        assert_eq!(retry_fallback_error(Some(&base)), None);
+        let mut valid = base.clone();
+        valid["retryReasons"] = json!(["rate_limit", "overloaded", "server_error"]);
+        assert_eq!(retry_fallback_error(Some(&valid)), None);
+        let mut empty = base.clone();
+        empty["retryReasons"] = json!([]);
+        assert_eq!(retry_fallback_error(Some(&empty)), None);
+        for reasons in [
+            json!(["anything"]),
+            json!(["rate_limit", "rate_limit", "overloaded", "server_error"]),
+            json!("rate_limit"),
+            json!([1]),
+        ] {
+            let mut bad = base.clone();
+            bad["retryReasons"] = reasons.clone();
+            assert_eq!(
+                retry_fallback_error(Some(&bad)).as_deref(),
+                Some(
+                    "retryFallback.retryReasons must list rate_limit, overloaded or server_error."
+                ),
+                "{reasons}"
+            );
+        }
+    }
+
     #[test]
     fn open_failures_carry_the_typed_policy_code() {
         assert_eq!(

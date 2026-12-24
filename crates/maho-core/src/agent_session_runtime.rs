@@ -298,8 +298,8 @@ impl PartialEq for AgentSessionLaunchProfile {
     }
 }
 
-/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains, modelConfigFallback }` on the
-/// session's settings as an in-memory override that is never written to a settings file.
+/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains, modelConfigFallback,
+/// retryReasons }` on the session's settings as an in-memory override that is never written to a settings file.
 pub fn apply_retry_fallback_profile(
     settings: &mut crate::settings_manager::SettingsManager,
     profile: &serde_json::Value,
@@ -319,6 +319,15 @@ pub fn apply_retry_fallback_profile(
             model_config_fallback.clone(),
         );
     }
+    // senpi#9073: an omitted `retryReasons` clears any host value, so the session keeps the usual fallback
+    // policy instead of inheriting another session's restriction.
+    retry.insert(
+        "retryReasons".to_owned(),
+        profile
+            .get("retryReasons")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    );
     settings.apply_overrides(&serde_json::Map::from_iter([(
         "retry".to_owned(),
         serde_json::Value::Object(retry),
@@ -2332,6 +2341,61 @@ mod tests {
             assert!(runtime.new_session(Default::default()).await.expect("new"));
             assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
         }
+        runtime.dispose().await;
+    }
+
+    /// senpi#9073: `set_retry_fallback` carries `retryReasons` into the session policy, an omitted list clears
+    /// a host setting, and a replacement session keeps the profile's restriction.
+    #[tokio::test]
+    async fn a_set_retry_fallback_profile_carries_and_clears_retry_reasons() {
+        use crate::retry_fallback::session_reasons::SessionRetryReason;
+        let (_dir, mut runtime) = runtime_fixture().await;
+        let host = serde_json::from_value::<crate::settings_manager::Settings>(
+            serde_json::json!({"retry": {"retryReasons": ["overloaded"]}}),
+        )
+        .expect("host settings");
+        runtime
+            .session()
+            .with_settings_manager_mut(|settings| {
+                settings.set(crate::settings_manager::SettingsScope::Global, &host)
+            })
+            .expect("host settings");
+        let resolved = |runtime: &AgentSessionRuntime| {
+            runtime.session().with_settings_manager(|settings| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(
+                    settings.get().get("retry"),
+                )
+                .retry_reasons
+            })
+        };
+        assert_eq!(
+            resolved(&runtime),
+            Some(vec![SessionRetryReason::Overloaded])
+        );
+        runtime.set_retry_fallback(&serde_json::json!({
+            "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            "retryReasons": ["rate_limit"],
+        }));
+        assert_eq!(
+            resolved(&runtime),
+            Some(vec![SessionRetryReason::RateLimit])
+        );
+        runtime.set_retry_fallback(&serde_json::json!({
+            "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+        }));
+        assert_eq!(resolved(&runtime), None);
+        runtime.set_retry_fallback(&serde_json::json!({
+            "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            "retryReasons": ["server_error"],
+        }));
+        assert!(runtime.new_session(Default::default()).await.expect("new"));
+        assert_eq!(
+            resolved(&runtime),
+            Some(vec![SessionRetryReason::ServerError])
+        );
         runtime.dispose().await;
     }
 

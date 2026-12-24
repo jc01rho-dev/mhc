@@ -52,6 +52,7 @@ mod tests {
         events: Vec<FallbackEvent>,
         revert_policy: FallbackRevertPolicy,
         model_config_fallback: bool,
+        retry_reasons: Option<Vec<super::super::session_reasons::SessionRetryReason>>,
         /// `(level, event, selector)` for every decision line the controller wrote.
         logs: Vec<(FallbackLogLevel, String, Option<String>)>,
         pause_switch: Option<tokio::sync::oneshot::Sender<()>>,
@@ -63,6 +64,7 @@ mod tests {
                 chains: self.chains.clone(),
                 revert_policy: self.revert_policy,
                 model_config_fallback: self.model_config_fallback,
+                retry_reasons: self.retry_reasons.clone(),
             }
         }
         fn models(&self) -> Vec<Model> {
@@ -121,6 +123,7 @@ mod tests {
             events: Vec::new(),
             revert_policy: policy,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
         };
@@ -604,6 +607,7 @@ mod tests {
             events: Vec::new(),
             revert_policy: FallbackRevertPolicy::Turn,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
         };
@@ -1014,6 +1018,18 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         model_config: bool,
         failure_observed: bool,
     ) -> Result<bool, String> {
+        // senpi controller.ts `tryFallback` (senpi#9073): a session's fallback reasons narrow which failures
+        // may change models. Billing and model configuration hops are never admitted by a reasons list.
+        if let Some(reasons) = self.deps.settings().retry_reasons
+            && (reason == FallbackReason::Billing
+                || model_config
+                || !super::session_reasons::permits_session_fallback(
+                    &reasons,
+                    failure.error_message,
+                ))
+        {
+            return Ok(false);
+        }
         let config_failed_model = model_config
             .then(|| {
                 self.deps

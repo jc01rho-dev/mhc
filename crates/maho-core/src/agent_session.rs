@@ -1111,6 +1111,11 @@ struct AgentSessionState {
     turn_index: u64,
     message_replacements: Vec<(AgentMessage, AgentMessage)>,
     retry_attempt: u32,
+    /// Attempt time spent on the current same-model retry sequence and the rung (model and thinking
+    /// level) it ran on (senpi#9420).
+    same_model_attempt_time_ms: f64,
+    same_model_attempt_selector: Option<String>,
+    same_model_attempt_started_at: Option<f64>,
     /// senpi `_modelConfigErrors`: one `model_config_error` warning per model and session (senpi#4282).
     model_config_errors: crate::retry_fallback::model_config_error::ModelConfigErrorReporter,
     retry_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -1957,6 +1962,10 @@ pub struct AgentSessionInner {
     probe_scheduler: Mutex<crate::retry_fallback::probe_scheduler::ProbeBackScheduler>,
     /// senpi `_requestShapeRecovery`: one same-model recovery per request-shape failing streak.
     request_shape_recovery: Mutex<crate::retry_fallback::request_shape::RequestShapeRecovery>,
+    /// senpi `_forcedToolChoiceRecovery`: one unforced same-model retry after a forced tool_choice
+    /// stream error (senpi#9386).
+    forced_tool_choice_recovery:
+        Mutex<crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecovery>,
     /// senpi `_engineTurnHold`: the durable hold ledger. Lock order: hold, then `engine_turn_input`.
     engine_turn_hold: Arc<Mutex<crate::engine_turn_hold::EngineTurnHold>>,
     /// senpi `_policyRefusals`: consecutive policy refusals on one model (senpi#8003); two for different inputs
@@ -6061,6 +6070,9 @@ impl AgentSession {
             turn_index: 0,
             message_replacements: Vec::new(),
             retry_attempt: 0,
+            same_model_attempt_time_ms: 0.0,
+            same_model_attempt_selector: None,
+            same_model_attempt_started_at: None,
             model_config_errors: Default::default(),
             retry_abort_controller: None,
             user_aborted: false,
@@ -6265,6 +6277,7 @@ impl AgentSession {
                     crate::retry_fallback::probe_scheduler::ProbeBackScheduler::default(),
                 ),
                 request_shape_recovery: Mutex::new(Default::default()),
+                forced_tool_choice_recovery: Mutex::new(Default::default()),
                 engine_turn_hold,
                 policy_refusals: Mutex::new(Default::default()),
                 engine_turn_release: crate::engine_turn_release::EngineTurnRelease::new(),
@@ -6470,6 +6483,8 @@ impl AgentSession {
         );
 
         session.install_after_tool_call_hook();
+        session.install_agent_prepare_request();
+        session.install_forced_tool_choice_payload_hook();
         let weak = Arc::downgrade(&session.inner);
         session
             .external_admission
@@ -6544,6 +6559,11 @@ impl AgentSession {
         // where it is built (`secret_scrub_messages`), for every request rather than only this event's path.
         self.secret_scrub.scrub_agent_event(&mut event);
         let mut recovery = self.observe_recovery(&event);
+        if let AgentEvent::MessageEnd { message } = &event
+            && let Some(assistant) = message.as_assistant()
+        {
+            self.note_model_attempt_ended(assistant);
+        }
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
             let id = uuid::Uuid::new_v4();
             self.state().messages_awaiting_persistence.push((
@@ -6765,6 +6785,7 @@ impl AgentSession {
             && message.role() == "user"
         {
             self.state().overflow_recovery_rungs = 0;
+            lock(&self.forced_tool_choice_recovery).reset();
             // A new turn starts a new episode: the previous refusal's code and instant no longer describe it.
             self.clear_usage_limit_refusal();
             self.state().fallback_unavailable_emitted = false;
@@ -7123,6 +7144,11 @@ impl AgentSession {
             {
                 // An answered turn ends the refusal streak and lifts its hold (senpi#8003).
                 self.clear_blocked_by_history();
+                let answered_model = self
+                    .model_runtime()
+                    .get_model(&assistant.provider, &assistant.model)
+                    .unwrap_or_else(|| self.model());
+                lock(&self.forced_tool_choice_recovery).record_success(Some(&answered_model));
                 if assistant.stop_reason != StopReason::Length {
                     self.state().overflow_recovery_rungs = 0;
                 }
@@ -12767,6 +12793,15 @@ impl AgentSession {
         if self.pending_model_switch().is_some() {
             return Ok(());
         }
+        let provider_spent = self
+            .retry_fallback
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(|controller| controller.is_provider_spent(&model.provider));
+        if provider_spent {
+            lock(&self.forced_tool_choice_recovery).reset();
+        }
         let (error_message, resets_at) = {
             let mut guard = self.retry_fallback.lock().await;
             let Some(controller) = guard.as_mut() else {
@@ -13842,6 +13877,116 @@ impl AgentSession {
         state.probe_phase = crate::retry_fallback::hint_policy::ProbePhase::Idle;
         state.hint_deadline_ms = None;
         state.cumulative_hinted_wait_ms = 0.0;
+        state.same_model_attempt_time_ms = 0.0;
+    }
+
+    /// Gives the next failure a full same-model wait budget (senpi#9420). An attempt already in
+    /// flight keeps its start time, so a reset that lands after its request began still counts its
+    /// duration.
+    fn reset_same_model_attempt_time(&self) {
+        self.state().same_model_attempt_time_ms = 0.0;
+    }
+
+    /// Starts a provider attempt on the current rung (senpi#9420). A retry of the same rung keeps
+    /// the accumulated attempt time; another model or thinking level, or a completed exchange,
+    /// starts a fresh sequence.
+    fn note_model_request_started(&self, model: &Model, thinking_level: ModelThinkingLevel) {
+        let selector = crate::retry_fallback::chains::format_selector(model, Some(thinking_level));
+        let now = self.fallback_now();
+        let mut state = self.state();
+        if state.retry_attempt == 0
+            || state.same_model_attempt_selector.as_deref() != Some(selector.as_str())
+        {
+            state.same_model_attempt_time_ms = 0.0;
+            state.same_model_attempt_selector = Some(selector);
+        }
+        state.same_model_attempt_started_at = Some(now);
+    }
+
+    /// Adds the failed attempt's duration to the same-model sequence (senpi#9420). Retry backoff
+    /// sleeps are not attempt time: the wait budget measures provider attempts, not the bounded
+    /// retry delays between them.
+    fn note_model_attempt_ended(&self, message: &maho_ai::types::AssistantMessage) {
+        let now = self.fallback_now();
+        let mut state = self.state();
+        let Some(started_at) = state.same_model_attempt_started_at.take() else {
+            return;
+        };
+        if message.stop_reason != StopReason::Error {
+            return;
+        }
+        state.same_model_attempt_time_ms += now - started_at;
+    }
+
+    fn same_model_retry_budget_exhausted(&self) -> bool {
+        let budget_ms =
+            self.with_settings_manager(|manager| manager.get_same_model_retry_budget_ms());
+        budget_ms > 0.0 && self.state().same_model_attempt_time_ms >= budget_ms
+    }
+
+    /// Whether the next failure leaves this model although its retry count has room: its failed
+    /// attempts spent `retry.maxSameModelWaitMs` and a fallback candidate is available
+    /// (senpi#9420).
+    async fn wait_budget_calls_for_fallback(&self) -> bool {
+        self.same_model_retry_budget_exhausted() && self.can_try_fallback().await
+    }
+
+    /// Route each provider request through the wait-budget clock (senpi#9420), keeping any
+    /// prepare-request callback the agent already carried.
+    fn install_agent_prepare_request(&self) {
+        let previous = self.agent.prepare_request();
+        let weak = Arc::downgrade(&self.inner);
+        self.agent
+            .set_prepare_request(Some(Arc::new(move |request, signal| {
+                let previous = previous.clone();
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let previous_update = match previous {
+                        Some(previous) => previous(request.clone(), signal.clone()).await,
+                        None => None,
+                    };
+                    if let Some(inner) = weak.upgrade() {
+                        let session = AgentSession { inner };
+                        let model = previous_update
+                            .as_ref()
+                            .and_then(|update| update.model.clone())
+                            .unwrap_or_else(|| request.model.clone());
+                        let thinking = previous_update
+                            .as_ref()
+                            .and_then(|update| update.thinking_level)
+                            .unwrap_or(request.thinking_level);
+                        session.note_model_request_started(&model, thinking);
+                    }
+                    previous_update
+                })
+            })));
+    }
+
+    /// Route every request payload through the forced tool_choice recovery (senpi#9386), keeping
+    /// any payload hook the agent already carried.
+    fn install_forced_tool_choice_payload_hook(&self) {
+        let previous = self.agent.on_payload();
+        let weak = Arc::downgrade(&self.inner);
+        self.agent
+            .set_on_payload(Some(Arc::new(move |payload, model, metadata| {
+                let next = previous
+                    .as_ref()
+                    .and_then(|hook| hook(payload, model, metadata));
+                let value = next.unwrap_or_else(|| payload.clone());
+                let Some(inner) = weak.upgrade() else {
+                    return Some(value);
+                };
+                let session = AgentSession { inner };
+                Some(lock(&session.forced_tool_choice_recovery).strip_payload(value, Some(model)))
+            })));
+    }
+
+    fn forced_tool_choice_decision(
+        &self,
+        message: &maho_ai::types::AssistantMessage,
+    ) -> crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision {
+        let model = self.model();
+        lock(&self.forced_tool_choice_recovery).decide(message, Some(&model), false)
     }
 
     pub fn fallback_validation_warnings(&self) -> &[String] {
@@ -13913,6 +14058,11 @@ impl AgentSession {
             return false;
         }
         let turn_max_retries = profile.turn.max_retries;
+        if self.forced_tool_choice_decision(message)
+            == crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision::Recover
+        {
+            return true;
+        }
         let retryable_error = self.is_retryable_error(message);
         // The predictor agrees with the agent_end handler: a local failure never retries (senpi#3890).
         if Self::is_local_failure(message) {
@@ -13943,7 +14093,9 @@ impl AgentSession {
             // never retried - the turn ends and the next message is judged fresh.
             return false;
         }
-        if retry_attempt.saturating_add(1) > turn_max_retries {
+        if retry_attempt.saturating_add(1) > turn_max_retries
+            || self.wait_budget_calls_for_fallback().await
+        {
             return self.can_try_fallback().await;
         }
         let error_message = message
@@ -13954,10 +14106,11 @@ impl AgentSession {
         let Some(provider_delay_ms) = self.get_provider_retry_delay_ms(error_message) else {
             return true;
         };
+        let max_retry_delay_ms = self.with_settings_manager(|manager| {
+            manager.get_provider_retry_settings().max_retry_delay_ms
+        });
         if provider_delay_ms
-            <= self.with_settings_manager(|manager| {
-                manager.get_provider_retry_settings().max_retry_delay_ms
-            })
+            <= max_retry_delay_ms.max(crate::retry_fallback::hint_policy::NO_FALLBACK_WAIT_LIMIT_MS)
         {
             return true;
         }
@@ -13986,9 +14139,11 @@ impl AgentSession {
             return false;
         }
         let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(message);
-        (self.request_shape_decision(message)
-            == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
-            && self.is_retryable_error(message))
+        self.forced_tool_choice_decision(message)
+            == crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision::Recover
+            || (self.request_shape_decision(message)
+                == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
+                && self.is_retryable_error(message))
             || maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe)
             || maho_ai::utils::overflow::is_cursor_quota_resource_exhausted(
                 &probe,
@@ -14206,6 +14361,46 @@ impl AgentSession {
     }
 
     /// `_terminalFailureText`: user-facing text for a turn that is really over.
+    /// The ceiling on one agent-level wait: an explicitly configured `retry.maxAgentDelayMs` wins,
+    /// then a profile's own override-mode turn ceiling (`None` is explicitly uncapped, as
+    /// kimi-code declares), then the settings default, raised to `server_wait_ms` when the caller
+    /// serves a wait the server named (senpi#9495).
+    fn agent_delay_ceiling_ms(
+        &self,
+        profile: &maho_ai::utils::retry_profile::types::RetryPolicyProfile,
+        settings_ceiling_ms: u64,
+        server_wait_ms: u64,
+    ) -> Option<u64> {
+        if self.with_settings_manager(|manager| manager.is_retry_max_agent_delay_ms_configured()) {
+            return Some(settings_ceiling_ms);
+        }
+        match &profile.turn.server_hint {
+            maho_ai::utils::retry_profile::types::RetryServerHintPolicy::Override {
+                ceiling,
+                ..
+            } => ceiling.max_delay_ms,
+            maho_ai::utils::retry_profile::types::RetryServerHintPolicy::Tiered { .. } => {
+                Some(settings_ceiling_ms.max(server_wait_ms))
+            }
+        }
+    }
+
+    /// The final error of a turn that will not sleep through the wait a server named: how long,
+    /// and until when (senpi#9495).
+    fn refused_wait_text(&self, wait_ms: f64, provider_error: Option<&str>) -> String {
+        let until_ms = self.fallback_now() as i64 + wait_ms as i64;
+        let until = chrono::DateTime::from_timestamp_millis(until_ms)
+            .unwrap_or_default()
+            .with_timezone(&chrono::Local)
+            .format("%b %-d, %Y, %-I:%M %p %Z")
+            .to_string();
+        format!(
+            "The provider asked to wait {}s (until {until}) before the next request, and no fallback model can take the turn. Wait until then, or choose another model. Provider error: {}",
+            (wait_ms / 1000.0).ceil() as u64,
+            provider_error.unwrap_or("none")
+        )
+    }
+
     async fn terminal_failure_text(
         &self,
         message: &maho_ai::types::AssistantMessage,
@@ -15136,8 +15331,7 @@ impl AgentSession {
     /// with an error the retry loop did not take over (no longer retryable, overflow, user abort)
     /// still closes the retry episode; without it the TUI keeps showing "Retrying (n/m)".
     fn end_unhandled_retry(&self) {
-        let attempt = self.state().retry_attempt;
-        if attempt == 0 {
+        if self.state().retry_attempt == 0 {
             return;
         }
         let Some(final_error) = self
@@ -15146,13 +15340,20 @@ impl AgentSession {
         else {
             return;
         };
+        self.emit(self.take_retry_failure(final_error));
+    }
+
+    /// senpi `_takeRetryFailure`: ends the retry episode once, resetting the attempt and hint
+    /// state so a rejected admission never spends the next turn's budget (senpi#9239).
+    fn take_retry_failure(&self, final_error: String) -> AgentSessionEvent {
+        let attempt = self.state().retry_attempt;
         self.state().retry_attempt = 0;
         self.reset_hint_tier_state();
-        self.emit(AgentSessionEvent::AutoRetryEnd {
+        AgentSessionEvent::AutoRetryEnd {
             success: false,
             attempt,
             final_error: Some(final_error),
-        });
+        }
     }
 
     /// The retry loop of senpi's `agent_end` handling.
@@ -15498,12 +15699,31 @@ impl AgentSession {
                     request_shape_recover = true;
                 }
             }
+            let mut forced_tool_choice_recover = false;
+            if !request_shape_recover
+                && !Self::is_local_failure(&message)
+                && !self.state().user_aborted
+                && self.with_settings_manager(|manager| {
+                    manager
+                        .get_value("retry")
+                        .and_then(|settings| settings.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                })
+                && self.forced_tool_choice_decision(&message)
+                    == crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision::Recover
+            {
+                forced_tool_choice_recover = true;
+            } else {
+                lock(&self.forced_tool_choice_recovery).clear_pending();
+            }
             // Reported whether or not a fallback hop then handled the turn: the route still does not serve the
             // model (senpi#8557).
             if crate::retry_fallback::model_config_error::is_model_config_failure(&message) {
                 self.report_model_config_error(&message);
             }
             if !request_shape_recover
+                && !forced_tool_choice_recover
                 && !heap_future(|| self.retry_can_admit_provider(&message)).await
             {
                 if let Some(error) = message.error_message.clone()
@@ -15642,15 +15862,6 @@ impl AgentSession {
             let profile = self.resolve_retry_profile();
             let max_attempts = profile.turn.max_retries;
             let base_delay = profile.turn.backoff.base_delay_ms;
-            let profile_cap = match &profile.turn.server_hint {
-                maho_ai::utils::retry_profile::types::RetryServerHintPolicy::Override {
-                    ceiling,
-                    ..
-                } => ceiling.max_delay_ms,
-                maho_ai::utils::retry_profile::types::RetryServerHintPolicy::Tiered { .. } => {
-                    Some(60_000)
-                }
-            };
             // The over-ceiling gate keys off `retry.provider.maxRetryDelayMs`; a profile's override-mode
             // ceiling owns it instead (`null` bypasses the gate). `cap` stays the final per-wait clamp.
             let max_retry_delay_ms = self.with_settings_manager(|manager| {
@@ -15666,11 +15877,10 @@ impl AgentSession {
                 }
             }
             .unwrap_or(u64::MAX);
-            let cap = settings
+            let settings_ceiling_ms = settings
                 .get("maxAgentDelayMs")
                 .and_then(Value::as_u64)
-                .or(profile_cap)
-                .unwrap_or(u64::MAX);
+                .unwrap_or(maho_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS);
             let error = if request_shape_recover {
                 crate::retry_fallback::request_shape::REQUEST_SHAPE_RECOVERY_NOTE.to_owned()
             } else {
@@ -15688,6 +15898,9 @@ impl AgentSession {
                     Some(self.fallback_now() as i64),
                 )
             });
+            let cap = self
+                .agent_delay_ceiling_ms(&profile, settings_ceiling_ms, hint.unwrap_or(0))
+                .unwrap_or(u64::MAX);
             let refusal = maho_ai::utils::stop_details::is_classifier_refusal(&message);
             if refusal {
                 // senpi agent-session.ts (senpi#7989): a policy refusal ends the turn. It is neither
@@ -15716,6 +15929,14 @@ impl AgentSession {
             let transient = !quota_exhausted
                 && (maho_ai::utils::retry::is_retryable_assistant_error(&message)
                     || maho_ai::utils::retry::is_provider_timeout_error(&message));
+            let same_model_immediate = forced_tool_choice_recover;
+            if same_model_immediate {
+                // senpi `_handleRetryableError`: the immediate retry seeds the counter at 1 and the
+                // shared increment below makes this attempt 2, so an unforced failure on the retry
+                // spends the second retry slot (senpi#9386).
+                self.state().retry_attempt = 1;
+                self.reset_hint_tier_state();
+            }
             let attempt = self.state().retry_attempt.saturating_add(1);
             if same_model_remint && attempt > max_attempts {
                 self.state().retry_attempt = 0;
@@ -15764,15 +15985,25 @@ impl AgentSession {
                     hint_delay = Some(result.delay_ms as u64);
                 }
             }
-            let needs_fallback = !same_model_remint
-                && (refusal
-                    || !transient
-                    || attempt > max_attempts
-                    || if tier_routed {
-                        hint_delay.is_none()
-                    } else {
-                        hint.is_some_and(|hint| hint > effective_max_retry_delay_ms)
-                    });
+            let wait_budget_calls_for_fallback = !same_model_immediate
+                && !same_model_remint
+                && self.wait_budget_calls_for_fallback().await;
+            let needs_fallback = if same_model_immediate {
+                // The forced-choice recovery retry is never a transient/hard-error fallback itself:
+                // it stays on the model until its own attempt budget runs out.
+                attempt > max_attempts
+            } else {
+                !same_model_remint
+                    && (refusal
+                        || !transient
+                        || attempt > max_attempts
+                        || wait_budget_calls_for_fallback
+                        || if tier_routed {
+                            hint_delay.is_none()
+                        } else {
+                            hint.is_some_and(|hint| hint > effective_max_retry_delay_ms)
+                        })
+            };
             let mut switched = false;
             let mut same_model_native_recovery = false;
             let mut probe_selector = None;
@@ -15832,18 +16063,23 @@ impl AgentSession {
                     }
                 }
                 drop(controller);
+                if switched {
+                    self.reset_same_model_attempt_time();
+                }
                 let mut degraded_fail_hint_ms = None;
-                if !switched && tier_routed && attempt <= max_attempts && !refusal {
+                if !switched && tier_routed && !refusal {
                     match crate::retry_fallback::hint_policy::degrade_without_fallback(
-                        tier,
                         hint.map(|hint| hint as f64),
                         attempt,
                         base_delay,
-                        hint_settings.hinted_wait_cap_ms,
                     ) {
                         crate::retry_fallback::hint_policy::DegradedRateLimitAction::InTurn {
                             delay_ms,
-                        } => hint_delay = Some(delay_ms as u64),
+                        } => {
+                            if attempt <= max_attempts {
+                                hint_delay = Some(delay_ms as u64);
+                            }
+                        }
                         crate::retry_fallback::hint_policy::DegradedRateLimitAction::Fail {
                             hint_ms,
                         } => degraded_fail_hint_ms = Some(hint_ms),
@@ -15856,44 +16092,48 @@ impl AgentSession {
                         error
                     };
                     let previous_attempt = self.state().retry_attempt;
-                    let (attempt, final_error) = if let Some(hint_ms) = degraded_fail_hint_ms {
-                        // `_degradeRateLimitedWithoutFallback`: tier3 waits stay terminal, naming the wait.
-                        (
+                    let mut terminal: Option<(u32, Option<String>)> = None;
+                    if let Some(hint_ms) = degraded_fail_hint_ms {
+                        terminal = Some((
                             previous_attempt,
-                            Some(format!(
-                                "Provider requested a {}s wait before retrying and no usable fallback model is available. {}",
-                                (hint_ms / 1000.0).ceil() as u64,
-                                message.error_message.as_deref().unwrap_or("")
-                            )),
-                        )
+                            Some(self.refused_wait_text(hint_ms, message.error_message.as_deref())),
+                        ));
                     } else if transient && !refusal && !tier_routed && attempt > max_attempts {
-                        (
+                        terminal = Some((
                             previous_attempt,
                             self.terminal_failure_text(&message, previous_attempt).await,
-                        )
+                        ));
                     } else if transient
                         && !refusal
                         && !tier_routed
                         && let Some(provider_delay_ms) =
                             hint.filter(|hint| *hint > effective_max_retry_delay_ms)
                     {
-                        (
+                        if provider_delay_ms
+                            > crate::retry_fallback::hint_policy::NO_FALLBACK_WAIT_LIMIT_MS
+                        {
+                            terminal = Some((
+                                attempt,
+                                Some(self.refused_wait_text(
+                                    provider_delay_ms as f64,
+                                    message.error_message.as_deref(),
+                                )),
+                            ));
+                        }
+                        // A wait up to the fixed limit with no usable fallback is slept through below.
+                    } else if !transient || refusal || (tier_routed && attempt > max_attempts) {
+                        terminal = Some((previous_attempt, Some(error)));
+                    }
+                    if let Some((attempt, final_error)) = terminal {
+                        self.state().retry_attempt = 0;
+                        self.reset_hint_tier_state();
+                        self.emit(AgentSessionEvent::AutoRetryEnd {
+                            success: false,
                             attempt,
-                            Some(format!(
-                                "Provider requested retry delay {provider_delay_ms}ms, exceeding configured maximum {max_retry_delay_ms}ms"
-                            )),
-                        )
-                    } else {
-                        (previous_attempt, Some(error))
-                    };
-                    self.state().retry_attempt = 0;
-                    self.reset_hint_tier_state();
-                    self.emit(AgentSessionEvent::AutoRetryEnd {
-                        success: false,
-                        attempt,
-                        final_error,
-                    });
-                    return Ok(TurnRetryOutcome::Settled);
+                            final_error,
+                        });
+                        return Ok(TurnRetryOutcome::Settled);
+                    }
                 }
             }
             if let Some(selector) = probe_selector {
@@ -15910,7 +16150,7 @@ impl AgentSession {
                 attempt,
                 (self.retry_random)(),
             );
-            let delay_ms = if switched || same_model_native_recovery {
+            let delay_ms = if switched || same_model_native_recovery || same_model_immediate {
                 0
             } else {
                 hint_delay
@@ -15926,6 +16166,7 @@ impl AgentSession {
                 delay_ms,
                 error_message: error,
             });
+            let scheduled_wait = self.retry_wait();
             self.retire_failed_retry_assistant(&message)?;
             let signal = abort.signal();
             tokio::select! {
@@ -16002,26 +16243,18 @@ impl AgentSession {
                     && !on_cooldown
                     && !self.is_compaction_delegated()
                 {
-                    self.state().retry_attempt = 0;
-                    self.reset_hint_tier_state();
-                    self.emit(AgentSessionEvent::AutoRetryEnd {
-                        success: false,
-                        attempt,
-                        final_error: Some(RequiredCompactionError.to_string()),
-                    });
+                    self.emit(self.take_retry_failure(RequiredCompactionError.to_string()));
                     return Ok(TurnRetryOutcome::Settled);
                 }
             }
             if let Err(error) = heap_future(|| self.revalidate_continuation_admission(false)).await
             {
-                self.state().retry_attempt = 0;
-                self.reset_hint_tier_state();
-                self.emit(AgentSessionEvent::AutoRetryEnd {
-                    success: false,
-                    attempt,
-                    final_error: Some(error),
-                });
+                self.emit(self.take_retry_failure(error));
                 return Ok(TurnRetryOutcome::Settled);
+            }
+            if forced_tool_choice_recover {
+                lock(&self.forced_tool_choice_recovery)
+                    .begin(&model, message.error_message.as_deref());
             }
             let plan = crate::provider_timeout_retry::create_provider_timeout_retry_plan(
                 &message,
@@ -16084,6 +16317,15 @@ impl AgentSession {
                 continuation.await
             };
             if let Err(error) = started {
+                if forced_tool_choice_recover {
+                    lock(&self.forced_tool_choice_recovery).clear_pending();
+                }
+                // senpi#9239: admission failed before the continuation started. A takeover or a
+                // newer wait owns its own retry end, so only end this one while it still owns it.
+                if scheduled_wait.is_some() && self.retry_wait().as_ref() == scheduled_wait.as_ref()
+                {
+                    self.emit(self.take_retry_failure(error.to_string()));
+                }
                 self.settle_refused_continuation(error);
                 return Ok(TurnRetryOutcome::Settled);
             }
@@ -23210,8 +23452,9 @@ impl AgentSession {
                     .map(|request| request.model.clone())
                     .unwrap_or_else(|| model.clone());
                 let inner = weak.upgrade().ok_or("Session disposed")?;
-                let runner = AgentSession { inner }.extension_runner.lock().await.clone();
-                match runner {
+                let session = AgentSession { inner };
+                let runner = session.extension_runner.lock().await.clone();
+                let payload = match runner {
                     Some(mut runner) => runner
                         .emit_before_provider_request_with_metadata(
                             payload,
@@ -23220,10 +23463,12 @@ impl AgentSession {
                             None,
                         )
                         .await
-                        .map(Some)
-                        .map_err(|error| error.message),
-                    None => Ok(Some(payload)),
-                }
+                        .map_err(|error| error.message)?,
+                    None => payload,
+                };
+                Ok(Some(
+                    lock(&session.forced_tool_choice_recovery).strip_payload(payload, Some(&model)),
+                ))
             })
         })
     }

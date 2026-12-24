@@ -19,6 +19,7 @@ pub mod github_copilot_errors;
 pub use crate::utils::github_copilot_tool_limit;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures::StreamExt;
@@ -54,7 +55,8 @@ use crate::utils::provider_retry::{
 };
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::tool_choice_fallback::{
-    ForcedToolChoiceFailure, HttpFailure, prime_stream_until_content,
+    ForcedToolChoiceFailure, ForcedToolChoiceStreamTracking, HttpFailure,
+    prime_stream_until_content, record_forced_tool_choice_stream_error,
     send_with_forced_tool_choice_fallback_classified,
 };
 use crate::utils::tool_schema_compat::{
@@ -2658,6 +2660,7 @@ pub fn stream_with_transport(
     let target = stream.clone();
     tokio::spawn(async move {
         let mut output = output;
+        let mut tracking = ForcedToolChoiceStreamTracking::default();
         match run_stream_inner(
             &model,
             &context,
@@ -2665,6 +2668,7 @@ pub fn stream_with_transport(
             transport,
             &target,
             &mut output,
+            &mut tracking,
         )
         .await
         {
@@ -2690,6 +2694,13 @@ pub fn stream_with_transport(
                 let body = error.body.as_ref().map(Value::to_string);
                 output.provider_diagnostic =
                     crate::utils::event_stream::StreamError::diagnostic_from_status(error.status);
+                if tracking.provider_stream_error {
+                    record_forced_tool_choice_stream_error(
+                        &mut output,
+                        tracking.sent_forced_tool_choice,
+                        error.body.as_ref(),
+                    );
+                }
                 message = github_copilot_tool_limit::format_github_copilot_tool_limit_error(
                     &output, message,
                 );
@@ -2756,6 +2767,18 @@ async fn create_request(
     timeout_ms: Option<u64>,
     signal: Option<AbortSignal>,
 ) -> Result<ChatStreamResponse, OpenAiCompletionsError> {
+    create_request_with_tracking(model, transport, target, params, timeout_ms, signal, None).await
+}
+
+async fn create_request_with_tracking(
+    model: &Model,
+    transport: &Arc<dyn ChatTransport>,
+    target: RequestTarget<'_>,
+    params: &Map<String, Value>,
+    timeout_ms: Option<u64>,
+    signal: Option<AbortSignal>,
+    sent_forced: Option<&Arc<AtomicBool>>,
+) -> Result<ChatStreamResponse, OpenAiCompletionsError> {
     send_with_forced_tool_choice_fallback_classified(
         model,
         params.clone(),
@@ -2804,7 +2827,15 @@ async fn create_request(
         },
     )
     .await
-    .map(|(_, response)| response)
+    .map(|(sent_params, response)| {
+        if let Some(sent_forced) = sent_forced {
+            sent_forced.store(
+                is_forced_openai_completions_tool_choice(sent_params.get("tool_choice")),
+                Ordering::SeqCst,
+            );
+        }
+        response
+    })
     .map_err(|(error, _)| error)
 }
 
@@ -2815,6 +2846,7 @@ async fn run_stream_inner(
     transport: Arc<dyn ChatTransport>,
     stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
+    tracking: &mut ForcedToolChoiceStreamTracking,
 ) -> Result<(), OpenAiCompletionsError> {
     let request = options.map(|options| &options.stream.request);
     let signal = request.and_then(|request| request.signal.clone());
@@ -2896,6 +2928,7 @@ async fn run_stream_inner(
         max_retry_delay_ms: request.and_then(|request| request.max_retry_delay_ms),
         signal: signal.clone(),
     };
+    let sent_forced = Arc::new(AtomicBool::new(false));
     let (chunk_stream, _metadata) = {
         let transport = transport.clone();
         let url = url.clone();
@@ -2904,6 +2937,7 @@ async fn run_stream_inner(
         let model = model.clone();
         let retry_signal = signal.clone();
         let activity = stream.clone();
+        let sent_forced_attempt = sent_forced.clone();
         retry_provider_stream_request(
             move || {
                 let transport = transport.clone();
@@ -2914,8 +2948,9 @@ async fn run_stream_inner(
                 let response_options = response_options.clone();
                 let signal = retry_signal.clone();
                 let activity = activity.clone();
+                let sent_forced_attempt = sent_forced_attempt.clone();
                 async move {
-                    let response = create_request(
+                    let response = create_request_with_tracking(
                         &model,
                         &transport,
                         RequestTarget {
@@ -2926,6 +2961,7 @@ async fn run_stream_inner(
                         &params,
                         timeout_ms,
                         signal,
+                        Some(&sent_forced_attempt),
                     )
                     .await?;
                     if let Some(options) = response_options {
@@ -2955,6 +2991,7 @@ async fn run_stream_inner(
         })?
     };
 
+    tracking.sent_forced_tool_choice = sent_forced.load(Ordering::SeqCst);
     stream.push(AssistantMessageEvent::Start {
         partial: output.clone(),
     });
@@ -2965,8 +3002,22 @@ async fn run_stream_inner(
     // `fetch`, which aborts the body read too): an abort while the provider holds the stream open
     // returns at once, and dropping `chunks` drops the response, so the connection is closed
     // instead of left waiting for bytes the aborted turn will never read.
-    while let Some(chunk) = next_chunk_or_abort(&mut chunks, signal.as_ref()).await? {
-        let chunk = chunk?;
+    loop {
+        let chunk = match next_chunk_or_abort(&mut chunks, signal.as_ref()).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                tracking.provider_stream_error = true;
+                return Err(error);
+            }
+        };
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                tracking.provider_stream_error = true;
+                return Err(error);
+            }
+        };
         // `ChatTransport` is a public trait, so a transport that decodes SSE elsewhere returns
         // chunks its own way and never reaches the wire-level counter in `sse_chunks`. Counting
         // here as well keeps the idle bound re-armed for those; re-arming only needs movement, so
@@ -2983,6 +3034,7 @@ async fn run_stream_inner(
             continue;
         }
         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+            tracking.provider_stream_error = true;
             return Err(stream_error_chunk(error));
         }
 
@@ -3233,6 +3285,9 @@ async fn run_stream_inner(
         };
     }
     if output.stop_reason == StopReason::Error {
+        if output.raw_stop_reason.as_deref() == Some("error") {
+            tracking.provider_stream_error = true;
+        }
         return Err(OpenAiCompletionsError::protocol(
             output
                 .error_message

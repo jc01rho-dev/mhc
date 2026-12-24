@@ -107,6 +107,8 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
 static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     let mut patterns = owned(&[
         "Credential store is busy: lock",
+        "temporarily.?busy",
+        r#""type"\s*:\s*"api_error""#,
         "overloaded",
         "rate.?limit",
         "too many requests",
@@ -1864,6 +1866,20 @@ mod tests {
             ErrorMessageClass::Unknown
         );
         assert_eq!(classify_error_message(""), ErrorMessageClass::Unknown);
+    }
+
+    #[test]
+    fn temporarily_busy_api_error_is_retryable_but_billing_is_not() {
+        for message in [
+            "Service is temporarily busy. Please try again shortly.",
+            r#"{"type":"error","error":{"type":"api_error","message":"Service is temporarily busy. Please try again shortly."}}"#,
+            r#"{"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#,
+        ] {
+            assert!(is_retryable_error_message(message), "{message}");
+        }
+        assert!(!is_retryable_error_message(
+            r#"{"type":"error","error":{"type":"api_error","message":"Your credit balance is too low. Visit billing."}}"#
+        ));
     }
 
     #[test]

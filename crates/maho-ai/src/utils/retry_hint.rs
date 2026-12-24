@@ -314,8 +314,30 @@ pub fn append_retry_after_ms_marker(message: &str, hint_ms: u64) -> String {
     format!("{message} (retry-after-ms: {hint_ms})")
 }
 
+/// The wait a canonical marker names: at the end of the text, or at the end of a `message` field
+/// when the text carries the provider's JSON error (`503 {"error":{"message":"... (retry-after-ms: 5000)"}}`,
+/// senpi#9495).
 pub fn parse_retry_after_ms_marker(message: &str) -> Option<u64> {
-    MARKER_RE.captures(message)?[1].parse().ok()
+    if let Some(captures) = MARKER_RE.captures(message) {
+        return captures[1].parse().ok();
+    }
+    if !message.contains("(retry-after-ms: ") {
+        return None;
+    }
+    let json = try_parse_json(message.get(message.find('{')?..)?)?;
+    let mut hint_ms = None;
+    scan_value(&json, None, &mut |value, key| {
+        let Some(captures) = (key == Some("message"))
+            .then_some(value.as_str())
+            .flatten()
+            .and_then(|text| MARKER_RE.captures(text))
+        else {
+            return false;
+        };
+        hint_ms = captures[1].parse::<u64>().ok();
+        true
+    });
+    hint_ms
 }
 
 #[cfg(test)]
@@ -1026,6 +1048,38 @@ mod tests {
     #[test]
     fn parse_retry_after_ms_marker_returns_undefined_when_no_marker() {
         assert_eq!(parse_retry_after_ms_marker("rate limited"), None);
+    }
+
+    #[test]
+    fn parse_retry_after_ms_marker_reads_the_end_of_a_json_message_field() {
+        assert_eq!(
+            parse_retry_after_ms_marker(
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"No healthy upstream (retry-after-ms: 5000)"}}"#
+            ),
+            Some(5000)
+        );
+        assert_eq!(
+            parse_retry_after_ms_marker(
+                r#"503 {"error":{"type":"overloaded_error","message":"No healthy upstream (retry-after-ms: 5000)"}}"#
+            ),
+            Some(5000)
+        );
+        assert_eq!(
+            parse_retry_after_ms_marker("wait (retry-after-ms: 5000) and see"),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms_marker(
+                r#"{"error":{"type":"overloaded_error","message":"wait (retry-after-ms: 5000) and see"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms_marker(
+                r#"{"error":{"message":"overloaded","detail":"echo (retry-after-ms: 5000)"}}"#
+            ),
+            None
+        );
     }
 
     /// "round-trip: append then parse"

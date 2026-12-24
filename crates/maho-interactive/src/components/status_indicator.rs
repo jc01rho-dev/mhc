@@ -1,5 +1,6 @@
 //! Port of status-indicator.ts. Countdown and loader timers use explicit host ticks.
 use crate::theme::{Theme, ThemeColor};
+use maho_core::retry_wait::waiting_until_text;
 use maho_tui::{
     components::loader::{Loader, LoaderIndicatorOptions},
     tui::Component,
@@ -24,11 +25,13 @@ pub enum CompactionStatusReason {
 }
 struct RetryState {
     deadline: u64,
+    delay_ms: u64,
     attempt: usize,
     max: usize,
     trouble: bool,
     key: String,
     reason: Option<String>,
+    waiting: Option<String>,
 }
 
 pub struct StatusIndicator {
@@ -119,17 +122,35 @@ impl StatusIndicator {
         theme: Theme,
         now: u64,
     ) -> Self {
-        let message = retry_message(attempt, max, delay.div_ceil(1000), trouble, key, None);
+        let waiting = waiting_until_text(delay, maho_ai::utils::diagnostics::now_ms());
+        let message = retry_message(
+            attempt,
+            max,
+            delay.div_ceil(1000),
+            trouble,
+            key,
+            None,
+            waiting.as_deref(),
+        );
         let mut s = Self::new(StatusIndicatorKind::Retry, &message, theme, indicator, now);
         s.retry = Some(RetryState {
             deadline: now.saturating_add(delay),
+            delay_ms: delay,
             attempt,
             max,
             trouble,
             key: key.into(),
             reason: None,
+            waiting,
         });
         s
+    }
+    /// The wall clock the `Waiting until` line is computed from; production uses the current time.
+    pub fn with_retry_wall_now(mut self, wall_now_ms: i64) -> Self {
+        if let Some(state) = &mut self.retry {
+            state.waiting = waiting_until_text(state.delay_ms, wall_now_ms);
+        }
+        self
     }
     pub fn with_retry_reason(mut self, reason: Option<String>, now: u64) -> Self {
         if let Some(state) = &mut self.retry {
@@ -142,6 +163,7 @@ impl StatusIndicator {
                 state.trouble,
                 &state.key,
                 state.reason.as_deref(),
+                state.waiting.as_deref(),
             );
             self.loader.set_message(msg, now);
             if state.trouble {
@@ -150,7 +172,8 @@ impl StatusIndicator {
                     .as_deref()
                     .map_or_else(String::new, |r| format!(": {r}"));
                 self.compact_label = format!(
-                    "Retrying {}/{} {} ({} cancel){suffix}",
+                    "{} {}/{} {} ({} cancel){suffix}",
+                    state.waiting.as_deref().unwrap_or("Retrying"),
                     state.attempt,
                     state.max,
                     if seconds > 0 {
@@ -175,6 +198,7 @@ impl StatusIndicator {
                     state.trouble,
                     &state.key,
                     state.reason.as_deref(),
+                    state.waiting.as_deref(),
                 ),
                 now,
             );
@@ -184,7 +208,8 @@ impl StatusIndicator {
                     .as_deref()
                     .map_or_else(String::new, |r| format!(": {r}"));
                 self.compact_label = format!(
-                    "Retrying {}/{} {} ({} cancel){suffix}",
+                    "{} {}/{} {} ({} cancel){suffix}",
+                    state.waiting.as_deref().unwrap_or("Retrying"),
                     state.attempt,
                     state.max,
                     if seconds > 0 {
@@ -253,11 +278,13 @@ fn retry_message(
     trouble: bool,
     key: &str,
     reason: Option<&str>,
+    waiting: Option<&str>,
 ) -> String {
     if trouble {
         let cause = reason.map_or_else(String::new, |r| format!(" ({r})"));
         format!(
-            "The model provider may be having trouble{cause}. Retrying... ({attempt}/{max}, {}; {key} to cancel)",
+            "The model provider may be having trouble{cause}. {} ({attempt}/{max}, {}; {key} to cancel)",
+            waiting.unwrap_or("Retrying..."),
             if seconds > 0 {
                 format!("in {seconds}s")
             } else {
@@ -265,7 +292,10 @@ fn retry_message(
             }
         )
     } else {
-        format!("Retrying ({attempt}/{max}) in {seconds}s... ({key} to cancel)")
+        format!(
+            "{}Retrying ({attempt}/{max}) in {seconds}s... ({key} to cancel)",
+            waiting.map_or_else(String::new, |w| format!("{w}. "))
+        )
     }
 }
 impl Component for StatusIndicator {
