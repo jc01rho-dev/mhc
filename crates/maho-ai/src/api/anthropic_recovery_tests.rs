@@ -25,6 +25,7 @@ fn haiku_55_uses_adaptive_xhigh_without_disabled_thinking() -> anyhow::Result<()
         &options,
         "text",
         BuildReplay::default(),
+        false,
     )
     .map_err(anyhow::Error::msg)?;
     assert_ne!(
@@ -85,6 +86,7 @@ async fn expired_search_retries_and_remembers_only_for_its_session() -> anyhow::
                     fallback_key: key.as_deref(),
                     omitted_tools: &omitted_tools,
                 },
+                &Mutex::new(None),
             ),
         )
         .await?
@@ -158,6 +160,7 @@ fn build_params_caps_replayed_cache_markers_at_four() -> anyhow::Result<()> {
         &StreamOptions::default(),
         "text",
         BuildReplay::default(),
+        false,
     )
     .map_err(anyhow::Error::msg)?;
     let replayed = params

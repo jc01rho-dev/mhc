@@ -31,13 +31,18 @@ mod anthropic_web_search_expiry;
 use crate::api::anthropic_request_shape_log;
 use crate::api::cloudflare::resolve_cloudflare_base_url;
 use crate::api::constrained_sampling::{
-    get_json_schema_tool_parameters, resolve_json_schema_strict_sampling_with_keyword_check,
+    get_json_schema_tool_parameters, prefers_json_schema_strict_sampling,
+    resolve_json_schema_strict_sampling_with_keyword_check,
 };
 use crate::api::github_copilot_errors;
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::simple_options::{
     ANTHROPIC_RESERVED_BODY_KEYS, adjust_max_tokens_for_thinking, build_base_options,
     clamp_max_tokens_to_context,
+};
+use crate::api::strict_tool_rejections::{
+    StrictToolRejectionReason, have_strict_tools_been_rejected, mark_strict_tools_rejected,
+    strict_tool_rejection_reason,
 };
 use crate::api::transform_messages::{
     TransformMessagesOptions, transform_messages, transform_messages_with_sources,
@@ -54,7 +59,7 @@ use crate::utils::abort::{AbortController, AbortSignal};
 use crate::utils::abort_signals::combine_abort_signals;
 use crate::utils::deferred_tools::split_deferred_tools;
 use crate::utils::diagnostics::{
-    AssistantMessageDiagnostic, append_assistant_message_diagnostic, now_ms,
+    AssistantMessageDiagnostic, DiagnosticErrorInfo, append_assistant_message_diagnostic, now_ms,
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::{headers_to_record, provider_headers_to_record};
@@ -120,16 +125,25 @@ const NATIVE_XHIGH_EFFORT_MODEL_MARKERS: [&str; 7] = [
     "mythos-5",
 ];
 
-const DISABLED_THINKING_REJECTING_MODEL_MARKERS: [&str; 8] = [
+const DISABLED_THINKING_REJECTING_MODEL_MARKERS: [&str; 12] = [
     "fable-5",
     "mythos-5",
     "opus-5-5",
     "opus-5.5",
+    "opus-5-6",
+    "opus-5.6",
     "sonnet-5-5",
     "sonnet-5.5",
+    "sonnet-5-6",
+    "sonnet-5.6",
     "haiku-5-5",
     "haiku-5.5",
 ];
+
+// Stop reason of Claude 5.6 and later when its output cannot match a strict tool schema. The reply holds only
+// thinking, text before the failure, or nothing; Anthropic advises discarding it and sending the request again.
+const SCHEMA_ENFORCEMENT_FAILED: &str = "schema_enforcement_failed";
+const STRICT_TOOLS_FALLBACK_DIAGNOSTIC: &str = "anthropic_strict_tools_fallback";
 
 const UNSUPPORTED_NATIVE_COMPUTER_TOOL_MODEL_MARKERS: [&str; 6] = [
     "opus-4-6", "opus-4.6", "opus-4-7", "opus-4.7", "opus-4-8", "opus-4.8",
@@ -1645,14 +1659,20 @@ fn convert_tools(
     supports_strict_tools: bool,
     cache_control: Option<&Value>,
     defer_loading: bool,
+    disable_preferred_strict_tools: bool,
 ) -> Result<Vec<Value>, String> {
     let mut result = Vec::with_capacity(tools.len());
     for (index, tool) in tools.iter().enumerate() {
-        let strict = resolve_json_schema_strict_sampling_with_keyword_check(
-            tool,
-            supports_strict_tools,
-            Some(is_anthropic_strict_unsupported_keyword),
-        )?;
+        let strict = if disable_preferred_strict_tools && prefers_json_schema_strict_sampling(tool)
+        {
+            None
+        } else {
+            resolve_json_schema_strict_sampling_with_keyword_check(
+                tool,
+                supports_strict_tools,
+                Some(is_anthropic_strict_unsupported_keyword),
+            )?
+        };
         let parameters =
             get_json_schema_tool_parameters(tool, strict).map_err(|error| error.to_string())?;
         let schema = resolve_root_object_schema(parameters.as_object().unwrap_or(&Map::new()));
@@ -1723,6 +1743,13 @@ fn map_stop_reason(
             StopReason::Error,
             Some("Provider stopped with: sensitive".to_owned()),
             Some(AssistantStopDetails::Sensitive),
+        )),
+        SCHEMA_ENFORCEMENT_FAILED => Ok((
+            StopReason::Error,
+            Some(format!(
+                "Claude's output did not match a strict schema ({SCHEMA_ENFORCEMENT_FAILED}); the request can be sent again"
+            )),
+            None,
         )),
         other => Err(format!("Unhandled stop reason: {other}")),
     }
@@ -1884,6 +1911,7 @@ fn build_params(
     options: &StreamOptions,
     unsigned_thinking_replay: &str,
     replay: BuildReplay,
+    disable_preferred_strict_tools: bool,
 ) -> Result<Map<String, Value>, String> {
     let transcript = crate::types::transcript::normalize_context(context);
     let native_compat = model
@@ -2096,6 +2124,7 @@ fn build_params(
                 None
             },
             false,
+            disable_preferred_strict_tools,
         )?;
         if native_tool_changes {
             tools.push(json!({"name":"__pi_deferred_placeholder__","description":"Reserved placeholder. Never available. Never call this.","input_schema":{"type":"object","properties":{},"required":[]},"defer_loading":true}));
@@ -2106,6 +2135,7 @@ fn build_params(
             compat.supports_strict_tools,
             None,
             true,
+            disable_preferred_strict_tools,
         )?);
         params.insert("tools".into(), Value::Array(tools));
     }
@@ -2602,6 +2632,7 @@ struct PreparedRequest {
     params: Map<String, Value>,
     headers: Option<BTreeMap<String, String>>,
     sent_model: String,
+    sent_preferred_strict_tools: bool,
 }
 
 async fn build_prepared_request(
@@ -2610,10 +2641,18 @@ async fn build_prepared_request(
     options: &StreamOptions,
     unsigned_thinking_replay: &str,
     replay: BuildReplay,
+    disable_preferred_strict_tools: bool,
 ) -> Result<PreparedRequest, AnthropicStreamError> {
     let payload = Value::Object(
-        build_params(model, context, options, unsigned_thinking_replay, replay)
-            .map_err(AnthropicStreamError::Message)?,
+        build_params(
+            model,
+            context,
+            options,
+            unsigned_thinking_replay,
+            replay,
+            disable_preferred_strict_tools,
+        )
+        .map_err(AnthropicStreamError::Message)?,
     );
     let hooked = options
         .request
@@ -2634,6 +2673,7 @@ async fn build_prepared_request(
     }
     let headers = extract_payload_request_metadata(&mut params);
     Ok(PreparedRequest {
+        sent_preferred_strict_tools: false,
         sent_model: params
             .get("model")
             .and_then(Value::as_str)
@@ -2872,6 +2912,7 @@ struct StreamState {
     server_fallback_receipt: Option<ServerFallbackReceipt>,
     abort_controller: AbortController,
     abort_server_side_fallback: bool,
+    sent_preferred_strict_tools: bool,
 }
 
 impl StreamState {
@@ -3417,6 +3458,86 @@ struct RequestReplay<'a> {
     omitted_tools: &'a Mutex<usize>,
 }
 
+/// True when a built request carries a strict tool that only prefers strict sampling, so it can be sent non-strict.
+fn has_preferred_strict_tools(context: &Context, params: &Map<String, Value>) -> bool {
+    let strict_names: HashSet<&str> = params
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter(|tool| tool.get("strict").and_then(Value::as_bool) == Some(true))
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if strict_names.is_empty() {
+        return false;
+    }
+    let normalized = crate::utils::transcript::normalize_context(context);
+    crate::utils::transcript::get_declared_tools(&normalized.messages)
+        .iter()
+        .any(|tool| {
+            strict_names.contains(tool.name.as_str()) && prefers_json_schema_strict_sampling(tool)
+        })
+}
+
+/// Claude refused this request's strict tools (400 invalid_request_error): returns why.
+fn anthropic_strict_tool_rejection(
+    error: &AnthropicStreamError,
+) -> Option<StrictToolRejectionReason> {
+    let AnthropicStreamError::Http {
+        status,
+        message,
+        parsed_body,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    if *status != 400 {
+        return None;
+    }
+    let error_type = parsed_body
+        .as_ref()
+        .and_then(|body| body.get("error"))
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str);
+    if error_type != Some("invalid_request_error") {
+        return None;
+    }
+    let body_message = parsed_body
+        .as_ref()
+        .and_then(|body| body.get("error"))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(message.as_str());
+    strict_tool_rejection_reason(body_message).or_else(|| strict_tool_rejection_reason(message))
+}
+
+fn strict_tools_fallback_diagnostic(
+    reason: StrictToolRejectionReason,
+    error: Option<&AnthropicStreamError>,
+) -> AssistantMessageDiagnostic {
+    let mut details = Map::new();
+    details.insert("reason".into(), Value::from(reason.as_str()));
+    let error = match error {
+        Some(AnthropicStreamError::Http { message, .. }) => Some(DiagnosticErrorInfo {
+            name: None,
+            message: message.clone(),
+            stack: None,
+            code: None,
+        }),
+        _ => None,
+    };
+    AssistantMessageDiagnostic {
+        kind: STRICT_TOOLS_FALLBACK_DIAGNOSTIC.into(),
+        timestamp: crate::utils::diagnostics::now_ms(),
+        error,
+        details: Some(details),
+    }
+}
+
 async fn attempt_request(
     model: &Model,
     context: &Context,
@@ -3424,6 +3545,7 @@ async fn attempt_request(
     options: &StreamOptions,
     api_key: Option<&str>,
     replay: RequestReplay<'_>,
+    diagnostics: &Mutex<Option<Vec<AssistantMessageDiagnostic>>>,
 ) -> Result<(PreparedRequest, reqwest::Response), AnthropicStreamError> {
     let RequestReplay {
         unsigned_thinking: unsigned_thinking_replay,
@@ -3450,6 +3572,9 @@ async fn attempt_request(
         .unwrap_or_default();
     let mut federation_retried = false;
     let mut federation_client = None;
+    let mut disable_preferred_strict_tools =
+        have_strict_tools_been_rejected(options.session_id.as_deref());
+    let mut sent_preferred_strict_tools;
     let mut thinking_recovery =
         crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
             fallback_key.map(str::to_owned),
@@ -3466,8 +3591,11 @@ async fn attempt_request(
                 bind_replayed_thinking: thinking_recovery.binding_allowed(),
                 replayed_thinking_removed,
             },
+            disable_preferred_strict_tools,
         )
         .await?;
+        sent_preferred_strict_tools =
+            has_preferred_strict_tools(&stripped_context, &prepared.params);
         if replayed_thinking_removed
             && prepared
                 .params
@@ -3523,6 +3651,7 @@ async fn attempt_request(
                     params,
                     headers: prepared.headers.clone(),
                     sent_model: prepared.sent_model.clone(),
+                    sent_preferred_strict_tools: false,
                 };
                 let forced = is_forced_anthropic_tool_choice(request.params.get("tool_choice"));
                 async move {
@@ -3560,10 +3689,33 @@ async fn attempt_request(
         let response = match sent {
             Ok((params, response)) => {
                 prepared.params = params;
+                prepared.sent_preferred_strict_tools = sent_preferred_strict_tools;
                 return Ok((prepared, response));
             }
             Err(error) => error.into_stream_error(),
         };
+        if !disable_preferred_strict_tools
+            && sent_preferred_strict_tools
+            && let Some(reason) = anthropic_strict_tool_rejection(&response)
+        {
+            disable_preferred_strict_tools = true;
+            mark_strict_tools_rejected(options.session_id.as_deref());
+            crate::utils::diagnostics::append_assistant_message_diagnostic(
+                &mut diagnostics
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                strict_tools_fallback_diagnostic(reason, Some(&response)),
+            );
+            anthropic_request_shape_log::log_anthropic_recovery(
+                &model.provider,
+                &model.id,
+                reason.as_str(),
+                &[],
+                options.request.env.as_ref(),
+                None,
+            );
+            continue;
+        }
         if !federation_retried && response.status() == Some(401) {
             let headers = provider_headers_to_record(options.request.headers.as_ref());
             if let Some(config) = anthropic_federation::resolve(
@@ -3777,6 +3929,8 @@ async fn drive(
     let replay_cell = &unsigned_thinking_replay;
     let omitted_tools = Mutex::new(0);
     let omitted_tools_ref = &omitted_tools;
+    let strict_tool_diagnostics: Mutex<Option<Vec<AssistantMessageDiagnostic>>> = Mutex::new(None);
+    let diagnostics_ref = &strict_tool_diagnostics;
     let request_outcome = retry_provider_request(
         move || async move {
             attempt_request(
@@ -3790,6 +3944,7 @@ async fn drive(
                     fallback_key: fallback_key_ref,
                     omitted_tools: omitted_tools_ref,
                 },
+                diagnostics_ref,
             )
             .await
         },
@@ -3808,6 +3963,16 @@ async fn drive(
             .unwrap_or_else(|error| error.into_inner()),
     );
 
+    if let Some(diagnostics) = strict_tool_diagnostics
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        if let Some(existing) = state.output.diagnostics.as_mut() {
+            existing.extend(diagnostics);
+        } else {
+            state.output.diagnostics = Some(diagnostics);
+        }
+    }
     let (prepared, response) = match request_outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -3829,6 +3994,7 @@ async fn drive(
         }
     };
     sent_model.clone_from(&prepared.sent_model);
+    state.sent_preferred_strict_tools = prepared.sent_preferred_strict_tools;
 
     options
         .request
@@ -4017,10 +4183,25 @@ async fn run_stream(
         server_fallback_receipt: None,
         abort_controller,
         abort_server_side_fallback: options.request.abort_server_side_fallback == Some(true),
+        sent_preferred_strict_tools: false,
     };
 
     let outcome = drive(&model, &context, &options, &mut state, &sink).await;
     combined.cleanup();
+    if state.sent_preferred_strict_tools
+        && state.output.raw_stop_reason.as_deref() == Some(SCHEMA_ENFORCEMENT_FAILED)
+    {
+        // The reply is unusable and must be sent again (the error is retryable). The session's preferred strict
+        // tools go non-strict from now on, so the next attempt cannot fail the same way.
+        mark_strict_tools_rejected(options.session_id.as_deref());
+        append_assistant_message_diagnostic(
+            &mut state.output.diagnostics,
+            strict_tools_fallback_diagnostic(
+                StrictToolRejectionReason::SchemaEnforcementFailed,
+                None,
+            ),
+        );
+    }
     if let Err(error) = outcome {
         strip_streaming_scratch(&mut state);
         let aborted = options
@@ -4223,6 +4404,7 @@ pub fn build_anthropic_warm_prompt_cache_params(
         &overridden,
         unsigned_thinking_replay_value(Some(&get_anthropic_compat(model).unsigned_thinking_replay)),
         BuildReplay::default(),
+        have_strict_tools_been_rejected(options.and_then(|options| options.session_id.as_deref())),
     )
     .unwrap_or_default();
     let mut non_streaming = params;
@@ -4315,6 +4497,7 @@ mod forced_choice_tests {
                             fallback_key: None,
                             omitted_tools: &omitted,
                         },
+                        &Mutex::new(None),
                     )
                     .await
                     .map_err(|error| anyhow::anyhow!("{error}"))?;
