@@ -16187,7 +16187,7 @@ async fn with_fallback_models_returns_the_last_error_and_respects_abort() {
     let seen_abort = Arc::clone(&asked_abort);
     let controller = maho_ai::utils::abort::AbortController::new();
     let abort_signal = controller.signal();
-    abort_signal.abort(None);
+    controller.abort(None);
     let error = session
         .with_fallback_models::<(), _, _>(&model, &abort_signal, true, |candidate| {
             let seen = Arc::clone(&seen_abort);
