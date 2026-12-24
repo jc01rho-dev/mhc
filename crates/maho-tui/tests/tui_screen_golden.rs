@@ -3889,6 +3889,31 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn accelerates_the_viewport_during_a_fast_wheel_gesture_in_auto_mode() {
+        let mut alt = Alt::new(20, 4);
+        let view = scroll_view(
+            text(&numbered(50)),
+            ScrollViewFollow::None,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui.set_layout_root(Some(view.clone()));
+        alt.tui.set_wheel_scroll_auto();
+        alt.start();
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 100, &mut alt.terminal);
+        assert_eq!(view.borrow().scroll_top(), 1);
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 120, &mut alt.terminal);
+        // Only a macOS session over SSH pins wheel steps to one line; anywhere else it accelerates.
+        let pinned = cfg!(target_os = "macos")
+            && ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some());
+        assert_eq!(view.borrow().scroll_top(), if pinned { 2 } else { 6 });
+    }
+
+    #[test]
     fn routes_wheel_input_to_the_scroll_view_under_the_pointer() {
         let mut alt = Alt::new(20, 4);
         let left = scroll_view(
@@ -5659,5 +5684,93 @@ mod alt_screen_controls {
         alt.mouse("\x1b[<64;1;4M");
         assert!(alt.tui.viewport_top() < top_before);
         assert!(shows(&alt, "↑ ↓"));
+    }
+}
+
+struct StagedSharedLines {
+    lines: Rc<RefCell<Vec<String>>>,
+    renders: Rc<RefCell<usize>>,
+}
+
+impl Component for StagedSharedLines {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        *self.renders.borrow_mut() += 1;
+        self.lines.borrow().clone()
+    }
+}
+
+#[test]
+fn staged_dock_tail_matches_a_full_render_without_rerendering_history() {
+    let history: Vec<String> = (0..300).map(|i| format!("history line {i}")).collect();
+    let dock = |selected: usize, rows: usize| -> Vec<String> {
+        (0..rows)
+            .map(|i| format!("{} model-{i}", if i == selected { ">" } else { " " }))
+            .collect()
+    };
+    let frame = |tail: &[String]| -> Vec<String> {
+        history
+            .iter()
+            .cloned()
+            .chain(tail.iter().cloned())
+            .collect()
+    };
+    let screen_with = |lines: &Rc<RefCell<Vec<String>>>, renders: &Rc<RefCell<usize>>| {
+        let mut screen = TuiMainScreen::new();
+        screen.base.set_mux_detector(Box::new(|| false));
+        screen
+            .base
+            .add_child(Rc::new(RefCell::new(StagedSharedLines {
+                lines: Rc::clone(lines),
+                renders: Rc::clone(renders),
+            })));
+        screen
+    };
+    let terminal = || RecordingTerminal {
+        columns: 80,
+        rows: 24,
+        out: String::new(),
+    };
+
+    let staged_lines = Rc::new(RefCell::new(frame(&dock(0, 6))));
+    let staged_renders = Rc::new(RefCell::new(0));
+    let mut staged = screen_with(&staged_lines, &staged_renders);
+    let mut staged_term = terminal();
+    let full_lines = Rc::new(RefCell::new(frame(&dock(0, 6))));
+    let full_renders = Rc::new(RefCell::new(0));
+    let mut full = screen_with(&full_lines, &full_renders);
+    let mut full_term = terminal();
+    staged.base.do_render(&mut staged_term);
+    full.base.do_render(&mut full_term);
+
+    for (selected, rows) in [(1, 6), (2, 6), (0, 4), (3, 4)] {
+        let tail = dock(selected, rows);
+        *staged_lines.borrow_mut() = frame(&tail);
+        *full_lines.borrow_mut() = frame(&tail);
+        let renders_before = *staged_renders.borrow();
+        staged_term.out.clear();
+        full_term.out.clear();
+        staged.base.stage_raw_tail_update(history.len(), tail);
+        staged.base.do_render(&mut staged_term);
+        full.base.do_render(&mut full_term);
+
+        assert_eq!(
+            staged_term.out, full_term.out,
+            "selected {selected}, {rows} dock rows: staged tail bytes differ from a full render"
+        );
+        assert_eq!(
+            staged.base.state.borrow().previous_lines,
+            full.base.state.borrow().previous_lines
+        );
+        assert_eq!(
+            staged.base.previous_lines_utf16_bytes(),
+            full.base.previous_lines_utf16_bytes()
+        );
+        if rows == 6 {
+            assert_eq!(
+                *staged_renders.borrow(),
+                renders_before,
+                "a same-height dock update must not re-render the history"
+            );
+        }
     }
 }
