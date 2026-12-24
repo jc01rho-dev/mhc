@@ -1236,4 +1236,24 @@ mod tests {
             ["a.b:c", "a-b-c", "x y", "x-y"]
         );
     }
+
+    #[test]
+    fn rejects_forced_tool_choice_for_claude_5_5_and_5_6_opus_and_sonnet_only() {
+        for id in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5.6-20261201",
+        ] {
+            assert!(FORCED_TOOL_CHOICE_REJECTING_MODEL_ID.is_match(id), "{id}");
+        }
+        for id in [
+            "claude-opus-5-4",
+            "claude-sonnet-5-4",
+            "claude-haiku-5-6",
+            "claude-opus-4-6",
+        ] {
+            assert!(!FORCED_TOOL_CHOICE_REJECTING_MODEL_ID.is_match(id), "{id}");
+        }
+    }
 }
