@@ -537,9 +537,9 @@ pub async fn run(
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0)
             },
-            |sequence| {
-                maho_tui::process_stdio::stdout_write(sequence);
-            },
+            // senpi writes the record with `ui.terminal.write`: clearing it on quit must not block
+            // on a terminal that stopped reading.
+            maho_tui::write_backpressure::write_terminal_sequence,
         )
     });
     let mut last_resume_session_file: Option<String> = None;
@@ -1043,8 +1043,10 @@ pub async fn run(
     } else {
         None
     };
+    // Through the terminal's non-blocking writer: a terminal that stopped reading before its buffer
+    // filled still reports the last write as taken, and a blocking write here would hold the exit.
     if let Some(command) = resume_command {
-        maho_core::output_guard::maho_write_stdout(&format!(
+        terminal.write(&format!(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
         terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use maho_tui::terminal::{
     ProcessIo, ProcessTerminal, ProcessTerminalOptions, Terminal, TerminalError, TerminalIo,
 };
+use maho_tui::write_backpressure::write_terminal_sequence;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
 const CHILD_ENV: &str = "MAHO_TUI_PTY_TEST_CHILD";
@@ -209,6 +210,7 @@ fn run_backpressure_child(mode: &str) {
     );
     if mode == "drain" {
         terminal.write("FINAL_FRAME");
+        write_terminal_sequence("RESUME_RECORD");
         terminal.show_cursor();
     }
     terminal.stop().expect("stop terminal");
@@ -219,6 +221,15 @@ fn run_backpressure_child(mode: &str) {
         terminal.wait_for_last_write(200)
     };
     eprintln!("BACKPRESSURE_WAIT {}", waited);
+    if mode == "noread" {
+        // What an exit may still write (resume line, resume record) must return as well.
+        terminal.write("RESUME_LINE");
+        write_terminal_sequence("RESUME_RECORD");
+        eprintln!("BACKPRESSURE_LATE_WRITES_RETURNED");
+        // Leave as the product does. Returning would make libtest print its result to the full
+        // terminal with a blocking write, which waits for a reader that never comes.
+        std::process::exit(0);
+    }
 }
 
 fn open_pty_pair() -> (File, File) {
@@ -308,6 +319,8 @@ fn slow_reader_terminal_writes_do_not_block_and_wait_for_last_write_drains_after
         let _ = done_sender.send(output);
     });
     await_marker(&stderr, "BACKPRESSURE_WAIT true");
+    // stderr closes when the child exits, which bounds the wait below.
+    await_marker(&stderr, "BACKPRESSURE_STDERR_EOF");
     assert!(child.0.wait().expect("wait for PTY child").success());
     let output = done_receiver
         .recv_timeout(Duration::from_secs(15))
@@ -316,6 +329,10 @@ fn slow_reader_terminal_writes_do_not_block_and_wait_for_last_write_drains_after
     assert!(
         contains_bytes(&output, b"FINAL_FRAME"),
         "deferred frame missing from terminal output"
+    );
+    assert!(
+        contains_bytes(&output, b"RESUME_RECORD"),
+        "sequence written while backpressured missing from terminal output"
     );
     assert!(
         contains_bytes(&output, b"\x1b[?25h"),
@@ -335,5 +352,7 @@ fn exit_wait_for_last_write_returns_false_when_nobody_reads_the_terminal() {
     let (mut child, _master, stderr) = spawn_backpressure_child("noread");
     await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
     await_marker(&stderr, "BACKPRESSURE_WAIT false");
+    await_marker(&stderr, "BACKPRESSURE_LATE_WRITES_RETURNED");
+    await_marker(&stderr, "BACKPRESSURE_STDERR_EOF");
     assert!(child.0.wait().expect("wait for PTY child").success());
 }

@@ -7,6 +7,15 @@
 //! as the terminal accepts, reporting backpressure and notifying waiters when it clears. A
 //! terminal that closes makes the wait fail instead of hanging.
 
+/// senpi `ui.terminal.write` for a caller that holds no [`crate::terminal::Terminal`]: queued by the
+/// non-blocking writer, so an unread terminal cannot block it. Without that writer (no private tty)
+/// it goes to the stdout seam.
+pub fn write_terminal_sequence(data: &str) {
+    if write_process_stdout(data).is_none() {
+        crate::process_stdio::stdout_write(data);
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::collections::VecDeque;
