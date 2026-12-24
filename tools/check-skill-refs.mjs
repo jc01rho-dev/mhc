@@ -73,7 +73,6 @@ export const KNOWN_AGENTS = [
   "explorer",
   "hephaestus",
   "implementation-worker",
-  "librarian",
   "metis",
   "momus",
   "omo-native-code-reviewer",

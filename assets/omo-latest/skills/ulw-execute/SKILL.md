@@ -6,7 +6,7 @@ argument-hint: "[plan-name] [--worktree <absolute-path>] [--make-pr] [--ship] [-
 
 ## Delegation tools on mhc
 
-Workers are `task` children. Implementation and QA workers take a `category` (see the delegation router below); research lanes take `subagent_type: "explore"` (codebase) or `subagent_type: "librarian"` (docs, remote code). Independent sub-tasks go out in ONE `task` call with a `tasks` array (up to 16) or as several `run_in_background: true` calls. Each child starts without your history, so its `prompt` is self-contained: `TASK: <imperative assignment>`, then `DELIVERABLE`, `SCOPE`, `VERIFY`, and `STOP WHEN`, with the skills it needs in `load_skills` and a one-line `task_summary`. Completions arrive as notifications; `task_output` gives one midpoint peek, `task_send` steers or re-tasks a child, `task_cancel` stops it. Teams use `team_create` / `team_status` / `team_list` / `team_delete`, with the shared board on `task_create` / `task_list` / `task_get` / `task_update` and member messages on `task_send`. Dependency-ordered lanes use the `workflow` tool.
+Workers are `task` children. Implementation and QA workers take a `category` (see the delegation router below); research lanes take `subagent_type: "explore"` (codebase, docs, remote code). Independent sub-tasks go out in ONE `task` call with a `tasks` array (up to 16) or as several `run_in_background: true` calls. Each child starts without your history, so its `prompt` is self-contained: `TASK: <imperative assignment>`, then `DELIVERABLE`, `SCOPE`, `VERIFY`, and `STOP WHEN`, with the skills it needs in `load_skills` and a one-line `task_summary`. Completions arrive as notifications; `task_output` gives one midpoint peek, `task_send` steers or re-tasks a child, `task_cancel` stops it. Teams use `team_create` / `team_status` / `team_list` / `team_delete`, with the shared board on `task_create` / `task_list` / `task_get` / `task_update` and member messages on `task_send`. Dependency-ordered lanes use the `workflow` tool.
 
 ## ABSOLUTE RULE: YOU ARE AN ORCHESTRATOR — NEVER THE IMPLEMENTER
 
@@ -138,20 +138,18 @@ When the plan annotates a todo with `Recommended task executor category:`, follo
 | Category | Route here |
 | --- | --- |
 | `quick` (low) | mechanical, single-file, boilerplate, config/copy — the default for every splittable piece |
-| `unspecified-low` (low) | small tasks that fit no other category |
+| `unspecified-low` (low) | small tasks that fit no other category, including documentation and prose |
 | `unspecified-high` (medium) | standard features across a few files with known patterns |
 | `visual-engineering` (medium) | frontend, UI/UX, styling, animation |
-| `writing` (low) | documentation and prose |
 | `deep-low` (medium) | hairy debugging, research-heavy or subtle cross-module work the worker can settle from what it reads |
 | `deep-high` (high) | the same, when the central decision cannot be settled from evidence: a trade-off, a cross-package contract, or correctness argued from invariants |
-| `ultrabrain` (high) | ONE genuinely hard, logic-heavy problem — hand it the goal, not step-by-step instructions |
 
 Git operations go to `quick` with `load_skills: ["git-master"]`.
 
 Sizing is a two-branch decision made per checkbox, before dispatch:
 
 - **Splittable work splits.** When the checkbox decomposes into independent pieces, dispatch them as a swarm of `quick`/`unspecified-low` workers in ONE parallel burst — many small cheap workers in parallel beat one large delegation.
-- **Cohesive hard work stays whole.** When splitting would sever shared reasoning (one algorithm, one migration, one subtle bug), send the WHOLE problem to `deep-low`, `deep-high` or `ultrabrain` as ONE delegation. Never force-split work whose parts share one insight.
+- **Cohesive hard work stays whole.** When splitting would sever shared reasoning (one algorithm, one migration, one subtle bug), send the WHOLE problem to `deep-low` or `deep-high` as ONE delegation. Never force-split work whose parts share one insight.
 
 Each sub-task message must include:
 
