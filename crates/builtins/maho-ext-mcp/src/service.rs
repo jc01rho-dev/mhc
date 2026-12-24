@@ -1645,8 +1645,8 @@ impl McpService {
         loop {
             hop += 1;
             if connection.credentials_current() {
+                connection.forget_diagnosis().await;
                 let result = if let Some(shared) = &connection.shared {
-                    shared.base_connection().forget_diagnosis();
                     shared.renew().await
                 } else if let Some(reconnect) = &connection.reconnect {
                     reconnect.reconnect_now().await
@@ -2111,7 +2111,7 @@ impl McpService {
     pub async fn test_server(&self, name: &str) -> Result<(f64, usize), McpTestFailure> {
         let started = tokio::time::Instant::now();
         if let Some(connection) = self.connections.get(name) {
-            connection.entry.lock().await.connection.forget_diagnosis();
+            connection.forget_diagnosis().await;
         }
         let result = async {
             self.connect_server(name).await?;

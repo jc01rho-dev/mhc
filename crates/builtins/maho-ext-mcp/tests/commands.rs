@@ -589,6 +589,10 @@ impl ExtensionContextActions for ReplacedSession {
         true
     }
     fn is_project_trusted(&self) -> bool {
+        // The host's read panics once its session is gone.
+        if let Err(error) = self.assert_active() {
+            std::panic::panic_any(error);
+        }
         true
     }
     fn get_signal(&self) -> Option<AbortSignal> {
@@ -688,6 +692,11 @@ async fn a_command_whose_session_was_replaced_while_it_waited_ends_quietly() {
         "test fx",
         "enable fx",
         "add other /missing/other",
+        "status",
+        "",
+        "logs fx",
+        "logout fx",
+        "auth-start fx",
     ] {
         let root = tempfile::tempdir().unwrap();
         let host = host(
@@ -747,4 +756,40 @@ async fn a_session_replaced_during_the_reconnect_gets_no_status_and_no_notice() 
         assert_eq!(ui.notes.lock().unwrap().len(), reported);
         host.service.lock().await.dispose().await.unwrap();
     }
+}
+
+// senpi#9563: a session replaced during an auth flow gets none of the notices that follow the wait.
+#[tokio::test]
+async fn a_session_replaced_during_an_auth_flow_gets_no_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://example.test/mcp";
+    let host = host(
+        root.path(),
+        serde_json::json!({"remote": {"type": "http", "url": url, "enabled": false}}),
+    )
+    .await;
+    let ui = Arc::new(RecordingUi::default());
+    let session = Arc::new(ReplacedSession(AtomicUsize::new(usize::MAX)));
+    let mut ctx = context(ui.clone(), root.path(), false);
+    ctx.session_manager = session.clone();
+    let held = host.service.clone().lock_owned().await;
+    let running = run("logout remote", &ctx, &host);
+    tokio::pin!(running);
+    assert!(futures::poll!(&mut running).is_pending());
+    // Queued behind the command's read of its target, ahead of the flow's reconnect.
+    let next = host.service.clone().lock_owned();
+    tokio::pin!(next);
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(held);
+    assert!(futures::poll!(&mut running).is_pending());
+    let held = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+        .await
+        .unwrap();
+    session.0.store(0, Ordering::SeqCst);
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), running)
+        .await
+        .unwrap();
+    assert!(ui.notes.lock().unwrap().is_empty());
+    host.service.lock().await.dispose().await.unwrap();
 }

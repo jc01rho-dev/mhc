@@ -569,30 +569,40 @@ impl ServerConnection {
         }
         let connected = connect_mcp_transport(&transport).await;
         // Read once the attempt has failed: `/mcp test` forgets the diagnosis and then joins this attempt, and has to
-        // get the current reason from it.
-        let reruns = self
-            .diagnostic_reruns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let result = match connected {
-            Ok(client) => Ok(client),
-            // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
-            Err(error)
-                if error.phase.as_deref() == Some("modern-stdio")
-                    || crate::needs_auth::is_mcp_needs_auth_error(&error) =>
-            {
-                Err(error)
-            }
-            Err(error) => Err(crate::diagnose::diagnose_mcp_connect_failure(
-                &self.server_name,
-                &self.config,
-                self.env.as_ref(),
-                &error,
-                self.logger.clone(),
-                &reruns,
+        // get the current reason from it. A superseded or disposed attempt reports nothing, so it gets no map and
+        // starts no rerun.
+        let reruns = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (inner.generation == generation && inner.state != ServerConnectionState::Disabled).then(
+                || {
+                    self.diagnostic_reruns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                },
             )
-            .await),
+        };
+        let result = match (connected, reruns) {
+            (Ok(client), _) => Ok(client),
+            // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
+            (Err(error), Some(reruns))
+                if error.phase.as_deref() != Some("modern-stdio")
+                    && !crate::needs_auth::is_mcp_needs_auth_error(&error) =>
+            {
+                Err(crate::diagnose::diagnose_mcp_connect_failure(
+                    &self.server_name,
+                    &self.config,
+                    self.env.as_ref(),
+                    &error,
+                    self.logger.clone(),
+                    &reruns,
+                )
+                .await)
+            }
+            (Err(error), _) => Err(error),
         };
         let current = {
             let mut inner = self
