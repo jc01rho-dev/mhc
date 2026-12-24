@@ -2376,6 +2376,7 @@ async fn context_clones_and_isolates_original_messages() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }))];
     assert!(
         runner(vec![extension("a", EventKind::Context, handler)])
@@ -2393,6 +2394,7 @@ fn user(text: &str) -> AgentMessage {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }))
 }
 fn context_with_mutation_option(
@@ -2510,6 +2512,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     };
     let replace: ExtensionHandler = Arc::new(move |event, _| {
@@ -2523,6 +2526,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })),
             messages[1].clone(),
         ];
@@ -2570,6 +2574,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -2668,6 +2673,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -3653,6 +3659,7 @@ async fn message_end_chains_same_role_replacements() {
                         client_message_id: None,
                         client_turn_id: None,
                         details: None,
+                        prompt_cache_breakpoint: None,
                     }))),
                 })
             })
@@ -3664,6 +3671,7 @@ async fn message_end_chains_same_role_replacements() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     let result = runner(vec![
         extension("a", EventKind::MessageEnd, handler("one")),
@@ -3681,6 +3689,7 @@ async fn message_end_chains_same_role_replacements() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     );
 }
@@ -3692,6 +3701,7 @@ async fn message_end_no_replacement_returns_none() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     assert!(
         runner(vec![extension("a", EventKind::MessageEnd, none())])
@@ -3709,6 +3719,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
@@ -5601,6 +5612,10 @@ impl ExtensionContextActions for ContextActions {
             reserve_scaling_enabled: false,
             speculative_lead_tokens: Some(77.0),
             summarization_max_duration_ms: Some(888.0),
+            strategy: maho_ext_api::CompactionStrategy::Rewrite,
+            summary_cap_ratio: 0.6,
+            idle_compaction_after_ms: 300_000.,
+            idle_compaction_min_tokens: 200_000.,
         })
     }
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {

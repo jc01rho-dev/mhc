@@ -1,5 +1,6 @@
 //! Port of senpi packages/coding-agent/src/core/compaction-settings-resolver.ts.
 
+use crate::compaction::settings::CompactionStrategy;
 use crate::compaction_settings_access::{
     CompactionModelSelector, CompactionSettings, compaction_keep_recent_tokens,
     compaction_reserve_tokens,
@@ -19,6 +20,10 @@ pub struct ResolvedCompactionSettings {
     pub restoration_max_total_tokens: f64,
     pub restoration_context_ratio: f64,
     pub idle_compaction_enabled: bool,
+    pub strategy: CompactionStrategy,
+    pub summary_cap_ratio: f64,
+    pub idle_compaction_after_ms: f64,
+    pub idle_compaction_min_tokens: f64,
     pub grace_band_enabled: bool,
     pub tool_admission_enabled: bool,
     pub reminder_enabled: bool,
@@ -85,6 +90,22 @@ pub fn resolve_compaction_settings(
         idle_compaction_enabled: settings
             .and_then(|settings| settings.idle_compaction_enabled)
             .unwrap_or(true),
+        strategy: match settings.and_then(|settings| settings.strategy.as_deref()) {
+            Some("append-only") => CompactionStrategy::AppendOnly,
+            _ => CompactionStrategy::Rewrite,
+        },
+        summary_cap_ratio: finite_number(
+            settings.and_then(|settings| settings.summary_cap_ratio),
+            0.6,
+        ),
+        idle_compaction_after_ms: finite_number(
+            settings.and_then(|settings| settings.idle_compaction_after_ms),
+            300_000.0,
+        ),
+        idle_compaction_min_tokens: finite_number(
+            settings.and_then(|settings| settings.idle_compaction_min_tokens),
+            200_000.0,
+        ),
         grace_band_enabled: settings
             .and_then(|settings| settings.grace_band_enabled)
             .unwrap_or(true),
@@ -116,6 +137,10 @@ mod tests {
         assert!((resolved.speculative_cooldown_ms - 30000.0).abs() < f64::EPSILON);
         assert_eq!(resolved.restoration_max_items, 10.0);
         assert!((resolved.restoration_context_ratio - 0.15).abs() < f64::EPSILON);
+        assert_eq!(resolved.strategy, CompactionStrategy::Rewrite);
+        assert!((resolved.summary_cap_ratio - 0.6).abs() < f64::EPSILON);
+        assert!((resolved.idle_compaction_after_ms - 300_000.0).abs() < f64::EPSILON);
+        assert!((resolved.idle_compaction_min_tokens - 200_000.0).abs() < f64::EPSILON);
         assert!(resolved.grace_band_enabled);
         assert!(resolved.reserve_scaling_enabled);
         assert!(resolved.summarization_max_duration_ms.is_none());
@@ -127,6 +152,10 @@ mod tests {
             enabled: Some(false),
             speculative_fraction: Some(f64::NAN),
             restoration_max_items: Some(3.0),
+            strategy: Some("append-only".into()),
+            summary_cap_ratio: Some(0.4),
+            idle_compaction_after_ms: Some(600_000.0),
+            idle_compaction_min_tokens: Some(100_000.0),
             summarization_max_duration_ms: Some(120000.0),
             ..Default::default()
         };
@@ -134,6 +163,10 @@ mod tests {
         assert!(!resolved.enabled);
         assert!((resolved.speculative_fraction - 0.75).abs() < f64::EPSILON);
         assert_eq!(resolved.restoration_max_items, 3.0);
+        assert_eq!(resolved.strategy, CompactionStrategy::AppendOnly);
+        assert!((resolved.summary_cap_ratio - 0.4).abs() < f64::EPSILON);
+        assert!((resolved.idle_compaction_after_ms - 600_000.0).abs() < f64::EPSILON);
+        assert!((resolved.idle_compaction_min_tokens - 100_000.0).abs() < f64::EPSILON);
         assert_eq!(resolved.summarization_max_duration_ms, Some(120000.0));
     }
 

@@ -28,7 +28,12 @@ use maho_ai::utils::retry::{RetryCallbacks, RetryPolicy, retry_assistant_call};
 use regex::Regex;
 use serde_json::Value;
 
-use super::settings::CompactionSettings;
+use super::chunks::{
+    BudgetConfig, Chunk, ChunkLog, DEFAULT_ANCHOR_MAX_BYTES, FileOpsLists, Slots,
+    adopt_legacy_summary, append_chunk_log, parse_chunk_answer, read_chunk_log, render_log,
+    truncate_utf8,
+};
+use super::settings::{CompactionSettings, CompactionStrategy};
 use super::utils::{FileOperations, create_file_ops, extract_file_ops_from_message};
 use crate::delivery_timing::{
     DeliveryOperation, begin_delivery_operation, observe_summary_retries,
@@ -41,6 +46,7 @@ use crate::session_manager::{build_session_context, session_entry_to_context_mes
 pub struct CompactionDetails {
     pub read_files: Vec<String>,
     pub modified_files: Vec<String>,
+    pub chunk_log: Option<ChunkLog>,
 }
 
 fn entry_type(entry: &Value) -> Option<&str> {
@@ -1328,6 +1334,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     });
     match source_context {
         Some(source_context) => {
@@ -1551,6 +1558,102 @@ Create a concise checkpoint of that request and the progress shown so far. This 
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.";
 
+fn append_only_budget(model: &Model, settings: &CompactionSettings) -> BudgetConfig {
+    let ratio = settings.summary_cap_ratio.unwrap_or(0.6);
+    let window = model.context_window.max(1) as f64;
+    BudgetConfig {
+        max_live: 8,
+        batch: 5,
+        cap: (ratio * window).floor().max(1.0) as u64,
+        low_water: (ratio * 0.75 * window).floor().max(1.0) as u64,
+    }
+}
+
+fn append_only_chunk_cost(chunk: &Chunk) -> u64 {
+    let bytes = serde_json::to_string(chunk).map_or(0, |text| text.len()) as u64;
+    bytes.div_ceil(4)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_only_append(
+    messages: &[Value],
+    previous: Option<&ChunkLog>,
+    anchor: &str,
+    budget: &BudgetConfig,
+    file_ops: Option<FileOpsLists>,
+    custom_instructions: Option<&str>,
+    source_context: Option<&Context>,
+    request_options: Option<&SummaryRequestOptions>,
+    reserve_tokens: i64,
+    request: &SummarizationRequest<'_>,
+) -> Result<Option<(ChunkLog, Usage)>, String> {
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let source_text =
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(messages.to_vec()));
+    let instruction = "Return exactly one JSON object with keys goal, decisions, facts, done, todo, forbidden. Summarize only the messages above; do not include markdown.";
+    let first_instruction = match custom_instructions.filter(|text| !text.is_empty()) {
+        Some(custom) => format!("{instruction}\n{custom}"),
+        None => instruction.to_owned(),
+    };
+    let first = generate_summary_with_usage(
+        messages,
+        reserve_tokens,
+        Some(&first_instruction),
+        None,
+        source_context,
+        request_options,
+        request,
+    )
+    .await?;
+    let seq = previous.map_or(1, |previous| previous.next_seq);
+    let known_ids: Vec<String> = previous
+        .map(|previous| {
+            previous
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.chunk.todo.iter().map(|item| item.id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut answer = first.text;
+    let mut parsed = parse_chunk_answer(&answer, &source_text, seq, &known_ids);
+    let mut usage = first.usage;
+    if parsed.slots.is_none() {
+        let retry_instruction = format!(
+            "{instruction}\nValidation errors: {}",
+            parsed.errors.join("; ")
+        );
+        let second = generate_summary_with_usage(
+            messages,
+            reserve_tokens,
+            Some(&retry_instruction),
+            None,
+            source_context,
+            request_options,
+            request,
+        )
+        .await?;
+        answer = second.text;
+        parsed = parse_chunk_answer(&answer, &source_text, seq, &known_ids);
+        usage = combine_usage(&usage, &second.usage);
+    }
+    let slots = parsed.slots.unwrap_or_else(|| Slots {
+        opaque: vec![answer],
+        ..Slots::default()
+    });
+    let next = append_chunk_log(
+        previous,
+        slots,
+        anchor,
+        budget,
+        &append_only_chunk_cost,
+        file_ops,
+    );
+    Ok(Some((next, usage)))
+}
+
 /// senpi compact (compaction-execution.ts): generate the history (and split-turn prefix) summary
 /// for a prepared compaction.
 pub async fn compact(
@@ -1565,46 +1668,60 @@ pub async fn compact(
     let reserve_tokens = preparation.settings.reserve_tokens;
     let request_options = cache_friendly.and_then(|options| options.request_options.as_ref());
     let source_context = cache_friendly.and_then(|options| options.source_context.as_ref());
-    let (mut summary, summary_usage) =
-        if preparation.is_split_turn && !preparation.turn_prefix_messages.is_empty() {
-            let mut history_text = preparation
-                .previous_summary
-                .clone()
-                .unwrap_or_else(|| "No prior history.".to_owned());
-            let mut history_usage = None;
-            if !preparation.messages_to_summarize.is_empty() {
-                let history = generate_summary_with_usage(
-                    &preparation.messages_to_summarize,
-                    reserve_tokens,
-                    custom_instructions,
-                    preparation.previous_summary.as_deref(),
-                    source_context,
-                    request_options,
-                    request,
-                )
-                .await?;
-                history_text = history.text;
-                history_usage = Some(history.usage);
-            }
-            let turn_prefix = generate_turn_prefix_summary(
-                &preparation.turn_prefix_messages,
-                reserve_tokens,
-                cache_friendly.and_then(|options| options.turn_prefix_source_context.as_ref()),
+    let append_only = preparation.settings.strategy == Some(CompactionStrategy::AppendOnly);
+    let (mut summary, summary_usage, chunk_log) = if append_only {
+        let budget = append_only_budget(request.model, &preparation.settings);
+        let anchor = preparation.anchor.clone().unwrap_or_default();
+        let file_ops = FileOpsLists {
+            read_files: preparation.file_ops.read.iter().cloned().collect(),
+            modified_files: preparation.file_ops.edited.iter().cloned().collect(),
+        };
+        let mut current = preparation.previous_chunk_log.clone();
+        let mut chunk_log: Option<ChunkLog> = None;
+        let mut combined_usage: Option<Usage> = None;
+        let mut batches: Vec<&Vec<Value>> = vec![&preparation.messages_to_summarize];
+        if preparation.is_split_turn {
+            batches.push(&preparation.turn_prefix_messages);
+        }
+        for messages in batches {
+            let appended = append_only_append(
+                messages,
+                current.as_ref(),
+                &anchor,
+                &budget,
+                Some(file_ops.clone()),
+                custom_instructions,
+                source_context,
                 request_options,
+                reserve_tokens,
                 request,
             )
             .await?;
-            let summary = format!(
-                "{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{}",
-                turn_prefix.text
-            );
-            let usage = match history_usage {
-                Some(history_usage) => combine_usage(&history_usage, &turn_prefix.usage),
-                None => turn_prefix.usage,
-            };
-            (summary, usage)
-        } else {
-            let result = generate_summary_with_usage(
+            if let Some((next, usage)) = appended {
+                current = Some(next.clone());
+                chunk_log = Some(next);
+                combined_usage = Some(match combined_usage {
+                    Some(previous) => combine_usage(&previous, &usage),
+                    None => usage,
+                });
+            }
+        }
+        let Some(summary_usage) = combined_usage else {
+            return Err("Append-only compaction had no provider usage".to_owned());
+        };
+        let Some(log) = chunk_log else {
+            return Err("Append-only compaction had no summarizable messages".to_owned());
+        };
+        let summary = render_log(&log);
+        (summary, summary_usage, Some(log))
+    } else if preparation.is_split_turn && !preparation.turn_prefix_messages.is_empty() {
+        let mut history_text = preparation
+            .previous_summary
+            .clone()
+            .unwrap_or_else(|| "No prior history.".to_owned());
+        let mut history_usage = None;
+        if !preparation.messages_to_summarize.is_empty() {
+            let history = generate_summary_with_usage(
                 &preparation.messages_to_summarize,
                 reserve_tokens,
                 custom_instructions,
@@ -1614,14 +1731,54 @@ pub async fn compact(
                 request,
             )
             .await?;
-            (result.text, result.usage)
+            history_text = history.text;
+            history_usage = Some(history.usage);
+        }
+        let turn_prefix = generate_turn_prefix_summary(
+            &preparation.turn_prefix_messages,
+            reserve_tokens,
+            cache_friendly.and_then(|options| options.turn_prefix_source_context.as_ref()),
+            request_options,
+            request,
+        )
+        .await?;
+        let summary = format!(
+            "{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{}",
+            turn_prefix.text
+        );
+        let usage = match history_usage {
+            Some(history_usage) => combine_usage(&history_usage, &turn_prefix.usage),
+            None => turn_prefix.usage,
         };
+        (summary, usage, None)
+    } else {
+        let result = generate_summary_with_usage(
+            &preparation.messages_to_summarize,
+            reserve_tokens,
+            custom_instructions,
+            preparation.previous_summary.as_deref(),
+            source_context,
+            request_options,
+            request,
+        )
+        .await?;
+        (result.text, result.usage, None)
+    };
 
     let (read_files, modified_files) = super::utils::compute_file_lists(&preparation.file_ops);
-    summary.push_str(&super::utils::format_file_operations(
-        &read_files,
-        &modified_files,
-    ));
+    let details = if let Some(log) = &chunk_log {
+        serde_json::json!({
+            "readFiles": read_files,
+            "modifiedFiles": modified_files,
+            "chunkLog": log,
+        })
+    } else {
+        summary.push_str(&super::utils::format_file_operations(
+            &read_files,
+            &modified_files,
+        ));
+        serde_json::json!({ "readFiles": read_files, "modifiedFiles": modified_files })
+    };
 
     if preparation.first_kept_entry_id.is_empty() {
         return Err("First kept entry has no UUID - session may need migration".to_owned());
@@ -1633,9 +1790,7 @@ pub async fn compact(
         tokens_before: preparation.tokens_before,
         estimated_tokens_after: None,
         usage: Some(summary_usage),
-        details: Some(
-            serde_json::json!({ "readFiles": read_files, "modifiedFiles": modified_files }),
-        ),
+        details: Some(details),
     })
 }
 
@@ -1794,6 +1949,10 @@ pub struct CompactionPreparation {
     pub is_split_turn: bool,
     pub tokens_before: i64,
     pub previous_summary: Option<String>,
+    /// Structured log from the newest compaction, if valid.
+    pub previous_chunk_log: Option<ChunkLog>,
+    /// Opening request anchor.
+    pub anchor: Option<String>,
     pub file_ops: FileOperations,
     pub settings: CompactionSettings,
 }
@@ -1893,6 +2052,7 @@ pub fn prepare_compaction(
         .rposition(|entry| entry_type(entry) == Some("compaction"));
 
     let mut previous_summary: Option<String> = None;
+    let mut previous_chunk_log: Option<ChunkLog> = None;
     let mut boundary_start = 0usize;
     if let Some(previous_compaction_index) = previous_compaction_index {
         let previous_compaction = &path_entries[previous_compaction_index];
@@ -1900,6 +2060,17 @@ pub fn prepare_compaction(
             .get("summary")
             .and_then(Value::as_str)
             .map(str::to_string);
+        if let Some(details) = previous_compaction.get("details") {
+            previous_chunk_log = read_chunk_log(
+                details.get("chunkLog"),
+                previous_summary.as_deref().unwrap_or(""),
+            );
+        }
+        if previous_chunk_log.is_none()
+            && let Some(summary) = previous_summary.as_deref()
+        {
+            previous_chunk_log = Some(adopt_legacy_summary(summary));
+        }
         let first_kept_entry_id = previous_compaction
             .get("firstKeptEntryId")
             .and_then(Value::as_str);
@@ -1910,6 +2081,21 @@ pub fn prepare_compaction(
         });
         boundary_start = first_kept_entry_index.unwrap_or(previous_compaction_index + 1);
     }
+    let anchor = crate::session_brief::find_session_brief_in_entries(path_entries)
+        .map(|located| {
+            let message = &located.brief.message;
+            let text = match message.get("content") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<String>(),
+                _ => String::new(),
+            };
+            truncate_utf8(&text, DEFAULT_ANCHOR_MAX_BYTES)
+        })
+        .filter(|anchor| !anchor.is_empty());
     let boundary_end = path_entries.len();
 
     let tokens_before = estimate_projected_context_tokens(path_entries).tokens as i64;
@@ -2005,6 +2191,8 @@ pub fn prepare_compaction(
         is_split_turn: cut_point.is_split_turn,
         tokens_before,
         previous_summary,
+        previous_chunk_log,
+        anchor,
         file_ops,
         settings: *settings,
     })
@@ -2853,6 +3041,8 @@ mod tests {
             is_split_turn: true,
             tokens_before: 10,
             previous_summary: None,
+            previous_chunk_log: None,
+            anchor: None,
             file_ops: create_file_ops(),
             settings: crate::compaction::settings::default_compaction_settings(),
         };
@@ -2956,6 +3146,103 @@ mod tests {
         );
         assert!(!prompt.contains("secret summary"));
         assert!(prompt.contains("NEW conversation messages"));
+    }
+
+    #[tokio::test]
+    async fn append_only_compaction_extends_a_legacy_summary_with_a_validated_chunk() {
+        let model = summary_model();
+        let captured: Captured = Mutex::new(Vec::new());
+        let texts = Mutex::new(vec![
+            r#"{"goal":["ship it"],"decisions":[],"facts":["path `src/lib.rs`"],"done":[],"todo":["finish"],"forbidden":[]}"#,
+        ]);
+        let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
+            canned_stream(&captured, &texts, context, options)
+        };
+        let request = SummarizationRequest {
+            model: &model,
+            api_key: None,
+            headers: None,
+            env: None,
+            signal: None,
+            extra_body: None,
+            thinking_level: None,
+            stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
+            transform_context: None,
+            retry: None,
+            callbacks: None,
+            session_id: None,
+            summarization_max_duration_ms: None,
+        };
+        let mut settings = crate::compaction::settings::default_compaction_settings();
+        settings.strategy = Some(CompactionStrategy::AppendOnly);
+        settings.summary_cap_ratio = Some(0.6);
+        let legacy_summary = "legacy summary bytes";
+        let preparation = CompactionPreparation {
+            first_kept_entry_id: "kept".into(),
+            messages_to_summarize: vec![user("Use `src/lib.rs` and keep it stable")],
+            source_messages: Vec::new(),
+            turn_prefix_messages: Vec::new(),
+            turn_prefix_source_messages: Vec::new(),
+            is_split_turn: false,
+            tokens_before: 10,
+            previous_summary: Some(legacy_summary.into()),
+            previous_chunk_log: Some(adopt_legacy_summary(legacy_summary)),
+            anchor: Some("original request".into()),
+            file_ops: create_file_ops(),
+            settings,
+        };
+        let result = compact(&preparation, Some("focus on paths"), None, &request)
+            .await
+            .expect("append-only compaction");
+        assert!(result.summary.starts_with("legacy summary bytes\n\n"));
+        assert!(result.summary.contains("## Goal"));
+        assert!(result.summary.contains("`src/lib.rs`"));
+        let details = result.details.expect("details");
+        let log = &details["chunkLog"];
+        assert_eq!(log["schema"], crate::compaction::chunks::CHUNK_LOG_SCHEMA);
+        assert_eq!(log["nextSeq"], 3);
+        assert_eq!(log["chunks"].as_array().expect("chunks").len(), 2);
+        assert_eq!(log["chunks"][0]["text"], legacy_summary);
+        assert_eq!(
+            log["chunks"][1]["goal"][0]["text"].as_str(),
+            Some("ship it")
+        );
+        let calls = captured.lock().expect("captured");
+        assert_eq!(calls.len(), 1);
+        let prompt = last_prompt(&calls[0].0);
+        assert!(prompt.contains("Additional focus:"));
+        assert!(prompt.contains("Return exactly one JSON object with keys"));
+        assert!(prompt.contains("focus on paths"));
+        assert!(!prompt.contains("<previous-summary>"));
+    }
+
+    #[test]
+    fn preparation_adopts_a_legacy_summary_and_pins_the_opening_request_anchor() {
+        let entries = vec![
+            message_entry("a", None, user("original request")),
+            json!({ "id": "c", "parentId": "a", "type": "compaction", "summary": "legacy summary",
+                "firstKeptEntryId": "a", "tokensBefore": 100, "timestamp": "2026-01-01T00:00:00.000Z" }),
+            message_entry("b", Some("c"), user("new task")),
+            message_entry("d", Some("b"), assistant_text("answer")),
+            message_entry("e", Some("d"), user("retained request")),
+        ];
+        let mut settings = crate::compaction::settings::default_compaction_settings();
+        settings.keep_recent_tokens = 1;
+        settings.strategy = Some(CompactionStrategy::AppendOnly);
+        let preparation =
+            prepare_compaction(&entries, &settings, false, false).expect("preparation");
+        assert_eq!(
+            preparation.previous_summary.as_deref(),
+            Some("legacy summary")
+        );
+        assert_eq!(
+            preparation
+                .previous_chunk_log
+                .as_ref()
+                .map(|log| log.chunks[0].text.as_str()),
+            Some("legacy summary")
+        );
+        assert_eq!(preparation.anchor.as_deref(), Some("original request"));
     }
 
     // senpi compaction.test.ts "buildSessionContext" cases, chained the way createMessageEntry chains ids.

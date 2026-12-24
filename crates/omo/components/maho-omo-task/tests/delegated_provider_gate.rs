@@ -390,6 +390,8 @@ async fn compact_outcomes(
             tokens_before: 1000,
             first_kept_entry_id: "keep".into(),
             previous_summary: None,
+            previous_chunk_log: None,
+            anchor: None,
         },
         branch_entries: Vec::new(),
         custom_instructions: None,

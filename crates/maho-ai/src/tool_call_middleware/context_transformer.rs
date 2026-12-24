@@ -264,6 +264,7 @@ fn transform_tool_result_message(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }
 }
 
@@ -425,6 +426,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         });
         assert_eq!(
             transform_message(&user, get_protocol(ToolCallFormat::Antml)),
@@ -527,6 +529,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
     }
 

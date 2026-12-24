@@ -2464,6 +2464,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
             details: None,
+            prompt_cache_breakpoint: None,
         },
     )));
     assert_eq!(
@@ -6206,6 +6207,10 @@ fn extension_resolved_settings_project_all_fields_and_follow_live_model_and_over
             reserve_scaling_enabled: false,
             speculative_lead_tokens: Some(12000.5),
             summarization_max_duration_ms: Some(45678.5),
+            strategy: maho_ext_api::CompactionStrategy::Rewrite,
+            summary_cap_ratio: 0.6,
+            idle_compaction_after_ms: 300_000.,
+            idle_compaction_min_tokens: 200_000.,
         }
     );
     let mut model = test_model();
@@ -7495,6 +7500,8 @@ async fn compaction_preparation_details_are_scoped_to_the_hook() {
             tokens_before: 1,
             first_kept_entry_id: "kept".into(),
             previous_summary: None,
+            previous_chunk_log: None,
+            anchor: None,
         },
         source_messages: Some(vec![make_user_message("prefix", None, None, None)]),
         turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None, None)]),
@@ -9961,6 +9968,7 @@ fn message_fingerprint_formats_correctly() {
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     assert_eq!(
         message_fingerprint(Some(&msg)),
@@ -21228,6 +21236,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     assert!(
         session
@@ -32350,6 +32359,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -32381,6 +32391,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {

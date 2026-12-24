@@ -1,6 +1,7 @@
 //! Port of senpi `packages/coding-agent/src/core/compaction/compaction-settings.ts`.
 
 use super::ideal_settings::{IdealCompactionSettings, default_ideal_compaction_settings};
+pub use maho_ext_api::CompactionStrategy;
 
 /// `CompactionSettings`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +18,11 @@ pub struct CompactionSettings {
     pub restoration_max_total_tokens: Option<f64>,
     pub restoration_context_ratio: Option<f64>,
     pub idle_compaction_enabled: Option<bool>,
+    /// senpi#9268: `rewrite` (default) or `append-only`.
+    pub strategy: Option<CompactionStrategy>,
+    pub summary_cap_ratio: Option<f64>,
+    pub idle_compaction_after_ms: Option<f64>,
+    pub idle_compaction_min_tokens: Option<f64>,
     pub summarization_max_duration_ms: Option<f64>,
     pub ideal: IdealCompactionSettings,
 }
@@ -36,6 +42,10 @@ pub fn default_compaction_settings() -> CompactionSettings {
         restoration_max_total_tokens: Some(50_000.0),
         restoration_context_ratio: Some(0.15),
         idle_compaction_enabled: Some(true),
+        strategy: Some(CompactionStrategy::Rewrite),
+        summary_cap_ratio: Some(0.6),
+        idle_compaction_after_ms: Some(300_000.0),
+        idle_compaction_min_tokens: Some(200_000.0),
         summarization_max_duration_ms: None,
         ideal: default_ideal_compaction_settings(),
     }

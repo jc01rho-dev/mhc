@@ -148,3 +148,63 @@ pub fn should_trigger_compaction(
             tokens >= context_window * compute_effective_threshold(context_window, last_yield)
         })
 }
+
+/// Inputs for the cache-aligned append-only trigger. Kept pure for unit tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppendOnlyTriggerInput {
+    pub tokens: Option<f64>,
+    pub pending_input_tokens: Option<f64>,
+    pub context_window: f64,
+    pub reserve_tokens: f64,
+    pub cache_ttl_ms: f64,
+    pub last_cache_touch_ms: Option<f64>,
+    pub now_ms: f64,
+    pub idle_after_ms: Option<f64>,
+    pub idle_min_tokens: Option<f64>,
+    pub active_turn: bool,
+    pub manual: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppendOnlyTrigger {
+    Ceiling,
+    Idle,
+    Manual,
+}
+
+/// Hard ceiling: the next request must not cross the reserved output boundary.
+pub fn append_only_ceiling(context_window: f64, reserve_tokens: f64) -> f64 {
+    (context_window - reserve_tokens).max(0.0)
+}
+
+/// Cache-safe dual trigger used by append-only compaction. Ceiling always wins;
+/// idle is best-effort and only fires after the resolved provider cache TTL.
+pub fn should_trigger_append_only(input: &AppendOnlyTriggerInput) -> Option<AppendOnlyTrigger> {
+    if input.manual {
+        return Some(AppendOnlyTrigger::Manual);
+    }
+    let Some(tokens) = input.tokens else {
+        return None;
+    };
+    if input.context_window <= 0.0 || input.active_turn {
+        return None;
+    }
+    let tokens = tokens + input.pending_input_tokens.unwrap_or(0.0).max(0.0);
+    if tokens + input.reserve_tokens >= input.context_window {
+        return Some(AppendOnlyTrigger::Ceiling);
+    }
+    let minimum = (input.context_window / 2.0)
+        .floor()
+        .min(200_000.0_f64.max(input.idle_min_tokens.unwrap_or(200_000.0)));
+    let idle_after = 300_000.0_f64
+        .max(input.idle_after_ms.unwrap_or(300_000.0))
+        .max(input.cache_ttl_ms);
+    let cache_cold = input
+        .last_cache_touch_ms
+        .is_none_or(|last| input.now_ms - last >= idle_after);
+    if tokens >= minimum && cache_cold {
+        Some(AppendOnlyTrigger::Idle)
+    } else {
+        None
+    }
+}

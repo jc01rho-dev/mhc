@@ -134,6 +134,7 @@ fn build_params_caps_replayed_cache_markers_at_four() -> anyhow::Result<()> {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::Assistant(Arc::new(assistant)),
             Message::User(crate::types::UserMessage {
@@ -142,6 +143,7 @@ fn build_params_caps_replayed_cache_markers_at_four() -> anyhow::Result<()> {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
         ],
         ..Context::default()

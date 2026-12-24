@@ -3863,6 +3863,7 @@ mod audit_compat_tests {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }),
                 Message::System(system),
             ],
@@ -3983,6 +3984,7 @@ mod audit_compat_tests {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }),
                 Message::ToolResult(crate::types::ToolResultMessage {
                     tool_call_id: "call_1".into(),

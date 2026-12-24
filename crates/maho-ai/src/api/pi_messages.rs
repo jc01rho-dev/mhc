@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context, ErrorReason,
     Message, Model, ProviderEnv, StopReason, StreamOptions, TextContent, ThinkingContent, ToolCall,
-    Usage,
+    Usage, UserMessage,
 };
 use crate::utils::diagnostics::{
     AssistantMessageDiagnostic, DiagnosticCode, Thrown, append_assistant_message_diagnostic,
@@ -697,6 +697,17 @@ fn without_prompt_cache_breakpoint(message: &AssistantMessage) -> Value {
     value
 }
 
+/// `promptCacheBreakpoint` is a request-local hint, not part of the pi-messages wire.
+fn without_user_prompt_cache_breakpoint(message: &UserMessage) -> Value {
+    let mut value = serde_json::to_value(message).expect("user message serialization");
+    if message.prompt_cache_breakpoint == Some(true)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.remove("promptCacheBreakpoint");
+    }
+    value
+}
+
 fn context_payload(context: &Context) -> Value {
     let messages: Vec<Value> = context
         .messages
@@ -730,6 +741,7 @@ fn context_payload(context: &Context) -> Value {
                 })
             }
             Message::Assistant(assistant) => without_prompt_cache_breakpoint(assistant),
+            Message::User(user) => without_user_prompt_cache_breakpoint(user),
             other => serde_json::to_value(other).unwrap_or(Value::Null),
         })
         .collect();
@@ -1068,6 +1080,30 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(message.prompt_cache_breakpoint, hint);
         }
+    }
+
+    #[test]
+    fn user_cache_hint_is_request_local_and_other_fields_are_preserved() {
+        let message = crate::types::UserMessage {
+            content: crate::types::UserContent::Text("sealed summary".into()),
+            timestamp: 1,
+            client_message_id: None,
+            client_turn_id: None,
+            details: None,
+            prompt_cache_breakpoint: Some(true),
+        };
+        let original = serde_json::to_value(&message).expect("message");
+        let context = Context {
+            messages: vec![Message::User(message)],
+            ..Context::default()
+        };
+        let actual = context_payload(&context)["messages"][0].clone();
+        let mut expected = original;
+        expected
+            .as_object_mut()
+            .expect("object")
+            .remove("promptCacheBreakpoint");
+        assert_eq!(actual, expected);
     }
 
     #[test]

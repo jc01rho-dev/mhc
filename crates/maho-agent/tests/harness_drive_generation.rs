@@ -212,6 +212,7 @@ async fn fixture_with_storage(
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             },
         )),
     );
@@ -1378,6 +1379,7 @@ async fn before_run_injected_messages_are_committed_and_published() {
                             client_message_id: None,
                             client_turn_id: None,
                             details: None,
+                            prompt_cache_breakpoint: None,
                         })
                         .into(),
                     ],

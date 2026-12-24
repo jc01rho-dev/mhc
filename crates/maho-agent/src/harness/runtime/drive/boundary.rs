@@ -294,6 +294,7 @@ pub async fn finish_run_boundary(
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 };
                 let entry = NewEntry::message(
                     &id,

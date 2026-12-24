@@ -379,6 +379,7 @@ pub async fn generate_branch_summary_with_request(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })];
     let mut completion_options = SimpleStreamOptions::default();
     completion_options.stream.max_tokens = Some(2048);

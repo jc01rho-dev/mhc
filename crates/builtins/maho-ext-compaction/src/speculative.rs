@@ -1,6 +1,9 @@
 use crate::prompts::PromptVariant;
 use maho_core::compaction::{
+    chunks::{BudgetConfig, Chunk, Slots, append_chunk_log, parse_chunk_answer, render_log},
     compaction::CompactionPreparation,
+    settings::CompactionStrategy,
+    utils::serialize_conversation,
     warm_anchor::{create_warm_anchor_snapshot, is_warm_summary_anchor_valid},
 };
 use maho_ext_api::{
@@ -25,6 +28,9 @@ pub struct SpeculativeCompactionSnapshot {
 }
 
 pub fn get_prompt_variant(reason: &str, preparation: &CompactionPreparation) -> PromptVariant {
+    if preparation.settings.strategy == Some(CompactionStrategy::AppendOnly) {
+        return PromptVariant::AppendOnly;
+    }
     if reason == "branch" {
         PromptVariant::Branch
     } else if preparation
@@ -442,15 +448,24 @@ async fn run_extension_compaction_with_body(
     }
     let inherited_intent =
         crate::task_intent::resolve_inherited_task_intent(&snapshot.branch_entries);
+    let append_only = snapshot.prompt_variant == PromptVariant::AppendOnly;
     let prompt = crate::prompts::build_prompt(&crate::prompts::PromptOptions {
         variant: snapshot.prompt_variant,
-        previous_summary: snapshot.preparation.previous_summary.as_deref(),
-        task_intent: inherited_intent.as_deref(),
+        previous_summary: if append_only {
+            None
+        } else {
+            snapshot.preparation.previous_summary.as_deref()
+        },
+        task_intent: if append_only {
+            None
+        } else {
+            inherited_intent.as_deref()
+        },
         prompt_family: None,
         custom_instructions: snapshot.custom_instructions.as_deref(),
     });
     let prompt_tokens = prompt.user.encode_utf16().count().div_ceil(4) as u64;
-    let source: Vec<_> = snapshot
+    let source_messages: Vec<Value> = snapshot
         .preparation
         .messages_to_summarize
         .iter()
@@ -458,7 +473,7 @@ async fn run_extension_compaction_with_body(
         .cloned()
         .collect();
     let mut messages = overflow::bound_summarization_input(
-        &crate::emergency_prune::prune_tool_results(&source, snapshot.context_window, 0.6),
+        &crate::emergency_prune::prune_tool_results(&source_messages, snapshot.context_window, 0.6),
         snapshot.context_window,
         prompt_tokens,
     );
@@ -468,6 +483,7 @@ async fn run_extension_compaction_with_body(
     );
     let mut overflow_attempts = 0;
     let mut reasoning_retry_spent = false;
+    let mut append_only_validation_retry_spent = false;
     loop {
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
             return Ok(None);
@@ -572,7 +588,7 @@ async fn run_extension_compaction_with_body(
             return Err(SummaryGenerationError::Request(Box::new(response)));
         }
         let serialized = serde_json::to_value(&response).expect("assistant messages serialize");
-        let text = summary::get_summary_text(&serialized);
+        let mut text = summary::get_summary_text(&serialized);
         if text.is_empty() {
             if response.stop_reason == StopReason::Stop
                 && summary::has_summarization_reasoning_override(&snapshot.model)
@@ -586,6 +602,140 @@ async fn run_extension_compaction_with_body(
                 response.stop_reason
             )));
         }
+        if append_only && !append_only_validation_retry_spent {
+            let source_text = serialize_conversation(&maho_core::messages::convert_to_llm(
+                source_messages.clone(),
+            ));
+            let previous_log = snapshot.preparation.previous_chunk_log.as_ref();
+            let previous_seq = previous_log.map_or(1, |log| log.next_seq);
+            let known_ids: Vec<String> = previous_log
+                .map(|log| {
+                    log.chunks
+                        .iter()
+                        .flat_map(|chunk| chunk.chunk.todo.iter().map(|item| item.id.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let parsed = parse_chunk_answer(&text, &source_text, previous_seq, &known_ids);
+            if parsed.slots.is_none() {
+                append_only_validation_retry_spent = true;
+                let remaining = total_ms - started.elapsed().as_secs_f64() * 1000.;
+                if remaining <= 0. {
+                    return Err(SummaryGenerationError::TotalBudget);
+                }
+                let retry_prompt = crate::prompts::CompactionPrompt {
+                    system: prompt.system,
+                    user: format!(
+                        "{}\nValidation errors from the previous answer: {}\nReturn the corrected JSON object now.",
+                        prompt.user,
+                        parsed.errors.join("; ")
+                    ),
+                };
+                let retry_attempt = summary::generate_summary_message(
+                    summary::SummaryRequestOptions {
+                        snapshot,
+                        messages: &messages,
+                        prompt: &retry_prompt,
+                        api_key: api_key.clone(),
+                        headers: headers.clone(),
+                        extra_body: extra_body.clone(),
+                        signal,
+                        max_duration: std::time::Duration::from_secs_f64(
+                            attempt_ms.min(remaining) / 1000.,
+                        ),
+                        omit_reasoning_options: reasoning_retry_spent,
+                        stream_runner,
+                        cwd: cwd.clone(),
+                        session_id: session_id.clone(),
+                    },
+                    on_progress,
+                )
+                .await
+                .map_err(SummaryGenerationError::Stream)?;
+                if let Some(retry_response) = retry_attempt {
+                    if retry_response.stop_reason == StopReason::Aborted {
+                        return Ok(None);
+                    }
+                    let retry_serialized = serde_json::to_value(&retry_response)
+                        .expect("assistant messages serialize");
+                    let retry_summary = summary::get_summary_text(&retry_serialized);
+                    if !retry_summary.is_empty() {
+                        text = retry_summary;
+                    }
+                }
+            }
+        }
+        if append_only {
+            let source_text = serialize_conversation(&maho_core::messages::convert_to_llm(
+                source_messages.clone(),
+            ));
+            let previous_log = snapshot.preparation.previous_chunk_log.as_ref();
+            let next_seq = previous_log.map_or(1, |log| log.next_seq);
+            let known_ids: Vec<String> = previous_log
+                .map(|log| {
+                    log.chunks
+                        .iter()
+                        .flat_map(|chunk| chunk.chunk.todo.iter().map(|item| item.id.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let parsed = parse_chunk_answer(&text, &source_text, next_seq, &known_ids);
+            let slots = parsed.slots.unwrap_or_else(|| Slots {
+                opaque: vec![text.clone()],
+                ..Slots::default()
+            });
+            let ratio = snapshot
+                .preparation
+                .settings
+                .summary_cap_ratio
+                .unwrap_or(0.6);
+            let window = snapshot.context_window.max(1) as f64;
+            let budget = BudgetConfig {
+                max_live: 8,
+                batch: 5,
+                cap: (ratio * window).floor().max(1.0) as u64,
+                low_water: (ratio * 0.75 * window).floor().max(1.0) as u64,
+            };
+            let chunk_log = append_chunk_log(
+                previous_log,
+                slots,
+                snapshot.preparation.anchor.as_deref().unwrap_or(""),
+                &budget,
+                &|chunk: &Chunk| {
+                    serde_json::to_string(chunk)
+                        .map_or(0, |serialized| serialized.len() as u64)
+                        .div_ceil(4)
+                },
+                None,
+            );
+            let summary_text = render_log(&chunk_log);
+            let token_estimate = maho_core::compaction::compaction::estimate_context_tokens(
+                &maho_core::messages::convert_to_llm(messages.to_vec()),
+            )
+            .tokens
+                + summary_text.encode_utf16().count().div_ceil(4) as u64;
+            let task_intent = snapshot
+                .preparation
+                .anchor
+                .clone()
+                .or_else(|| inherited_intent.clone())
+                .filter(|intent| !intent.is_empty());
+            let mut details = json!({
+                "schema": "senpi.compaction.summary.v1",
+                "promptVariant": "append-only",
+                "tokenEstimate": token_estimate,
+                "chunkLog": chunk_log,
+            });
+            if let Some(intent) = task_intent {
+                details["taskIntent"] = json!(intent);
+            }
+            return Ok(Some(CompactionResult {
+                summary: summary_text,
+                first_kept_entry_id: snapshot.preparation.first_kept_entry_id.clone(),
+                tokens_before: snapshot.preparation.tokens_before as u64,
+                details: Some(details),
+            }));
+        }
         let parsed = crate::task_intent::extract_task_intent(&text);
         let structural = crate::r#yield::compute_structural_yield(
             snapshot
@@ -598,7 +748,7 @@ async fn run_extension_compaction_with_body(
             &parsed.summary_text,
             snapshot.preparation.tokens_before as f64,
         );
-        let mut details = json!({"schema":"senpi.compaction.summary.v1","promptVariant":match snapshot.prompt_variant { PromptVariant::Default=>"default",PromptVariant::Update=>"update",PromptVariant::Branch=>"branch",PromptVariant::TurnPrefix=>"turn_prefix" },"tokenEstimate":maho_core::compaction::compaction::estimate_context_tokens(&maho_core::messages::convert_to_llm(messages.to_vec())).tokens + text.encode_utf16().count().div_ceil(4) as u64,"structuralYield":{"savedTokens":structural.saved_tokens,"savingsRatio":structural.savings_ratio,"tokensBefore":structural.tokens_before}});
+        let mut details = json!({"schema":"senpi.compaction.summary.v1","promptVariant":match snapshot.prompt_variant { PromptVariant::Default=>"default",PromptVariant::Update=>"update",PromptVariant::Branch=>"branch",PromptVariant::TurnPrefix=>"turn_prefix",PromptVariant::AppendOnly=>"append-only" },"tokenEstimate":maho_core::compaction::compaction::estimate_context_tokens(&maho_core::messages::convert_to_llm(messages.to_vec())).tokens + text.encode_utf16().count().div_ceil(4) as u64,"structuralYield":{"savedTokens":structural.saved_tokens,"savingsRatio":structural.savings_ratio,"tokensBefore":structural.tokens_before}});
         if let Some(intent) = parsed.task_intent.or(inherited_intent) {
             details["taskIntent"] = json!(intent);
         }

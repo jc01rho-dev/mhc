@@ -1250,6 +1250,14 @@ fn convert_messages(
                             } else {
                                 params.push(json!({ "role": "user", "content": content }));
                             }
+                            if let Some(cache_control) = cache_control
+                                && user.prompt_cache_breakpoint == Some(true)
+                                && stable_prefix_checkpoints < stable_prefix_checkpoint_limit
+                                && let Some(last) = params.last_mut()
+                                && mark_user_message_cache_checkpoint(last, cache_control)
+                            {
+                                stable_prefix_checkpoints += 1;
+                            }
                         }
                     }
                     UserContent::Blocks(blocks) => {
@@ -1286,6 +1294,14 @@ fn convert_messages(
                             .collect();
                         if !filtered.is_empty() {
                             append_user_blocks(&mut params, filtered);
+                            if let Some(cache_control) = cache_control
+                                && user.prompt_cache_breakpoint == Some(true)
+                                && stable_prefix_checkpoints < stable_prefix_checkpoint_limit
+                                && let Some(last) = params.last_mut()
+                                && mark_user_message_cache_checkpoint(last, cache_control)
+                            {
+                                stable_prefix_checkpoints += 1;
+                            }
                         }
                     }
                 }
@@ -1913,9 +1929,14 @@ fn build_params(
             ..TransformMessagesOptions::default()
         },
     );
-    let stable_prefix_markers = transformed_messages.iter().filter(|message| {
-        matches!(message, Message::Assistant(assistant) if assistant.prompt_cache_breakpoint == Some(true))
-    }).count();
+    let stable_prefix_markers = transformed_messages
+        .iter()
+        .filter(|message| match message {
+            Message::Assistant(assistant) => assistant.prompt_cache_breakpoint == Some(true),
+            Message::User(user) => user.prompt_cache_breakpoint == Some(true),
+            _ => false,
+        })
+        .count();
     let system_holds_checkpoint = context
         .system_prompt
         .as_ref()
@@ -4594,6 +4615,7 @@ mod cache_checkpoint_tests {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }));
             for id in ["toolu_a", "toolu_b", "toolu_c", "toolu_d"] {
                 let mut assistant = create_output(&model, &StreamOptions::default());
@@ -4686,6 +4708,29 @@ mod cache_checkpoint_tests {
                     });
             assert_eq!(count, expected_count);
         }
+    }
+
+    #[test]
+    fn user_prompt_cache_breakpoint_marks_the_last_user_turn_block() {
+        let model = model();
+        let context = Context {
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserContent::Text("sealed summary".into()),
+                timestamp: 1,
+                client_message_id: None,
+                client_turn_id: None,
+                details: None,
+                prompt_cache_breakpoint: Some(true),
+            })],
+            ..Context::default()
+        };
+        let params = build_anthropic_warm_prompt_cache_params(&model, &context, None);
+        let message = &params["messages"][0];
+        assert_eq!(message["role"], "user");
+        let blocks = message["content"].as_array().expect("content blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0].get("cache_control").is_some());
     }
 
     #[test]

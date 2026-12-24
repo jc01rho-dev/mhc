@@ -159,6 +159,7 @@ pub async fn complete(
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 })],
                 tools: None,
             },

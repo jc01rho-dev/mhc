@@ -31,3 +31,19 @@ fn update_escapes_external_xml_closures_and_substitutes_values() {
     assert!(!prompt.user.contains("{{previousSummary}}"));
     assert!(!prompt.user.contains("{{taskIntentInstruction}}"));
 }
+
+#[test]
+fn append_only_prompt_does_not_carry_a_previous_summary_rewrite_block() {
+    let options = PromptOptions {
+        variant: PromptVariant::AppendOnly,
+        previous_summary: Some("secret old summary"),
+        task_intent: None,
+        prompt_family: None,
+        custom_instructions: None,
+    };
+    let prompt = build_prompt(&options);
+    assert!(!prompt.user.contains("<previous-summary>"));
+    assert!(!prompt.user.contains("secret old summary"));
+    assert!(prompt.user.contains("exactly one JSON object"));
+    assert!(prompt.user.contains("\"goal\":[\"string\"]"));
+}

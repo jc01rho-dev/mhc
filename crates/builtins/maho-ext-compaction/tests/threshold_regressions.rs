@@ -45,6 +45,10 @@ fn default_settings() -> ResolvedCompactionSettings {
         reserve_scaling_enabled: true,
         speculative_lead_tokens: None,
         summarization_max_duration_ms: None,
+        strategy: maho_ext_api::CompactionStrategy::Rewrite,
+        summary_cap_ratio: 0.6,
+        idle_compaction_after_ms: 300_000.,
+        idle_compaction_min_tokens: 200_000.,
     }
 }
 

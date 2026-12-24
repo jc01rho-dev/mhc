@@ -301,13 +301,28 @@ impl CompactionSummaryMessage {
             ),
             None => COMPACTION_SUMMARY_SUFFIX.to_owned(),
         };
-        summary_to_llm(
+        let mut message = summary_to_llm(
             &self.summary,
             COMPACTION_SUMMARY_PREFIX,
             &suffix,
             self.timestamp,
-        )
+        );
+        if is_append_only_chunk_log(self.details.as_ref())
+            && let Message::User(user) = &mut message
+        {
+            user.prompt_cache_breakpoint = Some(true);
+        }
+        message
     }
+}
+
+/// senpi `isAppendOnlyChunkLog`: a sealed chunk-log summary keeps the cache boundary stable.
+fn is_append_only_chunk_log(details: Option<&Value>) -> bool {
+    details
+        .and_then(|details| details.get("chunkLog"))
+        .and_then(|chunk_log| chunk_log.get("schema"))
+        .and_then(Value::as_str)
+        == Some("senpi.compaction.chunk-log.v1")
 }
 
 fn summary_to_llm(summary: &str, prefix: &str, suffix: &str, timestamp: i64) -> Message {
@@ -319,6 +334,7 @@ fn summary_to_llm(summary: &str, prefix: &str, suffix: &str, timestamp: i64) -> 
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 
@@ -336,6 +352,7 @@ fn custom_message_to_llm(message: &CustomMessage) -> Message {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 
@@ -348,6 +365,7 @@ pub fn custom_agent_message_to_llm(message: &CustomAgentMessage) -> Message {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }),
         CustomAgentMessage::Custom(custom) => custom_message_to_llm(custom),
         CustomAgentMessage::BranchSummary(branch) => branch.to_llm(),

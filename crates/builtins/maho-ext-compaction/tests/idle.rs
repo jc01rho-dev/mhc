@@ -11,6 +11,9 @@ fn decision(settings: &CompactionSettings) -> IdleCompactionDecision<'_> {
         breaker_tripped: false,
         last_yield: None,
         mode: ExtensionMode::Tui,
+        last_cache_touch_ms: None,
+        now_ms: None,
+        cache_ttl_ms: None,
     }
 }
 #[test]
@@ -143,4 +146,26 @@ fn warm_staleness_is_exclusive() {
     assert!(is_warm_result_stale(50000.0, 58193.0, 1000.0));
     assert!(!is_warm_result_stale(50000.0, 70000.0, 20000.0));
     assert!(is_warm_result_stale(50000.0, 70001.0, 20000.0));
+}
+
+#[test]
+fn append_only_idle_waits_for_minimum_floor_and_a_cold_cache() {
+    let mut settings = default_compaction_settings();
+    settings.strategy = Some(maho_core::compaction::settings::CompactionStrategy::AppendOnly);
+    settings.reserve_tokens = 40_000;
+    let mut d = decision(&settings);
+    d.context_window = 1_000_000.0;
+    d.tokens = Some(250_000.0);
+    d.last_cache_touch_ms = Some(1_000_000.0);
+    d.cache_ttl_ms = Some(300_000.0);
+    d.now_ms = Some(1_299_999.0);
+    assert!(!should_run_idle_compaction(&d));
+    d.now_ms = Some(1_300_000.0);
+    assert!(should_run_idle_compaction(&d));
+    d.tokens = Some(100_000.0);
+    d.now_ms = Some(2_000_000.0);
+    assert!(!should_run_idle_compaction(&d));
+    d.tokens = Some(960_000.0);
+    d.now_ms = Some(1_300_000.0);
+    assert!(!should_run_idle_compaction(&d));
 }

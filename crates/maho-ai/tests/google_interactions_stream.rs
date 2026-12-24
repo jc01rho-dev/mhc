@@ -285,6 +285,7 @@ fn context() -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: Some(vec![read_tool()]),
         active_tool_names: None,
@@ -940,6 +941,7 @@ async fn audio_input_that_the_transport_cannot_send_becomes_the_omitted_note() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })];
     let message = result(stream(
         &audio_model,

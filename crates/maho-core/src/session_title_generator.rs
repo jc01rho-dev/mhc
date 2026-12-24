@@ -109,6 +109,7 @@ pub fn build_title_context(first_prompt: &str) -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Context::default()
     }

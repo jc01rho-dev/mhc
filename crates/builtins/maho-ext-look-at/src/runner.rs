@@ -303,6 +303,7 @@ pub fn build_user_message(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }
 }
 pub fn response_text(response: &AssistantMessage, aborted: bool) -> Result<String, String> {

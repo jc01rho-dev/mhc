@@ -1033,6 +1033,13 @@ pub struct UserMessage {
     /// (senpi#3888: an ask-user answer's origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Request-only hint for adapters with explicit prompt-cache breakpoints (senpi#9268).
+    #[serde(
+        rename = "promptCacheBreakpoint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_cache_breakpoint: Option<bool>,
 }
 
 /// Instructions and ordered declaration deltas at one point in the transcript.

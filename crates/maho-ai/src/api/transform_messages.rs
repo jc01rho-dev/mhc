@@ -511,6 +511,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
     }
 
@@ -586,6 +587,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })];
         let transformed = transform_messages(
             &messages,
@@ -636,6 +638,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })];
         let transformed = transform_messages(
             &messages,
@@ -676,6 +679,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::ToolResult(ToolResultMessage {
                 nested_calls: None,
@@ -745,6 +749,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })];
         let transformed = transform_messages(
             &messages,
@@ -947,6 +952,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::ToolResult(ToolResultMessage {
                 nested_calls: None,

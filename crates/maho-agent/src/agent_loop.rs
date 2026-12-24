@@ -3230,6 +3230,7 @@ mod provider_context_tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
         .into();
         // When: a new prompt starts the loop.
@@ -3419,6 +3420,7 @@ mod audit_gap_tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
         .into()
     }
