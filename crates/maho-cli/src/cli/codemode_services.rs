@@ -97,7 +97,7 @@ pub async fn complete(
     };
     let transformed_headers = match preparation.as_ref() {
         Some(preparation) => Some(
-            (preparation.transform_headers)(auth.auth.headers.unwrap_or_default())
+            (preparation.transform_headers)(auth.auth.headers.clone().unwrap_or_default())
                 .await
                 .map_err(|error| CompletionError(error.message))?,
         ),

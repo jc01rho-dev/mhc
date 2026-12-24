@@ -174,6 +174,7 @@ fn run_field_required_messages_and_validator_report_missing_fields_in_order() {
 #[test]
 fn validator_runs_a_call_that_carries_an_empty_cell_id() {
     use maho_ai::utils::tool_argument_validator::get_tool_argument_validator;
+    use maho_codemode::tool::eval_argument_validator::register_eval_argument_validator;
     let schema = create_eval_input_schema(
         &maho_codemode::config::settings::Languages { js: true },
         &EvalDeadlineSeconds::default(),
