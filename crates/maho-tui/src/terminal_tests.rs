@@ -1161,6 +1161,33 @@ fn started_terminal(clock: &Arc<ManualClock>) -> ProcessTerminal {
 }
 
 #[test]
+fn restore_on_exit_flushes_protocol_cleanup_before_leaving_and_restores_raw_mode() {
+    with_env(&[("PI_TUI_KEYBOARD_PROTOCOL", Some("0"))], || {
+        let writes: Writes = Rc::default();
+        let raw_calls: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let raw_calls_for_io = Rc::clone(&raw_calls);
+        let mut io = ScriptedIo::new(&writes);
+        io.raw_mode = Some(Box::new(move |raw| {
+            raw_calls_for_io.borrow_mut().push(raw);
+            Ok(())
+        }));
+        let clock = Arc::new(ManualClock::default());
+        let mut terminal = terminal_with(io, &clock, None);
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        writes.borrow_mut().clear();
+        raw_calls.borrow_mut().clear();
+
+        terminal.restore_on_exit("\x1b[?2026l\x1b[?7h", "\x1b[?1049l\x1b[?25h");
+
+        assert_eq!(
+            writes.borrow().join(""),
+            "\x1b[?2026l\x1b[?7h\x1b[?2004l\x1b[?1049l\x1b[?25h"
+        );
+        assert_eq!(*raw_calls.borrow(), vec![false]);
+    });
+}
+
+#[test]
 fn swallows_a_stdin_eio_reported_with_nodes_string_code_while_running() {
     with_env(&[("PI_TUI_KEYBOARD_PROTOCOL", Some("0"))], || {
         let clock = Arc::new(ManualClock::default());

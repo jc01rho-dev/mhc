@@ -55,6 +55,182 @@ fn is_osc133_prompt_start(line: &str) -> bool {
     line.starts_with("\x1b]133;A\x07") || line.starts_with("\x1b]133;A\x1b\\")
 }
 
+#[derive(Debug, Clone)]
+struct StationaryKittyPlacement {
+    text: String,
+    sequence: String,
+    column: usize,
+}
+
+fn is_safe_stationary_text(text: &str) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        let ch = rest.chars().next().unwrap_or_default();
+        if ch == '\x1b' {
+            if let Some(after) = rest.strip_prefix("\x1b[") {
+                let mut end = 0;
+                let bytes = after.as_bytes();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_digit() || bytes[end] == b';' || bytes[end] == b':')
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'm' {
+                    index += 2 + end + 1;
+                    continue;
+                }
+                return false;
+            }
+            if let Some(after) = rest.strip_prefix("\x1b]8;") {
+                let Some(semi) = after.find(';') else {
+                    return false;
+                };
+                let uri_part = &after[..semi];
+                let label_rest = &after[semi + 1..];
+                let (label, terminator_len) = if let Some(term) = label_rest.find("\x1b\\") {
+                    (&label_rest[..term], 2)
+                } else if let Some(term) = label_rest.find('\x07') {
+                    (&label_rest[..term], 1)
+                } else {
+                    return false;
+                };
+                if uri_part.chars().any(is_control_char) || label.chars().any(is_control_char) {
+                    return false;
+                }
+                // "\x1b]8;" + params + ";" + label + terminator
+                index += 4 + uri_part.len() + 1 + label.len() + terminator_len;
+                continue;
+            }
+            return false;
+        }
+        if is_control_char(ch) {
+            return false;
+        }
+        index += ch.len_utf8();
+    }
+    true
+}
+
+fn is_control_char(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 0x1f || (0x7f..=0x9f).contains(&code)
+}
+
+/// Only move placements when the cursor position can be derived from the row's text.
+/// Unknown controls, wrapped commands, and multiple images retain the original path.
+fn split_stationary_kitty_placement(line: &str, width: usize) -> Option<StationaryKittyPlacement> {
+    let start = line.find("\x1b_G")?;
+    let rest = &line[start..];
+    let after_prefix = rest.strip_prefix("\x1b_G")?;
+    let params_len = after_prefix
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'=' || *b == b',')
+        .count();
+    if params_len == 0 {
+        return None;
+    }
+    let params = &after_prefix[..params_len];
+    let tail = &after_prefix[params_len..];
+    let (payload_exists, consumed) = if let Some(payload_rest) = tail.strip_prefix(';') {
+        let data_len = payload_rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/' || *b == b'=')
+            .count();
+        if !payload_rest[data_len..].starts_with("\x1b\\") {
+            return None;
+        }
+        (true, params_len + 1 + data_len + 2)
+    } else {
+        if !tail.starts_with("\x1b\\") {
+            return None;
+        }
+        (false, params_len + 2)
+    };
+    let controls: Vec<&str> = params.split(',').collect();
+    let values = |key: &str| -> Vec<&str> {
+        let prefix = format!("{key}=");
+        controls
+            .iter()
+            .copied()
+            .filter(|control| control.starts_with(&prefix))
+            .collect()
+    };
+    let action = values("a");
+    let cursor_values = values("C");
+    let virtual_values = values("U");
+    let more = values("m");
+    if action.len() != 1
+        || (action[0] != "a=T" && action[0] != "a=p")
+        || cursor_values.len() != 1
+        || cursor_values[0] != "C=1"
+        || virtual_values.iter().any(|value| *value != "U=0")
+        || virtual_values.len() > 1
+        || more.len() > 1
+        || (more.len() == 1 && more[0] != "m=0" && more[0] != "m=1")
+        || (action[0] == "a=T") != payload_exists
+        || (action[0] == "a=p" && more.first() == Some(&"m=1"))
+    {
+        return None;
+    }
+    let mut end = start + 3 + consumed;
+    let mut continued = more.first() == Some(&"m=1");
+    while continued {
+        let chunk_rest = line.get(end..)?;
+        let after_chunk_prefix = chunk_rest.strip_prefix("\x1b_G")?;
+        let bytes = after_chunk_prefix.as_bytes();
+        if bytes.len() < 4
+            || bytes[0] != b'm'
+            || bytes[1] != b'='
+            || !(bytes[2] == b'0' || bytes[2] == b'1')
+            || bytes[3] != b';'
+        {
+            return None;
+        }
+        let data_len = after_chunk_prefix[4..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/' || *b == b'=')
+            .count();
+        let chunk_len = 3 + 4 + data_len + 2;
+        if !after_chunk_prefix[4 + data_len..].starts_with("\x1b\\") {
+            return None;
+        }
+        end += chunk_len;
+        continued = bytes[2] == b'1';
+    }
+    let prefix = &line[..start];
+    let suffix = &line[end..];
+    if !is_safe_stationary_text(prefix) || !is_safe_stationary_text(suffix) {
+        return None;
+    }
+    let column = visible_width(prefix);
+    if column >= width {
+        return None;
+    }
+    Some(StationaryKittyPlacement {
+        text: format!("{prefix}{suffix}"),
+        sequence: line[start..end].to_string(),
+        column,
+    })
+}
+
+fn kitty_placement_rows(line: &str) -> usize {
+    let Some(after_prefix) = line.split_once("\x1b_G").map(|(_, rest)| rest) else {
+        return 1;
+    };
+    let controls = after_prefix.split(';').next().unwrap_or("");
+    if let Some(rows) = controls
+        .split(',')
+        .find_map(|control| control.strip_prefix("r="))
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return rows.max(1);
+    }
+    image_stub::get_kitty_image_metadata(line)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// senpi's `SelectionPoint`: a row/column in either the screen or (with `scroll_view`) that
 /// view's scroll content; `boundary` marks a point between cells rather than on one.
 #[derive(Clone)]
@@ -499,6 +675,9 @@ impl TuiAltScreen {
             self.delete_alt_screen_kitty_images(),
             if mouse_enabled { DISABLE_MOUSE } else { "" }
         ));
+        if let Some(screen) = self.base.exit_screen.as_mut() {
+            screen.mouse.clear();
+        }
         self.uploaded_kitty_images.clear();
     }
 
@@ -508,7 +687,7 @@ impl TuiAltScreen {
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) {
-        let (token, should_apply) = self.base.acquire_mouse_capture(reason);
+        let (token, should_apply) = self.base.acquire_mouse_capture(reason, terminal);
         self.mouse_capture_tokens.push(token);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
@@ -667,7 +846,7 @@ impl TuiAltScreen {
         let full_redraw = self.previous_screen.is_empty()
             || self.previous_screen_width != width
             || self.previous_screen_height != height;
-        let images_need_redraw = screen.iter().enumerate().any(|(row, line)| {
+        let mut images_need_redraw = screen.iter().enumerate().any(|(row, line)| {
             let previous = self
                 .previous_screen
                 .get(row)
@@ -676,6 +855,18 @@ impl TuiAltScreen {
             line != previous
                 && (image_stub::is_image_line(line) || image_stub::is_image_line(previous))
         });
+        if !full_redraw && !images_need_redraw && self.image_protocol == ImageProtocol::Kitty {
+            images_need_redraw = screen.iter().enumerate().any(|(row, line)| {
+                if !image_stub::is_image_line(line) || !line.contains("\x1b_G") {
+                    return false;
+                }
+                let rows = kitty_placement_rows(line);
+                let end = (row + rows).min(screen.len());
+                (row..end).any(|covered_row| {
+                    screen.get(covered_row) != self.previous_screen.get(covered_row)
+                })
+            });
+        }
 
         let redraw_images = full_redraw || images_need_redraw;
         let had_uploaded_kitty_images = !self.uploaded_kitty_images.is_empty();
@@ -706,6 +897,36 @@ impl TuiAltScreen {
         }
         buffer.push_str(&evicted_image_deletion);
 
+        // Kitty placements must follow all row clears and text writes that may cover them.
+        let clear_rows_before_kitty_images = redraw_images
+            && self.image_protocol == ImageProtocol::Kitty
+            && screen.iter().any(|line| image_stub::is_image_line(line));
+        if clear_rows_before_kitty_images {
+            for row in 0..height {
+                let line = screen.get(row).map(String::as_str).unwrap_or("");
+                let previous = self
+                    .previous_screen
+                    .get(row)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !full_redraw && !images_need_redraw && line == previous {
+                    continue;
+                }
+                buffer.push_str(&format!("\x1b[{};1H\x1b[2K", row + 1));
+            }
+        }
+        let mut stationary_placements: std::collections::HashMap<usize, StationaryKittyPlacement> =
+            std::collections::HashMap::new();
+        if clear_rows_before_kitty_images {
+            for row in 0..height {
+                if let Some(placement) = prepared_lines
+                    .get(row)
+                    .and_then(|line| split_stationary_kitty_placement(line, width))
+                {
+                    stationary_placements.insert(row, placement);
+                }
+            }
+        }
         // Full redraws retain the established byte stream. On differential frames, a later row
         // can omit a redundant reset when its predecessor left the terminal in the default state.
         let mut default_state = false;
@@ -719,21 +940,61 @@ impl TuiAltScreen {
             if !full_redraw && !images_need_redraw && line == previous {
                 continue;
             }
-            let painted = prepared_lines.get(row).map(String::as_str).unwrap_or("");
+            let placement = stationary_placements.get(&row);
+            if clear_rows_before_kitty_images
+                && image_stub::is_image_line(line)
+                && placement.is_none()
+            {
+                continue;
+            }
+            let painted = placement
+                .map(|placement| placement.text.as_str())
+                .or_else(|| prepared_lines.get(row).map(String::as_str))
+                .unwrap_or("");
             let row_text = if default_state && !full_redraw {
                 crate::tui::row_from_default_state(painted)
             } else {
                 painted.to_string()
             };
-            buffer.push_str(&format!("\x1b[{};1H\x1b[2K{row_text}", row + 1));
+            buffer.push_str(&format!(
+                "\x1b[{};1H{}{row_text}",
+                row + 1,
+                if clear_rows_before_kitty_images {
+                    ""
+                } else {
+                    "\x1b[2K"
+                }
+            ));
             default_state = crate::tui::leaves_default_state(painted, default_state);
+        }
+        if clear_rows_before_kitty_images {
+            for row in 0..height {
+                let line = screen.get(row).map(String::as_str).unwrap_or("");
+                if let Some(placement) = stationary_placements.get(&row) {
+                    buffer.push_str(&format!(
+                        "\x1b[{};{}H{}",
+                        row + 1,
+                        placement.column + 1,
+                        placement.sequence
+                    ));
+                } else if image_stub::is_image_line(line) {
+                    let painted = prepared_lines.get(row).map(String::as_str).unwrap_or("");
+                    let row_text = if default_state && !full_redraw {
+                        crate::tui::row_from_default_state(painted)
+                    } else {
+                        painted.to_string()
+                    };
+                    buffer.push_str(&format!("\x1b[{};1H{row_text}", row + 1));
+                    default_state = crate::tui::leaves_default_state(painted, default_state);
+                }
+            }
         }
 
         // Anything written above moved the cursor; with nothing written it is still where the last
         // frame put it.
         let wrote_cells = !buffer.is_empty();
         if let Some((row, col)) = cursor_pos {
-            let position = format!("\x1b[{};{}H", row + 1, col.min(width) + 1);
+            let position = format!("\x1b[{};{}H", row + 1, col.min(width.saturating_sub(1)) + 1);
             if wrote_cells || self.cursor_position.as_deref() != Some(position.as_str()) {
                 buffer.push_str(&position);
             }
@@ -802,6 +1063,19 @@ impl TuiAltScreen {
         } else {
             ENABLE_ALL_MOTION_MOUSE
         };
+        let disable_mouse = if mouse_enabled {
+            if multiplexer {
+                DISABLE_MOUSE.replace("\x1b[?1003l", "")
+            } else {
+                DISABLE_MOUSE.to_string()
+            }
+        } else {
+            String::new()
+        };
+        self.base.exit_screen = Some(crate::tui::ExitScreen {
+            mouse: disable_mouse,
+            leave: EXIT_ALT_SCREEN.to_string(),
+        });
         terminal.write(&format!(
             "{ENTER_ALT_SCREEN}{DISABLE_AUTOWRAP}{}\x1b[2J\x1b[H\x1b[?25l",
             if mouse_enabled { mouse_sequence } else { "" }
@@ -815,21 +1089,28 @@ impl TuiAltScreen {
             return;
         }
         self.alt_screen_active = false;
-        if preserve_screen {
-            terminal.write(&format!(
-                "{BEGIN_SYNCHRONIZED_OUTPUT}{EXIT_ALT_SCREEN}\x1b[?25h{END_SYNCHRONIZED_OUTPUT}"
-            ));
-        } else {
-            self.write_last_document(terminal);
+        // Only replace the shell restore with a fully rendered transcript.
+        let mut output = format!(
+            "{BEGIN_SYNCHRONIZED_OUTPUT}{EXIT_ALT_SCREEN}\x1b[?25h{END_SYNCHRONIZED_OUTPUT}"
+        );
+        if !preserve_screen {
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.build_last_document_output(terminal)
+            }));
+            if let Ok(buffer) = built {
+                output = buffer;
+            }
         }
         if let Some(capabilities) = self.saved_capabilities.take() {
             crate::terminal_image::set_capabilities(capabilities);
         }
+        terminal.write(&output);
+        self.base.exit_screen = None;
     }
 
     /// The non-preserving half of senpi's `afterTerminalStop`: repaint the alt document into the
     /// main screen's scrollback.
-    fn write_last_document(&mut self, terminal: &mut dyn Terminal) {
+    fn build_last_document_output(&mut self, terminal: &mut dyn Terminal) -> String {
         let width = (terminal.columns() as usize).max(1);
         let document_lines: Vec<String> = self
             .base
@@ -864,7 +1145,7 @@ impl TuiAltScreen {
         buffer.push_str(&format!(
             "\x1b[0m{ENABLE_AUTOWRAP}\r\n\x1b[?25h{END_SYNCHRONIZED_OUTPUT}"
         ));
-        terminal.write(&buffer);
+        buffer
     }
 
     pub fn full_redraws(&self) -> u64 {
@@ -2812,7 +3093,11 @@ impl TuiAltScreen {
                 return true;
             }
         }
-        if self.should_defer_viewport_input_to_overlay() {
+        let focused_captures = self
+            .base
+            .get_focused_component()
+            .is_some_and(|focused| focused.borrow().captures_viewport_input());
+        if focused_captures || self.should_defer_viewport_input_to_overlay() {
             return false;
         }
         let viewport_height = self.get_primary_scroll_view().borrow().viewport_height() as i64;

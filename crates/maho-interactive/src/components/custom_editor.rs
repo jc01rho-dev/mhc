@@ -197,6 +197,14 @@ impl Component for CustomEditor {
         {
             return;
         }
+        // A remapped completion page key takes precedence over app actions while the menu is open.
+        if self.editor.is_showing_autocomplete()
+            && (self.keybindings.matches(data, "tui.select.pageUp")
+                || self.keybindings.matches(data, "tui.select.pageDown"))
+        {
+            self.editor.handle_input(data);
+            return;
+        }
         // Warp and Windows Terminal on WSL send an empty bracketed paste for a clipboard bitmap.
         let empty_wsl_paste = data == "\x1b[200~\x1b[201~" && (self.wsl_paste_session)();
         if self.keybindings.matches(data, "app.clipboard.pasteImage") || empty_wsl_paste {

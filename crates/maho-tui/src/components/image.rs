@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use crate::terminal_image::{
-    ImageRenderOptions, allocate_image_id, get_capabilities, get_cell_dimensions,
-    get_image_dimensions, image_fallback, render_image,
+    ImageRenderOptions, TerminalCapabilities, allocate_image_id, get_capabilities,
+    get_cell_dimensions, get_image_dimensions, image_fallback, render_image,
 };
 use crate::terminal_text::ImageDimensions;
 use crate::tui::Component;
@@ -34,6 +34,7 @@ pub struct Image {
     image_id: Option<u32>,
     cached_lines: Option<Vec<String>>,
     cached_width: Option<usize>,
+    cached_capabilities: Option<TerminalCapabilities>,
 }
 
 impl Image {
@@ -74,6 +75,7 @@ impl Image {
             image_id,
             cached_lines: None,
             cached_width: None,
+            cached_capabilities: None,
         }
     }
 
@@ -85,6 +87,7 @@ impl Image {
     pub fn invalidate(&mut self) {
         self.cached_lines = None;
         self.cached_width = None;
+        self.cached_capabilities = None;
     }
 
     fn fallback_line(&self, width: usize) -> String {
@@ -99,8 +102,13 @@ impl Image {
 
 impl Component for Image {
     fn render(&mut self, width: usize) -> Vec<String> {
-        if let (Some(lines), Some(cached_width)) = (&self.cached_lines, self.cached_width)
-            && cached_width == width
+        let caps = get_capabilities();
+        if let (Some(lines), Some(cached_width), Some(cached_capabilities)) = (
+            &self.cached_lines,
+            self.cached_width,
+            self.cached_capabilities,
+        ) && cached_width == width
+            && cached_capabilities == caps
         {
             return lines.clone();
         }
@@ -116,7 +124,6 @@ impl Component for Image {
         .max(1.0) as u32;
         let max_height = self.options.max_height_cells.unwrap_or(default_max_height);
 
-        let caps = get_capabilities();
         let lines: Vec<String> = match caps.images {
             Some(protocol) => {
                 let kitty = protocol == crate::terminal_capabilities::ImageProtocol::Kitty;
@@ -143,9 +150,9 @@ impl Component for Image {
                         }
 
                         if kitty && result.lines.is_some() {
-                            // Unicode placeholder placement (tmux passthrough): each row is a
-                            // real text line of placeholder cells; the first row also carries
-                            // the virtual-placement transmission.
+                            // Unicode placeholder placement: each row is a real text line of
+                            // placeholder cells; the first row also carries the virtual-placement
+                            // transmission.
                             result.lines.unwrap_or_default()
                         } else if kitty {
                             // For Kitty: C=1 prevents cursor movement.
@@ -184,6 +191,7 @@ impl Component for Image {
 
         self.cached_lines = Some(lines.clone());
         self.cached_width = Some(width);
+        self.cached_capabilities = Some(caps);
 
         lines
     }
@@ -245,5 +253,52 @@ mod tests {
         assert_eq!(Rc::strong_count(&source), before + 1);
         assert!(Rc::ptr_eq(&source, &cloned));
         assert!(Rc::ptr_eq(&source, &image.base64_data));
+    }
+
+    #[test]
+    fn render_cache_is_keyed_by_terminal_capabilities() {
+        use crate::terminal_capabilities::ImageProtocol;
+        use crate::terminal_image::{TerminalCapabilities, with_capabilities};
+
+        let kitty = TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            true_color: true,
+            hyperlinks: false,
+            tmux_passthrough: None,
+            kitty_unicode_placeholders: None,
+            image_probe: None,
+        };
+        let plain = TerminalCapabilities {
+            images: None,
+            ..kitty.clone()
+        };
+        let mut image = Image::new(
+            "AAAA".to_string(),
+            "image/png",
+            theme(),
+            ImageOptions::default(),
+            Some(ImageDimensions {
+                width_px: 10,
+                height_px: 10,
+            }),
+        );
+        let kitty_lines = with_capabilities(kitty.clone(), || image.render(20));
+        assert!(
+            kitty_lines.iter().any(|line| line.contains("\x1b_G")),
+            "{kitty_lines:?}"
+        );
+        // A cached Kitty frame must not leak when the capability changes.
+        let fallback = with_capabilities(plain.clone(), || image.render(20));
+        assert!(
+            fallback.iter().all(|line| !line.contains("\x1b_G")),
+            "{fallback:?}"
+        );
+        assert_ne!(fallback, kitty_lines);
+        // Returning to Kitty renders (and caches) the image again rather than reusing fallback.
+        let kitty_again = with_capabilities(kitty, || image.render(20));
+        assert!(
+            kitty_again.iter().any(|line| line.contains("\x1b_G")),
+            "{kitty_again:?}"
+        );
     }
 }

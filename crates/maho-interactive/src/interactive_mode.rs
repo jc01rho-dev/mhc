@@ -6224,6 +6224,9 @@ impl InteractiveMode {
         }
         if keys.matches(data, "app.suspend") {
             // senpi `handleCtrlZ`.
+            if self.shutdown_requested {
+                return;
+            }
             if cfg!(windows) {
                 self.show_status("Suspend to background is not supported on Windows".into());
             } else {

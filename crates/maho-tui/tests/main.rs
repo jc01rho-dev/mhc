@@ -9,6 +9,8 @@ pub mod editor_marker_tests;
 pub mod editor_tests;
 #[path = "input_tests.rs"]
 pub mod input_tests;
+#[path = "issue_622_tests.rs"]
+pub mod issue_622_tests;
 #[path = "layout_tests.rs"]
 pub mod layout_tests;
 #[path = "markdown_emphasis.rs"]

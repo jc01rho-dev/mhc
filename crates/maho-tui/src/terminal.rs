@@ -816,6 +816,13 @@ pub trait Terminal {
     fn query_cursor_position(&mut self) -> Option<CursorQueryTicket> {
         None
     }
+    /// Synchronously restore owned protocols on process exit. Kitty must pop before the TUI
+    /// leaves its screen.
+    fn restore_on_exit(&mut self, _before: &str, _after: &str) {}
+    /// Optional tmux pane soft-wrap snapshot for a regular-screen width change.
+    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+        None
+    }
     /// Observe external writes without changing their output policy; returns the unsubscribe.
     fn observe_external_writes(
         &mut self,
@@ -888,7 +895,8 @@ fn note_external_write(observers: &Observers) {
 pub struct ProcessTerminal {
     io: Box<dyn TerminalIo>,
     clock: Arc<dyn Clock>,
-    was_raw: bool,
+    was_raw: Option<bool>,
+    paste_active: bool,
     tmux_exec_file: Option<TmuxExecFile>,
     on_external_stdout_write: Option<ExternalStdoutHandler>,
     original_stdout_write: Option<StreamWrite>,
@@ -978,7 +986,8 @@ impl ProcessTerminal {
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::default())),
-            was_raw: false,
+            was_raw: None,
+            paste_active: false,
             tmux_exec_file: options.tmux_exec_file,
             on_external_stdout_write: options.on_external_stdout_write,
             original_stdout_write: None,
@@ -1189,7 +1198,7 @@ impl ProcessTerminal {
 
     #[cfg(test)]
     pub(crate) fn set_was_raw(&mut self, was_raw: bool) {
-        self.was_raw = was_raw;
+        self.was_raw = Some(was_raw);
     }
 
     /// Feeds stdin data (the \`process.stdin\` "data" event).
@@ -1579,7 +1588,7 @@ impl Terminal for ProcessTerminal {
         self.input_handler = Some(on_input);
         self.resize_handler = Some(on_resize);
 
-        self.was_raw = self.io.is_raw();
+        self.was_raw = Some(self.io.is_raw());
         // senpi ignores setRawMode's absence; a failing raw-mode switch leaves cooked input.
         let _ = self.io.set_raw_mode(true);
         self.io.resume();
@@ -1592,11 +1601,48 @@ impl Terminal for ProcessTerminal {
         }
 
         self.raw_write("\x1b[?2004h");
+        self.paste_active = true;
         self.last_size = self.io.size();
         // Dimensions may be stale after suspend/resume (SIGWINCH is lost while stopped).
         self.io.refresh_dimensions();
         self.enable_windows_vt_input();
         self.query_and_enable_kitty_protocol();
+    }
+
+    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+        let pane = crate::process_env::var("TMUX_PANE")?;
+        let valid = pane
+            .strip_prefix('%')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
+        valid
+            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane))
+            .flatten()
+    }
+
+    fn restore_on_exit(&mut self, before: &str, after: &str) {
+        let mut output = before.to_string();
+        if self.clear_progress_interval() {
+            output.push_str(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+        }
+        if self.paste_active {
+            output.push_str("\x1b[?2004l");
+        }
+        if self.keyboard_protocol_pushed {
+            output.push_str("\x1b[<u");
+        }
+        if self.modify_other_keys_active {
+            output.push_str("\x1b[>4;0m");
+        }
+        output.push_str(after);
+        // Neither the stdout guard nor queued stream writes can deliver an exit handler's output reliably.
+        if let Some(raw) = &self.raw_stdout_write {
+            raw(&output);
+        } else {
+            self.io.write(&output);
+        }
+        if let Some(was_raw) = self.was_raw {
+            let _ = self.io.set_raw_mode(was_raw);
+        }
     }
 
     fn stop(&mut self) -> Result<(), TerminalError> {
@@ -1608,6 +1654,7 @@ impl Terminal for ProcessTerminal {
             self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
         }
         self.raw_write("\x1b[?2004l");
+        self.paste_active = false;
         self.disable_keyboard_protocols();
         if let Some(mut buffer) = self.stdin_buffer.take() {
             buffer.destroy();
@@ -1617,12 +1664,16 @@ impl Terminal for ProcessTerminal {
         self.resize_handler = None;
         // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
         self.io.pause();
-        let was_raw = self.was_raw;
-        let restored = self.io.set_raw_mode(was_raw);
-        if let Err(error) = restored
-            && !is_dead_terminal_error(&error)
-        {
-            return Err(error);
+        if let Some(was_raw) = self.was_raw {
+            let restored = self.io.set_raw_mode(was_raw);
+            if let Err(error) = &restored
+                && !is_dead_terminal_error(error)
+            {
+                return Err(error.clone());
+            }
+            if restored.is_ok() {
+                self.was_raw = None;
+            }
         }
         self.remove_external_stdout_guard();
         self.restore_windows_console_output();

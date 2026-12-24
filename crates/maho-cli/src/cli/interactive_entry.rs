@@ -357,8 +357,8 @@ pub async fn run(
     maho_tui::tui::Component::focusable_set(&mut mode, true);
     let input = Rc::new(RefCell::new(Vec::<String>::new()));
     let captured = input.clone();
-    // senpi `registerSignalHandlers`: SIGTERM/SIGHUP shut down gracefully (terminal restore, then
-    // the caller's `session_shutdown`).
+    // senpi `registerSignalHandlers`: SIGINT/SIGTERM/SIGHUP shut down gracefully (terminal restore,
+    // then the caller's `session_shutdown`). SIGINT exits with the shell convention 130.
     #[cfg(unix)]
     let mut signals = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -366,6 +366,7 @@ pub async fn run(
         (
             install(SignalKind::terminate())?,
             install(SignalKind::hangup())?,
+            install(SignalKind::interrupt())?,
         )
     };
     // senpi `run()`: the version check and tmux probe start asynchronously; their notices land in
@@ -565,6 +566,8 @@ pub async fn run(
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
+    #[cfg(unix)]
+    let mut interrupt_exit = false;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -594,7 +597,14 @@ pub async fn run(
             #[cfg(unix)]
             {
                 let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let (terminate, hangup) = &mut signals;
+                let (terminate, hangup, interrupt) = &mut signals;
+                if interrupt.poll_recv(&mut context).is_ready() {
+                    crate::utils::shell::kill_tracked_detached_children();
+                    signal_exit = true;
+                    interrupt_exit = true;
+                    mode.shutdown_requested = true;
+                    break;
+                }
                 if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
                     signal_exit = true;
@@ -706,11 +716,22 @@ pub async fn run(
                 screen.before_terminal_stop(&mut terminal, mouse_enabled);
                 screen.base_mut().finish_stop_output(&mut terminal, fullscreen);
                 terminal.stop().map_err(|error| error.to_string())?;
-                screen.after_terminal_stop(&mut terminal, false);
+                screen.after_terminal_stop(&mut terminal, fullscreen);
                 maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
                 match request {
                     maho_interactive::interactive_mode::TerminalRequest::ExternalEditor => mode.open_external_editor().await,
-                    maho_interactive::interactive_mode::TerminalRequest::Suspend => suspend_process()?,
+                    maho_interactive::interactive_mode::TerminalRequest::Suspend => {
+                        #[cfg(unix)]
+                        loop {
+                            suspend_process()?;
+                            // A shell can continue a job without giving it the terminal (bg vs fg).
+                            if owns_foreground_terminal() {
+                                break;
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        suspend_process()?;
+                    }
                 }
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
                 screen.base_mut().reset_for_stop();
@@ -722,7 +743,9 @@ pub async fn run(
                 mode.resume_question_mouse_capture(&mut screen, &mut terminal);
                 screen.base_mut().invalidate();
                 mode.mark_frame_dirty();
-                screen.base_mut().request_render(true, now);
+                if !fullscreen {
+                    screen.base_mut().request_render(true, now);
+                }
             }
             mode.sync_question_mouse_capture(&mut screen, &mut terminal);
             // senpi `switchTuiMode` for `/settings` `tuiMode` / `terminalMouse`: refused while an
@@ -895,27 +918,30 @@ pub async fn run(
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
-                    let (terminate, hangup) = &mut signals;
+                    let (terminate, hangup, interrupt) = &mut signals;
                     let signalled = tokio::select! {
                         biased;
                         signalled = std::future::poll_fn(|context| {
-                            if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(true)
+                            if interrupt.poll_recv(context).is_ready() {
+                                std::task::Poll::Ready(Some(130))
+                            } else if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
+                                std::task::Poll::Ready(Some(0))
                             } else {
                                 std::task::Poll::Pending
                             }
                         }) => signalled,
-                        () = parked_wake.notify.notified() => false,
+                        () = parked_wake.notify.notified() => None,
                         request = recv_widget_request(&mut widget_requests) => {
                             widget_request = Some(request);
-                            false
+                            None
                         }
-                        () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
+                        () = input.wait(terminal.input_wait_ms(wait_ms)) => None,
                     };
-                    if signalled {
+                    if let Some(code) = signalled {
                         crate::utils::shell::kill_tracked_detached_children();
                         signal_exit = true;
                         mode.shutdown_requested = true;
+                        interrupt_exit = code == 130;
                         break;
                     }
                     terminal.pump(0)
@@ -1007,6 +1033,12 @@ pub async fn run(
         maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
         result.and(stopped)?;
         std::process::exit(1);
+    }
+    #[cfg(unix)]
+    if interrupt_exit {
+        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
+        result.and(stopped)?;
+        std::process::exit(130);
     }
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
     let resume_command = session.with_session_manager(|manager| {
@@ -1275,6 +1307,57 @@ fn route_terminal_input(
     None
 }
 
+/// senpi `terminal-foreground.ts` `ownsForegroundTerminal`: only a confirmed background job
+/// should stop again; otherwise every `fg` could re-suspend the TUI.
+#[cfg(unix)]
+fn same_process_group(group: &str, foreground: &str) -> Option<bool> {
+    let valid = |value: &str| {
+        !value.is_empty()
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && !value.starts_with('0')
+    };
+    (valid(group) && valid(foreground)).then(|| group == foreground)
+}
+
+#[cfg(unix)]
+fn owns_foreground_terminal() -> bool {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+            && let Some(end) = stat.rfind(") ")
+        {
+            // Fields 5 (pgrp) and 8 (tpgid); comm can itself contain spaces and parentheses.
+            let rest = &stat[end + 2..];
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if let (Some(group), Some(foreground)) = (fields.get(2), fields.get(5))
+                && let Some(matches) = same_process_group(group, foreground)
+            {
+                return matches;
+            }
+        }
+    }
+    let pid = std::process::id().to_string();
+    let args: Vec<String> = vec![
+        "-p".to_string(),
+        pid,
+        "-o".to_string(),
+        "pgid=".to_string(),
+        "-o".to_string(),
+        "tpgid=".to_string(),
+    ];
+    let Ok(output) = maho_tui::tmux_cursor_query::exec_file_sync("ps", &args, 1000) else {
+        return true;
+    };
+    let groups: Vec<&str> = output.split_whitespace().collect();
+    if groups.len() != 2 {
+        return true;
+    }
+    same_process_group(groups[0], groups[1]).unwrap_or(true)
+}
+
 /// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`. The kernel stops this process
 /// before `kill` returns, so returning here means `SIGCONT` (`fg`) resumed it.
 #[cfg(unix)]
@@ -1411,6 +1494,18 @@ fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn same_process_group_rejects_unparsed_ids_and_matches_only_equal_groups() {
+        assert_eq!(same_process_group("123", "123"), Some(true));
+        assert_eq!(same_process_group("123", "456"), Some(false));
+        assert_eq!(same_process_group("", "123"), None);
+        assert_eq!(same_process_group("123", ""), None);
+        assert_eq!(same_process_group("0123", "0123"), None);
+        assert_eq!(same_process_group("-1", "123"), None);
+        assert_eq!(same_process_group("12a", "123"), None);
+    }
 
     #[test]
     fn release_url_points_at_our_repository() {
