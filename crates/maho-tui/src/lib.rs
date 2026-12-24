@@ -66,4 +66,5 @@ pub mod viewport_insert_scroll; // ledger sync-5152
 pub mod viewport_shift; // ledger sync-5152
 pub mod wezterm_windows_images; // ledger sync-5152
 pub mod word_navigation; // todo 6
+pub mod write_backpressure; // senpi#9405 / senpi#9545
 pub mod wsl_session; // ledger sync-5152
