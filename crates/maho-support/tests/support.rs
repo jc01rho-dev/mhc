@@ -3,6 +3,43 @@ use serde_json::json;
 use std::io;
 
 #[test]
+fn dir_link_reaches_the_target_and_its_removal_keeps_the_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("file"), "kept").unwrap();
+    let link = root.path().join("link");
+    // A relative target counts from the directory of the link.
+    for link_target in [target.as_path(), std::path::Path::new("target")] {
+        create_dir_link(link_target, &link).unwrap();
+        assert!(is_symlink(&link));
+        let stored = std::fs::read_link(&link).unwrap();
+        assert_eq!(root.path().join(stored), target);
+        assert_eq!(std::fs::read_to_string(link.join("file")).unwrap(), "kept");
+        assert_eq!(
+            create_dir_link(link_target, &link).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        remove_dir_link(&link).unwrap();
+        assert!(!is_symlink(&link));
+        assert_eq!(
+            std::fs::read_to_string(target.join("file")).unwrap(),
+            "kept"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dir_link_refuses_a_network_target_and_leaves_nothing_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    let error = create_dir_link(std::path::Path::new(r"\\server\share\folder"), &link).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!link.exists());
+}
+
+#[test]
 fn jsonc_comments_and_trailing_commas_parse() {
     let parsed = parse_jsonc_lenient("{ // c\n \"a\": [1, 2,], /* b */ \"b\": {\"c\": true,}, }");
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
