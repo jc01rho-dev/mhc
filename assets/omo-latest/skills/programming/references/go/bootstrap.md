@@ -269,6 +269,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16
+          install-only: true
 
       - name: Install format and nil tools
         run: |

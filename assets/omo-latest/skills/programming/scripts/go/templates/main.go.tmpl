@@ -19,7 +19,8 @@ func main() {
 	defer stop()
 
 	if err := cmd.Execute(ctx); err != nil {
-		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("fatal", slog.Any(errorKey, err))
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).
+			ErrorContext(ctx, "fatal", slog.Any(errorKey, err))
 		os.Exit(1)
 	}
 }

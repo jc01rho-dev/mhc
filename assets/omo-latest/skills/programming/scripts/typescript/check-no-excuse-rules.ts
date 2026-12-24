@@ -110,41 +110,54 @@ const CATCH_OK_RE = /\/\/\s*no-excuse-ok:\s*catch/
 const SIZE_OK_RE = /\/\/\s*allow:\s*SIZE_OK\b/
 const PURE_LOC_LIMIT = 250
 
+// What stands before a `/` that starts a regular expression; after anything else it divides.
+const REGEX_PREFIX_RE = /(?:^|[(,=:[!&|?{};+\-*%~^]|\b(?:return|typeof|case|of|in))$/
+
+type ScanState = "code" | "line" | "block" | "regex" | "class" | '"' | "'" | "`"
+
+/** Lines that hold code: comment markers inside strings, templates and regular expressions are text. */
 function pureLoc(source: string): number {
-  let inBlockComment = false
+  let state: ScanState = "code"
+  let hasCode = false
   let count = 0
-  for (const line of source.split(/\r?\n/)) {
-    let code = ""
-    let offset = 0
-    while (offset < line.length) {
-      if (inBlockComment) {
-        const end = line.indexOf("*/", offset)
-        if (end < 0) break
-        inBlockComment = false
-        offset = end + 2
-        continue
-      }
-      const blockStart = line.indexOf("/*", offset)
-      const lineStart = line.indexOf("//", offset)
-      if (lineStart >= 0 && (blockStart < 0 || lineStart < blockStart)) {
-        code += line.slice(offset, lineStart)
-        break
-      }
-      if (blockStart < 0) {
-        code += line.slice(offset)
-        break
-      }
-      code += line.slice(offset, blockStart)
-      const end = line.indexOf("*/", blockStart + 2)
-      if (end < 0) {
-        inBlockComment = true
-        break
-      }
-      offset = end + 2
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i]
+    const next = source[i + 1]
+    if (char === "\n") {
+      if (hasCode) count++
+      hasCode = false
+      if (state !== "block" && state !== "`") state = "code"
+      continue
     }
-    if (code.trim()) count++
+    if (state === "block") {
+      if (char === "*" && next === "/") {
+        state = "code"
+        i++
+      }
+      continue
+    }
+    if (state === "line" || char.trim() === "") continue
+    if (state === "code" && char === "/" && (next === "/" || next === "*")) {
+      state = next === "/" ? "line" : "block"
+      i++
+      continue
+    }
+    hasCode = true
+    if (state === "code") {
+      if (char === '"' || char === "'" || char === "`") state = char
+      else if (char === "/" && REGEX_PREFIX_RE.test(source.slice(Math.max(0, i - 12), i).trimEnd())) state = "regex"
+    } else if (char === "\\") {
+      if (next !== "\n") i++
+    } else if (state === "class") {
+      if (char === "]") state = "regex"
+    } else if (state === "regex") {
+      if (char === "[") state = "class"
+      else if (char === "/") state = "code"
+    } else if (char === state) {
+      state = "code"
+    }
   }
-  return count
+  return hasCode ? count + 1 : count
 }
 
 function hasSizeMarker(source: string): boolean {

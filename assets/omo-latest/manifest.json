@@ -3799,14 +3799,14 @@
       },
       {
         "path": "references/go/bootstrap.md",
-        "bytes": 9090,
-        "sha256": "1a5fbf0e3a2b7b389010ccf1ec8529ca79c7bd4e0099270b9148efe2456085b4",
+        "bytes": 9119,
+        "sha256": "8157d83bbe64b3a16e93577446f9845e3b49fae9f968d705e3333c0d99bb8aee",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/go/bootstrap.md"
       },
       {
         "path": "references/go/bubbletea-v2.md",
-        "bytes": 11579,
-        "sha256": "c15a747bb2aab364308b091641ba936e94c0446a22701f39e66e43958291a357",
+        "bytes": 11562,
+        "sha256": "a4bd09ab0f30897e804cc639c1e49ebe41f1047afe7c3269d3eca926e2a4fa47",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/go/bubbletea-v2.md"
       },
       {
@@ -3835,8 +3835,8 @@
       },
       {
         "path": "references/go/golangci-strict.md",
-        "bytes": 9998,
-        "sha256": "0c774c4e1909f174fc2430cb5d6f31f2b0b6997b366e3d00de0206257ea43828",
+        "bytes": 10155,
+        "sha256": "68dbf8f1463101dfc530371e5ba1745c99dd62a2c803bb26c3301e69225d43a9",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/go/golangci-strict.md"
       },
       {
@@ -4051,14 +4051,14 @@
       },
       {
         "path": "references/rust-ub/README.md",
-        "bytes": 10093,
-        "sha256": "cc25399222d0a52b950795c625e4810fb6fa09a7e9894d60015edd86a536f2a2",
+        "bytes": 10080,
+        "sha256": "1dec12bee82dae71d687bd47389b11376415c25caeb323bfcf10f0f0679a6c23",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/rust-ub/README.md"
       },
       {
         "path": "references/rust-ub/miri-sanitizers-loom.md",
-        "bytes": 11766,
-        "sha256": "72eb36c36c471db84dfdf3f6db9a2b9d1fec8f7117a40e27b281cfa25794123b",
+        "bytes": 11851,
+        "sha256": "9bbb401985d540de7f97a2a0210019187bde1a19b03a7e355306ef35a52467df",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/rust-ub/miri-sanitizers-loom.md"
       },
       {
@@ -4088,7 +4088,7 @@
       {
         "path": "references/typescript/backend-hono.md",
         "bytes": 28441,
-        "sha256": "a78b316e3eb6750ea8b1d92077acaa8bc8556548071e14ced525ecd757450098",
+        "sha256": "de63847ff20cb57cd1e25a2d1cf20cd89bc2ad6b565f687e3908baf8b70a96ee",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/references/typescript/backend-hono.md"
       },
       {
@@ -4105,8 +4105,8 @@
       },
       {
         "path": "references/typescript/error-handling.md",
-        "bytes": 5522,
-        "sha256": "4df9dc0b3c0a0d85619ffac0e77045fe9c85f80d43eba1f78904a95e511d00dc",
+        "bytes": 5551,
+        "sha256": "dd933015e77f4378e066b01058759c33a0aff709fb136bca56c50b2beb3f8955",
         "source": "lazycodex@ebf7c57:plugins/omo/skills/programming/references/typescript/error-handling.md (MIT)"
       },
       {
@@ -4129,14 +4129,14 @@
       },
       {
         "path": "scripts/go/check-no-excuse-rules.sh",
-        "bytes": 8405,
-        "sha256": "ef1684dd3176d4444bff12184027db7ed45ed6c7f42ea0bf55c8a361131e2022",
+        "bytes": 9060,
+        "sha256": "94ede917923277c5e8e45784d9669a4da6a518e29f2b45896a2bf2f9c33cf3fb",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/go/check-no-excuse-rules.sh"
       },
       {
         "path": "scripts/go/new-project.ts",
-        "bytes": 6943,
-        "sha256": "60e394b9f8e0db717d5e4a88d3cf50adf268591f9cefc82b6f09b55242cef385",
+        "bytes": 6942,
+        "sha256": "a7661bba3ebefa4b146babc01272dc7971202350c89c06bff46305c2dd8ffdda",
         "source": "packages/shared-skills/skills/programming/scripts/go/new-project.ts"
       },
       {
@@ -4147,8 +4147,8 @@
       },
       {
         "path": "scripts/go/templates/.golangci.yml",
-        "bytes": 1637,
-        "sha256": "5357ec0d96e44168d15822bd944ea02a1e74fce09725cd8bc340b1382ba81d3a",
+        "bytes": 1614,
+        "sha256": "25e6667005a1370e791afa523dfbd6038494d2b06cec987b5b093139837891c4",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/go/templates/.golangci.yml"
       },
       {
@@ -4171,8 +4171,8 @@
       },
       {
         "path": "scripts/go/templates/ci.yml",
-        "bytes": 865,
-        "sha256": "9e699fd7e0e4a3b843263fe6eacf10d741a6888506e2a17c94b08d8f916c8e3f",
+        "bytes": 894,
+        "sha256": "37e00909f684438da62f1efad7c5e2088de62582ff34130036f27993ed4c366f",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/go/templates/ci.yml"
       },
       {
@@ -4189,8 +4189,8 @@
       },
       {
         "path": "scripts/go/templates/main.go.tmpl",
-        "bytes": 434,
-        "sha256": "2cac444108f134b59f72dedaaf4ed561a1dc968f2439feae26cef019cc68bb28",
+        "bytes": 450,
+        "sha256": "b682f1ea0e67730dc6d811dec2b0a29a12fe5040e73a2e16c66f74751a63bcb6",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/go/templates/main.go.tmpl"
       },
       {
@@ -4237,8 +4237,8 @@
       },
       {
         "path": "scripts/typescript/check-no-excuse-rules.ts",
-        "bytes": 15042,
-        "sha256": "fa2be313af1021f830e8bf124d369b81ac54d4ebdc9c3be2663e631a446c002f",
+        "bytes": 15752,
+        "sha256": "b6fd35e57d9f331b5e63c94ebbe8f2715409eafc4b300dc09f7d94a499183649",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/typescript/check-no-excuse-rules.ts"
       },
       {
@@ -5811,7 +5811,7 @@
         "path": "scripts/src/merge.ts",
         "bytes": 8384,
         "sha256": "e7c66342072df463f4e63aa477e17c04f7516414b9f068305a02b83b130782a3",
-        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/merge.ts (SUL-1.0)"
+        "source": "omo@c51872786ef640cf78891a02993d959c366bd72d (v5.1.188):packages/shared-skills/skills/github/scripts/src/merge.ts (SUL-1.0)"
       },
       {
         "path": "scripts/src/notifications.ts",
@@ -5913,7 +5913,7 @@
         "path": "scripts/src/pulls-write.ts",
         "bytes": 7902,
         "sha256": "ec1eca56dac2618984eb4e510c99ca304e5223820ee69aa7f0d39d8e487d061f",
-        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pulls-write.ts (SUL-1.0)"
+        "source": "omo@c51872786ef640cf78891a02993d959c366bd72d (v5.1.188):packages/shared-skills/skills/github/scripts/src/pulls-write.ts (SUL-1.0)"
       },
       {
         "path": "scripts/src/raw.ts",

@@ -45,7 +45,7 @@ const LAYOUT = [
 ] as const
 
 const FILES = [
-  { template: ".golangci.yml", output: ".golangci.yml", substitute: false },
+  { template: ".golangci.yml", output: ".golangci.yml", substitute: true },
   { template: "Taskfile.yml", output: "Taskfile.yml", substitute: false },
   { template: ".editorconfig", output: ".editorconfig", substitute: false },
   { template: "gitignore", output: ".gitignore", substitute: false },

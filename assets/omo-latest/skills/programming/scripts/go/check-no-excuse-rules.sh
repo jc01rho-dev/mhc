@@ -58,28 +58,36 @@ for file in "$@"; do
 
     if ! has_size_exception "$file"; then
         pure_loc=$(awk '
-            BEGIN { block = 0; count = 0 }
+            # Reads each line once from the left. `inside` is "*" in a block comment or the quote of the
+            # string being read, so a comment marker in a string is text; only a raw string and a block
+            # comment go on to the next line.
+            BEGIN { inside = ""; count = 0; quote = "\042"; rune = "\047"; raw = "\140" }
             {
-                line = $0
-                if (block) {
-                    if (line ~ /\*\//) {
-                        sub(/^.*\*\//, "", line)
-                        block = 0
-                    } else {
-                        next
+                code = 0
+                size = length($0)
+                i = 1
+                while (i <= size) {
+                    c = substr($0, i, 1)
+                    two = substr($0, i, 2)
+                    if (inside == "*") {
+                        if (two == "*/") { inside = ""; i++ }
+                        i++
+                        continue
                     }
+                    if (inside == "" && two == "//") break
+                    if (inside == "" && two == "/*") { inside = "*"; i += 2; continue }
+                    if (c !~ /[[:space:]]/) code = 1
+                    if (inside == "") {
+                        if (c == quote || c == rune || c == raw) inside = c
+                    } else if (c == "\\" && inside != raw) {
+                        i++
+                    } else if (c == inside) {
+                        inside = ""
+                    }
+                    i++
                 }
-                while (line ~ /\/\*/) {
-                    sub(/\/\*.*\*\//, "", line)
-                    if (line !~ /\/\*/) break
-                }
-                if (line ~ /\/\*/) {
-                    sub(/\/\*.*$/, "", line)
-                    block = 1
-                }
-                sub(/\/\/.*$/, "", line)
-                gsub(/[[:space:]]/, "", line)
-                if (line != "") count++
+                if (inside == quote || inside == rune) inside = ""
+                if (code) count++
             }
             END { print count }
         ' "$file")

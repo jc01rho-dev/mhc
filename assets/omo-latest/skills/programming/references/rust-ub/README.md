@@ -251,7 +251,7 @@ let addr = ptr as usize;
 let recovered = addr as *const T;
 
 // AFTER
-let addr = ptr.expose_provenance();
+let addr = ptr.addr();
 let recovered = ptr.with_addr(addr);
 ```
 

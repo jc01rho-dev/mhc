@@ -53,7 +53,7 @@ linters:
     - unused             # unused vars/funcs/types
 
     # ── Exhaustiveness — Go's weakest spot ──────────────────────
-    - exhaustive         # enum-like const groups completeness
+    - exhaustive         # enum-like const groups and type switches are complete
     - recvcheck          # consistent receivers
 
     # ── Security ────────────────────────────────────────────────
@@ -68,99 +68,99 @@ linters:
     - makezero           # make([]T, n) with non-zero n then append (the classic bug)
 
   settings:
-  errcheck:
-    check-type-assertions: true
-    check-blank: true     # `_ = err` is a violation
+    errcheck:
+      check-type-assertions: true
+      check-blank: true     # `_ = err` is a violation
 
-  govet:
-    enable-all: true
-    settings:
-      shadow:
-        strict: true
-      fieldalignment:
-        # On by default; this catches struct layouts wasting memory.
-        # Disable per-file with //nolint:fieldalignment ONLY for boundary types
-        # whose JSON tag order matters for OpenAPI doc stability.
+    govet:
+      enable-all: true
+      settings:
+        shadow:
+          strict: true
+      # fieldalignment is on through enable-all; it catches struct layouts wasting memory.
+      # Disable per-file with //nolint:fieldalignment ONLY for boundary types
+      # whose JSON tag order matters for OpenAPI doc stability.
 
-  errorlint:
-    errorf: true          # %w mandatory for wrapping
-    asserts: true         # errors.As over type-assertion on `error`
-    comparison: true      # errors.Is over ==
+    errorlint:
+      errorf: true          # %w mandatory for wrapping
+      asserts: true         # errors.As over type-assertion on `error`
+      comparison: true      # errors.Is over ==
 
-  gocognit:
-    min-complexity: 25
+    gocognit:
+      min-complexity: 25
 
-  gocyclo:
-    min-complexity: 15
+    gocyclo:
+      min-complexity: 15
 
-  funlen:
-    lines: 90
-    statements: 60
-    ignore-comments: true
+    funlen:
+      lines: 90
+      statements: 60
+      ignore-comments: true
 
-  lll:
-    line-length: 120
-    tab-width: 4
+    lll:
+      line-length: 120
+      tab-width: 4
 
-  nestif:
-    min-complexity: 4
+    nestif:
+      min-complexity: 4
 
-  exhaustive:
-    default-signifies-exhaustive: false
-    check:
-      - switch
-      - mapliteral
-      - typeswitch
+    exhaustive:
+      default-signifies-exhaustive: false
+      check:
+        - switch
+        - mapliteral
+        - typeswitch
 
-  gosec:
-    excludes:
-      - G104        # handled by errcheck/errorlint
-      - G304        # file path provided as input — too noisy for CLIs
+    gosec:
+      excludes:
+        - G104        # handled by errcheck/errorlint
+        - G304        # file path provided as input — too noisy for CLIs
 
-  sloglint:
-    no-mixed-args: true       # all attr or all key-value, never mixed
-    kv-only: false
-    attr-only: true           # force slog.String(...) form
-    no-global: all            # disallow slog.Info; force a logger receiver
-    context: scope            # require *Context variants where ctx is in scope
-    static-msg: true          # msg must be a string literal (not fmt.Sprintf)
-    no-raw-keys: true         # use slog.String("key", ...) not raw "key", "val"
-    key-naming-case: snake
+    sloglint:
+      no-mixed-args: true       # all attr or all key-value, never mixed
+      kv-only: false
+      attr-only: true           # force slog.String(...) form
+      no-global: all            # disallow slog.Info; force a logger receiver
+      context: scope            # require *Context variants where ctx is in scope
+      static-msg: true          # msg must be a string literal (not fmt.Sprintf)
+      no-raw-keys: true         # use slog.String("key", ...) not raw "key", "val"
+      key-naming-case: snake
+
+    testifylint:
+      enable-all: true
+      disable:
+        - require-error          # We DO use assert.Error in table-driven loops
+
+    revive:
+      severity: warning
+      rules:
+        - name: var-naming
+        - name: package-comments
+        - name: exported
+        - name: error-return
+        - name: error-naming
+        - name: errorf            # use fmt.Errorf instead of errors.New(fmt.Sprintf)
+        - name: if-return
+        - name: indent-error-flow
+        - name: range-val-in-closure
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: unhandled-error
+          arguments:
+            - "fmt.Print.*"
+            - "fmt.Fprint.*"
+
+    perfsprint:
+      integer-format: true
+      error-format: true
+      bool-format: true
+      string-format: true
+
   exclusions:
     generated: lax
     rules:
       - path: _test\.go
         linters: [funlen, lll, dupl, gosec]
-
-  testifylint:
-    enable-all: true
-    disable:
-      - require-error          # We DO use assert.Error in table-driven loops
-
-  revive:
-    severity: warning
-    rules:
-      - name: var-naming
-      - name: package-comments
-      - name: exported
-      - name: error-return
-      - name: error-naming
-      - name: errorf            # use fmt.Errorf instead of errors.New(fmt.Sprintf)
-      - name: if-return
-      - name: indent-error-flow
-      - name: range-val-in-closure
-      - name: redefines-builtin-id
-      - name: superfluous-else
-      - name: unhandled-error
-        arguments:
-          - "fmt.Print.*"
-          - "fmt.Fprint.*"
-
-  perfsprint:
-    integer-format: true
-    error-format: true
-    bool-format: true
-    string-format: true
 
 issues:
   max-issues-per-linter: 0

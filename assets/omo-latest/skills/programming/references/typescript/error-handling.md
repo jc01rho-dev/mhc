@@ -155,7 +155,7 @@ const successes = results
   .filter((r): r is PromiseFulfilledResult<Response> => r.status === "fulfilled")
   .map((r) => r.value)
 
-// AbortSignal — cancellation
+// Timeout — ky aborts the request and throws TimeoutError
 async function fetchWithTimeout(url: string, ms: number): Promise<Response> {
   return ky.get(url, { timeout: ms })
 }

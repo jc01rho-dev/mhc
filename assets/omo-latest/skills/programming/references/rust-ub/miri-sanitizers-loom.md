@@ -224,10 +224,7 @@ RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-memory-track-origins" cargo +nightly t
 
 ### UndefinedBehaviorSanitizer (UBSAN)
 
-Detects: integer overflow, misaligned access, null dereference, and other C/C++-style UB at the LLVM level.
-
-```bash
-```
+Detects: integer overflow, misaligned access, null dereference, and other C/C++-style UB. `rustc` has no UBSan: use Miri for the Rust side, and build C/C++ dependencies with clang's `-fsanitize=undefined`.
 
 ### Sanitizer Limitations
 

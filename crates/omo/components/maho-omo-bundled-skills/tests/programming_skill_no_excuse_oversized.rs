@@ -175,88 +175,167 @@ fn typescript_checker_limits_files_to_250_pure_loc_unless_a_size_ok_marker_justi
     );
 }
 
-fn go_lines(count: usize) -> String {
-    let mut source = String::new();
-    for i in 0..count {
-        source.push_str(&format!("var line{i} = {i}\n"));
-    }
-    source
-}
-
-fn rust_lines(count: usize) -> String {
-    let mut source = String::new();
-    for i in 0..count {
-        source.push_str(&format!("pub const LINE{i}: usize = {i};\n"));
-    }
-    source
-}
-
-fn run_bash_checker(script: &Path, fixture: &Path) -> Output {
-    Command::new("bash")
-        .arg(script)
-        .arg(fixture)
-        .output()
-        .expect("run no-excuse shell checker")
-}
-
-fn assert_shell_checker_oversized_rule(
-    dir: &Path,
-    language: &str,
-    extension: &str,
-    script: &Path,
-    lines: fn(usize) -> String,
-) {
-    if !script.is_file() {
-        panic!("shipped {} checker missing: {}", language, script.display());
-    }
-    let at_limit = dir.join(format!("at-limit.{extension}"));
-    fs::write(&at_limit, lines(250)).expect("write 250-line fixture");
-    let ok = run_bash_checker(script, &at_limit);
-    assert!(
-        ok.status.success(),
-        "{language} 250 pure LOC must pass:\n{}",
-        stderr(&ok)
-    );
-
-    let oversized = dir.join(format!("oversized.{extension}"));
-    fs::write(&oversized, lines(251)).expect("write 251-line fixture");
-    let refused = run_bash_checker(script, &oversized);
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(
-        stderr(&refused).contains("[oversized-file]"),
-        "{language} stderr:\n{}",
-        stderr(&refused)
-    );
-
-    let marked = dir.join(format!("oversized-marked.{extension}"));
-    fs::write(
-        &marked,
-        format!("// SIZE_OK: fixture spans one module\n{}", lines(251)),
-    )
-    .expect("write marked 251-line fixture");
-    let allowed = run_bash_checker(script, &marked);
-    assert!(
-        allowed.status.success(),
-        "{language} SIZE_OK marker must exempt:\n{}",
-        stderr(&allowed)
-    );
-}
-
 #[test]
-fn go_and_rust_shell_checkers_limit_files_to_250_pure_loc_with_size_ok_markers() {
+fn typescript_checker_counts_code_lines_and_reads_comment_markers_in_literals_as_text() {
+    let Some(bun) = find_bun() else {
+        return;
+    };
     let dir = tempdir().expect("create tempdir");
-    assert_shell_checker_oversized_rule(
-        dir.path(),
-        "go",
-        "go",
-        &skills_root().join("programming/scripts/go/check-no-excuse-rules.sh"),
-        go_lines,
-    );
-    assert_shell_checker_oversized_rule(
-        dir.path(),
-        "rust",
-        "rs",
-        &skills_root().join("programming/scripts/rust/check-no-excuse-rules.sh"),
-        rust_lines,
-    );
+    write_ts_fixture(dir.path());
+    for (name, prefix, prefix_loc) in [
+        ("glob", "export const glob = \"src/*\"\n", 1),
+        ("regex", "export const marker = /[/*]/\n", 1),
+        (
+            "template",
+            "export const text = `one // x\n/* two\n\nthree`\n",
+            3,
+        ),
+        (
+            "block",
+            "/**\n * doc\n */\n\n// line\n/* a */ export const b = 1 /* c\n d */\n",
+            1,
+        ),
+    ] {
+        for (total, code) in [(250, Some(0)), (251, Some(1))] {
+            let file = dir.path().join(format!("{name}-{total}.ts"));
+            fs::write(
+                &file,
+                format!("{prefix}{}", export_const_lines(total - prefix_loc)),
+            )
+            .expect("write commented fixture");
+            let output = run_ts_checker(&bun, dir.path(), &file);
+            assert_eq!(
+                output.status.code(),
+                code,
+                "{name} with {total} pure LOC:\n{}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+mod shell {
+    use super::*;
+
+    fn go_lines(count: usize) -> String {
+        let mut source = String::new();
+        for i in 0..count {
+            source.push_str(&format!("var line{i} = {i}\n"));
+        }
+        source
+    }
+
+    fn rust_lines(count: usize) -> String {
+        let mut source = String::new();
+        for i in 0..count {
+            source.push_str(&format!("pub const LINE{i}: usize = {i};\n"));
+        }
+        source
+    }
+
+    fn run_bash_checker(script: &Path, fixture: &Path) -> Output {
+        Command::new("bash")
+            .arg(script)
+            .arg(fixture)
+            .output()
+            .expect("run no-excuse shell checker")
+    }
+
+    fn assert_shell_checker_oversized_rule(
+        dir: &Path,
+        language: &str,
+        extension: &str,
+        script: &Path,
+        lines: fn(usize) -> String,
+    ) {
+        if !script.is_file() {
+            panic!("shipped {} checker missing: {}", language, script.display());
+        }
+        let at_limit = dir.join(format!("at-limit.{extension}"));
+        fs::write(&at_limit, lines(250)).expect("write 250-line fixture");
+        let ok = run_bash_checker(script, &at_limit);
+        assert!(
+            ok.status.success(),
+            "{language} 250 pure LOC must pass:\n{}",
+            stderr(&ok)
+        );
+
+        let oversized = dir.join(format!("oversized.{extension}"));
+        fs::write(&oversized, lines(251)).expect("write 251-line fixture");
+        let refused = run_bash_checker(script, &oversized);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(
+            stderr(&refused).contains("[oversized-file]"),
+            "{language} stderr:\n{}",
+            stderr(&refused)
+        );
+
+        let marked = dir.join(format!("oversized-marked.{extension}"));
+        fs::write(
+            &marked,
+            format!("// SIZE_OK: fixture spans one module\n{}", lines(251)),
+        )
+        .expect("write marked 251-line fixture");
+        let allowed = run_bash_checker(script, &marked);
+        assert!(
+            allowed.status.success(),
+            "{language} SIZE_OK marker must exempt:\n{}",
+            stderr(&allowed)
+        );
+    }
+
+    /// The upstream line count never ended on a block comment that stays open at the end of its line.
+    fn assert_go_pure_loc(dir: &Path, name: &str, prefix: &str, prefix_loc: usize) {
+        let script = skills_root().join("programming/scripts/go/check-no-excuse-rules.sh");
+        for (total, code) in [(250, Some(0)), (251, Some(1))] {
+            let file = dir.join(format!("{name}-{total}.go"));
+            fs::write(&file, format!("{prefix}{}", go_lines(total - prefix_loc)))
+                .expect("write commented fixture");
+            let output = run_bash_checker(&script, &file);
+            assert_eq!(
+                output.status.code(),
+                code,
+                "{name} with {total} pure LOC:\n{}",
+                stderr(&output)
+            );
+        }
+    }
+
+    #[test]
+    fn go_checker_counts_code_only_and_ends_on_an_open_block_comment() {
+        let dir = tempdir().expect("create tempdir");
+        for (name, prefix, prefix_loc) in [
+            ("license", "/*\nlicense\n\ntext\n*/\npackage a\n", 1),
+            ("line-comment", "// a /* b\n\npackage a // */ c\n", 1),
+            ("inline", "/* a */ var a = 1 /* b */\n/* c */ /* d */\n", 1),
+            (
+                "strings",
+                "var a = \"/*\"\nvar b = \"x\\\"/*\"\nvar c = '\"'\n",
+                3,
+            ),
+            ("raw-string", "var a = `one // x\n/* two\n\nthree`\n", 3),
+        ] {
+            assert_go_pure_loc(dir.path(), name, prefix, prefix_loc);
+        }
+    }
+
+    #[test]
+    fn go_and_rust_shell_checkers_limit_files_to_250_pure_loc_with_size_ok_markers() {
+        let dir = tempdir().expect("create tempdir");
+        assert_shell_checker_oversized_rule(
+            dir.path(),
+            "go",
+            "go",
+            &skills_root().join("programming/scripts/go/check-no-excuse-rules.sh"),
+            go_lines,
+        );
+        assert_shell_checker_oversized_rule(
+            dir.path(),
+            "rust",
+            "rs",
+            &skills_root().join("programming/scripts/rust/check-no-excuse-rules.sh"),
+            rust_lines,
+        );
+    }
 }

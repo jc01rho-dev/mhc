@@ -64,6 +64,11 @@ fn go_scaffolder_writes_go_1_26_when_go_is_unavailable() {
     );
     let go_mod = fs::read_to_string(dir.path().join("svc/go.mod")).expect("read go.mod");
     assert_eq!(go_mod, "module example.com/acme/svc\n\ngo 1.26\n");
+    let lint = fs::read_to_string(dir.path().join("svc/.golangci.yml")).expect("read lint config");
+    assert!(
+        lint.contains("- example.com/acme/svc\n"),
+        "local imports are grouped by the project's own module:\n{lint}"
+    );
 }
 
 #[test]
