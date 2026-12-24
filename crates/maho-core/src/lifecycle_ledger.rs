@@ -1,7 +1,15 @@
 //! Lifecycle epoch/revision ordering and durable self-settlement fencing.
 use crate::lifecycle_attention::LifecycleAttention;
+use crate::lifecycle_history::{LatestRunEnd, TranscriptRunEnd};
 use crate::lifecycle_record::read_lifecycle_record;
 use serde_json::{Value, json};
+
+/// Why the engine stopped the run's response: the context reduction retries, or a compaction handoff paused to go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactingKind {
+    Paused,
+    Retry,
+}
 
 /// One `update` evaluation: the reduced state plus the run's stop and live activity, when known.
 pub struct LedgerUpdate {
@@ -28,10 +36,27 @@ pub struct LifecycleLedger {
     pub run_id: Option<String>,
     pub run_active: bool,
     pub interrupted: bool,
+    /// The engine stopped the run's response to compact and starts the next one itself (senpi#9537).
+    pub compacting: Option<CompactingKind>,
+    /// The restored run was cut while it compacted: its records keep saying so while it waits.
+    restored_compacting: bool,
+    person_ended: bool,
+    /// This process cut the run itself, so a person's abort that comes after still ends it.
+    cut_here: bool,
+    /// Whether the restored records show the restored run over: its idle record, its answer, or an abort nothing cut.
+    pub restored_run_over: bool,
     pub last_turn_end: Option<Value>,
 }
 impl LifecycleLedger {
     pub fn new(session_id: &str, spawned_by: Option<&Value>, entries: &[Value]) -> Self {
+        Self::new_with_run_end(session_id, spawned_by, entries, None)
+    }
+    pub fn new_with_run_end(
+        session_id: &str,
+        spawned_by: Option<&Value>,
+        entries: &[Value],
+        run_end: Option<&LatestRunEnd>,
+    ) -> Self {
         let restored = entries
             .iter()
             .filter(|e| e["type"] == "custom" && e["customType"] == "session-lifecycle")
@@ -53,7 +78,20 @@ impl LifecycleLedger {
         let r = restored.as_ref().unwrap_or(&Value::Null);
         let sealed = r["epochSealed"] == true;
         let run_id = r["runId"].as_str().map(str::to_owned);
-        let interrupted = r["interrupted"] == true || (r["runActive"] == true && !sealed);
+        let run_end = run_end.filter(|run_end| {
+            run_id.is_some() && run_end.run_id.is_some() && run_end.run_id == run_id
+        });
+        let end = run_end.and_then(|run_end| run_end.end);
+        let answered = end == Some(TranscriptRunEnd::Answered)
+            || (end == Some(TranscriptRunEnd::Truncated) && r["compacting"] != true);
+        let unsettled = end.is_none()
+            || end == Some(TranscriptRunEnd::Overflowed)
+            || (end == Some(TranscriptRunEnd::Failed)
+                && run_end.is_some_and(|run_end| run_end.person));
+        let interrupted = !answered
+            && (r["interrupted"] == true || (r["runActive"] == true && !sealed && unsettled));
+        let restored_run_over = !interrupted && (end.is_some() || r["runActive"] == false);
+        let restored_compacting = interrupted && r["compacting"] == true;
         let goal_completed = r["completedGoalId"].as_str().map(str::to_owned);
         let run_completed = r["completedRunId"].as_str().map(str::to_owned);
         let last_turn_end = r.get("lastTurnEnd").cloned();
@@ -69,6 +107,7 @@ impl LifecycleLedger {
             "runId",
             "runActive",
             "interrupted",
+            "compacting",
             "completedGoalId",
             "completedRunId",
             "lastTurnEnd",
@@ -92,8 +131,86 @@ impl LifecycleLedger {
             run_id,
             run_active: false,
             interrupted,
+            compacting: None,
+            restored_compacting,
+            person_ended: false,
+            cut_here: false,
+            restored_run_over,
             last_turn_end,
         }
+    }
+    pub fn ended_by_person(&self) -> bool {
+        self.person_ended
+    }
+    pub fn cut_by_this_host(&self) -> bool {
+        self.cut_here
+    }
+    /// Custody restoration marks the restored run interrupted.
+    pub fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+    /// Written before the abort it explains, so no process end between the two loses the run.
+    pub fn begin_compacting(
+        &mut self,
+        kind: CompactingKind,
+        append: impl FnOnce(&Value) -> Result<(), String>,
+    ) {
+        if self.run_id.is_none()
+            || self.person_ended
+            || (kind == CompactingKind::Retry && !self.run_active)
+        {
+            return;
+        }
+        if self.compacting == Some(kind) {
+            return;
+        }
+        self.compacting = Some(kind);
+        self.checkpoint(append);
+    }
+    pub fn is_compacting(&self, kind: CompactingKind) -> bool {
+        self.compacting == Some(kind)
+    }
+    /// Nothing continues the compacted run any more.
+    pub fn drop_compacting(
+        &mut self,
+        kind: CompactingKind,
+        append: impl FnOnce(&Value) -> Result<(), String>,
+    ) -> bool {
+        if self.compacting != Some(kind) {
+            return false;
+        }
+        self.compacting = None;
+        self.checkpoint(append);
+        true
+    }
+    /// Written before the abort settles: a process that ends in between never leaves the run to be continued.
+    /// `continues`: the restored cut run is on its way to its continuation. Returns whether this call ended a run.
+    pub fn end_run_by_person(
+        &mut self,
+        continues: bool,
+        append: impl FnOnce(&Value) -> Result<(), String>,
+    ) -> bool {
+        if self.person_ended {
+            return false;
+        }
+        if !self.run_active && self.compacting.is_none() && !self.cut_here && !continues {
+            return false;
+        }
+        self.person_ended = true;
+        self.compacting = None;
+        self.restored_compacting = false;
+        self.interrupted = false;
+        self.checkpoint(append);
+        true
+    }
+    /// The host stops with the run unfinished; a run a person ended is not cut.
+    pub fn cut_run(&mut self, append: impl FnOnce(&Value) -> Result<(), String>) {
+        if self.person_ended {
+            return;
+        }
+        self.interrupted = true;
+        self.cut_here = true;
+        self.checkpoint(append);
     }
     pub fn snapshot(&self) -> &Value {
         &self.current
@@ -141,6 +258,10 @@ impl LifecycleLedger {
     pub fn start_run(&mut self, origin: &str) {
         self.last_turn_end = None;
         self.interrupted = false;
+        self.compacting = None;
+        self.restored_compacting = false;
+        self.person_ended = false;
+        self.cut_here = false;
         if self.sealed || self.current["epoch"] == 0 {
             self.sealed = false;
             self.request = None;
@@ -390,8 +511,11 @@ impl LifecycleLedger {
         r["attentionSeq"] = json!(self.attention.attention_seq());
         r["synthetic"] = self.attention.synthetic();
         r["epochSealed"] = json!(self.sealed);
-        r["runActive"] = json!(self.run_active);
-        r["interrupted"] = json!(self.interrupted);
+        r["runActive"] = json!(self.run_active && !self.person_ended);
+        r["interrupted"] = json!(self.interrupted || self.compacting.is_some());
+        if self.compacting.is_some() || self.restored_compacting {
+            r["compacting"] = json!(true);
+        }
         for (k, v) in [
             ("runId", self.run_id.as_ref()),
             ("completedGoalId", self.goal_completed.as_ref()),
@@ -611,5 +735,130 @@ mod restore_tests {
         );
         assert_eq!(restored.snapshot()["selfSettleEligible"], false);
         assert!(restored.interrupted);
+    }
+}
+
+#[cfg(test)]
+mod compacting_and_person_tests {
+    use super::*;
+
+    fn started() -> LifecycleLedger {
+        let mut ledger = LifecycleLedger::new("s", None, &[]);
+        ledger.release_restore_barrier();
+        ledger.start_run("human");
+        ledger
+    }
+
+    /// senpi#9537: the engine stops a run to compact, the record says so until the run goes on or ends.
+    #[test]
+    fn compacting_is_recorded_and_dropped() {
+        let mut ledger = started();
+        let mut records = Vec::new();
+        ledger.begin_compacting(CompactingKind::Retry, |record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        assert!(ledger.is_compacting(CompactingKind::Retry));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["compacting"], true);
+        assert_eq!(records[0]["interrupted"], true);
+        // Already compacting for the same reason writes nothing more.
+        ledger.begin_compacting(CompactingKind::Retry, |_| {
+            panic!("no second record for the same kind")
+        });
+        assert!(ledger.drop_compacting(CompactingKind::Retry, |record| {
+            records.push(record.clone());
+            Ok(())
+        }));
+        assert!(!ledger.is_compacting(CompactingKind::Retry));
+        assert_eq!(records.len(), 2);
+        assert!(records[1].get("compacting").is_none());
+        assert_eq!(records[1]["interrupted"], false);
+        assert!(!ledger.drop_compacting(CompactingKind::Retry, |_| Ok(())));
+    }
+
+    /// senpi#9537: a person's end writes runActive false, and a later host cut does not mark it interrupted.
+    #[test]
+    fn a_person_end_is_written_and_not_cut_by_the_host() {
+        let mut ledger = started();
+        let mut records = Vec::new();
+        assert!(ledger.end_run_by_person(false, |record| {
+            records.push(record.clone());
+            Ok(())
+        }));
+        assert!(ledger.ended_by_person());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["runActive"], false);
+        assert_eq!(records[0]["interrupted"], false);
+        ledger.cut_run(|_| panic!("a run a person ended is not cut"));
+        assert!(!ledger.cut_by_this_host());
+        assert!(!ledger.end_run_by_person(false, |_| Ok(())));
+    }
+
+    /// senpi#9537: a restored run that was compacting keeps saying so until its continuation starts.
+    #[test]
+    fn a_restored_compacting_record_keeps_its_marker() {
+        let entry = json!({
+            "type": "custom",
+            "customType": "session-lifecycle",
+            "data": {
+                "sessionId": "s", "seq": 1, "state": "running", "epoch": 1,
+                "epochOrigin": "human", "humanInputRevision": 0, "selfSettleEligible": false,
+                "runPaused": false, "since": "2026-12-23T00:00:00.000Z", "role": "root",
+                "rootSessionId": "s", "runId": "r", "runActive": true, "interrupted": true,
+                "compacting": true
+            }
+        });
+        let mut restored = LifecycleLedger::new("s", None, &[entry]);
+        assert!(restored.interrupted);
+        assert!(restored.restored_compacting);
+        let mut records = Vec::new();
+        restored.checkpoint(|record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        assert_eq!(records[0]["compacting"], true);
+        // Restoring custody marks the run interrupted, and the compacting marker survives.
+        restored.mark_interrupted();
+        assert!(restored.restored_compacting);
+        // The continuation starts a new run, which clears the waiting marker.
+        restored.start_run("automatic");
+        assert!(!restored.restored_compacting);
+        assert!(!restored.interrupted);
+    }
+
+    /// senpi#9537: the restored transcript shows the run answered or over, so custody settles it and it is not
+    /// interrupted; an overflowed response stays resumable.
+    #[test]
+    fn a_restored_run_end_decides_whether_it_was_interrupted() {
+        let entry = json!({
+            "type": "custom",
+            "customType": "session-lifecycle",
+            "data": {
+                "sessionId": "s", "seq": 1, "state": "running", "epoch": 1,
+                "epochOrigin": "human", "humanInputRevision": 0, "selfSettleEligible": false,
+                "runPaused": false, "since": "2026-12-23T00:00:00.000Z", "role": "root",
+                "rootSessionId": "s", "runId": "r", "runActive": true, "interrupted": false
+            }
+        });
+        let answered = LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(TranscriptRunEnd::Answered),
+            person: true,
+            overflowed: false,
+        };
+        let restored =
+            LifecycleLedger::new_with_run_end("s", None, &[entry.clone()], Some(&answered));
+        assert!(!restored.interrupted);
+        assert!(restored.restored_run_over);
+        let overflowed = LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(TranscriptRunEnd::Overflowed),
+            person: true,
+            overflowed: true,
+        };
+        let restored = LifecycleLedger::new_with_run_end("s", None, &[entry], Some(&overflowed));
+        assert!(restored.interrupted);
+        assert!(!restored.restored_run_over);
     }
 }

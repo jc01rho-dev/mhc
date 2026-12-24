@@ -2103,10 +2103,47 @@ impl HostCore {
             }
             drain.begin();
         }
+        self.hold_for_drain().await;
         if let Some(parks) = self.parks.get() {
             parks.stop().await;
         }
         let _ = self.drain_sweep().await;
+    }
+    /// Holds the automatic turns of every open session at once (senpi `holdDrainedTurns`, senpi#9528): each
+    /// session parks at its next turn boundary instead of chaining turns the next generation cannot reach.
+    pub async fn hold_for_drain(self: &std::sync::Arc<Self>) {
+        let rows = self.list_rows(true).await;
+        let targets: Vec<String> = rows
+            .iter()
+            .filter(|row| row["status"] == "open")
+            .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut sessions = Vec::new();
+        {
+            let registry = self.registry.lock().await;
+            let mut held = self
+                .drain_held_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for handle in targets {
+                let session = registry
+                    .get(&handle)
+                    .and_then(|entry| entry.runtime.as_ref())
+                    .map(|runtime| runtime.session().clone());
+                if !held.insert(handle) {
+                    continue;
+                }
+                if let Some(session) = session {
+                    sessions.push(session);
+                }
+            }
+        }
+        for session in sessions {
+            session.hold_automatic_turns();
+        }
     }
     /// The prompt preflights one session has not answered yet (senpi `binding.pendingPrompts()`).
     fn session_preflights(
@@ -13338,6 +13375,10 @@ async fn run_socket_host(
                     draining=true;
                     tick=std::time::Duration::from_millis(crate::session_command_router::DRAIN_SWEEP_MS);
                     eprintln!("senpi rpc host: draining for a generation handoff");
+                    // Before anything awaited: whoever asked for this drain may end this host as soon as it is told
+                    // of the holds, so hold every open session and report it first (senpi#9528).
+                    core.hold_for_drain().await;
+                    drain_channels.report_held();
                     // No successor starts from a drain this host did not admit (senpi#7044).
                     drain_channels.retire_endpoint();
                     let superseded=endpoint_superseded(&path,&bound_identity.lock().unwrap_or_else(std::sync::PoisonError::into_inner),handoff_public_socket.as_deref(),&public_owner);

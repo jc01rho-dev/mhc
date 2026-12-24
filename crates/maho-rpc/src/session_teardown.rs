@@ -81,7 +81,7 @@ pub async fn dispose_runtime(
     cause: Option<maho_ext_api::HostShutdownCause>,
 ) -> Result<(), maho_ai::node::provider_scope::ProviderScopeError> {
     maho_ai::node::provider_scope::run_with_provider_scope_async(scope, async {
-        runtime.session().abort_with_cause(cause).await;
+        runtime.session().abort_closing(cause).await;
         runtime.session().wait_for_idle().await;
         runtime.dispose().await;
     })

@@ -16,6 +16,29 @@ use crate::stop_resume_directive::STOP_RESUME_CUSTOM_TYPE;
 pub const HOST_DRAIN_HOLD_KEY: &str = "host-drain";
 pub const INTERRUPTED_RUN_HOLD_KEY: &str = "interrupted-run";
 pub const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
+/// The message a compaction handoff leaves to go on with the run it stopped (senpi#9537).
+pub const REDUCTION_RESUME_TYPE: &str = "senpi.context-reduction.resume";
+/// A TTSR rule injection entry (kept as a string here: maho-core cannot depend on the builtin extension).
+pub const TTSR_INJECTION_CUSTOM_TYPE: &str = "ttsr-injection";
+/// The messages that start a stopped run again: a person who ends the run while one is on its way takes it back.
+pub const CONTINUATION_TYPES: [&str; 2] = [REDUCTION_RESUME_TYPE, STOP_RESUME_CUSTOM_TYPE];
+/// Engine turns that go on with the run they interrupted, whoever started that: no new origin, no new budget.
+const SAME_RUN_TURNS: [&str; 2] = [REDUCTION_RESUME_TYPE, TTSR_INJECTION_CUSTOM_TYPE];
+
+pub fn is_continuation_type(custom_type: &str) -> bool {
+    CONTINUATION_TYPES.contains(&custom_type)
+}
+
+/// An engine turn that starts a run of its own, not a same-run continuation.
+pub fn starts_engine_run(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("custom")
+        && entry.get("customType").and_then(Value::as_str) == Some(ENGINE_TURN_START_ENTRY_TYPE)
+        && !entry
+            .get("data")
+            .and_then(|data| data.get("customType"))
+            .and_then(Value::as_str)
+            .is_some_and(|custom_type| SAME_RUN_TURNS.contains(&custom_type))
+}
 /// Productive continuations without a person's input or a peer delivery in between (senpi#7079, senpi#8959).
 pub const RESTART_CONTINUATION_LIMIT: usize = 3;
 
@@ -45,7 +68,7 @@ struct RestartVerdict {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NewInput {
+pub enum NewInput {
     Person,
     Peer,
 }
@@ -123,7 +146,7 @@ fn is_user_message(entry: &Value) -> bool {
 }
 
 /// A person starts a new run. A peer resets the same budget but leaves the engine as the run's origin (senpi#7768).
-fn new_input(entry: &Value) -> Option<NewInput> {
+pub fn new_input(entry: &Value) -> Option<NewInput> {
     match entry.get("type").and_then(Value::as_str) {
         Some("message") => is_user_message(entry).then_some(NewInput::Person),
         Some("custom_message") => {
@@ -171,7 +194,7 @@ pub fn engine_started_last_run(branch: &[Value]) -> bool {
 
 /// `planned` is whether the superseded generation's drain recorded the change (its [`HOST_DRAIN_HOLD_KEY`] hold): the
 /// host cut the run on purpose, so a run a person started continues too (senpi#8500). A crash leaves no such hold.
-fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
+fn restart_verdict(branch: &[Value], planned: bool, overflowed: bool) -> RestartVerdict {
     let mut origin: Option<RunOrigin> = None;
     // The newest model response, fixed at the first assistant entry met: its absence of a stop reason is still a
     // response, so an older assistant's `error` is never mistaken for the newest (senpi#7449).
@@ -197,9 +220,7 @@ fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
                 since_input += 1;
             }
             progressed = false;
-        } else if entry_type == Some("custom")
-            && entry.get("customType").and_then(Value::as_str) == Some(ENGINE_TURN_START_ENTRY_TYPE)
-        {
+        } else if starts_engine_run(entry) {
             origin = Some(RunOrigin::Engine);
             progressed = false;
         } else if entry_type == Some("message") {
@@ -229,20 +250,28 @@ fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
             break;
         }
     }
-    if origin.is_none() || (origin == Some(RunOrigin::Person) && !planned) {
+    if origin.is_none() {
         return RestartVerdict {
             should_continue: false,
             reason: None,
         };
     }
     // A run whose newest model response ended in an error was not cut by the restart: it had already stopped, so
-    // continuing it only repeats that request (senpi#7449). Upstream's criterion is exactly the newest assistant's
-    // `stopReason === "error"` - no `errorMessage` classification - so a reply the host's own shutdown cut records as
-    // `aborted`, not `error`, and a request still awaiting its retry has no error assistant yet: both still continue.
-    if last_response == Some(Some("error")) {
+    // continuing it only repeats that request (senpi#7449). A context that did not fit is not that: the engine
+    // compacts first, so the next request is a different one (`overflowed`). Upstream's criterion is exactly the
+    // newest assistant's `stopReason === "error"` - no `errorMessage` classification - so a reply the host's own
+    // shutdown cut records as `aborted`, not `error`, and a request still awaiting its retry has no error assistant
+    // yet: both still continue.
+    if last_response == Some(Some("error")) && !overflowed {
         return RestartVerdict {
             should_continue: false,
             reason: Some(RestartHoldReason::EndedOnProviderError),
+        };
+    }
+    if origin == Some(RunOrigin::Person) && !planned {
+        return RestartVerdict {
+            should_continue: false,
+            reason: None,
         };
     }
     if latest_progress == Some(false) {
@@ -265,10 +294,19 @@ fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
 }
 
 pub fn restart_hold_data(continued: bool, branch: &[Value], planned: bool) -> Option<Value> {
+    restart_hold_data_with_overflow(continued, branch, planned, false)
+}
+
+pub fn restart_hold_data_with_overflow(
+    continued: bool,
+    branch: &[Value],
+    planned: bool,
+    overflowed: bool,
+) -> Option<Value> {
     if !continued {
         return None;
     }
-    let verdict = restart_verdict(branch, planned);
+    let verdict = restart_verdict(branch, planned, overflowed);
     if verdict.should_continue {
         return None;
     }
@@ -278,12 +316,20 @@ pub fn restart_hold_data(continued: bool, branch: &[Value], planned: bool) -> Op
 }
 
 pub fn restart_release(holds: &[SessionHold], branch: &[Value]) -> Option<RestartRelease> {
+    restart_release_with_overflow(holds, branch, false)
+}
+
+pub fn restart_release_with_overflow(
+    holds: &[SessionHold],
+    branch: &[Value],
+    overflowed: bool,
+) -> Option<RestartRelease> {
     let mut restart_keys: HashSet<&str> = HashSet::from([HOST_DRAIN_HOLD_KEY]);
     let planned = holds.iter().any(|hold| hold.key == HOST_DRAIN_HOLD_KEY);
     if holds
         .iter()
         .any(|hold| hold.key == INTERRUPTED_RUN_HOLD_KEY)
-        && restart_verdict(branch, planned).should_continue
+        && restart_verdict(branch, planned, overflowed).should_continue
     {
         restart_keys.insert(INTERRUPTED_RUN_HOLD_KEY);
     }
@@ -305,4 +351,48 @@ pub fn restart_release(holds: &[SessionHold], branch: &[Value]) -> Option<Restar
         .then(|| RestartRelease::Release {
             keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()],
         })
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    fn assistant(stop_reason: &str) -> Value {
+        json!({"type": "message", "message": {"role": "assistant", "stopReason": stop_reason, "timestamp": 1}})
+    }
+
+    /// senpi#9537: a context overflow is the one provider error a restart still continues, because the engine
+    /// compacts before asking again; a same-run continuation is not a new run's origin.
+    #[test]
+    fn overflowed_error_continues_and_a_continuation_is_the_same_run() {
+        let branch = vec![
+            json!({
+                "type": "custom",
+                "customType": ENGINE_TURN_START_ENTRY_TYPE,
+                "data": {"customType": "normal"}
+            }),
+            assistant("stop"),
+            assistant("error"),
+        ];
+        assert_eq!(
+            restart_hold_data_with_overflow(true, &branch, false, false),
+            Some(json!({"reason": "ended_on_provider_error"}))
+        );
+        assert_eq!(
+            restart_hold_data_with_overflow(true, &branch, false, true),
+            None
+        );
+        let continuation = json!({
+            "type": "custom",
+            "customType": ENGINE_TURN_START_ENTRY_TYPE,
+            "data": {"customType": REDUCTION_RESUME_TYPE}
+        });
+        assert!(!starts_engine_run(&continuation));
+        let independent = json!({
+            "type": "custom",
+            "customType": ENGINE_TURN_START_ENTRY_TYPE,
+            "data": {"customType": "normal"}
+        });
+        assert!(starts_engine_run(&independent));
+    }
 }

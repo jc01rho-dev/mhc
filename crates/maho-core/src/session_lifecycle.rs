@@ -1,7 +1,7 @@
 //! Durable session lifecycle controller, shared by session front ends.
 use crate::lifecycle_children::LifecycleChildren;
 use crate::lifecycle_json_int::safe_non_negative_integer;
-use crate::lifecycle_ledger::{LedgerUpdate, LifecycleLedger};
+use crate::lifecycle_ledger::{CompactingKind, LedgerUpdate, LifecycleLedger};
 use crate::lifecycle_stop::{DeadlineStopCapture, RunStopFacts, same_stop, stop_detail};
 use crate::lifecycle_wait_items::{WaitSourceItems, project_wait_items};
 use crate::session_activity::SessionActivitySnapshot;
@@ -213,6 +213,12 @@ pub struct SessionLifecycleController {
 }
 impl SessionLifecycleController {
     pub fn new(options: SessionLifecycleOptions) -> Self {
+        Self::new_with_run_end(options, None)
+    }
+    pub fn new_with_run_end(
+        options: SessionLifecycleOptions,
+        run_end: Option<&crate::lifecycle_history::LatestRunEnd>,
+    ) -> Self {
         let spawned = options
             .spawned_by
             .as_ref()
@@ -221,7 +227,12 @@ impl SessionLifecycleController {
         // here so a caller never has to fold them separately, and `entries` can close more than any passed set.
         let closed_tickets =
             crate::lifecycle_history::closed_tickets_of(&options.entries, &options.session_id);
-        let ledger = LifecycleLedger::new(&options.session_id, spawned.as_ref(), &options.entries);
+        let ledger = LifecycleLedger::new_with_run_end(
+            &options.session_id,
+            spawned.as_ref(),
+            &options.entries,
+            run_end,
+        );
         let children = LifecycleChildren::new(&options.entries);
         let liveness = ledger.last_turn_end.clone();
         let restored_run_id = ledger.run_id.clone();
@@ -237,7 +248,7 @@ impl SessionLifecycleController {
         } = options;
         let mut obligations =
             crate::work_obligations::SessionWorkObligations::restored(custody, closed_tickets);
-        obligations.settle_ended_runs(ledger.run_id.as_deref());
+        obligations.settle_ended_runs(ledger.run_id.as_deref(), ledger.restored_run_over);
         Self {
             goal_service: maho_ext_api::goal_lifecycle::goal_lifecycle_service(&session_id),
             options: ControllerOptions {
@@ -288,8 +299,26 @@ impl SessionLifecycleController {
     }
 
     pub fn cut_by_host_shutdown(&mut self) {
-        self.ledger.interrupted = true;
-        self.checkpoint();
+        let append = self.options.append.clone();
+        self.ledger.cut_run(|r| append(r));
+    }
+    pub fn end_by_person(&mut self) -> bool {
+        let append = self.options.append.clone();
+        let ended = self
+            .ledger
+            .end_run_by_person(self.restart_continues, |r| append(r));
+        self.restart_continues = false;
+        ended
+    }
+    /// The continuation of a compacted run neither started nor waits under a hold: the run ends here, as a stall.
+    pub fn compaction_continuation_missing(&mut self) {
+        if !self.ledger.is_compacting(CompactingKind::Paused) {
+            return;
+        }
+        let append = self.options.append.clone();
+        self.ledger
+            .drop_compacting(CompactingKind::Paused, |r| append(r));
+        self.recompute();
     }
 
     pub fn continue_after_restart(&mut self) {
@@ -311,7 +340,7 @@ impl SessionLifecycleController {
             })
         });
         if consumed {
-            self.ledger.interrupted = true;
+            self.ledger.mark_interrupted();
         }
     }
     pub fn next_run_origin(&self) -> EpochOrigin {
@@ -388,6 +417,10 @@ impl SessionLifecycleController {
         self.activity.clear();
         self.run_admitted = false;
         self.ledger.run_active = false;
+        // The run settled without the retry its compaction was for.
+        let append = self.options.append.clone();
+        self.ledger
+            .drop_compacting(CompactingKind::Retry, |r| append(r));
         self.idle_boundary_passed = true;
         if let Some(id) = self.ledger.run_id.clone() {
             self.obligations.settle_run(&id);

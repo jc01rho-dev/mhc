@@ -32296,6 +32296,46 @@ async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() 
     session.dispose().await;
 }
 
+/// senpi#3549: a person's TUI input stays queued and visible under a usage hold; only client-waited input is
+/// refused with the typed hold error.
+#[tokio::test]
+async fn a_usage_hold_keeps_tui_queued_input_visible() {
+    let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
+    let tui_id = format!(
+        "{}tui-session:1",
+        crate::pending_input_session::TUI_INPUT_ID_PREFIX
+    );
+    session
+        .follow_up(
+            "typed in the tui",
+            None,
+            QueuedInputOptions {
+                client_message_id: Some(tui_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tui follow up");
+    session
+        .follow_up("held behind the limit", None, QueuedInputOptions::default())
+        .await
+        .expect("waited follow up");
+    let refusal = session
+        .queued_usage_hold()
+        .await
+        .expect("the spent account holds the queued turn");
+    session.reject_queued_inputs_for_usage_hold(&refusal).await;
+    let queued = session.get_queued_inputs();
+    assert_eq!(queued.len(), 1, "only the TUI input stays queued");
+    assert_eq!(
+        queued[0].client_message_id.as_deref(),
+        Some(tui_id.as_str())
+    );
+    assert_eq!(queued[0].text, "typed in the tui");
+    assert!(session.agent.has_queued_messages());
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
     let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
@@ -34488,4 +34528,193 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
         session.state().run_limit,
         crate::retry_fallback::run_limit::RunLimit::default()
     );
+}
+
+fn last_lifecycle_record(session: &AgentSession) -> Value {
+    session.with_session_manager(|manager| {
+        manager
+            .entries()
+            .into_iter()
+            .filter(|entry| entry["customType"] == "session-lifecycle")
+            .next_back()
+            .and_then(|entry| entry.get("data").cloned())
+            .unwrap_or(Value::Null)
+    })
+}
+
+/// senpi#9537: a host cut writes the run interrupted; the person's end writes it over, so a restart neither
+/// continues it nor leaves it cut.
+#[tokio::test]
+async fn a_host_cut_is_written_and_a_person_end_clears_it() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.cut_by_host_shutdown();
+    assert!(session.is_cut_by_this_host());
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["runActive"], true);
+    assert_eq!(cut["interrupted"], true);
+    session.end_run_by_person();
+    // The host is still stopping; only a new run clears that. The end record itself is not cut again.
+    assert!(session.is_cut_by_this_host());
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert_eq!(ended["interrupted"], false);
+    session.cut_by_host_shutdown();
+    assert_eq!(last_lifecycle_record(&session), ended);
+    session.dispose().await;
+}
+
+/// senpi#9537: the engine marks a compacting retry in the record before the abort it explains; the person's
+/// end drops the marker and leaves nothing to continue.
+#[tokio::test]
+async fn a_compacting_retry_is_marked_and_a_person_end_drops_it() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Retry);
+    let marked = last_lifecycle_record(&session);
+    assert_eq!(marked["compacting"], true);
+    assert_eq!(marked["interrupted"], true);
+    session.end_run_by_person();
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert_eq!(ended["interrupted"], false);
+    assert!(ended.get("compacting").is_none());
+    session.dispose().await;
+}
+
+/// senpi#9537: a host shutdown between a paused compaction and its continuation cuts the run and keeps the
+/// compacting marker, so the next host resumes the compaction once.
+#[tokio::test]
+async fn a_host_shutdown_keeps_a_paused_compaction_cut() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
+    session
+        .abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown))
+        .await;
+    assert!(session.is_cut_by_this_host());
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["runActive"], true);
+    assert_eq!(cut["interrupted"], true);
+    assert_eq!(cut["compacting"], true);
+    session.dispose().await;
+}
+
+/// senpi#9537: a person's end takes back a queued continuation delivery so no reopened host delivers it.
+#[tokio::test]
+async fn a_person_end_retires_a_queued_continuation_delivery() {
+    let session = test_session();
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+            "content": "resume the run",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("continuation", payload))
+        .expect("queued continuation custody");
+    let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: crate::host_restart_continuation::REDUCTION_RESUME_TYPE.into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text(
+                "resume the run".into(),
+            ),
+            display: false,
+            details: Some(json!({"ticketId": ticket})),
+            timestamp: 0,
+        },
+    ));
+    session.agent.follow_up(message.clone());
+    assert!(session.agent.contains_queued_message(&message));
+    session.end_run_by_person();
+    assert!(!session.agent.contains_queued_message(&message));
+    assert!(session.taken_back(Some(&ticket)));
+    session.dispose().await;
+}
+
+/// senpi#9257: the message a ticket consumes enters the transcript only after every message end already owed is
+/// written, so their order in the file is the order they happened in.
+#[tokio::test]
+async fn a_ticket_message_start_flushes_pending_message_ends_first() {
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": "note",
+            "content": "carry",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("carry", payload))
+        .expect("ticket custody");
+    let assistant =
+        maho_ai::providers::faux::faux_assistant_message("held end", Default::default());
+    let assistant_message =
+        AgentMessage::from(maho_ai::types::Message::Assistant(Arc::new(assistant)));
+    session.state().messages_awaiting_persistence.push((
+        uuid::Uuid::new_v4(),
+        assistant_message,
+        None,
+    ));
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count(),
+        0
+    );
+    let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: "note".into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text("carry".into()),
+            display: false,
+            details: Some(json!({"ticketId": ticket})),
+            timestamp: 0,
+        },
+    ));
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageStart {
+                message,
+                streaming: None,
+            },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    assert!(session.state().messages_awaiting_persistence.is_empty());
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count(),
+        1,
+        "the owed message end was written when the ticket's message started"
+    );
+    session.dispose().await;
 }

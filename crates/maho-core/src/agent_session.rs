@@ -11,7 +11,7 @@
 //! Ported in slices S1..S8; the `agent-session.ts` ledger row in `parity.d/21.md` records what is
 //! still outstanding.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1316,6 +1316,16 @@ fn message_ticket(message: &AgentMessage) -> Option<String> {
     }
 }
 
+fn custom_message_ticket(message: &maho_agent::harness::messages::CustomMessage) -> Option<String> {
+    message.details.as_ref().and_then(|details| {
+        details
+            .as_object()
+            .and_then(|details| details.get("ticketId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
 /// The delivery id of a queued cross-session delivery carrier (senpi `deliveryIdOf`); `None` for any other message.
 fn queued_delivery_id(message: &AgentMessage) -> Option<String> {
     let AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) = message
@@ -1675,15 +1685,23 @@ struct IdleRelease {
 
 /// One message of `materialize_resident_messages`: its resident tokens hydrated through a JSON
 /// round trip, or the message unchanged when that round trip fails.
+fn materialize_resident_message_tracked(
+    store: &crate::session_resident_store::ResidentStringStore,
+    message: AgentMessage,
+) -> (AgentMessage, HashSet<String>) {
+    let Ok(mut value) = session_message_to_value(&message) else {
+        return (message, HashSet::new());
+    };
+    let missing = store.materialize_in_place_missing(&mut value);
+    let hydrated = session_message_from_value(value).unwrap_or(message);
+    (hydrated, missing)
+}
+
 fn materialize_resident_message(
     store: &crate::session_resident_store::ResidentStringStore,
     message: AgentMessage,
 ) -> AgentMessage {
-    let Ok(mut value) = session_message_to_value(&message) else {
-        return message;
-    };
-    store.materialize_in_place(&mut value);
-    session_message_from_value(value).unwrap_or(message)
+    materialize_resident_message_tracked(store, message).0
 }
 
 /// One message of the idle release: every string of 1 KiB or more moved into `store` as a resident
@@ -1815,6 +1833,8 @@ pub struct AgentSessionInner {
     draining_here: std::sync::atomic::AtomicBool,
     hand_over: Mutex<HandOver>,
     continued_start: std::sync::atomic::AtomicBool,
+    /// The restored transcript's newest response failed because its context did not fit (senpi#9537).
+    restored_overflow: std::sync::atomic::AtomicBool,
     /// Mirrors `state.disposed` for the lifecycle write gate: lifecycle records are written while the
     /// caller may hold the state lock (the AgentStart arm), so the gate must not lock state again.
     lifecycle_disposed: std::sync::atomic::AtomicBool,
@@ -1928,6 +1948,8 @@ pub struct AgentSessionInner {
     /// senpi `_runtimeMessagesTokenized`: the idle release tokenized the agent's runtime messages
     /// in place; the next reader or run re-materializes them through `runtime_messages()`.
     runtime_messages_tokenized: std::sync::atomic::AtomicBool,
+    /// Strings the session file does not hold either; it is not read again for them (senpi#1631).
+    unrestorable_strings: Mutex<HashSet<String>>,
     /// Bumped by every child park that clears the runtime messages. The idle release captures it
     /// before reading the transcript and commits its tokenized copy under this lock only when no
     /// park ran in between, so a parked child never gets its messages back.
@@ -3636,10 +3658,24 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 // included: the extension's resume send belongs to the callback below, and a
                 // runtime swapped in before it lands leaves that send with a stale ctx.
                 let _handoff = CompactionHandoffWindow::open(session.clone());
-                match session
-                    .compact_from_extension(options.custom_instructions.as_deref())
-                    .await
-                {
+                let continues_run = options.continues_run;
+                let result = if continues_run {
+                    session
+                        .compact_from_extension_continuing(options.custom_instructions.as_deref())
+                        .await
+                } else {
+                    session
+                        .compact_from_extension(options.custom_instructions.as_deref())
+                        .await
+                };
+                // senpi `_settleCompactedRun`: a person's end while the compaction ran leaves nothing to continue.
+                let result = match result {
+                    Ok(_) if continues_run && session.lifecycle_ended_by_person() => {
+                        Err("Compaction cancelled".to_owned())
+                    }
+                    other => other,
+                };
+                match result {
                     Ok(result) => {
                         if let Some(callback) = options.on_complete {
                             callback(maho_ext_api::CompactionResult {
@@ -3655,6 +3691,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                             callback(maho_ext_api::ExtensionFailure::new(error));
                         }
                     }
+                }
+                if continues_run {
+                    let session = session.clone();
+                    tokio::spawn(async move { session.settle_compacted_run().await });
                 }
             });
         }
@@ -5587,6 +5627,11 @@ impl crate::pending_input_journal::JournalSession for SessionJournal {
             session.with_session_manager(|manager| manager.has_custom_entry(custom_type))
         })
     }
+    fn session_id(&self) -> String {
+        self.session()
+            .map(|session| session.session_id())
+            .unwrap_or_default()
+    }
     fn session_file(&self) -> Option<String> {
         self.session().and_then(|session| {
             session.with_session_manager(|manager| manager.session_file().map(str::to_owned))
@@ -6129,7 +6174,10 @@ impl AgentSession {
             prompt_size_inventory: None,
             disposed: false,
         };
-        let lifecycle = crate::lifecycle_ledger::LifecycleLedger::new(
+        let latest_run_end = config
+            .session_manager
+            .reduce_history(&crate::lifecycle_history::LAST_RUN_END);
+        let lifecycle = crate::lifecycle_ledger::LifecycleLedger::new_with_run_end(
             config.session_manager.session_id(),
             config
                 .session_manager
@@ -6137,6 +6185,7 @@ impl AgentSession {
                 .as_ref()
                 .and_then(|h| h.get("spawnedBy")),
             &config.session_manager.entries_of_types(&["custom"]),
+            Some(&latest_run_end),
         );
         let restored_run_id = lifecycle.run_id.clone();
         let held_inputs = crate::held_inputs::HeldInputs::new(
@@ -6160,6 +6209,7 @@ impl AgentSession {
                 draining_here: std::sync::atomic::AtomicBool::new(false),
                 hand_over: Mutex::new(HandOver::default()),
                 continued_start: std::sync::atomic::AtomicBool::new(false),
+                restored_overflow: std::sync::atomic::AtomicBool::new(latest_run_end.overflowed),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
                 last_usage_limit_refusal: Mutex::new(None),
@@ -6245,6 +6295,7 @@ impl AgentSession {
                 delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
                 runtime_messages_tokenized: std::sync::atomic::AtomicBool::new(false),
+                unrestorable_strings: Mutex::new(HashSet::new()),
                 idle_park_generation: Mutex::new(0),
                 wake_source_subscription: Mutex::new(None),
                 lifecycle_fact_subscriptions: Mutex::new(Vec::new()),
@@ -6326,6 +6377,15 @@ impl AgentSession {
             ));
 
         *lock(&session.work_obligations) = Some(session.restored_work_obligations());
+        {
+            let (run_id, restored_run_over) = {
+                let ledger = lock(&session.lifecycle);
+                (ledger.run_id.clone(), ledger.restored_run_over)
+            };
+            if let Some(registry) = lock(&session.work_obligations).as_mut() {
+                registry.settle_ended_runs(run_id.as_deref(), restored_run_over);
+            }
+        }
         session.restore_queued_external_deliveries();
         // A torn session tail is reported once and replayed to later subscribers until the next prompt (senpi#4295).
         let recovery_cell = Arc::downgrade(&session.inner);
@@ -6660,6 +6720,18 @@ impl AgentSession {
             let carries_ticket = run_id.is_some()
                 && value["role"] == "custom"
                 && crate::lifecycle_delivery::message_ticket(&value).is_some();
+            // senpi `persistPendingMessageEnds("ticket")`: the message a ticket consumes is about to enter the
+            // transcript, so every message end already owed is written before it (senpi#9257).
+            if matches!(message, AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) if custom_message_ticket(custom).is_some_and(|ticket| {
+                lock(&self.work_obligations).as_ref().is_some_and(|registry| {
+                    registry.active().into_iter().any(|record| {
+                        record.ticket_id.as_deref() == Some(ticket.as_str())
+                            && record.state != crate::work_custody_record::CustodyState::Consumed
+                    })
+                })
+            })) {
+                self.persist_pending_message_ends();
+            }
             let result = self.with_session_manager_mut(|manager| {
                 let entries = if carries_ticket {
                     manager.entries_of_types(&["custom"])
@@ -6709,11 +6781,29 @@ impl AgentSession {
                 }
                 result
             });
-            if let Err(error) = result {
-                lock(&self.lifecycle).custody_write_failed();
-                self.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error,
-                });
+            match result {
+                Ok(Some(_)) => {
+                    // The run this message starts carries the resume a drain held: from here on its own record says
+                    // whether it is owed. Kept until the run settles, the notice would have the next host ask an
+                    // answered run again (senpi#9528).
+                    if value["role"] == "custom"
+                        && value["customType"]
+                            .as_str()
+                            .is_some_and(crate::host_restart_continuation::is_continuation_type)
+                    {
+                        lock(&self.engine_turn_hold).consume(
+                            crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+                            None,
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    lock(&self.lifecycle).custody_write_failed();
+                    self.emit(AgentSessionEvent::ContinuationError {
+                        error_message: error,
+                    });
+                }
             }
         }
         if let AgentEvent::MessageEnd { message } = &event
@@ -6963,7 +7053,11 @@ impl AgentSession {
             }
 
             if !boundary.will_retry {
-                lock(&self.lifecycle).run_active = false;
+                let mut ledger = lock(&self.lifecycle);
+                ledger.run_active = false;
+                ledger.drop_compacting(crate::lifecycle_ledger::CompactingKind::Retry, |record| {
+                    self.persist_lifecycle_record(record)
+                });
             }
             lock(&self.lifecycle_activity).clear();
             self.hold_lifecycle_for_tool_call_work();
@@ -10123,8 +10217,90 @@ impl AgentSession {
 
     pub fn cut_by_host_shutdown(&self) {
         let mut ledger = lock(&self.lifecycle);
-        ledger.interrupted = true;
-        ledger.checkpoint(|record| self.persist_lifecycle_record(record));
+        ledger.cut_run(|record| self.persist_lifecycle_record(record));
+    }
+
+    fn begin_compacting(&self, kind: crate::lifecycle_ledger::CompactingKind) {
+        let mut ledger = lock(&self.lifecycle);
+        ledger.begin_compacting(kind, |record| self.persist_lifecycle_record(record));
+    }
+
+    pub fn is_cut_by_this_host(&self) -> bool {
+        lock(&self.lifecycle).cut_by_this_host()
+    }
+
+    /// senpi `_endRunByPerson`: the person's end takes back what would go on with the run: a resume a drain holds,
+    /// one on its way to its turn.
+    fn end_run_by_person(&self) {
+        let ended = {
+            let restart_continues = self.lifecycle_restart_continues.load(Ordering::SeqCst);
+            let mut ledger = lock(&self.lifecycle);
+            ledger.end_run_by_person(restart_continues, |record| {
+                self.persist_lifecycle_record(record)
+            })
+        };
+        if ended {
+            self.lifecycle_restart_continues
+                .store(false, Ordering::SeqCst);
+            lock(&self.engine_turn_hold).consume(
+                crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+                None,
+            );
+            self.refresh_lifecycle();
+        }
+        self.retire_queued_continuation_deliveries();
+    }
+
+    /// A queued continuation of the run a person just ended is taken back: removed from the queues and cancelled so
+    /// no reopened host or next wake delivers it (senpi#9537).
+    fn retire_queued_continuation_deliveries(&self) {
+        let tickets: Vec<String> = {
+            let registry = lock(&self.work_obligations);
+            registry.as_ref().map_or_else(Vec::new, |registry| {
+                registry
+                    .active()
+                    .into_iter()
+                    .filter(|record| {
+                        record.state == crate::work_custody_record::CustodyState::Queued
+                    })
+                    .filter_map(|record| {
+                        let ticket = record.ticket_id.clone()?;
+                        let custom_type = record
+                            .payload
+                            .as_ref()
+                            .and_then(|payload| payload.message.get("customType"))
+                            .and_then(Value::as_str)?;
+                        crate::host_restart_continuation::is_continuation_type(custom_type)
+                            .then_some(ticket)
+                    })
+                    .collect()
+            })
+        };
+        if tickets.is_empty() {
+            return;
+        }
+        for ticket in &tickets {
+            for message in self.agent.peek_queued_messages(true) {
+                if message_ticket(&message).as_deref() == Some(ticket.as_str()) {
+                    self.agent.remove_queued_message(&message);
+                }
+            }
+            self.state()
+                .pending_next_turn_messages
+                .retain(|message| message_ticket(message).as_deref() != Some(ticket.as_str()));
+        }
+        self.release_queued_deliveries(&tickets, "aborted");
+    }
+
+    fn taken_back(&self, ticket: Option<&str>) -> bool {
+        let Some(ticket) = ticket else {
+            return false;
+        };
+        lock(&self.work_obligations)
+            .as_ref()
+            .is_some_and(|registry| {
+                registry.admission(ticket) == crate::work_obligations::TicketAdmission::Closed
+            })
     }
 
     pub fn continue_after_restart(&self) {
@@ -10165,7 +10341,10 @@ impl AgentSession {
         let planned = holds
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_some();
-        let data = crate::host_restart_continuation::restart_hold_data(continued, &branch, planned);
+        let overflowed = self.restored_overflow.load(Ordering::SeqCst);
+        let data = crate::host_restart_continuation::restart_hold_data_with_overflow(
+            continued, &branch, planned, overflowed,
+        );
         holds.add_hold(
             crate::engine_turn_hold::HoldKind::SessionHold,
             Some(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY),
@@ -10181,8 +10360,10 @@ impl AgentSession {
         }
         let holds = self.holds();
         let branch = self.with_session_manager(|manager| manager.current_branch());
-        let Some(release) = crate::host_restart_continuation::restart_release(&holds, &branch)
-        else {
+        let overflowed = self.restored_overflow.load(Ordering::SeqCst);
+        let Some(release) = crate::host_restart_continuation::restart_release_with_overflow(
+            &holds, &branch, overflowed,
+        ) else {
             return;
         };
         match release {
@@ -10258,7 +10439,7 @@ impl AgentSession {
                 })
             });
         if consumed {
-            lock(&self.lifecycle).interrupted = true;
+            lock(&self.lifecycle).mark_interrupted();
         }
     }
     /// The production binding: the session's own ledger is the lifecycle controller, so restore's
@@ -10308,6 +10489,7 @@ impl AgentSession {
             && !self.agent_run_active.load(Ordering::SeqCst)
             && !self.automatic_input_hold_live()
             && !self.requires_human_continuation()
+            && !self.is_cut_by_this_host()
             && self.agent.has_queued_messages()
     }
 
@@ -12461,15 +12643,40 @@ impl AgentSession {
     /// interrupted compaction or queued follow-up emits a system `session_abort` that goal/loop
     /// extensions do not treat as a user Stop.
     pub async fn abort_with_cause(&self, cause: Option<maho_ext_api::HostShutdownCause>) {
+        self.abort_with_cause_and_closing(cause, false).await;
+    }
+
+    /// senpi `abort({ cause, closing: true })`: the engine closes the session, which stops the active run but is no
+    /// person's stop of a run that only waits to go on, such as one a drain hold keeps (senpi#9537).
+    pub async fn abort_closing(&self, cause: Option<maho_ext_api::HostShutdownCause>) {
+        self.abort_with_cause_and_closing(cause, true).await;
+    }
+
+    async fn abort_with_cause_and_closing(
+        &self,
+        cause: Option<maho_ext_api::HostShutdownCause>,
+        closing: bool,
+    ) {
         let system = cause.is_some();
         // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
-        // between turns emit session_abort. senpi `abortForHostShutdown`; the fork's system streaming
-        // abort is the deadline abort path.
+        // between turns emit session_abort. senpi `abortForHostShutdown`: the next host reads the cut
+        // run as interrupted, exactly as a kill leaves it, so the record is written before the abort
+        // and again after it settles (senpi#9537).
         if system && self.is_streaming() {
+            self.cut_by_host_shutdown();
             self.abort_for_deadline().await;
+            self.cut_by_host_shutdown();
             return;
         }
-        if let Some(pending) = self.begin_abort(false, system) {
+        // A run that stopped to compact and waits for its continuation is cut, not aborted: nothing here
+        // may clear the compacting marker the next host resumes from (senpi#9537).
+        let compacting = lock(&self.lifecycle).compacting.is_some();
+        if system && compacting {
+            self.cut_by_host_shutdown();
+            return;
+        }
+        let ended = !system && (!closing || self.is_streaming());
+        if let Some(pending) = self.begin_abort_ending(false, system, ended) {
             self.finish_abort(pending, cause).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
@@ -12575,9 +12782,22 @@ impl AgentSession {
         self.begin_abort(keep_queued, false)
     }
 
-    /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
-    /// and no user-Stop pause-seq or `user_aborted` marker.
     fn begin_abort(&self, keep_queued: bool, system: bool) -> Option<bool> {
+        self.begin_abort_ending(keep_queued, system, !system)
+    }
+
+    /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
+    /// and no user-Stop pause-seq or `user_aborted` marker. `end_by_person` records the person's end before
+    /// the abort settles: a host that ends meanwhile must not leave a run its successor continues (senpi#9537).
+    fn begin_abort_ending(
+        &self,
+        keep_queued: bool,
+        system: bool,
+        end_by_person: bool,
+    ) -> Option<bool> {
+        if !system && end_by_person {
+            self.end_run_by_person();
+        }
         let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         let source = if system {
             maho_ext_api::AbortSource::System
@@ -12927,6 +13147,41 @@ impl AgentSession {
         self.compact_with_reason(instructions, "extension").await
     }
 
+    /// An extension compaction that continues the run (senpi#9537): the run is written as compacting for as long
+    /// as the continuation has not landed, so a host that stops there resumes it once.
+    pub async fn compact_from_extension_continuing(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
+        self.compact_with_reason(instructions, "extension").await
+    }
+
+    fn lifecycle_ended_by_person(&self) -> bool {
+        lock(&self.lifecycle).ended_by_person()
+    }
+
+    /// senpi `_settleCompactedRun`: once the compaction's work has settled, a continuation with nothing left to go on
+    /// drops the paused marker; a continuation a drain still holds waits as the notice under that hold.
+    async fn settle_compacted_run(&self) {
+        self.wait_for_settled_work().await;
+        if self.lifecycle_disposed.load(Ordering::SeqCst) || self.is_streaming() {
+            return;
+        }
+        if lock(&self.engine_turn_hold).is_held() {
+            return;
+        }
+        let dropped = {
+            let mut ledger = lock(&self.lifecycle);
+            ledger.drop_compacting(crate::lifecycle_ledger::CompactingKind::Paused, |record| {
+                self.persist_lifecycle_record(record)
+            })
+        };
+        if dropped {
+            self.refresh_lifecycle();
+        }
+    }
+
     async fn compact_with_reason(
         &self,
         instructions: Option<&str>,
@@ -13266,6 +13521,9 @@ impl AgentSession {
         let _compact = crate::delivery_timing::begin_delivery_operation(
             crate::delivery_timing::DeliveryOperation::Compact,
         );
+        if will_retry {
+            self.begin_compacting(crate::lifecycle_ledger::CompactingKind::Retry);
+        }
         let revision = self.message_revision();
         let request_id = self.state().compaction_lifecycle.begin(
             crate::compaction::lifecycle::BeginCompactionOperation {
@@ -20947,8 +21205,11 @@ impl AgentSession {
     /// post-Enter freeze, which is why prompt paths await `hydrate_runtime_messages_for_run_offloaded`
     /// instead of calling this inline.
     fn rehydrate_parked_transcript(&self) {
-        let messages =
-            self.materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
+        let (messages, missing) = self.materialize_resident_messages_tracked(
+            self.agent.with_messages(<[AgentMessage]>::to_vec),
+        );
+        self.runtime_messages_tokenized
+            .store(!missing.is_empty(), Ordering::SeqCst);
         self.agent.set_messages(messages);
     }
 
@@ -20967,11 +21228,15 @@ impl AgentSession {
         let session = self.clone();
         let rehydrated = tokio::task::spawn_blocking(move || {
             let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
-            session.materialize_resident_messages(messages)
+            session.materialize_resident_messages_tracked(messages)
         })
         .await;
         match rehydrated {
-            Ok(messages) => self.agent.set_messages(messages),
+            Ok((messages, missing)) => {
+                self.runtime_messages_tokenized
+                    .store(!missing.is_empty(), Ordering::SeqCst);
+                self.agent.set_messages(messages);
+            }
             // A panicked or cancelled blocking task must not silently drop the transcript: fall back
             // to the inline path, whose failure mode is the one callers already handle.
             Err(_) => self.rehydrate_parked_transcript(),
@@ -20989,8 +21254,12 @@ impl AgentSession {
             .runtime_messages_tokenized
             .swap(false, Ordering::SeqCst)
         {
-            let messages = self
-                .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
+            let (messages, missing) = self.materialize_resident_messages_tracked(
+                self.agent.with_messages(<[AgentMessage]>::to_vec),
+            );
+            // What could not be read stays marked: the next provider request restores it (senpi#1631).
+            self.runtime_messages_tokenized
+                .store(!missing.is_empty(), Ordering::SeqCst);
             self.agent.set_messages(messages.clone());
             return messages;
         }
@@ -21102,7 +21371,10 @@ impl AgentSession {
         }
     }
 
-    fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    fn materialize_resident_messages_tracked(
+        &self,
+        messages: Vec<AgentMessage>,
+    ) -> (Vec<AgentMessage>, HashSet<String>) {
         if messages.is_empty() {
             let values = self.with_session_manager(|manager| {
                 let context = manager.current_context();
@@ -21110,18 +21382,99 @@ impl AgentSession {
                 context.messages
             });
             if !values.is_empty() {
-                return values
-                    .into_iter()
-                    .filter_map(project_assistant_replay_message)
-                    .filter_map(|value| session_message_from_value(value).ok())
-                    .collect();
+                return (
+                    values
+                        .into_iter()
+                        .filter_map(project_assistant_replay_message)
+                        .filter_map(|value| session_message_from_value(value).ok())
+                        .collect(),
+                    HashSet::new(),
+                );
             }
         }
         let store = self.with_session_manager(|manager| manager.resident_store().clone());
-        messages
+        let mut missing = HashSet::new();
+        let hydrated = messages
             .into_iter()
-            .map(|message| materialize_resident_message(&store, message))
-            .collect()
+            .map(|message| {
+                let (message, message_missing) =
+                    materialize_resident_message_tracked(&store, message);
+                missing.extend(message_missing);
+                message
+            })
+            .collect();
+        (hydrated, missing)
+    }
+
+    fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+        self.materialize_resident_messages_tracked(messages).0
+    }
+
+    /// `messages` as a provider may see them when the blobs of `missing` are gone: the strings are read from the
+    /// session file again, and one that is not there either is replaced by a note, because a token in its place
+    /// fails this request and every later one (senpi#1631). Returns the messages and whether any string is still
+    /// lost (the transcript keeps its tokens).
+    async fn restore_messages_for_request(
+        &self,
+        mut messages: Vec<AgentMessage>,
+        missing: HashSet<String>,
+    ) -> (Vec<AgentMessage>, bool) {
+        let store = self.with_session_manager(|manager| manager.resident_store().clone());
+        let wanted: HashSet<String> = {
+            let unrestorable = lock(&self.unrestorable_strings);
+            missing
+                .iter()
+                .filter(|id| !unrestorable.contains(*id))
+                .cloned()
+                .collect()
+        };
+        let mut error = None;
+        if !wanted.is_empty() {
+            let session_file =
+                self.with_session_manager(|manager| manager.session_file().map(str::to_owned));
+            let restore_store = store.clone();
+            let restored = tokio::task::spawn_blocking(move || {
+                crate::session_manager::restore_resident_strings_from_file(
+                    session_file.as_deref(),
+                    &restore_store,
+                    &wanted,
+                )
+            })
+            .await;
+            match restored {
+                Ok(unrestorable) => lock(&self.unrestorable_strings).extend(unrestorable),
+                Err(join_error) => error = Some(join_error.to_string()),
+            }
+        }
+        let mut lost = HashSet::new();
+        for message in &mut messages {
+            let Ok(mut value) = session_message_to_value(message) else {
+                continue;
+            };
+            lost.extend(store.hydrate_from_memory(&mut value));
+            if let Ok(hydrated) = session_message_from_value(value) {
+                *message = hydrated;
+            }
+        }
+        // The provider request's messages share their strings with the transcript, so restored ones reach
+        // the session too; a token the file did not hold stays in the transcript and only leaves the request.
+        self.agent.set_messages(messages.clone());
+        let mut data = Map::new();
+        data.insert("missing".to_owned(), json!(missing.len()));
+        data.insert("lost".to_owned(), json!(lost.len()));
+        if let Some(error) = error {
+            data.insert("error".to_owned(), json!(error));
+        }
+        self.session_logger
+            .warn("resident_strings_restored", Some(&data));
+        if lost.is_empty() {
+            (messages, false)
+        } else {
+            (
+                crate::session_resident_tokens::without_resident_tokens(messages, &store),
+                true,
+            )
+        }
     }
 
     /// The idle half of senpi `_emitAgentIdleAfterDeferredTurns`. Releasing frees memory only for
@@ -24307,19 +24660,35 @@ impl AgentSession {
                     });
                     // The idle path tokenizes the runtime messages in place; a provider request that
                     // starts before any reader re-hydrates them materializes here so tokens never reach a model.
-                    let messages = if session
+                    let (messages, missing) = if session
                         .runtime_messages_tokenized
                         .swap(false, Ordering::SeqCst)
                     {
                         let state_messages =
                             session.agent.with_state(|state| state.messages().to_vec());
-                        session
-                            .agent
-                            .set_messages(session.materialize_resident_messages(state_messages));
-                        session.materialize_resident_messages(messages)
+                        let (state_messages, mut missing) =
+                            session.materialize_resident_messages_tracked(state_messages);
+                        session.agent.set_messages(state_messages);
+                        let (messages, message_missing) =
+                            session.materialize_resident_messages_tracked(messages);
+                        missing.extend(message_missing);
+                        (messages, missing)
                     } else {
-                        messages
+                        (messages, HashSet::new())
                     };
+                    let (messages, lost) = if missing.is_empty() {
+                        (messages, false)
+                    } else {
+                        session
+                            .restore_messages_for_request(messages, missing)
+                            .await
+                    };
+                    if lost {
+                        // What could not be read stays marked: the next provider request restores it again.
+                        session
+                            .runtime_messages_tokenized
+                            .store(true, Ordering::SeqCst);
+                    }
                     // Every provider request passes here, so a filled value is masked once more right before
                     // the model sees it, whatever route the message took to the transcript (senpi#7945). This
                     // runs after resident materialization, which can replace the messages from the store.
@@ -24788,12 +25157,17 @@ impl AgentSession {
         self.state().run_fallback_exhausted = false;
         let ended_lifecycle_run = {
             let mut ledger = lock(&self.lifecycle);
-            if ledger.run_active {
+            let ended = if ledger.run_active {
                 ledger.run_active = false;
                 true
             } else {
                 false
-            }
+            };
+            let dropped = ledger
+                .drop_compacting(crate::lifecycle_ledger::CompactingKind::Retry, |record| {
+                    self.persist_lifecycle_record(record)
+                });
+            ended || dropped
         };
         if ended_lifecycle_run {
             self.clear_tool_barrier();
@@ -26487,6 +26861,7 @@ impl AgentSession {
                 let deferred_options = options.clone();
                 let deferred_generation = self.monitor_generation.load(Ordering::SeqCst);
                 let deferred_abort_generation = self.user_abort_generation.load(Ordering::SeqCst);
+                let deferred_ticket = custom_message_ticket(&message);
                 let deferred_guard = receipt.clone().map(|receipt| {
                     maho_ext_api::MessageDeliveryGuard::new(
                         receipt,
@@ -26508,6 +26883,7 @@ impl AgentSession {
                                     .user_abort_generation
                                     .load(Ordering::SeqCst)
                                     != deferred_abort_generation
+                                || deferred_session.taken_back(deferred_ticket.as_deref())
                             {
                                 claim.resolve(
                                     crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart,
@@ -26559,6 +26935,7 @@ impl AgentSession {
                                 .user_abort_generation
                                 .load(Ordering::SeqCst)
                                 != deferred_abort_generation
+                            || deferred_session.taken_back(deferred_ticket.as_deref())
                         {
                             if let Some(receipt) = &deferred_receipt {
                                 receipt.resolve_failed(
@@ -26840,9 +27217,13 @@ impl AgentSession {
         let app_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
             message.clone(),
         ));
+        let ticket = custom_message_ticket(&message);
         let queue_trigger_for_later = || {
             // A released wake stays in notice custody until final admission claims it.
             if released.is_some() {
+                return;
+            }
+            if self.taken_back(ticket.as_deref()) {
                 return;
             }
             match deliver_as {
@@ -26853,7 +27234,9 @@ impl AgentSession {
             }
         };
         // senpi returns without delivering when a user abort landed while waiting for session work.
-        if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
+        if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst)
+            || self.taken_back(ticket.as_deref())
+        {
             return Ok(false);
         }
         let released_by_peer =
@@ -28266,6 +28649,16 @@ impl AgentSession {
             .map_err(|error| error.to_string())
     }
 
+    /// `get_pending_inputs` for a renderer that cannot wait: a change still being recorded is not in it yet.
+    pub fn read_pending_inputs(
+        &self,
+    ) -> Vec<crate::pending_input_projection::PendingInputProjection> {
+        self.pending_inputs
+            .get()
+            .map(|pending| pending.current())
+            .unwrap_or_default()
+    }
+
     /// senpi constructor: `this._pendingInputs = new SessionPendingInputs({ sessionManager, nextQueuedId })`,
     /// sharing the session's queue-id counter. A session file that already journals pending inputs opens the
     /// store now.
@@ -28464,12 +28857,21 @@ impl AgentSession {
         refusal: &crate::retry_fallback::usage_limit::AccountUsageLimitRefusal,
     ) {
         // One snapshot: the rejected client ids and the native queued ids are two views of the same inputs.
+        // A person's TUI input keeps its client id too (senpi#3549), so its namespace leaves it queued and visible.
         let inputs = self.get_queued_inputs();
-        let rejected: Vec<String> = inputs
+        let held: Vec<&QueuedInput> = inputs
+            .iter()
+            .filter(|input| {
+                !input.client_message_id.as_deref().is_some_and(|id| {
+                    id.starts_with(crate::pending_input_session::TUI_INPUT_ID_PREFIX)
+                })
+            })
+            .collect();
+        let rejected: Vec<String> = held
             .iter()
             .filter_map(|input| input.client_message_id.clone())
             .collect();
-        let queued_ids: Vec<String> = inputs.iter().map(|input| input.queued_id.clone()).collect();
+        let queued_ids: Vec<String> = held.iter().map(|input| input.queued_id.clone()).collect();
         if let Some(pending) = self.pending_inputs.get() {
             let session = self.clone();
             let ids = queued_ids.clone();

@@ -1865,6 +1865,9 @@ pub trait ExtensionSessionSettings: Send + Sync {
 #[derive(Clone, Default)]
 pub struct CompactOptions {
     pub custom_instructions: Option<String>,
+    /// The run continues from the compacted context: a host that stops before the continuation lands has a compacted
+    /// run to resume rather than one it can only interrupt (senpi#9537).
+    pub continues_run: bool,
     pub on_complete: Option<Arc<dyn Fn(CompactionResult) + Send + Sync>>,
     pub on_error: Option<Arc<dyn Fn(ExtensionFailure) + Send + Sync>>,
 }

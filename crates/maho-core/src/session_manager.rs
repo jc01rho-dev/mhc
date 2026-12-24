@@ -4,7 +4,7 @@
 //! read and re-written is byte-identical (key order preserved, unknown fields kept), which is what
 //! makes maho able to read and resume omo/senpi v3 sessions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -883,6 +883,32 @@ fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> C
             ControlFlow::Continue(())
         },
     );
+}
+
+/// Brings strings whose blob is gone back into `store`, from the session file: it is the authority for every string
+/// the store ever spilled (senpi#1631). Reads the file once, however many strings are missing, and resolves the ids
+/// it does not hold.
+pub(crate) fn restore_resident_strings_from_file(
+    session_file: Option<&str>,
+    store: &crate::session_resident_store::ResidentStringStore,
+    ids: &HashSet<String>,
+) -> HashSet<String> {
+    let mut wanted = ids.clone();
+    let Some(session_file) = session_file else {
+        return wanted;
+    };
+    if wanted.is_empty() {
+        return wanted;
+    }
+    visit_persisted_entries(session_file, &mut |entry| {
+        store.restore(&entry, &mut wanted);
+        if wanted.is_empty() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    wanted
 }
 
 /// The first entry of `session_file` that `matches` accepts; the read stops at its page.
@@ -3727,6 +3753,13 @@ impl SessionManager {
     /// message state (tokenized while idle, hydrated per turn).
     pub fn resident_store(&self) -> &crate::session_resident_store::ResidentStringStore {
         &self.resident_store
+    }
+
+    /// Brings strings whose blob is gone back into the resident store, from the session file: it is the authority
+    /// for every string the store ever spilled (senpi#1631). Reads the file once, however many strings are missing,
+    /// and resolves the ids it does not hold.
+    pub fn restore_resident_strings(&self, ids: &HashSet<String>) -> HashSet<String> {
+        restore_resident_strings_from_file(self.session_file.as_deref(), &self.resident_store, ids)
     }
 
     pub fn resident_store_stats(&self) -> crate::session_resident_store::ResidentStoreStats {
@@ -10522,5 +10555,63 @@ mod policy_refusal_exchange_tests {
             json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message.", "failureSource": "local", "timestamp": 1}),
         ];
         assert!(refused_turn_indexes(&messages).is_empty());
+    }
+
+    /// senpi#1631: a string whose blob another process removed is read again from the session file, and only
+    /// what the file does not hold stays missing.
+    #[test]
+    fn restore_resident_strings_from_file_reads_the_session_file() {
+        use crate::session_resident_store::{
+            RESIDENT_STRING_PREFIX, ResidentStringStore, ResidentStringStoreOptions,
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let text = "f".repeat(40 * 1024);
+        let seed = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let mut value = serde_json::json!({"content": [{"type": "text", "text": text}]});
+        seed.externalize_in_place_with_min(&mut value, 1024);
+        let token = value["content"][0]["text"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        let id = token
+            .strip_prefix(RESIDENT_STRING_PREFIX)
+            .expect("id")
+            .to_owned();
+        let session_file = tmp.path().join("session.jsonl");
+        let contents = [
+            json!({"type": "session", "id": "s", "timestamp": "1970-01-01T00:00:00.000Z", "cwd": "/tmp", "version": 3}),
+            json!({"type": "message", "id": "m1", "message": {"role": "user", "content": text}}),
+        ];
+        let lines: Vec<String> = contents
+            .iter()
+            .map(|entry| serde_json::to_string(entry).expect("json"))
+            .collect();
+        std::fs::write(&session_file, lines.join("\n")).expect("session file");
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let wanted = HashSet::from([id.clone(), "never-seen".to_owned()]);
+        let left = restore_resident_strings_from_file(
+            Some(session_file.to_str().expect("path")),
+            &store,
+            &wanted,
+        );
+        assert_eq!(
+            left,
+            HashSet::from(["never-seen".to_owned()]),
+            "the string the file held was restored; the unknown one stays missing"
+        );
+        let mut hydrated = json!({"text": token});
+        assert!(store.hydrate_from_memory(&mut hydrated).is_empty());
+        assert_eq!(hydrated["text"].as_str(), Some(text.as_str()));
+        assert_eq!(
+            restore_resident_strings_from_file(None, &store, &wanted),
+            wanted,
+            "no session file restores nothing"
+        );
     }
 }
