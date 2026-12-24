@@ -7,6 +7,8 @@ use crate::{
     affinity::{AffinityOptions, PinSource, select_account},
     provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID as PROVIDER,
 };
+use maho_core::subscription_limits::usage_endpoints::UsageProvider;
+use maho_core::subscription_limits::usage_poller::fill_subscription_usage;
 use maho_ext_api::{ExtensionApi, ExtensionFailure, NotificationType};
 use std::{collections::BTreeMap, sync::Arc};
 static SESSION_PINS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, String>>> =
@@ -18,6 +20,9 @@ pub fn session_pin(session: Option<&str>) -> Option<String> {
         .get(session?)
         .cloned()
 }
+/// Why the account list has no usage for an account while a look is still under way.
+const CHECKING: &str = "checking now; run /claude-account again shortly";
+
 const ARGUMENT_HINT: &str = "[add | remove <id> | pin <id> | unpin | unblock <id> | rename <id> <display name...> | clear-name <id>]";
 
 fn is_login_cancelled(error: &anyhow::Error) -> bool {
@@ -45,6 +50,7 @@ fn list_message(
     environment: &BTreeMap<String, String>,
     session: &str,
     now: f64,
+    blank_limits: Option<&str>,
 ) -> anyhow::Result<String> {
     let accounts =
         crate::accounts::list_accounts(credential, Some(&|key| environment.get(key).cloned()))?;
@@ -101,6 +107,7 @@ fn list_message(
             .map(|slot| slot.name.as_str()),
         affinity_error: error.as_deref(),
         now,
+        blank_limits,
     }))
 }
 
@@ -231,11 +238,12 @@ pub fn register(
                         ctx.ui.notify("Anthropic Subscription account added.", NotificationType::Info);
                     },
                     [] | ["list"] => {
+                        let filled = fill_subscription_usage(UsageProvider::AnthropicSubscription).await;
                         let now = maho_ai::utils::diagnostics::now_ms() as f64;
                         let stored = store.read(PROVIDER, None).await?;
                         let empty = crate::accounts::empty_credential();
                         let credential = stored.as_ref().and_then(|value| value.as_oauth()).unwrap_or(&empty);
-                        let message = list_message(credential, &(oauth.settings)(), &environment, ctx.session_manager.session_id(), now)?;
+                        let message = list_message(credential, &(oauth.settings)(), &environment, ctx.session_manager.session_id(), now, (!filled).then_some(CHECKING))?;
                         runtime.assert_active()?;
                         ctx.ui.notify(&message, NotificationType::Info);
                     },
@@ -311,6 +319,7 @@ mod tests {
             &BTreeMap::new(),
             "missing-pin-fixture",
             0.0,
+            None,
         )
         .expect("empty list");
         assert_eq!(
@@ -335,6 +344,7 @@ mod tests {
             &BTreeMap::new(),
             "missing-pin-fixture",
             0.0,
+            None,
         )
         .expect("nonempty list");
         assert!(output.contains("Pinned account: gone (settings) - not in this list"));
@@ -372,7 +382,7 @@ mod tests {
             .lock()
             .expect("pins")
             .insert(session.into(), "cli".into());
-        let output = list_message(&credential, &settings, &BTreeMap::new(), session, 0.0);
+        let output = list_message(&credential, &settings, &BTreeMap::new(), session, 0.0, None);
         SESSION_PINS.lock().expect("pins").remove(session);
         let output = output.expect("list");
         assert!(
@@ -442,6 +452,7 @@ mod tests {
             &BTreeMap::new(),
             "session-01",
             0.0,
+            None,
         )
         .expect("list");
         assert!(

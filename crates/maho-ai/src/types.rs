@@ -1374,6 +1374,11 @@ pub enum AssistantErrorCause {
         #[serde(rename = "accountNames", default)]
         account_names: Vec<String>,
     },
+    /// No request was sent because a config reference the request needs was refused (senpi#9465).
+    #[serde(rename = "config_reference")]
+    ConfigReference {
+        reason: crate::utils::config_reference_error::ConfigReferenceReason,
+    },
 }
 
 /// When the agent loop asked for a response and when it streamed (Unix ms), stamped on the final

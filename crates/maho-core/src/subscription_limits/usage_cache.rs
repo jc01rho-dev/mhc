@@ -19,6 +19,8 @@ use super::limit_windows::LimitWindow;
 pub struct CachedReading {
     pub windows: Vec<LimitWindow>,
     pub plan: Option<String>,
+    /// A full plan meter need not prevent the next request (senpi#9180).
+    pub codex_plan_allowed: bool,
     pub error: Option<String>,
     /// When the provider answered (or refused).
     pub updated_at: i64,
@@ -29,6 +31,10 @@ pub struct CachedReading {
     /// Same-version scope (senpi#5768): a sibling from before this field rewrites the file without it, and a newer
     /// process then reads that placeholder as a real empty reading until the next poll replaces it.
     pub pending: bool,
+    /// The last look found a macOS Keychain item it could not read (senpi#6361).
+    pub keychain_unreadable: bool,
+    /// When a look last found the access token expired (senpi#9459).
+    pub token_expired_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +56,16 @@ pub fn usage_key(provider: &str, account: &str) -> String {
 }
 
 pub fn is_due(cache: &UsageCacheFile, key: &str, now: i64) -> bool {
-    if let Some(reading) = cache.accounts.get(key)
-        && now < reading.next_at
-    {
-        return false;
-    }
-    match cache.fetching.get(key) {
-        None => true,
-        Some(claim) => now - claim.claimed_at >= CLAIM_MS,
-    }
+    let next_at = cache.accounts.get(key).map_or(0, |reading| reading.next_at);
+    now >= next_at && !is_claimed(cache, key, now)
+}
+
+/// Some process is asking about this account right now; its answer, or the claim's expiry, follows shortly.
+pub fn is_claimed(cache: &UsageCacheFile, key: &str, now: i64) -> bool {
+    cache
+        .fetching
+        .get(key)
+        .is_some_and(|claim| now - claim.claimed_at < CLAIM_MS)
 }
 
 pub fn with_claims(
@@ -194,10 +201,19 @@ fn to_value(cache: &UsageCacheFile) -> Value {
             if let Some(error) = &reading.error {
                 object.insert("error".into(), json!(error));
             }
+            if reading.codex_plan_allowed {
+                object.insert("codexPlanAllowed".into(), json!(true));
+            }
             object.insert("updatedAt".into(), json!(reading.updated_at));
             object.insert("nextAt".into(), json!(reading.next_at));
             if reading.pending {
                 object.insert("pending".into(), json!(true));
+            }
+            if reading.keychain_unreadable {
+                object.insert("keychainUnreadable".into(), json!(true));
+            }
+            if let Some(token_expired_at) = reading.token_expired_at {
+                object.insert("tokenExpiredAt".into(), json!(token_expired_at));
             }
             (key.clone(), Value::Object(object))
         })
@@ -278,6 +294,19 @@ fn sanitize(value: &Value) -> UsageCacheFile {
                     .and_then(|r| r.get("pending"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                codex_plan_allowed: reading
+                    .and_then(|r| r.get("codexPlanAllowed"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                keychain_unreadable: reading
+                    .and_then(|r| r.get("keychainUnreadable"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                token_expired_at: reading
+                    .and_then(|r| r.get("tokenExpiredAt"))
+                    .and_then(Value::as_f64)
+                    .filter(|number| number.is_finite())
+                    .map(|number| number as i64),
             },
         );
     }
@@ -320,10 +349,13 @@ mod tests {
                 }]
             },
             plan: None,
+            codex_plan_allowed: false,
             error: error.map(str::to_owned),
             updated_at,
             next_at,
             pending: false,
+            keychain_unreadable: false,
+            token_expired_at: None,
         }
     }
 
@@ -335,7 +367,9 @@ mod tests {
         assert!(!is_due(&cache, "k", 99));
         assert!(is_due(&cache, "k", 100));
         let claimed = with_claims(&cache, &["k".to_owned()], 100, "t");
+        assert!(is_claimed(&claimed, "k", 100 + CLAIM_MS - 1));
         assert!(!is_due(&claimed, "k", 100 + CLAIM_MS - 1));
+        assert!(!is_claimed(&claimed, "k", 100 + CLAIM_MS));
         assert!(is_due(&claimed, "k", 100 + CLAIM_MS));
         assert_eq!(
             claimed_by(&claimed, &["k".to_owned()], "t"),

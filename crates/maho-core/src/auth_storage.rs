@@ -1091,6 +1091,26 @@ impl ReadOnlyAuthStorage {
             },
         )
         .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// senpi `ReadOnlyAuthStorage.readForStatus`: inspect the loaded credential with a status reader.
+    pub async fn read_for_status(
+        &self,
+        provider_id: &str,
+        read_file: &crate::config_reference_file::ConfigReferenceFileReader,
+    ) -> Result<
+        Option<crate::auth_credential_values::StoredStatusCredential>,
+        crate::config_reference_file::ConfigReferenceReadError,
+    > {
+        let credential = read_by_provider_id(&self.data, provider_id);
+        crate::auth_credential_values::inspect_stored_credential(
+            credential.as_ref(),
+            provider_id,
+            Some(&self.auth_path),
+            read_file,
+        )
+        .await
     }
 
     pub fn list(&self) -> Vec<(String, CredentialKind)> {
@@ -1458,6 +1478,37 @@ impl AuthStorage {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             provider,
         )
+    }
+
+    /// senpi `AuthStorage.readForStatus`: the loaded credential for a status answer; auth.json is not
+    /// read again and no key command runs.
+    pub async fn read_for_status(
+        &self,
+        provider: &str,
+        read_file: &crate::config_reference_file::ConfigReferenceFileReader,
+    ) -> Result<
+        Option<crate::auth_credential_values::StoredStatusCredential>,
+        crate::config_reference_file::ConfigReferenceReadError,
+    > {
+        if self
+            .runtime_api_key(provider)
+            .is_some_and(|key| !key.is_empty())
+        {
+            return Ok(Some(
+                crate::auth_credential_values::StoredStatusCredential {
+                    has_key: true,
+                    env: None,
+                },
+            ));
+        }
+        let credential = self.get(provider);
+        crate::auth_credential_values::inspect_stored_credential(
+            credential.as_ref(),
+            provider,
+            self.auth_path.as_deref(),
+            read_file,
+        )
+        .await
     }
 
     pub fn get_provider_env(&self, provider: &str) -> Option<HashMap<String, String>> {

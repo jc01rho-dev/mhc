@@ -172,7 +172,7 @@ impl CredentialStore for AuthStorageCredentialStore {
                 auth_path.as_deref(),
             )
             .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .map_err(anyhow::Error::new)?;
             // Pooled reference keys resolve only through `read_slot`; the flat read never carries them.
             if let Some(accounts) = resolved
                 .get_mut("accounts")
@@ -248,7 +248,6 @@ impl CredentialStore for AuthStorageCredentialStore {
             },
         )
         .await
-        .map_err(|error| anyhow::anyhow!(error))
     }
 
     async fn list(
@@ -346,6 +345,7 @@ fn models_error(error: maho_ai::auth::resolve::ModelsError) -> ModelsError {
         _ => ModelsErrorCode::Auth,
     };
     ModelsError::new(code, error.message)
+        .with_config_reference_reason(error.config_reference_reason)
 }
 
 /// The OAuth method a logout revokes through, chosen like `compose_provider_auth`: an extension registration's,
@@ -1454,6 +1454,77 @@ impl ModelRuntime {
             },
         }
     }
+
+    /// Why a request would refuse the reference that holds the provider's API key (senpi#9465).
+    /// `read_stored` lets a caller that already holds the loaded store answer without reading auth.json again.
+    pub async fn api_key_reference_refusal(
+        &self,
+        provider_id: &str,
+        options: crate::api_key_reference_refusal::ApiKeyReferenceOptions,
+    ) -> Option<crate::api_key_reference_refusal::KeyReferenceProblem> {
+        if self.credentials.has_runtime_api_key(provider_id) {
+            return None;
+        }
+        let read_stored = options.read_stored.unwrap_or_else(|| {
+            let credentials = self.credentials.clone();
+            let provider = provider_id.to_owned();
+            Arc::new(
+                move |read_file: crate::config_reference_file::ConfigReferenceFileReader| {
+                    let credentials = credentials.clone();
+                    let provider = provider.clone();
+                    Box::pin(
+                        async move { credentials.read_for_status(&provider, &read_file).await },
+                    )
+                },
+            )
+        });
+        let configured = {
+            let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+            config.get_provider(provider_id).cloned()
+        };
+        let extension_config = {
+            let extension = self.extensions.read().unwrap_or_else(|p| p.into_inner());
+            extension.get(provider_id).map(|e| e.config.clone())
+        };
+        let extension_configured = extension_config.as_ref().map(|extension| &extension.config);
+        let configured_key = crate::provider_api_key_auth::configured_api_key(
+            configured.as_ref(),
+            extension_configured,
+        )
+        .cloned();
+        let rotation_disabled = configured
+            .as_ref()
+            .and_then(|provider| provider.credentials.as_ref())
+            .and_then(|policy| policy.rotation)
+            == Some(false);
+        let env = |name: &str| std::env::var(name).ok();
+        let uses_pool = !rotation_disabled
+            && !self.owns_account_selection(provider_id)
+            && self.declares_slot_pool(provider_id, &env);
+        crate::api_key_reference_refusal::api_key_reference_refusal(
+            crate::api_key_reference_refusal::ApiKeyReferenceSources {
+                read_stored,
+                configured_key,
+                uses_pool,
+                file_wait_ms: options.file_wait_ms,
+            },
+        )
+        .await
+    }
+
+    /// More than one environment or models.json slot, so requests rotate over those keys.
+    fn declares_slot_pool(&self, provider_id: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        let policy_slots = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_provider(provider_id)
+            .and_then(|provider| provider.credentials.as_ref())
+            .and_then(|policy| policy.slots.as_ref())
+            .map_or(0, IndexMap::len);
+        crate::credential_pool::env_slots::discover_env_slots(provider_id, env).len() + policy_slots
+            > 1
+    }
     /// Consent gate for credential resolution: runs before `Models::get_auth`, which refreshes
     /// expired OAuth credentials over the network.
     fn consent_error(&self, provider: &str, slot_name: Option<&str>) -> Option<ModelsError> {
@@ -1998,6 +2069,7 @@ impl ModelRuntime {
             strategy,
             round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
             headroom: Some(HeadroomPreference {
+                model: None,
                 provider: sources.provider_id.clone(),
                 limits: state.limits.snapshot(),
                 now: now as i64,
@@ -2107,6 +2179,7 @@ impl ModelRuntime {
             env,
         )
         .await
+        .map_err(|error| error.to_string())
     }
     pub async fn refresh(&mut self, mut options: ModelsRefreshOptions) -> ModelsRefreshResult {
         let previous = self
@@ -2537,10 +2610,8 @@ impl ModelRuntime {
             return Some(context);
         }
         let env = context.env_lookup();
-        let slots = crate::credential_pool::env_slots::discover_env_slots(&model.provider, &*env)
-            .len()
-            + context.policy_slot_count();
-        (slots > 1).then_some(context)
+        self.declares_slot_pool(&model.provider, &*env)
+            .then_some(context)
     }
     fn rotating_stream(
         model: &Model,
@@ -2556,7 +2627,7 @@ impl ModelRuntime {
                 AssistantMessageEventStream,
                 Option<crate::provider_concurrency::ProviderPermit>,
             ),
-            String,
+            maho_ai::utils::event_stream::StreamError,
         >,
     > + Send
     + 'static {
@@ -2571,7 +2642,7 @@ impl ModelRuntime {
                 let run:crate::credential_pool::rotation_stream::RunRotationAttempt=Arc::new(move |slot:crate::credential_pool::rotation_stream::RotationSlot| -> crate::credential_pool::rotation_stream::RotationAttemptFuture {
                     let (models,semaphores,model,request,call)=(models.clone(),semaphores.clone(),attempt_model.clone(),request.clone(),call.clone());
                     Box::pin(async move {
-                        let (provider,request_model,request,link)=prepare_slot_request(&models,&model,&slot,request).await.map_err(|message|serde_json::json!({"message":message}))?;
+                        let (provider,request_model,request,link)=prepare_slot_request(&models,&model,&slot,request).await?;
                         let signal=request.signal.clone();
                         let (stream,permit)=semaphores.bracket(&request_model.provider,signal.as_ref(),|| call(CallTarget::Provider(provider.clone()),&request_model,request)).await
                             .map_err(|reason|serde_json::json!({"name":reason.name,"message":reason.message}))?;
@@ -2600,7 +2671,7 @@ impl ModelRuntime {
                     call(CallTarget::Models(models.clone()), &model, request)
                 })
                 .await
-                .map_err(|reason| reason.message)
+                .map_err(|reason| maho_ai::utils::event_stream::StreamError::new(reason.message))
         }
     }
     /// Consent gate for every request path (`stream`, `stream_simple`, `complete`): returns a
@@ -2717,7 +2788,10 @@ impl ModelRuntime {
         let runtime = self.clone();
         let served = self.served_credentials.clone();
         let inner = Self::lazy_request(model, async move {
-            runtime.retire_outer_slot_state(&original.provider).await?;
+            runtime
+                .retire_outer_slot_state(&original.provider)
+                .await
+                .map_err(maho_ai::utils::event_stream::StreamError::new)?;
             Self::apply_configured_headers(
                 &original,
                 config.as_ref(),
@@ -2829,7 +2903,10 @@ impl ModelRuntime {
         let runtime = self.clone();
         let served = self.served_credentials.clone();
         let inner = Self::lazy_request(model, async move {
-            runtime.retire_outer_slot_state(&original.provider).await?;
+            runtime
+                .retire_outer_slot_state(&original.provider)
+                .await
+                .map_err(maho_ai::utils::event_stream::StreamError::new)?;
             Self::apply_configured_headers(
                 &original,
                 config.as_ref(),
@@ -2881,14 +2958,14 @@ impl ModelRuntime {
         config: Option<&crate::model_config_schema::ModelsJsonProvider>,
         extension: Option<&ProviderConfigInput>,
         options: &mut StreamOptions,
-    ) -> Result<(), String> {
+    ) -> Result<(), maho_ai::utils::event_stream::StreamError> {
         let env = options
             .request
             .env
             .as_ref()
             .map(|v| v.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         let signal = maho_ai::utils::abort::operation_signal(options.request.signal.clone());
-        let headers = maho_ai::utils::abort::race_with_abort_signal(
+        let resolved = maho_ai::utils::abort::race_with_abort_signal(
             crate::provider_composer::resolve_compatibility_request_headers(
                 model,
                 config,
@@ -2898,7 +2975,13 @@ impl ModelRuntime {
             &signal,
         )
         .await
-        .map_err(|error| error.message)??;
+        .map_err(|error| maho_ai::utils::event_stream::StreamError::new(error.message))?;
+        let headers = resolved.map_err(|error| {
+            let reason =
+                maho_ai::utils::config_reference_error::config_reference_reason_of_anyhow(&error);
+            maho_ai::utils::event_stream::StreamError::new(error.to_string())
+                .with_config_reference_reason(reason)
+        })?;
         if let Some(mut headers) = headers {
             headers.extend(options.request.headers.take().unwrap_or_default());
             options.request.headers = Some(headers);
@@ -2914,7 +2997,7 @@ impl ModelRuntime {
                     AssistantMessageEventStream,
                     Option<crate::provider_concurrency::ProviderPermit>,
                 ),
-                String,
+                maho_ai::utils::event_stream::StreamError,
             >,
         > + Send
         + 'static,
@@ -2941,7 +3024,14 @@ impl ModelRuntime {
             };
             let (source, _permit) = match prepared {
                 Ok(setup) => setup,
-                Err(error) => (maho_ai::utils::lazy::error_stream(&model, &error), None),
+                Err(error) => (
+                    maho_ai::utils::lazy::error_stream_with_config_reference(
+                        &model,
+                        &error.message,
+                        error.config_reference_reason,
+                    ),
+                    None,
+                ),
             };
             let _ = source_tx.send(source.clone());
             loop {
@@ -3112,7 +3202,7 @@ async fn prepare_slot_request(
         maho_ai::types::ProviderRequestOptions,
         maho_ai::models::LogoutStreamLink,
     ),
-    String,
+    serde_json::Value,
 > {
     use crate::credential_pool::rotation_stream::RotationLane;
     let link = models.link_logout_signal(
@@ -3123,7 +3213,7 @@ async fn prepare_slot_request(
     request.signal = link.signal();
     let provider = models
         .get_provider(&model.provider)
-        .ok_or_else(|| format!("Unknown provider: {}", model.provider))?;
+        .ok_or_else(|| slot_failure(format!("Unknown provider: {}", model.provider), None))?;
     let overrides = AuthResolutionOverrides {
         api_key: (slot.lane == RotationLane::Env)
             .then(|| slot.env_key.clone())
@@ -3137,8 +3227,13 @@ async fn prepare_slot_request(
     let resolution = models
         .get_auth_for_model(model, &overrides)
         .await
-        .map_err(|error| error.message)?
-        .ok_or_else(|| maho_ai::models::provider_not_configured_message(&model.provider))?;
+        .map_err(|error| slot_failure(error.message, error.config_reference_reason))?
+        .ok_or_else(|| {
+            slot_failure(
+                maho_ai::models::provider_not_configured_message(&model.provider),
+                None,
+            )
+        })?;
     let mut headers = resolution.auth.headers.clone();
     if let Some(overrides) = request.headers.take() {
         let merged = headers.get_or_insert_with(Default::default);
@@ -3174,6 +3269,19 @@ async fn prepare_slot_request(
         &account,
     );
     Ok((provider, request_model, request, link))
+}
+
+/// A failed slot attempt as the failover's detail value, carrying a config reference refusal when
+/// the auth resolution wrapped one (senpi#9465).
+fn slot_failure(
+    message: impl Into<String>,
+    reason: Option<maho_ai::utils::config_reference_error::ConfigReferenceReason>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({ "message": message.into() });
+    if let Some(reason) = reason {
+        value["configReferenceReason"] = serde_json::Value::String(reason.as_str().to_owned());
+    }
+    value
 }
 
 /// Keeps a provider permit until the attempt's stream settles.
@@ -4045,7 +4153,7 @@ mod tests {
         };
         let result = ModelRuntime::apply_configured_headers(&model, None, None, &mut options).await;
         assert_eq!(
-            result,
+            result.map_err(|error| error.message),
             Err(maho_ai::utils::abort::AbortReason::dom_default().message)
         );
         assert_eq!(options.request.headers, Some(headers));

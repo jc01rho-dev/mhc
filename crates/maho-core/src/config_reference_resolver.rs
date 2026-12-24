@@ -16,7 +16,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::config_reference_env::warn_opaque_config_environment;
-use crate::config_reference_file::{FileReference, read_config_reference_file};
+use crate::config_reference_file::{
+    ConfigReferenceFileReader, ConfigReferenceReadError, FileReference, OwnedFileReference,
+    read_config_reference_file, read_config_reference_file_owned,
+};
 use crate::config_reference_redaction::remember_resolved_reference_value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +277,135 @@ pub fn resolve_config_reference(
                     &source.field,
                     value.to_json(),
                     ConfigReferenceReason::Empty,
+                ));
+            }
+            remember_resolved_reference_value(&result);
+            Ok(result)
+        }
+    }
+}
+
+async fn resolve_leaf_with_reader(
+    part: &ConfigConcatPart,
+    whole: &ConfigValue,
+    source: &ConfigReferenceContext,
+    env: Option<&HashMap<String, String>>,
+    read_file: Option<&ConfigReferenceFileReader>,
+) -> Result<String, ConfigReferenceReadError> {
+    match part {
+        ConfigConcatPart::Literal(text) => Ok(text.clone()),
+        ConfigConcatPart::File(file) => {
+            let base_dir = source.base_dir.clone().unwrap_or_else(|| {
+                Path::new(&source.origin)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            });
+            let input = OwnedFileReference {
+                field: source.field.clone(),
+                file: file.clone(),
+                base_dir,
+            };
+            let text = match read_file {
+                Some(read_file) => read_file(input).await?,
+                None => read_config_reference_file_owned(&input)?,
+            };
+            remember_resolved_reference_value(&text);
+            Ok(text)
+        }
+        ConfigConcatPart::Env(name) => {
+            let result = env_value(name, env.or(source.env.as_ref()));
+            warn_opaque_config_environment(name, result.as_deref());
+            match result {
+                None => Err(ConfigReferenceReadError::Reference(
+                    ConfigReferenceError::new(
+                        &source.field,
+                        whole.to_json(),
+                        ConfigReferenceReason::Unset,
+                    ),
+                )),
+                Some(value) if value.is_empty() => Err(ConfigReferenceReadError::Reference(
+                    ConfigReferenceError::new(
+                        &source.field,
+                        whole.to_json(),
+                        ConfigReferenceReason::Empty,
+                    ),
+                )),
+                Some(value) => {
+                    remember_resolved_reference_value(&value);
+                    Ok(value)
+                }
+            }
+        }
+    }
+}
+
+/// senpi `resolveConfigReference` with an awaited file reader for status checks (senpi#9465).
+pub async fn resolve_config_reference_with_reader(
+    value: &ConfigValue,
+    context: Option<&ConfigReferenceContext>,
+    env: Option<&HashMap<String, String>>,
+    read_file: Option<&ConfigReferenceFileReader>,
+) -> Result<String, ConfigReferenceReadError> {
+    let ConfigValue::Reference { reference, .. } = value else {
+        return Ok(value.as_str().unwrap_or_default().to_owned());
+    };
+    assert_config_reference_authority(value, context)
+        .map_err(ConfigReferenceReadError::Reference)?;
+    // Authority validation establishes this context without assigning a default trusted source to unknown or
+    // extension-supplied values.
+    let Some(source) = config_reference_context(value, context) else {
+        return Err(ConfigReferenceReadError::Reference(
+            ConfigReferenceError::new(
+                "configuration value",
+                value.to_json(),
+                ConfigReferenceReason::Forbidden,
+            ),
+        ));
+    };
+    match reference {
+        ConfigReference::File(file) => {
+            resolve_leaf_with_reader(
+                &ConfigConcatPart::File(file.clone()),
+                value,
+                source,
+                env,
+                read_file,
+            )
+            .await
+        }
+        ConfigReference::Env(name) => {
+            resolve_leaf_with_reader(
+                &ConfigConcatPart::Env(name.clone()),
+                value,
+                source,
+                env,
+                read_file,
+            )
+            .await
+        }
+        ConfigReference::Concat(parts) => {
+            let mut result = String::new();
+            for part in parts {
+                let whole = ConfigValue::Reference {
+                    reference: match part {
+                        ConfigConcatPart::File(file) => ConfigReference::File(file.clone()),
+                        ConfigConcatPart::Env(name) => ConfigReference::Env(name.clone()),
+                        ConfigConcatPart::Literal(_) => reference.clone(),
+                    },
+                    origin: None,
+                };
+                result.push_str(
+                    &resolve_leaf_with_reader(part, &whole, source, env, read_file).await?,
+                );
+            }
+            if result.is_empty() {
+                return Err(ConfigReferenceReadError::Reference(
+                    ConfigReferenceError::new(
+                        &source.field,
+                        value.to_json(),
+                        ConfigReferenceReason::Empty,
+                    ),
                 ));
             }
             remember_resolved_reference_value(&result);

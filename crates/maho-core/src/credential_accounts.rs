@@ -819,31 +819,44 @@ pub(crate) async fn remove_credential_account_guarded(
         return Err(format!("{ENV_ACCOUNT_REMOVE_PREFIX}{name}"));
     }
     admit()?;
-    let Some(current) = storage.get(provider) else {
-        return Err(format!("No stored credential for provider: {provider}"));
-    };
-    let remaining = if is_chatgpt_subscription(provider) {
-        use maho_ai::auth::pool::slots::{PooledCredential, remove_slot};
-        let pool = serde_json::from_value::<PooledCredential>(current)
-            .map_err(|_| "Invalid stored ChatGPT credential".to_owned())?;
-        remove_slot(Some(pool), name)
-            .map(|mut remaining| {
-                if let Some(order) = remaining.order.as_mut() {
-                    order.retain(|entry| entry != name);
-                    if order.is_empty() {
-                        remaining.order = None;
-                    }
+    // senpi#9329: derive the removal from the credential the store holds under its lock, so a
+    // concurrent OAuth rotation or login committed after the unlocked pre-read survives.
+    let chatgpt = is_chatgpt_subscription(provider);
+    let provider_id = provider.to_owned();
+    let slot_name = name.to_owned();
+    let stored = storage
+        .modify_or_delete_credential(provider, move |current| {
+            let provider = provider_id.clone();
+            let name = slot_name.clone();
+            async move {
+                let Some(current) = current else {
+                    return Err(format!("No stored credential for provider: {provider}"));
+                };
+                if chatgpt {
+                    use maho_ai::auth::pool::slots::{PooledCredential, remove_slot};
+                    let pool = serde_json::from_value::<PooledCredential>(current)
+                        .map_err(|_| "Invalid stored ChatGPT credential".to_owned())?;
+                    remove_slot(Some(pool), &name)
+                        .map(|mut remaining| {
+                            if let Some(order) = remaining.order.as_mut() {
+                                order.retain(|entry| entry != &name);
+                                if order.is_empty() {
+                                    remaining.order = None;
+                                }
+                            }
+                            serde_json::to_value(remaining.to_stored_credential()).map_err(|_| {
+                                "Could not serialize remaining ChatGPT accounts".to_owned()
+                            })
+                        })
+                        .transpose()
+                } else {
+                    Ok(remove_slot(&current, &name))
                 }
-                serde_json::to_value(remaining.to_stored_credential())
-                    .map_err(|_| "Could not serialize remaining ChatGPT accounts".to_owned())
-            })
-            .transpose()?
-    } else {
-        remove_slot(&current, name)
-    };
-    match remaining {
-        None => storage.delete(provider)?,
-        Some(remaining) => storage.set(provider, Some(remaining))?,
+            }
+        })
+        .await?;
+    if stored.is_none() {
+        storage.remove_runtime_api_key(provider);
     }
     repository
         .mutate_slot_state(provider, "stored", name, |_| None)
@@ -1732,6 +1745,88 @@ mod tests {
                 .expect("slots")
                 .is_empty()
         );
+    }
+
+    /// senpi#9329: removal derives from the lock-held credential, so a sibling's OAuth token
+    /// rotation committed after the unlocked pre-read is not overwritten by a stale snapshot.
+    #[tokio::test]
+    async fn removal_preserves_a_siblings_concurrent_oauth_token_rotation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = storage(&tmp);
+        let repo = repository(&tmp);
+        store
+            .set(
+                "fixture",
+                Some(json!({
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": 1,
+                    "accounts": [
+                        { "name": "default", "access": "old-access", "refresh": "old-refresh", "expires": 1 },
+                        { "name": "work", "access": "work", "refresh": "work", "expires": 1 }
+                    ]
+                })),
+            )
+            .expect("seed");
+        let writer = AuthStorage::create(&tmp.path().join("auth.json").to_string_lossy());
+        let rotated = json!({
+            "type": "oauth",
+            "access": "new-access",
+            "refresh": "new-refresh",
+            "expires": 2,
+            "accounts": [
+                { "name": "default", "access": "new-access", "refresh": "new-refresh", "expires": 2 },
+                { "name": "work", "access": "work", "refresh": "work", "expires": 1 }
+            ]
+        });
+        let admit = || writer.set("fixture", Some(rotated.clone()));
+        remove_credential_account_guarded(&store, "fixture", "work", &env_none(), &repo, 0, &admit)
+            .await
+            .expect("remove");
+        let persisted = AuthStorage::create(&tmp.path().join("auth.json").to_string_lossy());
+        let credential = persisted.get("fixture").expect("credential");
+        assert_eq!(
+            credential["accounts"].as_array().expect("accounts").len(),
+            1
+        );
+        assert_eq!(credential["accounts"][0]["name"], "default");
+        assert_eq!(credential["accounts"][0]["access"], "new-access");
+        assert_eq!(credential["access"], "new-access");
+    }
+
+    /// senpi#9329: removing what was the last account does not delete a concurrent login committed
+    /// after the unlocked pre-read.
+    #[tokio::test]
+    async fn removing_the_formerly_last_account_keeps_a_concurrent_login() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = storage(&tmp);
+        let repo = repository(&tmp);
+        store
+            .set(
+                "fixture",
+                Some(json!({ "type": "api_key", "key": "old", "accounts": [{ "name": "only", "key": "old", "source": "login" }] })),
+            )
+            .expect("seed");
+        let writer = AuthStorage::create(&tmp.path().join("auth.json").to_string_lossy());
+        let logged_in = json!({
+            "type": "api_key",
+            "key": "old",
+            "accounts": [
+                { "name": "only", "key": "old", "source": "login" },
+                { "name": "fresh", "key": "fresh", "source": "login" }
+            ]
+        });
+        let admit = || writer.set("fixture", Some(logged_in.clone()));
+        remove_credential_account_guarded(&store, "fixture", "only", &env_none(), &repo, 0, &admit)
+            .await
+            .expect("remove");
+        let persisted = AuthStorage::create(&tmp.path().join("auth.json").to_string_lossy());
+        let credential = persisted.get("fixture").expect("credential");
+        let accounts = credential["accounts"].as_array().expect("accounts");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["name"], "fresh");
+        assert_eq!(accounts[0]["key"], "fresh");
     }
 
     #[tokio::test]

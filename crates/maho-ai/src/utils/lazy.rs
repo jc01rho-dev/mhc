@@ -67,6 +67,9 @@ pub fn setup_stream_error_message(
             }
         }
     }
+    if let Some(reason) = error.config_reference_reason {
+        message.error_cause = Some(crate::types::AssistantErrorCause::ConfigReference { reason });
+    }
     if error.kind == crate::utils::event_stream::StreamErrorKind::OAuthRefreshUnavailable {
         message.diagnostics = Some(vec![
             crate::utils::diagnostics::AssistantMessageDiagnostic {
@@ -85,8 +88,20 @@ pub fn setup_stream_error_message(
 
 /// A stream that immediately terminates with an error event for `model`.
 pub fn error_stream(model: &Model, message: &str) -> AssistantMessageEventStream {
+    error_stream_with_config_reference(model, message, None)
+}
+
+/// Like `error_stream`, carrying the typed cause when a config reference was refused (senpi#9465).
+pub fn error_stream_with_config_reference(
+    model: &Model,
+    message: &str,
+    reason: Option<crate::utils::config_reference_error::ConfigReferenceReason>,
+) -> AssistantMessageEventStream {
     let stream = AssistantMessageEventStream::assistant();
-    let error = setup_error_message(model, message);
+    let mut error = setup_error_message(model, message);
+    if let Some(reason) = reason {
+        error.error_cause = Some(crate::types::AssistantErrorCause::ConfigReference { reason });
+    }
     stream.push(AssistantMessageEvent::Error {
         reason: ErrorReason::Error,
         error: error.clone(),

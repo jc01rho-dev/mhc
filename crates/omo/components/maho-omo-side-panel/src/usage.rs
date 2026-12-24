@@ -395,6 +395,7 @@ mod tests {
             account: account.into(),
             reported_at: "2026-10-19T03:59:00.000Z".into(),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
             windows: vec![
                 LimitWindow {

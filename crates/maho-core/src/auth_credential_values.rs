@@ -14,10 +14,12 @@ use maho_ai::utils::config_reference::{is_config_reference, parse_config_referen
 use maho_ai::utils::config_reference_error::{ConfigReferenceError, ConfigReferenceReason};
 use serde_json::Value;
 
+use crate::config_reference_file::{ConfigReferenceFileReader, ConfigReferenceReadError};
 use crate::config_reference_resolver::{
     ConfigReferenceContext, ConfigValue, resolve_config_reference,
+    resolve_config_reference_with_reader,
 };
-use crate::resolve_config_value::resolve_config_value;
+use crate::resolve_config_value::{is_config_value_configured, resolve_config_value};
 
 fn assert_key_shape(value: &Value, field: &str) -> Result<(), ConfigReferenceError> {
     if value.is_object() && !is_config_reference(value) {
@@ -69,6 +71,121 @@ fn credential_env(credential: &Value) -> Option<HashMap<String, String>> {
             .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
             .collect(),
     )
+}
+
+/// What a status answer needs from a stored credential: whether it carries a usable key, and the env
+/// a configured key resolves against (senpi#9465).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredStatusCredential {
+    pub has_key: bool,
+    pub env: Option<HashMap<String, String>>,
+}
+
+fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+async fn resolve_stored_reference_with_reader(
+    reference: &Value,
+    field: &str,
+    auth_path: Option<&str>,
+    env: Option<HashMap<String, String>>,
+    read_file: Option<&ConfigReferenceFileReader>,
+) -> Result<String, ConfigReferenceReadError> {
+    let Some(parsed) = parse_config_reference(reference) else {
+        return Err(ConfigReferenceReadError::Reference(
+            ConfigReferenceError::new(field, reference.clone(), ConfigReferenceReason::Malformed),
+        ));
+    };
+    let value = ConfigValue::Reference {
+        reference: parsed,
+        origin: None,
+    };
+    let context = auth_path.map(|path| ConfigReferenceContext {
+        origin: path.to_owned(),
+        base_dir: Path::new(path).parent().map(Path::to_path_buf),
+        authority: "trusted".into(),
+        field: field.to_owned(),
+        env: None,
+    });
+    let env = env.map(|overlay| {
+        let mut merged: HashMap<String, String> = std::env::vars().collect();
+        merged.extend(overlay);
+        merged
+    });
+    resolve_config_reference_with_reader(&value, context.as_ref(), env.as_ref(), read_file).await
+}
+
+/// senpi `inspectStoredCredential`: a stored credential for a status answer, resolving its key reference
+/// with `read_file` and running no key command.
+pub async fn inspect_stored_credential(
+    credential: Option<&Value>,
+    provider_id: &str,
+    auth_path: Option<&str>,
+    read_file: &ConfigReferenceFileReader,
+) -> Result<Option<StoredStatusCredential>, ConfigReferenceReadError> {
+    let Some(credential) = credential else {
+        return Ok(None);
+    };
+    let env = credential_env(credential);
+    if credential.get("type").and_then(Value::as_str) != Some("api_key") {
+        let has_key = credential.get("type").and_then(Value::as_str) == Some("oauth")
+            || credential.get("key").is_some_and(json_truthy);
+        return Ok(Some(StoredStatusCredential { has_key, env }));
+    }
+    // A request reads a key whose variable is not set as no key at all.
+    let Some(key) = credential.get("key") else {
+        return Ok(Some(StoredStatusCredential {
+            has_key: false,
+            env,
+        }));
+    };
+    match key {
+        Value::String(text) => {
+            if !is_config_value_configured(text, env.as_ref()) {
+                return Ok(Some(StoredStatusCredential {
+                    has_key: false,
+                    env,
+                }));
+            }
+            Ok(Some(StoredStatusCredential {
+                has_key: !text.is_empty(),
+                env,
+            }))
+        }
+        Value::Object(_) => {
+            let field = format!("{provider_id}.key");
+            assert_key_shape(key, &field).map_err(ConfigReferenceReadError::Reference)?;
+            if !is_config_reference(key) {
+                return Ok(Some(StoredStatusCredential {
+                    has_key: json_truthy(key),
+                    env,
+                }));
+            }
+            let resolved = resolve_stored_reference_with_reader(
+                key,
+                &field,
+                auth_path,
+                env.clone(),
+                Some(read_file),
+            )
+            .await?;
+            Ok(Some(StoredStatusCredential {
+                has_key: !resolved.is_empty(),
+                env,
+            }))
+        }
+        other => Ok(Some(StoredStatusCredential {
+            has_key: json_truthy(other),
+            env,
+        })),
+    }
 }
 
 /// auth.json is trusted user configuration, so a reference resolves against the file that declares it.
@@ -187,9 +304,9 @@ pub async fn resolve_read_only_credential(
     }
 }
 
-fn decode(credential: Value) -> Result<Credential, String> {
+fn decode(credential: Value) -> Result<Credential, anyhow::Error> {
     serde_json::from_value(credential)
-        .map_err(|error| format!("Invalid auth.json credential: {error}"))
+        .map_err(|error| anyhow::Error::msg(format!("Invalid auth.json credential: {error}")))
 }
 
 /// senpi `resolveStoredSlot`: a slot-scoped read resolves only the selected slot's reference, never the flat
@@ -200,7 +317,7 @@ pub async fn resolve_stored_slot<F, Fut>(
     slot_name: &str,
     auth_path: Option<&str>,
     read_flat: F,
-) -> Result<Option<Credential>, String>
+) -> Result<Option<Credential>, anyhow::Error>
 where
     F: FnOnce(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, ConfigReferenceError>>,
@@ -208,16 +325,14 @@ where
     let Some(credential) = credential else {
         return Ok(None);
     };
-    assert_credential_references(provider_id, &credential).map_err(|error| error.to_string())?;
+    assert_credential_references(provider_id, &credential).map_err(anyhow::Error::new)?;
     let accounts: Vec<Value> = credential
         .get("accounts")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        let flat = read_flat(credential)
-            .await
-            .map_err(|error| error.to_string())?;
+        let flat = read_flat(credential).await.map_err(anyhow::Error::new)?;
         let pooled = PooledCredential::from(decode(flat)?);
         return Ok(project_slot(Some(&pooled), slot_name));
     }
@@ -261,7 +376,7 @@ where
             auth_path,
             env,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(anyhow::Error::new)?;
         if let Some(account) = copy
             .get_mut("accounts")
             .and_then(Value::as_array_mut)
@@ -281,7 +396,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_reference_file::OwnedFileReference;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
 
     /// senpi test/suite/regressions/3858-reference-auth.test.ts.
     #[tokio::test]
@@ -328,5 +445,137 @@ mod tests {
             panic!("api key slot")
         };
         assert_eq!(projected.key.as_deref(), Some("work-key"));
+    }
+
+    fn reader(
+        outcome: Result<&'static str, ConfigReferenceReason>,
+    ) -> (
+        ConfigReferenceFileReader,
+        Arc<Mutex<Option<OwnedFileReference>>>,
+    ) {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_for_read = seen.clone();
+        let read: ConfigReferenceFileReader = Arc::new(move |input: OwnedFileReference| {
+            *seen_for_read.lock().expect("seen lock") = Some(input.clone());
+            let outcome = match outcome {
+                Ok(text) => Ok(text.to_owned()),
+                Err(reason) => Err(ConfigReferenceReadError::Reference(
+                    ConfigReferenceError::new("read.field", json!({ "$file": "ignored" }), reason),
+                )),
+            };
+            Box::pin(async move { outcome })
+        });
+        (read, seen)
+    }
+
+    #[tokio::test]
+    async fn status_inspection_keeps_env_and_reports_an_unset_string_key_as_missing() {
+        let (read, seen) = reader(Ok("unused"));
+        let unset = json!({
+            "type": "api_key",
+            "key": "$MAHO_STATUS_UNSET_KEY",
+            "env": { "MAHO_STATUS_UNSET_KEY": "" }
+        });
+        let inspected = inspect_stored_credential(Some(&unset), "p", Some("/cfg/auth.json"), &read)
+            .await
+            .expect("inspect")
+            .expect("credential");
+        assert!(!inspected.has_key);
+        assert_eq!(
+            inspected
+                .env
+                .as_ref()
+                .and_then(|env| env.get("MAHO_STATUS_UNSET_KEY"))
+                .map(String::as_str),
+            Some("")
+        );
+        assert!(
+            seen.lock().expect("seen lock").is_none(),
+            "a string key never reads a file"
+        );
+
+        let literal = json!({"type": "api_key", "key": "literal", "env": {"X": "y"}});
+        let inspected = inspect_stored_credential(Some(&literal), "p", None, &read)
+            .await
+            .expect("inspect")
+            .expect("credential");
+        assert!(inspected.has_key);
+        assert_eq!(
+            inspected
+                .env
+                .as_ref()
+                .and_then(|env| env.get("X"))
+                .map(String::as_str),
+            Some("y")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_inspection_reads_a_file_reference_and_reports_its_reason() {
+        let (read, seen) = reader(Ok("from-file"));
+        let credential = json!({"type": "api_key", "key": {"$file": "key.txt"}});
+        let inspected =
+            inspect_stored_credential(Some(&credential), "p", Some("/cfg/auth.json"), &read)
+                .await
+                .expect("inspect")
+                .expect("credential");
+        assert!(inspected.has_key);
+        let input = seen.lock().expect("seen lock").clone().expect("read input");
+        assert_eq!(input.field, "p.key");
+        assert_eq!(input.file, "key.txt");
+        assert_eq!(input.base_dir.as_path(), Path::new("/cfg"));
+
+        let (missing_read, _) = reader(Err(ConfigReferenceReason::Missing));
+        let error = inspect_stored_credential(
+            Some(&credential),
+            "p",
+            Some("/cfg/auth.json"),
+            &missing_read,
+        )
+        .await
+        .expect_err("missing");
+        match error {
+            ConfigReferenceReadError::Reference(error) => {
+                assert_eq!(error.field, "p.key");
+                assert_eq!(error.reference, json!({ "$file": "key.txt" }));
+                assert_eq!(error.reason, ConfigReferenceReason::Missing);
+            }
+            other => panic!("expected reference refusal, got {other:?}"),
+        }
+
+        let malformed = json!({"type": "api_key", "key": {"$cmd": "cat"}});
+        let error = inspect_stored_credential(Some(&malformed), "p", None, &read)
+            .await
+            .expect_err("malformed");
+        match error {
+            ConfigReferenceReadError::Reference(error) => {
+                assert_eq!(error.field, "p.key");
+                assert_eq!(error.reason, ConfigReferenceReason::Malformed);
+            }
+            other => panic!("expected malformed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_inspection_accepts_oauth_and_missing_credentials() {
+        let (read, _) = reader(Ok("unused"));
+        assert!(
+            inspect_stored_credential(None, "p", None, &read)
+                .await
+                .expect("inspect")
+                .is_none()
+        );
+        let oauth = json!({"type": "oauth", "access": "token", "refresh": "refresh"});
+        let inspected = inspect_stored_credential(Some(&oauth), "p", None, &read)
+            .await
+            .expect("inspect")
+            .expect("credential");
+        assert!(inspected.has_key);
+        let empty = json!({"type": "api_key"});
+        let inspected = inspect_stored_credential(Some(&empty), "p", None, &read)
+            .await
+            .expect("inspect")
+            .expect("credential");
+        assert!(!inspected.has_key);
     }
 }

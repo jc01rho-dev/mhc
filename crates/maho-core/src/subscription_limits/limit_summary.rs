@@ -110,6 +110,7 @@ mod tests {
             windows,
             reported_at: iso(reported_at),
             plan: None,
+            codex_plan_allowed: false,
             error: error.map(str::to_owned),
         }
     }
