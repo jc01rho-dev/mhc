@@ -197,7 +197,12 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
                 let policy = args_ctx.policy();
                 let mut env = (args_ctx.get_env)();
                 // Here and not only on the child: the job's arguments must not carry the secrets.
-                if let Some(passthrough) = &policy.env_passthrough {
+                // Settings that could not be loaded pass nothing through.
+                let passthrough = match &policy.load_error {
+                    Some(_) => Some(&[][..]),
+                    None => policy.env_passthrough.as_deref(),
+                };
+                if let Some(passthrough) = passthrough {
                     maho_tools::env_scrub::scrub_secrets(&mut env, passthrough);
                 }
                 // The in-process body clears a stale inherited engine; a session that has one overrides it below.
@@ -373,6 +378,27 @@ mod tests {
         assert_eq!(args["agentDir"], "/agent");
         assert_eq!(args["sessionId"], "s1");
         assert_eq!(args["policyError"], "unreadable");
+    }
+
+    #[test]
+    fn unloaded_settings_send_no_secret_even_when_they_turned_scrubbing_off() {
+        for passthrough in [None, Some(vec!["GH_TOKEN".to_owned()])] {
+            let mut ctx = context();
+            ctx.get_env = Arc::new(|| {
+                BTreeMap::from([
+                    ("GH_TOKEN".to_owned(), "value".to_owned()),
+                    ("PATH".to_owned(), "value".to_owned()),
+                ])
+            });
+            {
+                let mut configuration = ctx.configuration.lock().expect("configuration");
+                configuration.1.env_passthrough = passthrough;
+                configuration.1.load_error = Some("unreadable".to_owned());
+            }
+            let job = terminal_child_job(&ctx, TERMINAL_CHILD_JOB_KINDS.bash);
+            let args = (job.args)(&json!({}), "call", None);
+            assert_eq!(args["env"], json!({ "PATH": "value" }));
+        }
     }
 
     #[test]

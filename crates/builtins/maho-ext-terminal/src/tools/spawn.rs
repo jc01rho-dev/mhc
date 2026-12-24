@@ -1,7 +1,7 @@
 use crate::settings::ShellPolicy;
 use maho_pty::PtyExit;
 use maho_tools::bash::BashSpawnContext;
-use maho_tools::bash_sandbox::{BashSandboxMode, prepare_dirs, wrap_with_notice};
+use maho_tools::bash_sandbox::{BashSandboxMode, prepare_dirs, wrap_with_shell_args};
 use maho_tools::definition::ToolError;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -37,7 +37,8 @@ pub fn gate_options(options: &mut maho_pty::PtySessionOptions) -> String {
 /// A command ready to start.
 pub struct ShellLaunch {
     pub options: maho_pty::PtySessionOptions,
-    /// The shell that runs the command; `options.command` can be a sandbox launcher around it.
+    /// The program the PTY child stays as while the command runs, which names the session: `bwrap` for a
+    /// sandboxed command on Linux (it never execs into the shell), else the shell (`sandbox-exec` does).
     pub shell: String,
     /// Written once the session has started, for a shell that takes no command argument.
     pub stdin: Option<String>,
@@ -66,6 +67,8 @@ pub fn command_options_with_env(
     policy: &ShellPolicy,
     env: BTreeMap<String, String>,
 ) -> std::io::Result<ShellLaunch> {
+    // Before shell resolution, whose own error would hide why nothing runs.
+    refuse_unloaded(policy)?;
     let shell = maho_tools::shell::get_shell_config(policy.shell_path.as_deref())
         .map_err(std::io::Error::other)?;
     launch_for(
@@ -95,6 +98,15 @@ fn command_options_for_shell(
     )?;
     Ok((launch.options, launch.stdin))
 }
+/// No command runs when the settings that say how it is confined could not be loaded.
+fn refuse_unloaded(policy: &ShellPolicy) -> std::io::Result<()> {
+    match &policy.load_error {
+        Some(error) => Err(std::io::Error::other(format!(
+            "No command was run: the settings that say how commands are confined could not be loaded ({error}). Fix this and start a new session."
+        ))),
+        None => Ok(()),
+    }
+}
 /// The launch with the engine-only names passed in, so a test needs no process-global registry.
 fn launch_for(
     command: &str,
@@ -104,26 +116,23 @@ fn launch_for(
     shell: maho_tools::shell::ShellConfig,
     engine_only: &[String],
 ) -> std::io::Result<ShellLaunch> {
-    if let Some(error) = &policy.load_error {
-        return Err(std::io::Error::other(format!(
-            "No command was run: the settings that say how commands are confined could not be loaded ({error}). Fix this and start a new session."
-        )));
-    }
+    refuse_unloaded(policy)?;
     // senpi 8b1f6709a9: the PTY shell runs the same text the bash tool would, so Git Bash on this Windows host
     // gets `nul` redirects as `/dev/null` instead of creating a literal `nul` file.
     let mapped =
         maho_tools::windows_nul_redirect::command_for_shell(command, cfg!(windows), || shell.kind);
     let command = mapped.as_str();
-    let confined = confine(command, cwd, policy, &shell.shell, &mut env)?;
+    let confined = confine(command, cwd, policy, &shell, &mut env)?;
     let use_stdin = confined.is_none() && shell.command_transport == Some("stdin");
     let is_windows_git_bash = cfg!(windows)
         && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
         && shell.command_transport.is_none();
-    let mut options = if let Some(confined) = confined {
+    let (mut options, host) = if let Some(confined) = confined {
         // The sandbox command line is POSIX-quoted, so `sh` reads it whatever the configured shell is.
-        maho_pty::PtySessionOptions::new("/bin/sh")
+        let options = maho_pty::PtySessionOptions::new("/bin/sh")
             .arg("-c")
-            .arg(format!("exec {confined}"))
+            .arg(format!("exec {}", confined.command));
+        (options, confined.host)
     } else {
         let mut options = maho_pty::PtySessionOptions::new(shell.shell.clone());
         options.args = if is_windows_git_bash {
@@ -134,7 +143,7 @@ fn launch_for(
         if !use_stdin {
             options = options.arg(command);
         }
-        options
+        (options, shell.shell)
     };
     if let Some(cwd) = cwd {
         options = options.cwd(cwd);
@@ -156,9 +165,14 @@ fn launch_for(
     withhold_engine_only_env(&mut options, engine_only);
     Ok(ShellLaunch {
         options,
-        shell: shell.shell,
+        shell: host,
         stdin: use_stdin.then(|| format!("{command}\n")),
     })
+}
+/// A sandboxed command line and the program that stays as the PTY child while it runs.
+struct Confined {
+    command: String,
+    host: String,
 }
 /// The sandboxed command line for `command` as the policy asks: `None` when it runs unconfined, an error
 /// when the policy requires a sandbox and there is none.
@@ -166,9 +180,9 @@ fn confine(
     command: &str,
     cwd: Option<&std::path::Path>,
     policy: &ShellPolicy,
-    shell: &str,
+    shell: &maho_tools::shell::ShellConfig,
     env: &mut BTreeMap<String, String>,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<Confined>> {
     if policy.sandbox == BashSandboxMode::Off {
         return Ok(None);
     }
@@ -186,17 +200,31 @@ fn confine(
         cwd,
         env: std::mem::take(env),
     };
+    // `bwrap` forks the shell into a new PID namespace and stays; `sandbox-exec` execs into the shell.
+    let bwrap = cfg!(target_os = "linux")
+        .then(|| (policy.find_tool)("bwrap"))
+        .flatten();
     // Inside the sandbox the command runs in the configured shell.
-    let which = |name: &str| {
-        if name == "bash" {
-            Some(std::path::PathBuf::from(shell))
-        } else {
-            (policy.find_tool)(name)
-        }
+    let which = |name: &str| match name {
+        "bash" => Some(std::path::PathBuf::from(&shell.shell)),
+        "bwrap" => bwrap.clone(),
+        _ => (policy.find_tool)(name),
     };
-    let (wrapped, notice) =
-        wrap_with_notice(context, policy.sandbox, &private_tmp, &writable, &which)
-            .map_err(failed)?;
+    // A stdin-transport shell (legacy WSL bash `-s`) has no arguments that take the command.
+    let shell_args = if shell.command_transport == Some("stdin") {
+        vec!["-c".to_owned()]
+    } else {
+        shell.args.clone()
+    };
+    let (wrapped, notice) = wrap_with_shell_args(
+        context,
+        policy.sandbox,
+        &private_tmp,
+        &writable,
+        &which,
+        &shell_args,
+    )
+    .map_err(failed)?;
     *env = wrapped.env;
     if let Some(notice) = notice {
         if !policy.sandbox_warned.swap(true, Ordering::AcqRel) {
@@ -204,7 +232,14 @@ fn confine(
         }
         return Ok(None);
     }
-    Ok(Some(wrapped.command))
+    let host = bwrap.map_or_else(
+        || shell.shell.clone(),
+        |bwrap| bwrap.to_string_lossy().into_owned(),
+    );
+    Ok(Some(Confined {
+        command: wrapped.command,
+        host,
+    }))
 }
 
 /// Drops every engine-only name the launch declared from a PTY child's environment and names it in
@@ -232,6 +267,74 @@ pub fn describe_exit(exit: Option<&PtyExit>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_sandbox_without_an_agent_directory_refuses_the_command() {
+        for sandbox in [BashSandboxMode::Auto, BashSandboxMode::Required] {
+            let policy = ShellPolicy {
+                sandbox,
+                ..Default::default()
+            };
+            let refused = command_options("true", None, &policy)
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(
+                refused.as_deref(),
+                Some("bashSandbox is enabled but no agent directory is configured")
+            );
+        }
+    }
+    #[test]
+    fn auto_without_a_sandbox_tool_runs_unconfined_and_warns_once() -> std::io::Result<()> {
+        const NOTICE: &str = "bash sandbox unavailable: ";
+        let agent_dir = tempfile::tempdir()?;
+        let policy = ShellPolicy {
+            sandbox: BashSandboxMode::Auto,
+            agent_dir: Some(agent_dir.path().to_path_buf()),
+            find_tool: std::sync::Arc::new(|_| None),
+            ..Default::default()
+        };
+        let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = said.clone();
+        let previous =
+            maho_tui::process_stdio::set_stderr_writer(std::sync::Arc::new(move |text: &str| {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(text.to_owned());
+            }));
+        let launches = [(); 2].map(|()| command_options("echo ready", None, &policy));
+        maho_tui::process_stdio::set_stderr_writer(previous);
+        for launch in launches {
+            let launch = launch?;
+            assert_eq!(launch.shell, shell.shell);
+            assert_eq!(launch.options.command, shell.shell);
+        }
+        assert!(policy.sandbox_warned.load(Ordering::Acquire));
+        let said = said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            said.iter().filter(|line| line.starts_with(NOTICE)).count(),
+            1,
+            "{said:?}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn unloaded_settings_are_reported_before_the_shell_is_resolved() {
+        let policy = ShellPolicy {
+            load_error: Some("broken".to_owned()),
+            ..with_shell("/no/such/shell")
+        };
+        let refused = command_options("true", None, &policy)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            refused.starts_with("No command was run: ") && refused.contains("(broken)"),
+            "{refused}"
+        );
+    }
     fn with_shell(path: &str) -> ShellPolicy {
         ShellPolicy {
             shell_path: Some(path.to_owned()),

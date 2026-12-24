@@ -282,8 +282,15 @@ pub fn load_shell_policy(
             let path = error.path.as_deref().unwrap_or("settings");
             format!("{path}: {}", error.error)
         });
+    if load_error.is_some() {
+        // What did load can be looser than the file that did not, so none of it is used.
+        return ShellPolicy {
+            load_error,
+            ..Default::default()
+        };
+    }
     ShellPolicy {
-        load_error,
+        load_error: None,
         shell_path: settings.get_shell_path(),
         env_passthrough: settings.get_bash_env_scrub_passthrough(),
         sandbox: settings.get_bash_sandbox(),
@@ -379,6 +386,32 @@ mod tests {
         std::fs::write(&settings, r#"{"bashSandbox":"required""#).expect("settings");
         let refused = launch(Some(root.path())).expect_err("broken settings");
         assert!(refused.starts_with("No command was run: "), "{refused}");
+    }
+
+    /// The file that failed may be the one that tightened the policy, so the files that did load are not
+    /// trusted to loosen it.
+    #[test]
+    fn a_partly_loaded_policy_keeps_nothing_that_loaded() {
+        let root = tempfile::tempdir().expect("root");
+        let agent_dir = root.path().join("agent");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"shellPath":"/bin/sh","bashEnvScrub":false,"bashSandbox":"auto"}"#,
+        )
+        .expect("global settings");
+        let home = root.path().to_string_lossy().into_owned();
+        let config_dir = project.join(maho_core::config::config_dir_name());
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let project_settings = config_dir.join("settings.json");
+        std::fs::write(&project_settings, r#"{"bashSandbox":"required""#).expect("broken");
+        let (_, policy) = session_settings(&project, &agent_dir, "session", true, Some(home));
+        assert!(policy.load_error.is_some());
+        assert_eq!(policy.env_passthrough, Some(Vec::new()));
+        assert_eq!(policy.shell_path, None);
+        assert_eq!(policy.sandbox, BashSandboxMode::Off);
     }
 
     #[test]

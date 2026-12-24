@@ -586,6 +586,82 @@ mod tests {
         );
     }
 
+    /// `bashEnvPassthrough` has three states, and only an explicit `null` turns scrubbing off.
+    #[test]
+    fn job_args_read_the_shell_policy_fields() {
+        let parse = |fields: Value| {
+            let mut value = json!({ "toolCallId": "t", "cwd": "/", "env": {} });
+            if let (Some(target), Value::Object(fields)) = (value.as_object_mut(), fields) {
+                target.extend(fields);
+            }
+            parse_args(&value).expect("valid args")
+        };
+        let absent = parse(json!({}));
+        assert_eq!(absent.env_passthrough, Some(Vec::new()));
+        assert_eq!(absent.sandbox, BashSandboxMode::Off);
+        assert_eq!(absent.policy_error, None);
+        assert_eq!(absent.agent_dir, None);
+        assert_eq!(absent.session_id, "default");
+        for (sent, read) in [
+            (json!(null), None),
+            (json!([]), Some(Vec::new())),
+            (json!(["GH_TOKEN"]), Some(vec!["GH_TOKEN".to_owned()])),
+        ] {
+            let args = parse(json!({ "bashEnvPassthrough": sent }));
+            assert_eq!(args.env_passthrough, read);
+        }
+        let args = parse(json!({
+            "policyError": "unreadable",
+            "bashSandbox": "required",
+            "agentDir": "/agent",
+            "sessionId": "s1",
+        }));
+        assert_eq!(args.policy_error.as_deref(), Some("unreadable"));
+        assert_eq!(args.sandbox, BashSandboxMode::Required);
+        assert_eq!(args.agent_dir, Some(PathBuf::from("/agent")));
+        assert_eq!(args.session_id, "s1");
+    }
+
+    /// What the server's placement sends is what the child reads back.
+    #[test]
+    fn the_servers_job_args_parse_back_to_its_shell_policy() {
+        for (passthrough, sandbox, load_error) in [
+            (None, BashSandboxMode::Off, None),
+            (Some(Vec::new()), BashSandboxMode::Auto, None),
+            (
+                Some(vec!["GH_TOKEN".to_owned()]),
+                BashSandboxMode::Required,
+                Some("unreadable".to_owned()),
+            ),
+        ] {
+            let policy = ShellPolicy {
+                load_error: load_error.clone(),
+                shell_path: Some("/bin/sh".to_owned()),
+                env_passthrough: passthrough.clone(),
+                sandbox,
+                agent_dir: Some(PathBuf::from("/agent")),
+                session_id: "s1".to_owned(),
+                ..Default::default()
+            };
+            let context = crate::tools::context::TerminalToolContext::new(
+                Arc::new(Mutex::new((TERMINAL_SETTINGS_DEFAULTS, policy))),
+                Arc::new(BTreeMap::new),
+            );
+            let job = crate::tools::child_placement::terminal_child_job(
+                &context,
+                TERMINAL_CHILD_JOB_KINDS.bash,
+            );
+            let args = parse_args(&(job.args)(&json!({ "command": "true" }), "call", None))
+                .expect("valid args");
+            assert_eq!(args.policy_error, load_error);
+            assert_eq!(args.shell_path.as_deref(), Some("/bin/sh"));
+            assert_eq!(args.env_passthrough, passthrough);
+            assert_eq!(args.sandbox, sandbox);
+            assert_eq!(args.agent_dir, Some(PathBuf::from("/agent")));
+            assert_eq!(args.session_id, "s1");
+        }
+    }
+
     /// A start carries `autoDetached` only when the session really auto-detached: the child parse
     /// reads it back, and an explicit `run_in_background` launch must not look awaited.
     #[test]

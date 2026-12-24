@@ -175,7 +175,8 @@ fn spawn_detached_sweep(
 }
 /// `execute_configured_bash` with the tool child's launch (senpi#3566 todo 9): the command starts behind the
 /// execution barrier, the cwd and environment are the ones the server built for the call, and the session is
-/// registered under the shell's id prefix (`bash_c<generation>_N`) whatever shim process the PTY starts.
+/// registered under the id prefix of `ShellLaunch::shell` (`bash_c<generation>_N`, or `bwrap_c<generation>_N`
+/// when sandboxed on Linux) whatever shim process the PTY starts.
 pub async fn execute_configured_bash_with_launch(
     manager: Arc<Mutex<TerminalManager>>,
     call: ToolCall<'_>,
