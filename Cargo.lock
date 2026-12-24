@@ -4260,7 +4260,6 @@ dependencies = [
 name = "maho-ext-gpt-apply-patch"
 version = "0.0.0"
 dependencies = [
- "icu_collator",
  "maho-ai",
  "maho-core",
  "maho-ext-api",

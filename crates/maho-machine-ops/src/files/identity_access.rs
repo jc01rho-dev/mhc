@@ -495,6 +495,21 @@ async fn file_identity_of_open(
     Ok(None)
 }
 
+/// Whether `path` and `other` name one existing file: other spellings of one name, or links to it.
+pub async fn is_same_file(path: &Path, other: &Path) -> Result<bool, MachineOpError> {
+    let signal: Option<&CancellationToken> = None;
+    let Some(identity) = file_identity_of_path(path, signal, FILESYSTEM_ANSWER_DEADLINE_MS).await?
+    else {
+        return Ok(false);
+    };
+    match file_identity_of_path(other, signal, FILESYSTEM_ANSWER_DEADLINE_MS).await {
+        Ok(Some(other_identity)) => Ok(identity == other_identity),
+        Ok(None) => Ok(false),
+        Err(error) if error.code == OpErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn refused(name: &Path) -> MachineOpError {
     MachineOpError::policy_denied(format!("{IDENTITY_FILE_REFUSED} {}", name.display()))
 }
