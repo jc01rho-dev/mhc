@@ -352,7 +352,7 @@ pub fn rollup(batch: &[Chunk]) -> Option<Chunk> {
 }
 
 /// The decision a reader must follow for `key`: the newest one anywhere in the log.
-pub fn decision_for<'a>(log: &'a [Chunk], key: &str) -> Option<Decision> {
+pub fn decision_for(log: &[Chunk], key: &str) -> Option<Decision> {
     let decisions: Vec<Decision> = log
         .iter()
         .flat_map(|chunk| chunk.decisions.clone())
@@ -488,7 +488,7 @@ fn evict_oldest(mut head: Chunk, slot: EvictableSlot) -> Option<(Chunk, String)>
 pub fn enforce(log: &[Chunk], config: &BudgetConfig, cost: &dyn Fn(&Chunk) -> u64) -> Enforced {
     let mut out: Vec<Chunk> = log.to_vec();
     let mut evicted: Vec<String> = Vec::new();
-    let total = |chunks: &[Chunk]| -> u64 { chunks.iter().map(|chunk| cost(chunk)).sum() };
+    let total = |chunks: &[Chunk]| -> u64 { chunks.iter().map(cost).sum() };
     let evict = |out: &mut Vec<Chunk>, evicted: &mut Vec<String>, allow_forbidden: bool| -> bool {
         let Some(head) = out.first().cloned() else {
             return false;
