@@ -17,9 +17,8 @@ use std::sync::Arc;
 
 /// Migration ids stored in users' `_migrations` arrays (interface facts).
 pub const REASONING_UNIFICATION: &str = "2026-08-reasoning-unification";
-// A new id, not the 2026-09-category-deep-split one: a config that ran the split carries its marker,
-// which would otherwise skip this rewrite of the split names back to `deep` (#16620).
-pub const CATEGORY_DEEP_MERGE: &str = "2026-12-category-deep-merge";
+// Use a fresh marker even for configs that already ran the deep merge.
+pub const CATEGORY_RETIREMENT: &str = "2026-12-category-retirement";
 pub const HARNESS_NATIVE_RENAME: &str = "2026-09-harness-native-rename";
 pub const SUBSCRIPTION_PROVIDER_RENAME: &str = "2026-09-subscription-provider-rename";
 pub const CODEX_CONFIG_JSONC: &str = "2026-07-codex-config-jsonc";
@@ -175,7 +174,7 @@ pub fn startup_migration_plans(discovery: &Discovery, stamp: &str) -> Vec<Plan> 
     }
     for target in &targets {
         plans.push(replace_plan(
-            CATEGORY_DEEP_MERGE,
+            CATEGORY_RETIREMENT,
             target,
             Some(Arc::new(has_legacy_category)),
             Arc::new(|input| {
