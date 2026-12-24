@@ -421,22 +421,34 @@ impl ConfigReloadWatchEngine {
             .collect()
     }
     /// The direct children that matter in `directory` when every target that watches it names its
-    /// own; `None` when one of them needs the whole directory. Upstream subscribes per target, so
-    /// there a target's own names never limit what another target sees.
+    /// own; `None` when one of them needs the whole directory. A target below `directory` relies on
+    /// it to notice its first path component appear, so that component counts as a name too.
+    /// Upstream subscribes per target, so there a target's own names never limit what another
+    /// target sees.
     fn named_entries(&self, directory: &Path) -> Option<Vec<PathBuf>> {
         let mut entries = Vec::new();
+        let mut named = false;
         for (target, state) in self.targets.iter().zip(&self.states) {
-            if target.path == directory {
-                for entry in target.allow_list.as_ref()? {
-                    if !entries.contains(entry) {
-                        entries.push(entry.clone());
-                    }
-                }
+            let names = if target.path == directory {
+                named = true;
+                target.allow_list.clone()?
             } else if state.scanned_directories.contains(directory) {
                 return None;
+            } else if let Ok(below) = target.path.strip_prefix(directory) {
+                let Some(std::path::Component::Normal(name)) = below.components().next() else {
+                    return None;
+                };
+                vec![PathBuf::from(name)]
+            } else {
+                continue;
+            };
+            for entry in names {
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
             }
         }
-        (!entries.is_empty()).then_some(entries)
+        (named && !entries.is_empty()).then_some(entries)
     }
     pub fn evaluate(&mut self) -> Result<RealChange, std::io::Error> {
         self.evaluate_paths(None)

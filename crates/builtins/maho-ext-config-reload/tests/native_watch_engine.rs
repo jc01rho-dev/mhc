@@ -413,3 +413,61 @@ async fn darwin_engine_watches_a_whole_directory_any_of_its_targets_needs() {
     assert_eq!(watches.try_recv().unwrap(), root.path());
     engine.close_async().await.unwrap();
 }
+/// A target below a directory whose other target names its entries is noticed through that
+/// directory, so its own first component is polled there as well.
+#[tokio::test]
+async fn darwin_engine_polls_the_names_leading_to_targets_below_a_named_directory() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join(".claude");
+    let file = root.path().join("AGENTS.md");
+    let target = |path: std::path::PathBuf, allow_list| WatchTarget {
+        id: "fixture".into(),
+        kind: WatchKind::Dir,
+        path,
+        allow_list,
+        filter: None,
+    };
+    let (watched, mut watches) = tokio::sync::mpsc::unbounded_channel();
+    let source = FsWatchEventSource::with_platform_factory(
+        "darwin",
+        Arc::new(move |path, _, _| {
+            watched.send(path.to_path_buf()).unwrap();
+            Ok(Box::new(()))
+        }),
+    );
+    let mut engine = NativeWatchEngine::with_source(
+        vec![
+            target(root.path().into(), Some(vec![".omo".into()])),
+            target(directory.clone(), None),
+            target(file.clone(), None),
+        ],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        source,
+    )
+    .unwrap();
+    assert_eq!(watches.try_recv().unwrap(), directory);
+    assert_eq!(watches.try_recv().unwrap(), file);
+    assert!(watches.try_recv().is_err(), "the parent is only polled");
+    // Both arrive by rename, so no poll can see them half written.
+    let staged = tempfile::tempdir().unwrap();
+    let staged_directory = staged.path().join(".claude");
+    std::fs::create_dir(&staged_directory).unwrap();
+    std::fs::write(staged_directory.join("settings.json"), "{}").unwrap();
+    std::fs::rename(&staged_directory, &directory).unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.created, [directory.join("settings.json")]);
+    let staged_file = staged.path().join("AGENTS.md");
+    std::fs::write(&staged_file, "rules").unwrap();
+    std::fs::rename(&staged_file, &file).unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.created, [file]);
+    engine.close_async().await.unwrap();
+}
