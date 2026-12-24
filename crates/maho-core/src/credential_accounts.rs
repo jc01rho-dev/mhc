@@ -798,10 +798,12 @@ pub async fn remove_credential_account(
     repository: &CredentialSlotRepository,
     now: u64,
 ) -> Result<String, String> {
+    let _mutation = storage.account_mutation.lock().await;
     remove_credential_account_guarded(storage, provider, name, env, repository, now, &|| Ok(()))
         .await
 }
 
+/// Removes one account. The caller holds `account_mutation`, which is not reentrant.
 pub(crate) async fn remove_credential_account_guarded(
     storage: &AuthStorage,
     provider: &str,
@@ -825,7 +827,7 @@ pub(crate) async fn remove_credential_account_guarded(
     let provider_id = provider.to_owned();
     let slot_name = name.to_owned();
     let stored = storage
-        .modify_or_delete_credential(provider, move |current| {
+        .modify_or_delete_credential_held(provider, move |current| {
             let provider = provider_id.clone();
             let name = slot_name.clone();
             async move {

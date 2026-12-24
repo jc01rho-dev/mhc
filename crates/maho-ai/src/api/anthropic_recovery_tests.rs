@@ -372,7 +372,7 @@ async fn changed_system_prefix_recovers_after_binding_controls_and_thinking_reje
             },
         ),
     );
-    let listener = axum::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut model = recovery_gateway_model(false);
@@ -471,7 +471,7 @@ async fn managed_effort_survives_a_rebuilt_request_that_refuses_the_binding_cont
             },
         ),
     );
-    let listener = axum::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut model = recovery_gateway_model(true);
@@ -548,7 +548,7 @@ async fn repeated_mismatch_after_both_repairs_stops_with_start_a_new_session() -
             }
         }),
     );
-    let listener = axum::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut model = recovery_gateway_model(false);

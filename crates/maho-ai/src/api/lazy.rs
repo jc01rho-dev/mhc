@@ -467,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn typed_setup_config_reference_error_reaches_the_error_cause() {
         let reason = crate::utils::config_reference_error::ConfigReferenceReason::Missing;
-        let stream = lazy_stream_typed(&model(), async {
+        let stream = lazy_stream_typed(&model(), async move {
             Err(StreamError::new("p.key: configuration reference missing")
                 .with_config_reference_reason(Some(reason)))
         });

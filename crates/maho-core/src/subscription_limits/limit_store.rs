@@ -133,9 +133,7 @@ impl SubscriptionLimitStore {
         }
         // Mirror the delta at its own time without making a cached account reading fresh (senpi#9060).
         let changed_at = iso(now);
-        let model_only = !windows
-            .iter()
-            .any(|window| super::limit_windows::is_account_window(window));
+        let model_only = !windows.iter().any(super::limit_windows::is_account_window);
         let had_account_window = previous.as_ref().is_some_and(|p| {
             p.limits
                 .windows

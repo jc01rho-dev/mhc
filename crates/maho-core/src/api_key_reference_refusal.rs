@@ -109,9 +109,7 @@ pub async fn api_key_reference_refusal_with_reader(
     {
         return None;
     }
-    let Some(key) = sources.configured_key else {
-        return None;
-    };
+    let key = sources.configured_key?;
     if !key.is_reference() || sources.uses_pool {
         return None;
     }

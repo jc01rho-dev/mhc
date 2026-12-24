@@ -1808,6 +1808,20 @@ impl AuthStorage {
         Fut: std::future::Future<Output = Result<Option<Value>, String>>,
     {
         let _mutation = self.account_mutation.lock().await;
+        self.modify_or_delete_credential_held(provider_id, f).await
+    }
+
+    /// [`Self::modify_or_delete_credential`] for a caller that already holds `account_mutation`, which
+    /// is not reentrant.
+    pub(crate) async fn modify_or_delete_credential_held<F, Fut>(
+        &self,
+        provider_id: &str,
+        f: F,
+    ) -> Result<Option<Value>, String>
+    where
+        F: FnOnce(Option<Value>) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Value>, String>>,
+    {
         self.mutate_credential(provider_id, f, true).await
     }
 
