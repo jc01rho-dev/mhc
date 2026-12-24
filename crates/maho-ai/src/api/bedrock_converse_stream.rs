@@ -1260,7 +1260,7 @@ async fn drive(
         command_input.insert("requestMetadata".into(), metadata.clone());
     }
 
-    let sent_preferred_strict_tools;
+    let mut sent_preferred_strict_tools;
     let response = loop {
         let (tool_config, has_preferred_strict_tools) = convert_tool_config(
             context.tools.as_deref(),
