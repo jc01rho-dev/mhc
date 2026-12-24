@@ -33,7 +33,7 @@ fn claude_lane() -> FakeRegistry {
 
 #[test]
 fn with_the_gate_on_by_default_a_fable_head_rung_resolves_to_the_next_rung() {
-    for category in ["artistry", "visual-engineering"] {
+    for category in ["visual-engineering"] {
         let resolved = expect_resolved(gated(category, json!({}), &claude_lane()));
         assert_eq!(
             (
@@ -61,7 +61,7 @@ fn with_the_gate_on_a_fable_only_category_is_unavailable_and_unlisted() {
     assert!(!contains(&unavailable.available_categories, "architect"));
     let listed = resolve_available_category_names(&json!({}), &claude_lane());
     assert!(!contains(&listed, "architect"));
-    assert!(contains(&listed, "artistry"));
+    assert!(contains(&listed, "visual-engineering"));
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn with_the_gate_on_a_direct_fable_pin_is_refused() {
 #[test]
 fn with_the_gate_off_fable_is_selected_like_upstream() {
     let off = json!({ "model_policy": { "block_fable": false } });
-    let resolved = expect_resolved(gated("artistry", off.clone(), &claude_lane()));
+    let resolved = expect_resolved(gated("visual-engineering", off.clone(), &claude_lane()));
     assert_eq!(resolved.spec.model_id, "claude-fable-5-2");
     let architect = expect_resolved(gated("architect", off, &claude_lane()));
     assert_eq!(
@@ -102,8 +102,8 @@ fn with_the_gate_off_fable_is_selected_like_upstream() {
 fn an_explicit_true_setting_matches_the_default() {
     let on = json!({ "model_policy": { "block_fable": true } });
     assert_eq!(
-        gated("artistry", on, &claude_lane()),
-        gated("artistry", json!({}), &claude_lane())
+        gated("visual-engineering", on, &claude_lane()),
+        gated("visual-engineering", json!({}), &claude_lane())
     );
 }
 

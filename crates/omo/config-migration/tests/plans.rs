@@ -510,7 +510,7 @@ fn typed_harness_blocks_and_profiles_recurse_while_opencode_rewrites_only_known_
 
 fn since_pin_ids() -> [&'static str; 3] {
     [
-        config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID,
+        config_migration::CATEGORY_RETIREMENT_MIGRATION_ID,
         config_migration::HARNESS_NATIVE_RENAME_MIGRATION_ID,
         config_migration::SUBSCRIPTION_PROVIDER_RENAME_MIGRATION_ID,
     ]
@@ -595,7 +595,7 @@ fn category_deep_merge_plan_rewrites_an_existing_target_through_the_engine() {
     let plans = plans_for(&home_dir, &home_dir, None, "2026-10-06T00-00-00-000Z");
     let plan = plans
         .iter()
-        .find(|plan| plan.id == config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID)
+        .find(|plan| plan.id == config_migration::CATEGORY_RETIREMENT_MIGRATION_ID)
         .expect("category plan");
     let result = execute(plan, &home_dir, false);
     assert_eq!(result.status, MigrationStatus::Migrated);
@@ -606,7 +606,7 @@ fn category_deep_merge_plan_rewrites_an_existing_target_through_the_engine() {
     );
     assert_eq!(
         document["_migrations"],
-        json!([config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID])
+        json!([config_migration::CATEGORY_RETIREMENT_MIGRATION_ID])
     );
 }
 
@@ -623,7 +623,7 @@ fn category_deep_merge_plan_reruns_on_a_config_that_already_ran_the_split() {
     let plans = plans_for(&home_dir, &home_dir, None, "2026-12-06T00-00-00-000Z");
     let plan = plans
         .iter()
-        .find(|plan| plan.id == config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID)
+        .find(|plan| plan.id == config_migration::CATEGORY_RETIREMENT_MIGRATION_ID)
         .expect("category plan");
     let result = execute(plan, &home_dir, false);
     assert_eq!(result.status, MigrationStatus::Migrated);
@@ -636,7 +636,7 @@ fn category_deep_merge_plan_reruns_on_a_config_that_already_ran_the_split() {
         document["_migrations"],
         json!([
             "2026-09-category-deep-split",
-            config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID
+            config_migration::CATEGORY_RETIREMENT_MIGRATION_ID
         ])
     );
 }

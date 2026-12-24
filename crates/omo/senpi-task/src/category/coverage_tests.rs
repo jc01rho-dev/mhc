@@ -71,14 +71,7 @@ fn a_zai_only_registry_serves_three_categories_and_names_each_gaps_providers() {
             .iter()
             .map(|gap| gap.name.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            "architect",
-            "artistry",
-            "deep",
-            "ultrabrain",
-            "visual-engineering",
-            "writing"
-        ]
+        vec!["architect", "deep", "visual-engineering"]
     );
     let providers_of = |name: &str| {
         coverage
@@ -100,7 +93,7 @@ fn a_zai_only_registry_serves_three_categories_and_names_each_gaps_providers() {
     );
     assert_eq!(providers_of("deep"), strings(&ASTRA_PROVIDERS));
     assert!(
-        !providers_of("writing")
+        !providers_of("visual-engineering")
             .iter()
             .any(|provider| provider == "zai")
     );
@@ -113,35 +106,37 @@ fn an_anthropic_only_registry_serves_the_claude_categories_and_names_the_gpt_pro
         coverage.usable,
         strings(&[
             "architect",
-            "artistry",
             "quick",
             "unspecified-high",
             "unspecified-low",
             "visual-engineering",
-            "writing",
         ])
     );
-    assert_eq!(
-        coverage.unusable,
-        vec![
-            gap("deep", &ASTRA_PROVIDERS),
-            gap("ultrabrain", &ASTRA_PROVIDERS),
-        ]
-    );
+    assert_eq!(coverage.unusable, vec![gap("deep", &ASTRA_PROVIDERS)]);
 }
 
 #[test]
 fn a_pinned_builtin_is_usable_and_a_disabled_one_is_neither_usable_nor_a_gap() {
     let coverage = coverage(
-        json!({ "categories": { "quick": { "model": "zai/glm-5.3-flash" }, "writing": { "disable": true } } }),
+        json!({ "categories": { "quick": { "model": "zai/glm-5.3-flash" }, "visual-engineering": { "disable": true } } }),
         &registry_of("zai", &ZAI_MODELS),
     );
     assert_eq!(
         coverage.usable,
         strings(&["quick", "unspecified-high", "unspecified-low"])
     );
-    assert!(!coverage.usable.iter().any(|name| name == "writing"));
-    assert!(!coverage.unusable.iter().any(|gap| gap.name == "writing"));
+    assert!(
+        !coverage
+            .usable
+            .iter()
+            .any(|name| name == "visual-engineering")
+    );
+    assert!(
+        !coverage
+            .unusable
+            .iter()
+            .any(|gap| gap.name == "visual-engineering")
+    );
 }
 
 #[test]

@@ -103,39 +103,6 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
 }
 
 #[test]
-fn librarian_runs_no_thinking_kimi_highspeed_luna_fast_deepseek_flash_qwen_m2_7_then_haiku() {
-    let requirement = &AGENT_MODEL_REQUIREMENTS["librarian"];
-
-    assert_eq!(
-        requirement.fallback_chain,
-        vec![
-            entry(
-                &["kimi-for-coding"],
-                "kimi-for-coding-highspeed",
-                Some("off")
-            ),
-            entry(
-                &["openai", "chatgpt-subscription"],
-                "gpt-6-luna-fast",
-                Some("low")
-            ),
-            entry(
-                &["anthropic", "github-copilot"],
-                "claude-haiku-5-5",
-                Some("medium")
-            ),
-            entry(&["deepseek"], "deepseek-flash", Some("max")),
-            entry(
-                &["opencode-go", "bailian-coding-plan"],
-                "qwen3.7-plus",
-                None
-            ),
-            entry(&["opencode-go"], "minimax-m2.7", None),
-        ]
-    );
-}
-
-#[test]
 fn explore_runs_no_thinking_kimi_highspeed_luna_fast_deepseek_flash_qwen_m2_7_then_haiku() {
     let requirement = &AGENT_MODEL_REQUIREMENTS["explore"];
 
@@ -478,38 +445,16 @@ fn hephaestus_leads_with_one_merged_gpt_6_sol_medium_rung_over_its_gpt_5_6_sol_p
 // -----------------------------------------------------------------------------
 
 #[test]
-fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["writing"].requires_any_model,
-        Some(true)
-    );
-}
-
-#[test]
-fn deep_gpt_lanes_keep_gpt_6_2_astra_behind_the_latest_and_require_one() {
-    for (category, providers, model, variant) in [
-        (
-            "ultrabrain",
-            &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.3-astra",
-            "max",
-        ),
-        (
-            "deep",
-            &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.3-astra",
-            "medium",
-        ),
-    ] {
-        let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
-        // The Astra lanes run the latest Astra first and the kept GPT-6.2 Astra rung behind it.
-        let expected_chain = vec![
-            entry(providers, model, Some(variant)),
-            entry(providers, "gpt-6.2-astra", Some(variant)),
-        ];
-        assert_eq!(requirement.fallback_chain, expected_chain, "{category}");
-        assert_eq!(requirement.requires_any_model, Some(true), "{category}");
-    }
+fn deep_keeps_gpt_6_2_astra_behind_the_latest_and_requires_one() {
+    let providers = &["openai", "chatgpt-subscription", "opencode"][..];
+    let requirement = &CATEGORY_MODEL_REQUIREMENTS["deep"];
+    // The deep lane runs the latest Astra first and the kept GPT-6.2 Astra rung behind it.
+    let expected_chain = vec![
+        entry(providers, "gpt-6.3-astra", Some("medium")),
+        entry(providers, "gpt-6.2-astra", Some("medium")),
+    ];
+    assert_eq!(requirement.fallback_chain, expected_chain);
+    assert_eq!(requirement.requires_any_model, Some(true));
 }
 
 #[test]
@@ -670,77 +615,23 @@ fn unspecified_high_follows_the_approved_opus_first_3_rung_chain() {
 }
 
 #[test]
-fn artistry_follows_the_approved_5_rung_chain() {
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["artistry"].fallback_chain,
-        vec![
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-fable-5-2",
-                Some("max")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-fable-5-1",
-                Some("max")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-5-5",
-                Some("max")
-            ),
-            entry(
-                &["kimi-for-coding", "moonshotai", "opencode-go"],
-                "kimi-k3.1-pro",
-                Some("max")
-            ),
-            entry(&["opencode"], "kimi-k3", Some("max")),
-        ]
-    );
-}
-
-#[test]
-fn writing_leads_with_argon_low_then_opus_without_fable() {
-    let chain = &CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain;
-
-    assert!(!chain.iter().any(|entry| entry.model == "claude-fable-5-1"));
-    assert_eq!(
-        chain,
-        &vec![
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-5-5",
-                Some("low")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-4-6",
-                Some("max")
-            ),
-        ]
-    );
-}
-
-#[test]
-fn deep_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
+fn deep_and_visual_engineering_no_longer_hard_require_primary_models() {
+    for category in ["deep", "visual-engineering"] {
+        assert_eq!(
+            CATEGORY_MODEL_REQUIREMENTS[category].requires_model, None,
+            "{category}"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
 // model-requirements-invariants.test.ts (5 tests)
 // -----------------------------------------------------------------------------
 
-const EXPECTED_AGENTS: [&str; 11] = [
+const EXPECTED_AGENTS: [&str; 10] = [
     "sisyphus",
     "hephaestus",
     "oracle",
-    "librarian",
     "explore",
     "multimodal-looker",
     "prometheus",
@@ -750,15 +641,12 @@ const EXPECTED_AGENTS: [&str; 11] = [
     "sisyphus-junior",
 ];
 
-const EXPECTED_CATEGORIES: [&str; 8] = [
+const EXPECTED_CATEGORIES: [&str; 5] = [
     "visual-engineering",
-    "ultrabrain",
     "deep",
-    "artistry",
     "quick",
     "unspecified-low",
     "unspecified-high",
-    "writing",
 ];
 
 fn assert_valid_chain(name: &str, requirement: &ModelRequirement) {

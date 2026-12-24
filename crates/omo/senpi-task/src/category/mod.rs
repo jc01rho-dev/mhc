@@ -15,7 +15,7 @@ pub use builtins::{
     BUILTIN_CATEGORY_DEFAULTS, BuiltinCategoryConfig, BuiltinCategoryDefinition, builtin_category,
     builtin_category_requires_model, category_caller_guidance, category_gate_models,
     is_category_chain_rung_resolvable, is_category_chain_viable, is_category_gate_satisfied,
-    is_gpt6_model, resolve_deep_category_prompt_append, resolve_ultrabrain_category_prompt_append,
+    is_gpt6_model, resolve_deep_category_prompt_append,
     resolve_unspecified_high_category_prompt_append,
 };
 pub use chain_diagnostics::builtin_category_chain_candidates;

@@ -8,8 +8,8 @@ use super::ObjectMigration;
 /// Legacy-only map from hardcoded model strings to category names. Do not extend.
 pub const MODEL_TO_CATEGORY_MAP: [(&str, &str); 7] = [
     ("google/gemini-3.1-pro", "visual-engineering"),
-    ("google/gemini-3-flash", "writing"),
-    ("openai/gpt-5.4", "ultrabrain"),
+    ("google/gemini-3-flash", "unspecified-low"),
+    ("openai/gpt-5.4", "deep"),
     ("anthropic/claude-haiku-4-5", "quick"),
     ("anthropic/claude-opus-4-6", "unspecified-high"),
     ("anthropic/claude-opus-4-7", "unspecified-high"),

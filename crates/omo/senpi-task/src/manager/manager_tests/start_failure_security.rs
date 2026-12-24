@@ -62,14 +62,14 @@ fn given_unknown_start_error_with_secrets_when_start_fails_then_persisted_surfac
         Some(ResolvedChildPlan {
             model: "openai/gpt-5.6-sol".to_string(),
             resolved_model: Some(model.clone()),
-            category: Some("ultrabrain".to_string()),
+            category: Some("unspecified-low".to_string()),
             ..ResolvedChildPlan::default()
         }),
     );
 
     let result = harness.manager.start(&ManagerStartSpec {
         prompt: "private prompt payload".to_string(),
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         name: Some("secure-bg".to_string()),
         run_in_background: true,
         ..base_spec()
@@ -78,7 +78,7 @@ fn given_unknown_start_error_with_secrets_when_start_fails_then_persisted_surfac
     let failure = start_failed(result);
 
     assert_eq!(failure.name, "secure-bg");
-    assert_eq!(failure.category.as_deref(), Some("ultrabrain"));
+    assert_eq!(failure.category.as_deref(), Some("unspecified-low"));
     assert_eq!(failure.execution_mode, ExecutionMode::InProcess);
     assert_eq!(failure.model, "openai/gpt-5.6-sol");
     assert_eq!(failure.resolved_model.as_ref(), Some(&model));

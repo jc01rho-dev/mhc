@@ -157,7 +157,7 @@ mod upstream_cases {
         let entry = report
             .categories
             .iter()
-            .find(|entry| entry.name == "artistry")
+            .find(|entry| entry.name == "visual-engineering")
             .unwrap();
         assert_eq!(entry.primary.as_deref(), Some("anthropic/claude-fable-5-2"));
         assert_eq!(
@@ -202,12 +202,12 @@ mod upstream_cases {
     #[test]
     fn later_override_leaves_earlier_builtin_not_reached() {
         let report = report(
-            serde_json::json!({"categories":{"artistry":{"model":"anthropic/claude-opus-5-5"}}}),
+            serde_json::json!({"categories":{"visual-engineering":{"model":"anthropic/claude-opus-5-5"}}}),
         );
         let entry = report
             .categories
             .iter()
-            .find(|entry| entry.name == "artistry")
+            .find(|entry| entry.name == "visual-engineering")
             .unwrap();
         assert_eq!(
             entry.runtime,
@@ -250,7 +250,7 @@ mod upstream_cases {
         let entry = report
             .categories
             .iter()
-            .find(|entry| entry.name == "artistry")
+            .find(|entry| entry.name == "visual-engineering")
             .unwrap();
         assert_eq!(entry.primary.as_deref(), Some("anthropic/claude-opus-5-5"));
         for (index, model) in ["anthropic/claude-fable-5-2", "anthropic/claude-fable-5-1"]
@@ -286,7 +286,7 @@ mod upstream_cases {
     #[test]
     fn configured_agent_source_and_disabled_category() {
         let report = report(
-            serde_json::json!({"agents":{"scout":{"models":["anthropic/claude-opus-5-5"]}},"categories":{"artistry":{"disable":true}}}),
+            serde_json::json!({"agents":{"scout":{"models":["anthropic/claude-opus-5-5"]}},"categories":{"visual-engineering":{"disable":true}}}),
         );
         let scout = report
             .agents
@@ -296,12 +296,12 @@ mod upstream_cases {
         assert_eq!(scout.rungs.len(), 1);
         assert_eq!(scout.rungs[0].source, "omo.json");
         assert_eq!(scout.rungs[0].state, ChainRungState::Primary);
-        let artistry = report
+        let visual = report
             .categories
             .iter()
-            .find(|entry| entry.name == "artistry")
+            .find(|entry| entry.name == "visual-engineering")
             .unwrap();
-        assert_eq!(artistry.status, "disabled");
-        assert!(artistry.runtime.is_empty());
+        assert_eq!(visual.status, "disabled");
+        assert!(visual.runtime.is_empty());
     }
 }

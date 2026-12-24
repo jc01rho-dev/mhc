@@ -21,6 +21,8 @@ pub static CATEGORY_CONFIG_SCHEMA: std::sync::LazyLock<serde_json::Value> =
             // Retired with the deep split (#16620): no longer emitted, kept so stored snapshots still validate.
             "cat_deep_high": {"type":"string"},
             "cat_deep_low": {"type":"string"},
+            // Retired with the category retirement: no longer emitted, kept so stored snapshots still validate.
+            "cat_git": {"type":"string"},
             "cat_quick": {"type":"string"},
             "cat_ultrabrain": {"type":"string"},
             "cat_unspecified_high": {"type":"string"},
@@ -63,7 +65,27 @@ mod deep_category_tests {
     }
 
     #[test]
-    fn new_snapshots_emit_cat_deep_and_stored_split_keys_still_validate_and_project() {
+    fn telemetry_category_vocabulary_matches_builtins_and_retired_aliases() {
+        assert_eq!(
+            builtin_category_names(),
+            vec![
+                "visual-engineering",
+                "deep",
+                "quick",
+                "unspecified-low",
+                "unspecified-high",
+                "architect"
+            ]
+        );
+        let aliases: Vec<&str> = omo_config_core::LEGACY_CATEGORY_NAME_ALIASES
+            .iter()
+            .map(|(legacy, _)| *legacy)
+            .collect();
+        assert_eq!(RETIRED_CATEGORY_NAMES, aliases.as_slice());
+    }
+
+    #[test]
+    fn new_snapshots_emit_cat_deep_and_stored_retired_keys_still_validate_and_project() {
         assert!(
             CATEGORY_CONFIG_PROPERTY_NAMES
                 .iter()
@@ -71,15 +93,31 @@ mod deep_category_tests {
             "{:?}",
             *CATEGORY_CONFIG_PROPERTY_NAMES
         );
-        for retired in ["cat_deep_low", "cat_deep_high"] {
+        for retired in [
+            "artistry",
+            "deep-low",
+            "deep-high",
+            "git",
+            "ultrabrain",
+            "writing",
+        ] {
+            let key = super::category_property_name(retired);
             assert!(
                 !CATEGORY_CONFIG_PROPERTY_NAMES
                     .iter()
-                    .any(|name| name == retired),
-                "{retired} is still emitted"
+                    .any(|name| *name == key),
+                "{key} is still emitted"
             );
         }
-        for key in ["cat_deep", "cat_deep_low", "cat_deep_high"] {
+        for key in [
+            "cat_deep",
+            "cat_artistry",
+            "cat_deep_low",
+            "cat_deep_high",
+            "cat_git",
+            "cat_ultrabrain",
+            "cat_writing",
+        ] {
             assert_eq!(
                 CATEGORY_CONFIG_SCHEMA[key],
                 json!({"type": "string"}),

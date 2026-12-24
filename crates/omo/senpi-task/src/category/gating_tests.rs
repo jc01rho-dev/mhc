@@ -81,31 +81,18 @@ fn a_description_only_architect_entry_bypasses_the_gate_and_stays_listed() {
 }
 
 #[test]
-fn ultrabrain_on_cross_family_models_is_unavailable_and_never_falls_back() {
-    let unavailable = expect_unavailable(resolve("ultrabrain", json!({}), &pre_gating(&[])));
+fn deep_never_falls_back_to_cross_family_models() {
+    let models = pre_gating(&[]);
+    let unavailable = expect_unavailable(resolve("deep", json!({}), &models));
     assert_eq!(
         unavailable.attempted_model.as_deref(),
         Some("chatgpt-subscription/gpt-6.3-astra")
     );
-    assert!(!contains(&unavailable.available_categories, "ultrabrain"));
+    assert!(!contains(&unavailable.available_categories, "deep"));
 }
 
 #[test]
-fn ultrabrain_resolves_on_gpt_6_2_astra_alone_at_max() {
-    let resolved = expect_resolved(resolve(
-        "ultrabrain",
-        json!({}),
-        &models_of(&[("openai", "gpt-6.2-astra")]),
-    ));
-    assert_eq!(
-        spec_triple(&resolved),
-        ("openai", "gpt-6.2-astra", Some("max"))
-    );
-    assert!(contains(&resolved.available_categories, "ultrabrain"));
-}
-
-#[test]
-fn ultrabrain_is_unavailable_on_older_fast_sol_or_copilot_models() {
+fn deep_is_unavailable_on_older_fast_sol_or_copilot_models() {
     for offered in [
         ("openai", "gpt-6-astra"),
         ("chatgpt-subscription", "gpt-6.2-astra-fast"),
@@ -114,18 +101,10 @@ fn ultrabrain_is_unavailable_on_older_fast_sol_or_copilot_models() {
         ("github-copilot", "gpt-6-astra"),
         ("github-copilot", "gpt-6.2-astra"),
     ] {
-        let result = resolve("ultrabrain", json!({}), &models_of(&[offered]));
+        let result = resolve("deep", json!({}), &models_of(&[offered]));
         assert_eq!(result.kind(), "model_unavailable", "{offered:?}");
-        assert!(!contains(result.available_categories(), "ultrabrain"));
+        assert!(!contains(result.available_categories(), "deep"));
     }
-}
-
-#[test]
-fn deep_never_falls_back_to_cross_family_models() {
-    let models = pre_gating(&[]);
-    let result = resolve("deep", json!({}), &models);
-    assert_eq!(result.kind(), "model_unavailable");
-    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
@@ -169,9 +148,9 @@ fn visual_engineering_on_kimi_alone_is_a_real_chain_fallback() {
 }
 
 #[test]
-fn artistry_on_fable_alone_is_a_primary_hit() {
+fn visual_engineering_on_fable_alone_is_a_primary_hit() {
     let resolved = expect_resolved(resolve(
-        "artistry",
+        "visual-engineering",
         json!({}),
         &models_of(&[("anthropic", "claude-fable-5-2")]),
     ));
@@ -183,8 +162,7 @@ fn a_model_whose_last_segment_collides_with_a_gate_model_opens_no_gate() {
     for (category, colliding) in [
         ("architect", ("custom", "unrelated/claude-fable-5-1")),
         ("deep", ("custom", "unrelated/gpt-6.2-astra")),
-        ("ultrabrain", ("custom", "unrelated/gpt-6.2-astra")),
-        ("ultrabrain", ("vercel", "openai/gpt-6.2-astra")),
+        ("deep", ("vercel", "openai/gpt-6.2-astra")),
     ] {
         let result = resolve(category, json!({}), &models_of(&[colliding]));
         assert_eq!(
@@ -215,7 +193,7 @@ fn unmet_gated_categories_leave_the_others_listed() {
         &models_of(&[("chatgpt-subscription", "gpt-6-luna-fast")]),
     );
     let names = result.available_categories();
-    for gated in ["architect", "ultrabrain", "deep"] {
+    for gated in ["architect", "deep"] {
         assert!(!contains(names, gated), "{gated}");
     }
     assert!(contains(names, "quick"));
@@ -311,7 +289,7 @@ fn copilots_dotted_haiku_id_keeps_quick_alive() {
 }
 
 #[test]
-fn writing_without_its_claude_models_never_borrows_another_family() {
+fn unspecified_high_without_its_claude_models_never_borrows_another_family() {
     for models in [
         models_of(&[
             ("chatgpt-subscription", "gpt-6-sol"),
@@ -322,16 +300,16 @@ fn writing_without_its_claude_models_never_borrows_another_family() {
             ("github-copilot", "claude-fable-5.1"),
         ]),
     ] {
-        let result = resolve("writing", json!({}), &models);
+        let result = resolve("unspecified-high", json!({}), &models);
         assert_eq!(result.kind(), "model_unavailable");
-        assert!(!contains(result.available_categories(), "writing"));
+        assert!(!contains(result.available_categories(), "unspecified-high"));
     }
 }
 
 #[test]
-fn writing_resolves_on_copilots_dotted_opus_5_5() {
+fn unspecified_high_resolves_on_copilots_dotted_opus_5_5() {
     let result = resolve(
-        "writing",
+        "unspecified-high",
         json!({}),
         &models_of(&[("github-copilot", "claude-opus-5.5")]),
     );

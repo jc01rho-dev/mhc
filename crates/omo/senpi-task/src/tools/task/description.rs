@@ -56,7 +56,13 @@ pub fn build_task_tool_description(input: &DescriptionInput<'_>) -> String {
         .partition(|agent| gated_names.contains(agent.name.as_str()));
     let agent_names = plain_agents
         .iter()
-        .map(|agent| agent.name.as_str())
+        .map(|agent| {
+            if agent.name == "explore" {
+                "explore (code, library docs, GitHub)"
+            } else {
+                agent.name.as_str()
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let agent_names = if agent_names.is_empty() {

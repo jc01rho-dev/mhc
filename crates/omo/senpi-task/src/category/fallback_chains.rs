@@ -35,7 +35,6 @@ const GPT_EVERY_LANE: &[&str] = &[
     "github-copilot",
     "opencode",
 ];
-const ARGON: &[&str] = &["google", "google-vertex", "opencode"];
 
 fn rung(providers: &[&str], model: &str, variant: Option<&str>) -> DelegateFallbackEntry {
     crate::delegate_adapter::fallback_entry(providers, model, variant)
@@ -60,29 +59,13 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                     rung(CLAUDE, "claude-fable-5-1", Some("xhigh")),
                 ],
             ),
-            // The two GPT lanes run exact Astra ids with GPT-6.2 Astra kept behind the latest
-            // Astra at the same effort (#14155, #16621): no Fast tier and no other family behind them.
-            (
-                "ultrabrain",
-                vec![
-                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("max")),
-                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max")),
-                ],
-            ),
+            // The deep lane runs exact Astra ids with GPT-6.2 Astra kept behind the latest
+            // Astra at the same effort (#14155, #16621): no Fast tier and no other family behind it.
             (
                 "deep",
                 vec![
                     rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("medium")),
                     rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("medium")),
-                ],
-            ),
-            (
-                "artistry",
-                vec![
-                    rung(CLAUDE, "claude-fable-5-2", Some("max")),
-                    rung(CLAUDE, "claude-fable-5-1", Some("max")),
-                    rung(CLAUDE, "claude-opus-5-5", Some("max")),
-                    rung(KIMI, "kimi-k3.1-pro", Some("max")),
                 ],
             ),
             (
@@ -165,14 +148,6 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                         Some("max"),
                     ),
                     rung(KIMI, "kimi-k3.1-pro", Some("max")),
-                ],
-            ),
-            (
-                "writing",
-                vec![
-                    rung(ARGON, "gemini-4-argon", Some("low")),
-                    rung(CLAUDE, "claude-opus-5-5", Some("low")),
-                    rung(CLAUDE, "claude-opus-4-6", Some("max")),
                 ],
             ),
         ]

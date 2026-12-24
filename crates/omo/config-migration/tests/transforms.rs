@@ -755,10 +755,10 @@ fn category_deep_merge_leaves_a_clean_document_untouched() {
 }
 
 #[test]
-fn category_deep_merge_migration_id_differs_from_the_shipped_split_id() {
+fn category_retirement_migration_id_differs_from_the_shipped_split_id() {
     assert_eq!(
-        config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID,
-        "2026-12-category-deep-merge"
+        config_migration::CATEGORY_RETIREMENT_MIGRATION_ID,
+        "2026-12-category-retirement"
     );
 }
 

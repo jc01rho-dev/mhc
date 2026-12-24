@@ -366,6 +366,8 @@ pub fn map_omo_config_agents_with_appends(
     };
     agents
         .iter()
+        // A retired built-in override must not become an unrestricted custom agent on upgrade.
+        .filter(|(name, _)| name.as_str() != "librarian")
         .map(|(name, def)| {
             let mut definition = omo_agent_definition(name, def);
             if let Some(content) = prompt_appends.get(name) {

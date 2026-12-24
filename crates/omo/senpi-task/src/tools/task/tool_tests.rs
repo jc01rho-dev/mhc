@@ -294,7 +294,7 @@ fn given_the_real_task_result_renderer_when_a_category_result_is_rendered_then_r
 }
 
 #[test]
-fn given_an_ultrabrain_background_result_when_rendered_at_72_columns_then_every_required_context_token_remains_complete()
+fn given_an_architect_background_result_when_rendered_at_72_columns_then_every_required_context_token_remains_complete()
  {
     with_tool(|tool| {
         let theme = TestTheme;
@@ -302,7 +302,7 @@ fn given_an_ultrabrain_background_result_when_rendered_at_72_columns_then_every_
             task_id: "st_019f4d02".to_string(),
             status: "running".to_string(),
             mode: TaskToolMode::Spawn,
-            category: Some("ultrabrain".to_string()),
+            category: Some("architect".to_string()),
             resolved_model: Some(resolved_model("omo-mock", "mock-1", "omo-mock/mock-1")),
             run_in_background: Some(true),
             ..Default::default()
@@ -312,7 +312,7 @@ fn given_an_ultrabrain_background_result_when_rendered_at_72_columns_then_every_
             tool.render_result(&result, RenderResultOptions { is_partial: false }, &theme);
         let row = first_row(component.as_ref(), 72);
 
-        assert!(row.contains("category:ultrabrain"));
+        assert!(row.contains("category:architect"));
         assert!(row.contains("omo-mock/mock-1"));
         assert!(row.contains("xhigh"));
         assert!(row.contains(&format!("{ANSI_ITALIC}background{ANSI_ITALIC_END}")));

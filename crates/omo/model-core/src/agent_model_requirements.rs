@@ -141,36 +141,6 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                 },
             ),
             (
-                "librarian",
-                ModelRequirement {
-                    fallback_chain: vec![
-                        entry(
-                            &["kimi-for-coding"],
-                            "kimi-for-coding-highspeed",
-                            Some("off"),
-                        ),
-                        entry(
-                            &["openai", "chatgpt-subscription"],
-                            "gpt-6-luna-fast",
-                            Some("low"),
-                        ),
-                        entry(
-                            &["anthropic", "github-copilot"],
-                            "claude-haiku-5-5",
-                            Some("medium"),
-                        ),
-                        entry(&["deepseek"], "deepseek-flash", Some("max")),
-                        entry(
-                            &["opencode-go", "bailian-coding-plan"],
-                            "qwen3.7-plus",
-                            None,
-                        ),
-                        entry(&["opencode-go"], "minimax-m2.7", None),
-                    ],
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
                 "explore",
                 ModelRequirement {
                     fallback_chain: vec![
@@ -481,7 +451,8 @@ mod tests {
 
     #[test]
     fn fast_agents_use_haiku_medium_as_third_rung() {
-        for agent in ["librarian", "explore"] {
+        assert!(!AGENT_MODEL_REQUIREMENTS.contains_key("librarian"));
+        for agent in ["explore"] {
             assert_eq!(
                 AGENT_MODEL_REQUIREMENTS[agent].fallback_chain,
                 vec![

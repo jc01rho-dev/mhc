@@ -4,35 +4,24 @@ use pretty_assertions::assert_eq;
 use crate::support::entry;
 
 #[test]
-fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
+fn deep_keeps_the_previous_astra_behind_the_latest_and_requires_one() {
+    let requirement = &CATEGORY_MODEL_REQUIREMENTS["deep"];
     assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["writing"].requires_any_model,
-        Some(true)
+        requirement.fallback_chain,
+        vec![
+            entry(
+                &["openai", "chatgpt-subscription", "opencode"],
+                "gpt-6.3-astra",
+                Some("medium")
+            ),
+            entry(
+                &["openai", "chatgpt-subscription", "opencode"],
+                "gpt-6.2-astra",
+                Some("medium")
+            ),
+        ]
     );
-}
-
-#[test]
-fn deep_gpt_lanes_keep_the_previous_astra_behind_the_latest_and_require_one() {
-    for (category, variant) in [("ultrabrain", "max"), ("deep", "medium")] {
-        let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
-        assert_eq!(
-            requirement.fallback_chain,
-            vec![
-                entry(
-                    &["openai", "chatgpt-subscription", "opencode"],
-                    "gpt-6.3-astra",
-                    Some(variant)
-                ),
-                entry(
-                    &["openai", "chatgpt-subscription", "opencode"],
-                    "gpt-6.2-astra",
-                    Some(variant)
-                ),
-            ],
-            "{category}"
-        );
-        assert_eq!(requirement.requires_any_model, Some(true), "{category}");
-    }
+    assert_eq!(requirement.requires_any_model, Some(true));
 }
 
 #[test]
@@ -193,64 +182,11 @@ fn unspecified_high_follows_the_approved_opus_first_3_rung_chain() {
 }
 
 #[test]
-fn artistry_follows_the_approved_5_rung_chain() {
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["artistry"].fallback_chain,
-        vec![
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-fable-5-2",
-                Some("max")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-fable-5-1",
-                Some("max")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-5-5",
-                Some("max")
-            ),
-            entry(
-                &["kimi-for-coding", "moonshotai", "opencode-go"],
-                "kimi-k3.1-pro",
-                Some("max")
-            ),
-            entry(&["opencode"], "kimi-k3", Some("max")),
-        ]
-    );
-}
-
-#[test]
-fn writing_leads_with_argon_low_then_opus_without_fable() {
-    let chain = &CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain;
-
-    assert!(!chain.iter().any(|entry| entry.model == "claude-fable-5-1"));
-    assert_eq!(
-        chain,
-        &vec![
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-5-5",
-                Some("low")
-            ),
-            entry(
-                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                "claude-opus-4-6",
-                Some("max")
-            ),
-        ]
-    );
-}
-
-#[test]
-fn deep_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
+fn deep_and_visual_engineering_no_longer_hard_require_primary_models() {
+    for category in ["deep", "visual-engineering"] {
+        assert_eq!(
+            CATEGORY_MODEL_REQUIREMENTS[category].requires_model, None,
+            "{category}"
+        );
+    }
 }

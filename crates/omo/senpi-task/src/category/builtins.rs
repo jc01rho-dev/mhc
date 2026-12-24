@@ -69,13 +69,6 @@ fn is_gpt_deep_lane_model(model: Option<&str>) -> bool {
     model.is_some_and(|model| is_gpt6_model(model) || is_gpt_5_5_or_5_6_model(model))
 }
 
-pub fn resolve_ultrabrain_category_prompt_append(model: Option<&str>) -> &'static str {
-    match model {
-        Some(model) if is_gpt6_model(model) => prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA,
-        _ => prompts::ULTRABRAIN_PROMPT_APPEND,
-    }
-}
-
 pub fn resolve_deep_category_prompt_append(model: Option<&str>) -> &'static str {
     if is_gpt_deep_lane_model(model) {
         prompts::DEEP_PROMPT_APPEND_GPT
@@ -91,14 +84,13 @@ pub fn resolve_unspecified_high_category_prompt_append(model: Option<&str>) -> &
     }
 }
 
-// ultrabrain and deep keep GPT-6.2 Astra behind the latest Astra (omo #16621), so each
-// gates on those two exact ids and disappears without them; the gate also pins resolution
-// to those exact ids.
+// deep keeps GPT-6.2 Astra behind the latest Astra (omo #16621), so it gates on those two exact
+// ids and disappears without them; the gate also pins resolution to those exact ids.
 const GPT_ASTRA_GATE_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-astra"];
 const ARCHITECT_GATE_MODELS: &[&str] = &["claude-fable-5-2", "claude-fable-5-1"];
 
-/// Declared in the TypeScript order: google, openai, anthropic, then kimi categories.
-pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
+/// Declared in the TypeScript order: google, anthropic, then openai categories.
+pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 6] = [
     BuiltinCategoryDefinition {
         name: "visual-engineering",
         config: config("anthropic/claude-fable-5-2", Some("max")),
@@ -108,26 +100,6 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
         resolve_prompt_append: None,
         requires_model: &[],
         exact_models: false,
-    },
-    BuiltinCategoryDefinition {
-        name: "artistry",
-        config: config("anthropic/claude-fable-5-2", Some("max")),
-        description: prompts::ARTISTRY_DESCRIPTION,
-        caller_guidance: None,
-        prompt_append: prompts::ARTISTRY_PROMPT_APPEND,
-        resolve_prompt_append: None,
-        requires_model: &[],
-        exact_models: false,
-    },
-    BuiltinCategoryDefinition {
-        name: "ultrabrain",
-        config: config("chatgpt-subscription/gpt-6.3-astra", Some("max")),
-        description: prompts::ULTRABRAIN_DESCRIPTION,
-        caller_guidance: None,
-        prompt_append: prompts::ULTRABRAIN_PROMPT_APPEND,
-        resolve_prompt_append: Some(resolve_ultrabrain_category_prompt_append),
-        requires_model: GPT_ASTRA_GATE_MODELS,
-        exact_models: true,
     },
     BuiltinCategoryDefinition {
         name: "deep",
@@ -177,16 +149,6 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
         prompt_append: prompts::ARCHITECT_PROMPT_APPEND,
         resolve_prompt_append: None,
         requires_model: ARCHITECT_GATE_MODELS,
-        exact_models: false,
-    },
-    BuiltinCategoryDefinition {
-        name: "writing",
-        config: config("google/gemini-4-argon", Some("low")),
-        description: prompts::WRITING_DESCRIPTION,
-        caller_guidance: None,
-        prompt_append: prompts::WRITING_PROMPT_APPEND,
-        resolve_prompt_append: None,
-        requires_model: &[],
         exact_models: false,
     },
 ];

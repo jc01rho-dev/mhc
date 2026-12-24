@@ -22,9 +22,8 @@ const EDITION_FILES: [&str; 4] = [
 ];
 
 /// The agents the native harness defines.
-pub const NATIVE_AGENT_NAMES: [&str; 7] = [
+pub const NATIVE_AGENT_NAMES: [&str; 6] = [
     "explore",
-    "librarian",
     "omo-native-code-reviewer",
     "omo-native-gate-reviewer",
     "omo-native-qa-executor",
@@ -49,7 +48,13 @@ fn agent_alias(name: &str) -> Option<&'static str> {
 
 // omo-config-core schema/legacy_category_names.rs: the loader renames these and reports it.
 fn category_alias(name: &str) -> Option<&'static str> {
-    matches!(name, "deep-low" | "deep-high").then_some("deep")
+    match name {
+        "artistry" => Some("visual-engineering"),
+        "deep-low" | "deep-high" | "ultrabrain" => Some("deep"),
+        "git" => Some("quick"),
+        "writing" => Some("unspecified-low"),
+        _ => None,
+    }
 }
 
 fn record(value: Option<&Value>) -> Map<String, Value> {
@@ -860,11 +865,39 @@ mod tests {
                 "small_model openai/mini: omo has no small-model setting",
                 "category quick model acme/x: provider acme is not one omo serves or was carried over",
                 "opencode agent build: the OpenCode primary agent; omo's main session runs the default model instead",
-                "agent sisyphus: omo has no agent of that name (its agents: explore, librarian, omo-native-code-reviewer, omo-native-gate-reviewer, omo-native-qa-executor, plan-consultant, plan-reviewer); route that work through a category instead",
+                "agent sisyphus: omo has no agent of that name (its agents: explore, omo-native-code-reviewer, omo-native-gate-reviewer, omo-native-qa-executor, plan-consultant, plan-reviewer); route that work through a category instead",
             ]
         );
         assert!(has_model_choices(&raw));
         assert!(!has_model_choices(&RawModelChoices::default()));
+    }
+
+    #[test]
+    fn retired_categories_carry_their_models_under_the_replacement() {
+        for (legacy, replacement) in [
+            ("artistry", "visual-engineering"),
+            ("git", "quick"),
+            ("ultrabrain", "deep"),
+            ("writing", "unspecified-low"),
+        ] {
+            let raw = RawModelChoices {
+                categories: json!({legacy: {"model": "opencode-go/glm-5.2"}})
+                    .as_object()
+                    .cloned()
+                    .expect("obj"),
+                ..RawModelChoices::default()
+            };
+            let converted = convert_model_choices(&raw, &registry(), &HashSet::new());
+            assert_eq!(
+                converted.categories,
+                vec![NamedChoice {
+                    name: replacement.into(),
+                    entry: json!({"model": "opencode-go/glm-5.2"}),
+                    from: legacy.into()
+                }],
+                "{legacy}"
+            );
+        }
     }
 
     fn edition(categories: Value, agents: Value) -> EditionRouting {

@@ -5,8 +5,6 @@ mod prompts;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use chrono::Datelike;
-
 use super::types::{AgentDefinition, AgentToolRule};
 use crate::delegate_adapter::DelegateFallbackEntry;
 
@@ -25,16 +23,29 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "lsp_symbols",
 ];
 
+const EXPLORE_TOOLS: [&str; 15] = [
+    "read",
+    "find",
+    "grep",
+    "ls",
+    "bash",
+    "x_search",
+    "web_search",
+    "webfetch",
+    "web_fetch",
+    "mcp_context7_resolve-library-id",
+    "mcp_context7_query-docs",
+    "lsp_diagnostics",
+    "lsp_goto_definition",
+    "lsp_find_references",
+    "lsp_symbols",
+];
+
 fn builtin(name: &str, description: &str, prompt: String) -> AgentDefinition {
-    let mut tools: Vec<_> = READ_ONLY_TOOLS
+    let tools = READ_ONLY_TOOLS
         .iter()
         .map(|tool| AgentToolRule::new(tool, true))
         .collect();
-    if name == "librarian" {
-        tools.push(AgentToolRule::new("x_search", true));
-    } else if name == "explore" {
-        tools.push(AgentToolRule::new("x_search", false));
-    }
     AgentDefinition {
         description: Some(description.to_string()),
         prompt: Some(prompt),
@@ -45,24 +56,25 @@ fn builtin(name: &str, description: &str, prompt: String) -> AgentDefinition {
     }
 }
 
+fn explore_builtin() -> AgentDefinition {
+    let mut definition = builtin(
+        "explore",
+        prompts::EXPLORE_DESCRIPTION,
+        prompts::EXPLORE_PROMPT.to_string(),
+    );
+    definition.tools = Some(
+        EXPLORE_TOOLS
+            .iter()
+            .map(|tool| AgentToolRule::new(tool, true))
+            .collect(),
+    );
+    definition
+}
+
 /// The curated builtin definitions in registration order.
 pub static BUILTIN_AGENT_DEFAULTS: LazyLock<Vec<AgentDefinition>> = LazyLock::new(|| {
-    let year = chrono::Local::now().year();
     vec![
-        builtin(
-            "explore",
-            prompts::EXPLORE_DESCRIPTION,
-            prompts::EXPLORE_PROMPT.to_string(),
-        ),
-        builtin(
-            "librarian",
-            prompts::LIBRARIAN_DESCRIPTION,
-            format!(
-                "{}{year}{}",
-                prompts::LIBRARIAN_PROMPT_BEFORE_YEAR,
-                prompts::LIBRARIAN_PROMPT_AFTER_YEAR
-            ),
-        ),
+        explore_builtin(),
         builtin(
             "plan-consultant",
             prompts::METIS_DESCRIPTION,
@@ -151,7 +163,6 @@ pub static AGENT_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFallba
         ];
         vec![
             ("explore", fast_search_chain()),
-            ("librarian", fast_search_chain()),
             (
                 "plan-consultant",
                 vec![
