@@ -3,12 +3,10 @@ use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 pub fn expand_path(path: &str) -> PathBuf {
-    expand_path_with(path, || {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    })
+    expand_path_with(path, maho_support::home_dir)
 }
 
-pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+fn expand_path_with(path: &str, home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let normalized: String = path
         .chars()
         .map(|c| match c {
@@ -38,7 +36,7 @@ pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsSt
             .strip_prefix("~/")
             .or_else(|| normalized.strip_prefix("~\\"))
             .unwrap_or("");
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     PathBuf::from(normalized.as_ref())
 }
@@ -654,49 +652,39 @@ mod tests {
     }
 
     #[test]
-    fn expand_path_windows_userprofile() {
-        use std::ffi::OsString;
+    fn tilde_is_the_first_home_that_is_not_empty() {
+        use std::{ffi::OsString, path::PathBuf};
 
-        let untouched = super::expand_path_with("~/doc", || None);
-        assert_eq!(untouched, std::path::PathBuf::from("~/doc"));
-
-        let expanded = super::expand_path_with("~/doc", || Some(OsString::from("/fake/profile")));
-        assert_eq!(expanded, std::path::PathBuf::from("/fake/profile/doc"));
-
-        #[cfg(windows)]
-        {
-            let expanded_backslash =
-                super::expand_path_with("~\\doc", || Some(OsString::from(r"C:\Users\test")));
+        for (home, profile, expected) in [
+            (Some("/home/me"), Some("/profile"), "/home/me/doc"),
+            (None, Some("/profile"), "/profile/doc"),
+            (Some(""), Some("/profile"), "/profile/doc"),
+            (Some(""), None, "/account/doc"),
+            (None, None, "/account/doc"),
+        ] {
+            let lookup = || {
+                maho_support::home_dir_from(
+                    |name| {
+                        let value = if name == "HOME" { home } else { profile };
+                        value.map(OsString::from)
+                    },
+                    || Some(PathBuf::from("/account")),
+                )
+            };
             assert_eq!(
-                expanded_backslash,
-                std::path::PathBuf::from(r"C:\Users\test\doc")
+                super::expand_path_with("~/doc", lookup),
+                PathBuf::from(expected),
+                "{home:?} {profile:?}"
             );
         }
-
-        let mut order = Vec::new();
-        let lookup = |home: Option<&'static str>,
-                      profile: Option<&'static str>,
-                      log: &mut Vec<&'static str>| {
-            home.map(|v| {
-                log.push("HOME");
-                OsString::from(v)
-            })
-            .or_else(|| {
-                log.push("USERPROFILE");
-                profile.map(OsString::from)
-            })
-        };
-
-        let resolved_profile =
-            super::expand_path_with("~/doc", || lookup(None, Some("/profile"), &mut order));
-        assert_eq!(order, vec!["USERPROFILE"]);
-        assert_eq!(resolved_profile, std::path::PathBuf::from("/profile/doc"));
-
-        order.clear();
-        let resolved_home = super::expand_path_with("~/doc", || {
-            lookup(Some("/home"), Some("/profile"), &mut order)
-        });
-        assert_eq!(order, vec!["HOME"]);
-        assert_eq!(resolved_home, std::path::PathBuf::from("/home/doc"));
+        assert_eq!(
+            super::expand_path_with("~/doc", || None),
+            PathBuf::from("~/doc")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::expand_path_with("~\\doc", || Some(PathBuf::from(r"C:\Users\test"))),
+            PathBuf::from(r"C:\Users\test\doc")
+        );
     }
 }
