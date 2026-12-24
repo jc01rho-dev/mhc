@@ -195,7 +195,7 @@ fn decode_phase_entries(input: &[Value], field: &str, notes: &mut Vec<String>) -
         };
         let nested: Vec<Value> = raw_array
             .iter()
-            .filter(|item| is_phase_record(*item))
+            .filter(|item| is_phase_record(item))
             .cloned()
             .collect();
         if !nested.is_empty() {
