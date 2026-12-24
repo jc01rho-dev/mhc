@@ -727,6 +727,8 @@ mod tests {
         assert_eq!(brand["extensions"], serde_json::json!([plugin]));
     }
 
+    // Expected paths come from `canonicalize` and `/` joins, which Node does not print back on Windows.
+    #[cfg(unix)]
     #[test]
     fn launcher_honors_the_selected_omo_home() {
         let root = tempfile::tempdir().expect("temp");
