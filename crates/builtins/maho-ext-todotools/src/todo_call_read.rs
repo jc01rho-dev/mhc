@@ -143,7 +143,7 @@ fn read_phased_field(value: Option<&Value>, field: &str, notes: &mut Vec<String>
         return TodoReadField::Absent;
     }
     let mut candidate = value.clone();
-    if let Some(Value::String(text)) = &candidate
+    if let Value::String(text) = &candidate
         && let Some(parsed) = parse_json_text(text)
     {
         candidate = parsed;
