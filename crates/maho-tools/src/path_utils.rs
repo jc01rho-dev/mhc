@@ -3,9 +3,12 @@ use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 pub fn expand_path(path: &str) -> PathBuf {
-    expand_path_with(path, || {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    })
+    expand_path_with(path, home_variable)
+}
+
+/// The home directory `~` stands for in a path argument.
+pub fn home_variable() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
 }
 
 pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
@@ -20,16 +23,22 @@ pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsSt
     let normalized = expand_percent_variables(normalized);
     // Parity with senpi's `normalizePath`: a `/mnt/c/...`, `/cygdrive/c/...` or `/c/...` path pasted
     // from WSL/Git Bash names a Windows drive on Windows, and a `file://` URL is a local path.
-    let normalized = if cfg!(windows) {
-        std::borrow::Cow::Owned(normalize_windows_shell_path(&normalized))
-    } else {
-        normalized
-    };
     if normalized.starts_with("file://")
         && let Some(local) = file_url_to_path(&normalized)
     {
         return local;
     }
+    expand_shell_path(&normalized, home)
+}
+
+/// The path a Unix shell spelling names: `~` is `home`, and on Windows `/c/x` is `C:\x`. Every other character is kept,
+/// for a caller whose paths carry no `@`, URL or Unicode space notation.
+pub fn expand_shell_path(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+    let normalized = if cfg!(windows) {
+        std::borrow::Cow::Owned(normalize_windows_shell_path(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
     let is_tilde = normalized == "~"
         || normalized.starts_with("~/")
         || (cfg!(windows) && normalized.starts_with("~\\"));
