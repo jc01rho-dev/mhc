@@ -15,6 +15,8 @@ pub mod local_failure;
 pub mod proxy;
 pub mod response_timing;
 pub mod search;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shell_lookup;
 pub mod stream_fn;
 pub mod tool_arguments;
 pub mod tool_name_alias;

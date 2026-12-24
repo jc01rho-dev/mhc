@@ -3449,6 +3449,7 @@ dependencies = [
  "ignore",
  "maho-ai",
  "maho-chord",
+ "maho-support",
  "maho-test-support",
  "pretty_assertions",
  "reqwest 0.12.28",
@@ -5170,6 +5171,7 @@ dependencies = [
 name = "maho-git-bash"
 version = "0.0.0"
 dependencies = [
+ "maho-agent",
  "maho-ext-api",
  "serde_json",
  "tempfile",

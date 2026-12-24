@@ -21,6 +21,9 @@ use super::super::types::{
     Shell, ShellExecOptions, ShellExecResult, TextLine, TextLineReader,
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
+use crate::shell_lookup::{
+    configured_bash, find_system_unix_bash, find_system_windows_bash, shell_behind_git_launcher,
+};
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS: f64 = MAX_TIMEOUT_MS as f64 / 1000.0;
@@ -409,75 +412,6 @@ pub(super) fn run_command_bounded(
     })
 }
 
-/// The bash a `where`/`which` lookup found, with the `PATH` it was found under; a failed lookup is
-/// not kept, so it is retried.
-type BashOnPathCache = Mutex<Option<(Option<std::ffi::OsString>, String)>>;
-static BASH_ON_PATH: BashOnPathCache = Mutex::new(None);
-
-/// Returns the cached path only while it was found under the current `PATH` and still exists;
-/// drops any stale entry, looks the path up outside the cache lock, and keeps the new path on
-/// success.
-fn find_bash_on_path_cached(
-    cache: &BashOnPathCache,
-    path_env: Option<&std::ffi::OsStr>,
-    exists: &dyn Fn(&str) -> bool,
-    lookup: &mut dyn FnMut() -> Option<String>,
-) -> Option<String> {
-    let current_path = path_env.map(std::ffi::OsStr::to_os_string);
-    let candidate = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(cached_path, _)| *cached_path == current_path)
-        .map(|(_, path)| path.clone());
-    if let Some(path) = candidate
-        && exists(&path)
-    {
-        return Some(path);
-    }
-    let found = lookup().filter(|path| !path.is_empty() && exists(path));
-    let mut slot = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match found {
-        Some(path) => {
-            *slot = Some((current_path, path.clone()));
-            Some(path)
-        }
-        None => {
-            *slot = None;
-            None
-        }
-    }
-}
-
-fn lookup_bash_on_path() -> Option<String> {
-    #[cfg(windows)]
-    let (command, args) = ("where", ["bash.exe"]);
-    #[cfg(not(windows))]
-    let (command, args) = ("which", ["bash"]);
-    let result = run_command_bounded(command, &args, Duration::from_secs(5), 16 * 1024 * 1024)?;
-    if !result.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    stdout.lines().next().map(|line| line.trim().to_string())
-}
-
-/// PERF-DIVERGENCE(packages/agent/src/harness/env/nodejs.ts): upstream runs `which bash` (`where
-/// bash.exe` on Windows) for every command when `/bin/bash` is absent; this port caches the path it
-/// found together with the `PATH` it came from, and reuses it while that `PATH` is unchanged and the
-/// path still exists, looking it up again when the path vanishes or `PATH` changed.
-fn find_bash_on_path() -> Option<String> {
-    let path_env = std::env::var_os("PATH");
-    find_bash_on_path_cached(
-        &BASH_ON_PATH,
-        path_env.as_deref(),
-        &path_exists,
-        &mut lookup_bash_on_path,
-    )
-}
-
 /// `getShellConfig(customShellPath)`.
 pub(crate) fn get_shell_config(
     custom_shell_path: Option<&str>,
@@ -491,47 +425,29 @@ pub(crate) fn get_shell_config(
             format!("Custom shell path not found: {custom}"),
         ));
     }
+    if let Some(configured) = configured_bash(&|name| std::env::var_os(name), &path_exists) {
+        return match configured {
+            Ok(bash) => ok(get_bash_shell_config(&bash)),
+            Err(message) => err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                message,
+            )),
+        };
+    }
     if cfg!(windows) {
-        let program_files = std::env::var("ProgramFiles").ok();
-        let program_files_x86 = std::env::var("ProgramFiles(x86)").ok();
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(program_files) = program_files {
-            // Use the shell itself rather than Git's bin/bash.exe launcher. The
-            // launcher may exit before the shell, losing the live tree root
-            // needed to terminate descendants holding stdout/stderr open.
-            candidates.push(format!("{program_files}\\Git\\usr\\bin\\bash.exe"));
-            candidates.push(format!("{program_files}\\Git\\bin\\bash.exe"));
-        }
-        if let Some(program_files_x86) = program_files_x86 {
-            candidates.push(format!("{program_files_x86}\\Git\\usr\\bin\\bash.exe"));
-            candidates.push(format!("{program_files_x86}\\Git\\bin\\bash.exe"));
-        }
-        for candidate in &candidates {
-            if path_exists(candidate) {
-                return ok(get_bash_shell_config(candidate));
-            }
-        }
-        if let Some(bash_on_path) = find_bash_on_path() {
-            return ok(get_bash_shell_config(&bash_on_path));
-        }
-        let searched = candidates
-            .iter()
-            .map(|path| format!("  {path}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return err(ExecutionError::new(
-            ExecutionErrorCode::ShellUnavailable,
-            format!(
-                "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{searched}"
-            ),
-        ));
+        return match find_system_windows_bash().shell("Configure an explicit shellPath") {
+            Ok(bash) => ok(get_bash_shell_config(&shell_behind_git_launcher(
+                bash,
+                &path_exists,
+            ))),
+            Err(message) => err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                message,
+            )),
+        };
     }
-
-    if path_exists("/bin/bash") {
-        return ok(get_bash_shell_config("/bin/bash"));
-    }
-    if let Some(bash_on_path) = find_bash_on_path() {
-        return ok(get_bash_shell_config(&bash_on_path));
+    if let Some(bash) = find_system_unix_bash() {
+        return ok(get_bash_shell_config(&bash));
     }
     ok(ShellConfig {
         shell: "sh".to_string(),
@@ -2026,134 +1942,5 @@ mod parity_tests {
         let code = execution_exit_code(status);
         // Then: it retains the signal identity.
         assert_eq!(code, 143);
-    }
-
-    #[test]
-    fn cached_bash_path_is_reused_without_looking_it_up_again() {
-        fn exists(_: &str) -> bool {
-            true
-        }
-        let cache = BashOnPathCache::new(Some((
-            Some(std::ffi::OsString::from("/old/bin")),
-            "/old/bin/bash".into(),
-        )));
-        let mut lookups = 0;
-        let mut lookup = || {
-            lookups += 1;
-            Some("/new/bin/bash".to_string())
-        };
-        let found = find_bash_on_path_cached(
-            &cache,
-            Some(std::ffi::OsStr::new("/old/bin")),
-            &exists,
-            &mut lookup,
-        );
-        assert_eq!(found.as_deref(), Some("/old/bin/bash"));
-        assert_eq!(lookups, 0);
-    }
-
-    #[test]
-    fn a_failed_bash_lookup_is_not_cached_and_clears_a_stale_entry() {
-        fn exists(_: &str) -> bool {
-            true
-        }
-        let cache = BashOnPathCache::new(Some((
-            Some(std::ffi::OsString::from("/old/bin")),
-            "/old/bin/bash".into(),
-        )));
-        let mut lookups = 0;
-        let mut lookup = || {
-            lookups += 1;
-            None
-        };
-        for _ in 0..2 {
-            assert!(
-                find_bash_on_path_cached(
-                    &cache,
-                    Some(std::ffi::OsStr::new("/bin")),
-                    &exists,
-                    &mut lookup,
-                )
-                .is_none()
-            );
-            assert!(cache.lock().expect("cache").is_none());
-        }
-        assert_eq!(lookups, 2);
-    }
-
-    #[test]
-    fn a_vanished_bash_path_is_looked_up_again_and_recached() {
-        fn exists(path: &str) -> bool {
-            path == "/present/bash"
-        }
-        let cache = BashOnPathCache::new(Some((
-            Some(std::ffi::OsString::from("/bin")),
-            "/gone/bash".into(),
-        )));
-        let lookups = std::cell::Cell::new(0);
-        let mut lookup = || {
-            lookups.set(lookups.get() + 1);
-            Some("/present/bash".to_string())
-        };
-        let found = find_bash_on_path_cached(
-            &cache,
-            Some(std::ffi::OsStr::new("/bin")),
-            &exists,
-            &mut lookup,
-        );
-        assert_eq!(found.as_deref(), Some("/present/bash"));
-        assert_eq!(lookups.get(), 1);
-        let cached = find_bash_on_path_cached(
-            &cache,
-            Some(std::ffi::OsStr::new("/bin")),
-            &exists,
-            &mut lookup,
-        );
-        assert_eq!(cached.as_deref(), Some("/present/bash"));
-        assert_eq!(lookups.get(), 1);
-    }
-
-    #[test]
-    fn a_changed_path_invalidates_the_cached_bash() {
-        fn exists(_: &str) -> bool {
-            true
-        }
-        let cache = BashOnPathCache::new(Some((
-            Some(std::ffi::OsString::from("/old/bin")),
-            "/old/bin/bash".into(),
-        )));
-        let mut lookups = 0;
-        let mut lookup = || {
-            lookups += 1;
-            Some("/new/bin/bash".to_string())
-        };
-        let found = find_bash_on_path_cached(
-            &cache,
-            Some(std::ffi::OsStr::new("/new/bin")),
-            &exists,
-            &mut lookup,
-        );
-        assert_eq!(found.as_deref(), Some("/new/bin/bash"));
-        assert_eq!(lookups, 1);
-        assert_eq!(
-            cache.lock().expect("cache").as_ref(),
-            Some(&(
-                Some(std::ffi::OsString::from("/new/bin")),
-                "/new/bin/bash".to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn an_empty_or_missing_lookup_result_is_not_cached() {
-        fn exists(_: &str) -> bool {
-            true
-        }
-        let cache = BashOnPathCache::new(None);
-        for result in [None, Some(String::new())] {
-            let mut lookup = || result.clone();
-            assert!(find_bash_on_path_cached(&cache, None, &exists, &mut lookup).is_none());
-            assert!(cache.lock().expect("cache").is_none());
-        }
     }
 }
