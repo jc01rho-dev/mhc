@@ -95,14 +95,26 @@ pub async fn complete(
     } else {
         None
     };
-    let headers = match preparation.as_ref() {
+    let transformed_headers = match preparation.as_ref() {
         Some(preparation) => Some(
             (preparation.transform_headers)(auth.auth.headers.unwrap_or_default())
                 .await
                 .map_err(|error| CompletionError(error.message))?,
         ),
-        None => auth.auth.headers,
+        None => None,
     };
+    // The runtime merges the provider's own headers back in, so one a handler removed would return
+    // (senpi#9535): hand the transformed map to the runtime as its final header stage.
+    let mut transforms = maho_ai::models::ModelsRequestTransforms::default();
+    if let Some(final_headers) = transformed_headers.as_ref() {
+        let final_headers = final_headers.clone();
+        transforms.transform_headers = Some(std::sync::Arc::new(move |_| {
+            let final_headers = final_headers.clone();
+            Box::pin(async move { final_headers })
+                as maho_ai::types::BoxFuture<'static, maho_ai::types::ProviderHeaders>
+        }));
+    }
+    let headers = transformed_headers.or(auth.auth.headers);
     let payload_transform = preparation.map(|preparation| preparation.transform_payload);
     let controller = maho_ai::utils::abort::AbortController::new();
     let _cancellation = CompletionCancellation(controller.clone());
@@ -120,6 +132,8 @@ pub async fn complete(
                 headers,
                 env: auth.env,
                 signal: Some(controller.signal()),
+                // senpi#9535: the session's cwd, as its own turns send it, for subprocess-backed providers.
+                cwd: Some(context.cwd.to_string_lossy().into_owned()),
                 ..Default::default()
             },
             extra_body: auth.extra_body,
@@ -142,7 +156,7 @@ pub async fn complete(
     }
     let stream = context
         .model_registry
-        .stream_simple(
+        .stream_simple_with_transforms(
             &request_model,
             &maho_ai::types::Context {
                 active_tool_names: None,
@@ -163,6 +177,7 @@ pub async fn complete(
                 tools: None,
             },
             Some(options),
+            transforms,
         )
         .map_err(|error| CompletionError(error.message))?;
     let result = if let Some(signal) = context.signal {

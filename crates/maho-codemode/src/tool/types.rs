@@ -201,8 +201,10 @@ pub fn create_eval_input_schema(
         deadlines.run_budget_seconds, deadlines.hard_limit_seconds
     );
     let on_timeout_description = format!(
-        "'detach' (interactive default): the call returns after {}s of the cell's own work (a host tool call in flight can hold it up to the {}s foreground window) while the cell keeps running; completion arrives as a notification. 'error' (print/json default): the call blocks until the cell settles or a deadline kills it.",
-        deadlines.detach_after_seconds, deadlines.foreground_window_seconds
+        "'detach' (interactive default): the call returns after {}s of the cell's own work (a host tool call in flight can hold it up to the {}s foreground window) while the cell keeps running; completion arrives as a notification. 'error' (print/json default): the call blocks until the cell settles or a deadline kills it, but an interactive call still detaches at the {}s window. A queued message detaches an interactive call at once.",
+        deadlines.detach_after_seconds,
+        deadlines.foreground_window_seconds,
+        deadlines.foreground_window_seconds
     );
     // Run fields are optional at the root for control calls, but required in the run branch.
     let properties = json!({

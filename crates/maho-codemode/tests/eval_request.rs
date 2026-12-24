@@ -111,23 +111,16 @@ fn timeout_defaults_follow_mode_and_override() {
     else {
         panic!("expected run");
     };
-    assert_eq!(
-        eval_timeout_behavior(&input, "tui"),
-        TimeoutBehavior::Detach
-    );
-    assert_eq!(
-        eval_timeout_behavior(&input, "print"),
-        TimeoutBehavior::Error
-    );
-    assert_eq!(
-        eval_timeout_behavior(&input, "json"),
-        TimeoutBehavior::Error
-    );
+    assert_eq!(eval_turn_hold(&input, "tui"), EvalTurnHold::Idle);
+    assert_eq!(eval_turn_hold(&input, "print"), EvalTurnHold::Settle);
+    assert_eq!(eval_turn_hold(&input, "json"), EvalTurnHold::Settle);
     input.on_timeout = Some(TimeoutBehavior::Detach);
-    assert_eq!(
-        eval_timeout_behavior(&input, "json"),
-        TimeoutBehavior::Detach
-    );
+    assert_eq!(eval_turn_hold(&input, "json"), EvalTurnHold::Idle);
+    // senpi#9412: an interactive explicit "error" waits for the whole foreground window, not for the cell.
+    input.on_timeout = Some(TimeoutBehavior::Error);
+    assert_eq!(eval_turn_hold(&input, "tui"), EvalTurnHold::Window);
+    assert_eq!(eval_turn_hold(&input, "print"), EvalTurnHold::Settle);
+    assert_eq!(eval_turn_hold(&input, "json"), EvalTurnHold::Settle);
 }
 #[test]
 fn ignores_wrong_optional_field_types() {
@@ -174,4 +167,74 @@ fn run_field_required_messages_and_validator_report_missing_fields_in_order() {
     );
     assert!(missing_run_field_errors(&json!({"action":"list"})).is_empty());
     assert!(missing_run_field_errors(&json!({"action":"peek","cell_id":"c"})).is_empty());
+}
+
+// senpi#9334: cell_id addresses a cell for peek and stop; a run never reads it, so an empty one must not
+// refuse the run.
+#[test]
+fn validator_runs_a_call_that_carries_an_empty_cell_id() {
+    use maho_ai::utils::tool_argument_validator::get_tool_argument_validator;
+    let schema = create_eval_input_schema(
+        &maho_codemode::config::settings::Languages { js: true },
+        &EvalDeadlineSeconds::default(),
+    )
+    .expect("schema");
+    register_eval_argument_validator(&schema);
+    let validate = get_tool_argument_validator(&schema).expect("registered validator");
+    for action in [json!({}), json!({"action":"run"})] {
+        let mut args = json!({"language":"js","code":"JSON.parse(\"1\")","summary":"probe"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(action.as_object().unwrap().clone());
+        args["cell_id"] = json!("");
+        assert_eq!(validate(&args), Ok(()), "{args}");
+    }
+    // The shape seen in the field: every optional field filled, cell_id empty.
+    assert!(
+        validate(&json!({
+            "code": "JSON.parse(\"1\")",
+            "summary": "probe",
+            "timeout": 300,
+            "on_timeout": "error",
+            "reset": false,
+            "cell_id": "",
+            "language": "js"
+        }))
+        .is_ok()
+    );
+    // peek and stop need the id, so an empty one is still refused there.
+    for value in [
+        json!({"action":"peek","cell_id":""}),
+        json!({"action":"stop","cell_id":""}),
+    ] {
+        assert!(validate(&value).is_err(), "{value}");
+    }
+    // A dropped cell_id stands only for a run that validates; this one reports what the caller sent.
+    let errors = validate(&json!({
+        "language": "js",
+        "code": "probe",
+        "summary": "probe",
+        "timeout": "abc",
+        "cell_id": ""
+    }))
+    .expect_err("invalid timeout still fails");
+    let paths: Vec<String> = errors
+        .iter()
+        .map(|error| {
+            format!(
+                "{}:{}:{}",
+                error.instance_path,
+                error.keyword,
+                error.message.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    assert!(
+        errors.iter().any(|error| error.instance_path == "/timeout"),
+        "{paths:?}"
+    );
+    assert!(
+        errors.iter().any(|error| error.instance_path == "/cell_id"),
+        "the caller's own arguments are reported: {paths:?}"
+    );
 }

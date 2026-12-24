@@ -174,6 +174,7 @@ type SentRequests = Arc<
         Vec<(
             String,
             Option<std::collections::BTreeMap<String, Option<String>>>,
+            Option<String>,
         )>,
     >,
 >;
@@ -221,9 +222,11 @@ impl maho_ai::types::ProviderStreams for HookedApi {
                 sink.fail(maho_ai::utils::event_stream::StreamError::new(error));
                 return;
             }
-            sent.lock()
-                .expect("sent requests")
-                .push((model.id.clone(), options.stream.request.headers.clone()));
+            sent.lock().expect("sent requests").push((
+                model.id.clone(),
+                options.stream.request.headers.clone(),
+                options.stream.request.cwd.clone(),
+            ));
             let message = maho_ai::providers::faux::faux_assistant_message(
                 "answered by the provider",
                 Default::default(),
@@ -248,6 +251,16 @@ struct HookHarness {
 }
 
 async fn hooked_session(tag: &str, refuse: bool) -> HookHarness {
+    hooked_session_with_provider_header(tag, refuse, false).await
+}
+
+/// `remove_provider_header`: the provider's own config carries `x-provider`, and a `before_provider_headers`
+/// handler removes it, as senpi#9535's regression covers.
+async fn hooked_session_with_provider_header(
+    tag: &str,
+    refuse: bool,
+    remove_provider_header: bool,
+) -> HookHarness {
     let dir = tempfile::tempdir().expect("isolated SDK");
     let cwd = dir.path().to_string_lossy().into_owned();
     let api = format!("codemode-hook-api-{tag}");
@@ -280,6 +293,14 @@ async fn hooked_session(tag: &str, refuse: bool) -> HookHarness {
                     )),
                     api: Some(api),
                     base_url: Some("https://example.invalid/v1".into()),
+                    headers: remove_provider_header.then(|| {
+                        std::collections::BTreeMap::from([(
+                            "x-provider".to_owned(),
+                            maho_core::config_reference_resolver::ConfigValue::String(
+                                "configured".into(),
+                            ),
+                        )])
+                    }),
                     models: Some(vec![maho_core::model_config_schema::ModelsJsonModel {
                         id: "second".into(),
                         name: Some("second".into()),
@@ -353,6 +374,9 @@ async fn hooked_session(tag: &str, refuse: bool) -> HookHarness {
                         else {
                             panic!("headers event");
                         };
+                        if remove_provider_header {
+                            headers.remove("x-provider");
+                        }
                         headers.insert("x-prepared".into(), Some("1".into()));
                         Ok(maho_ext_api::EventResult::None)
                     })
@@ -451,5 +475,52 @@ async fn completion_request_headers_pass_the_session_header_transform() {
         harness.seen.lock().expect("seen models").as_slice(),
         [format!("{}/second", harness.provider)]
     );
+    harness.session.dispose().await;
+}
+
+// senpi#9535: the runtime merges the provider's own headers back in, so completion() hands it the header map
+// its `before_provider_headers` handler produced as the runtime's last header stage.
+#[tokio::test]
+async fn completion_does_not_restore_a_header_the_session_transform_removed() {
+    let harness = hooked_session_with_provider_header("removed-header", false, true).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        maho_cli::cli::codemode_services::complete(completion_request(), harness.context.clone()),
+    )
+    .await
+    .expect("bounded completion")
+    .expect("completion completes");
+    assert_eq!(result["text"], "answered by the provider");
+    let sent = harness.sent.lock().expect("sent requests").clone();
+    assert_eq!(sent.len(), 1);
+    let headers = sent[0].1.clone().expect("headers recorded");
+    assert_eq!(
+        headers.get("x-prepared").and_then(|value| value.as_deref()),
+        Some("1")
+    );
+    assert_eq!(
+        headers.get("x-provider"),
+        None,
+        "a removed header must not return from the provider config: {headers:?}"
+    );
+    harness.session.dispose().await;
+}
+
+// senpi#9535: completion() sends the session's cwd, as the session's own turns do, for subprocess-backed providers.
+#[tokio::test]
+async fn completion_sends_the_session_cwd() {
+    let harness = hooked_session("cwd", false).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        maho_cli::cli::codemode_services::complete(completion_request(), harness.context.clone()),
+    )
+    .await
+    .expect("bounded completion")
+    .expect("completion completes");
+    assert_eq!(result["text"], "answered by the provider");
+    let sent = harness.sent.lock().expect("sent requests").clone();
+    assert_eq!(sent.len(), 1);
+    let expected = harness.context.cwd.to_string_lossy().into_owned();
+    assert_eq!(sent[0].2.as_deref(), Some(expected.as_str()));
     harness.session.dispose().await;
 }
