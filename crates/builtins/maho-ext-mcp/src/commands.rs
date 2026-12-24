@@ -296,22 +296,24 @@ async fn add_server(args: &[String], ctx: &ExtensionContext, host: &McpCommandHo
         return;
     }
     let server = parse_server_config(endpoint);
-    let confirmed = ui
+    if !ui
         .confirm(
             "Add MCP server?",
             &format!("{name}: {}", endpoint.join(" ")),
             Default::default(),
         )
-        .await;
-    if is_session_gone(ctx.session_manager.as_ref()) {
+        .await
+    {
+        if !is_session_gone(ctx.session_manager.as_ref()) {
+            ui.notify("MCP add cancelled", NotificationType::Warning);
+        }
         return;
     }
-    if !confirmed {
-        ui.notify("MCP add cancelled", NotificationType::Warning);
-        return;
-    }
+    // A confirmed add is saved even if the session was replaced meanwhile; only the notices are dropped.
     if let Err(error) = crate::config_edit::add_global_mcp_server(&ctx.agent_dir, name, &server) {
-        ui.notify(&redact(&error.to_string()), NotificationType::Error);
+        if !is_session_gone(ctx.session_manager.as_ref()) {
+            ui.notify(&redact(&error.to_string()), NotificationType::Error);
+        }
         return;
     }
     let mut service = host.service.lock().await;
