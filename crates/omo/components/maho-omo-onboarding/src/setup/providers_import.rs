@@ -22,14 +22,18 @@ pub struct ModelsTarget {
 // The engine strips comments before parsing models.json, so a commented file is read the same way.
 // `providers` must be an object; a file where it is not is left alone.
 fn read_models_target(path: &Path) -> ModelsTarget {
-    let Ok(bytes) = std::fs::read_to_string(path) else {
-        let mut document = Map::new();
-        document.insert("providers".into(), Value::Object(Map::new()));
-        return ModelsTarget {
-            document,
-            bytes: None,
-            malformed: false,
-        };
+    let bytes = match maho_support::read_text(path) {
+        Ok(bytes) => bytes,
+        // Only a missing file is an empty one; anything else must not be replaced.
+        Err(error) => {
+            let mut document = Map::new();
+            document.insert("providers".into(), Value::Object(Map::new()));
+            return ModelsTarget {
+                document,
+                bytes: None,
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+            };
+        }
     };
     match parse_jsonc(&bytes) {
         Ok(Value::Object(mut document)) => {
@@ -204,14 +208,9 @@ fn write_models(
     }
     next.insert("providers".into(), Value::Object(providers));
     // A models.json symlinked from a dotfiles checkout is written through the link.
-    let destination = if target.bytes.is_some() {
-        std::fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
-    };
     // Provider headers can carry tokens, so this file gets the same 0600 the auth store does.
     let text = serde_json::to_string_pretty(&Value::Object(next)).map_err(std::io::Error::other)?;
-    super::write_private(&destination, format!("{text}\n").as_bytes())
+    super::write_private(path, format!("{text}\n").as_bytes())
 }
 
 /// `source` is `planOpencodeProviders`' result, classified against the engine's files. Read-only.

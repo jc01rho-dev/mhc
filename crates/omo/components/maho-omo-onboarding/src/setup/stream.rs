@@ -252,7 +252,7 @@ fn resolve(path: &Path) -> String {
 // Every plan holds the bytes its target had when it was read. A target whose content no longer
 // matches counts as stale; an absent file is its own expected state.
 fn stale_target(path: &Path, expected: Option<&str>) -> bool {
-    std::fs::read_to_string(path).ok().as_deref() != expected
+    maho_support::read_text(path).ok().as_deref() != expected
 }
 
 impl CollectedPlans {

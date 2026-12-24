@@ -64,11 +64,16 @@ fn selection_index(answer: &str, len: usize) -> Option<usize> {
     usize::try_from(index).ok().filter(|index| *index < len)
 }
 
-fn load_auth() -> Map<String, Value> {
-    let Ok(raw) = std::fs::read_to_string(AUTH_FILE) else {
-        return Map::new();
+/// The stored credentials, empty when there is no file. A file that cannot be read or parsed is an
+/// error: taken for an empty one, the next save would replace it.
+fn load_auth(path: &std::path::Path) -> anyhow::Result<Map<String, Value>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => anyhow::bail!("Could not read {}: {error}", path.display()),
     };
-    serde_json::from_str::<Map<String, Value>>(&raw).unwrap_or_default()
+    serde_json::from_str(&raw)
+        .map_err(|_| anyhow::anyhow!("{} is not a JSON object", path.display()))
 }
 
 fn save_auth(auth: &Map<String, Value>) -> anyhow::Result<()> {
@@ -238,13 +243,15 @@ async fn login(provider_id: &str) -> anyhow::Result<()> {
     let oauth = load_builtin_oauth(provider_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider_id}"))?;
+    // Before the sign-in, whose result could not be saved over a damaged file.
+    load_auth(std::path::Path::new(AUTH_FILE))?;
     let mut interaction =
         ProviderAuthInteraction::new(AbortController::new().signal(), Arc::new(CliInteraction));
     if let Ok(device_id) = get_or_create_device_id() {
         interaction = interaction.with_device_id(device_id);
     }
     let credential = oauth.login(&interaction).await?;
-    let mut auth = load_auth();
+    let mut auth = load_auth(std::path::Path::new(AUTH_FILE))?;
     auth.insert(
         provider_id.to_owned(),
         serde_json::to_value(Credential::OAuth(credential))?,
@@ -306,6 +313,19 @@ pub async fn main(args: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_auth_file_is_an_empty_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        assert!(load_auth(&path).expect("missing").is_empty());
+        for damaged in [b"{\"a\":\"\xff\"}".as_slice(), b"{\"a\":", b"[]"] {
+            std::fs::write(&path, damaged).expect("write");
+            load_auth(&path).expect_err("damaged");
+        }
+        std::fs::write(&path, "{\"a\":1}").expect("write");
+        assert_eq!(load_auth(&path).expect("read").len(), 1);
+    }
 
     #[test]
     fn selection_follows_js_parse_int_and_rejects_out_of_range() {

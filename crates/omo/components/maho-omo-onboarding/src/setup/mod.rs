@@ -89,30 +89,10 @@ pub(crate) fn list(label: &str, ids: &[String]) -> String {
     )
 }
 
-/// Writes `bytes` to `path` through a sibling temporary file renamed over it (mode 0600 on Unix).
+/// Replaces `path` with `bytes` (mode 0600 on Unix, from the creation of the staged file on); a
+/// symlink stays a link.
 pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary =
-        std::path::PathBuf::from(format!("{}.tmp-{}", path.display(), std::process::id()));
-    let result = (|| {
-        std::fs::write(&temporary, bytes)?;
-        set_private(&temporary)?;
-        std::fs::rename(&temporary, path)
-    })();
-    if temporary.exists() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(unix)]
-pub(crate) fn set_private(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_private(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+    maho_support::replace_file(path, bytes, Some(0o600))
 }
 
 /// `mkdirSync(dir, { recursive: true, mode: 0o700 })`.

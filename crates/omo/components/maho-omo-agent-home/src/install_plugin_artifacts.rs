@@ -335,7 +335,7 @@ pub fn install_plugin_settings(
     agent_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     validate_required_plugin_artifacts(plugin_path)?;
-    let mut settings: serde_json::Value = match fs::read_to_string(settings_path) {
+    let mut settings: serde_json::Value = match maho_support::read_text(settings_path) {
         Ok(raw) => serde_json::from_str(&raw)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => return Err(error.into()),
@@ -385,12 +385,8 @@ pub fn install_plugin_settings(
     } else {
         fs::write(&backup, "{}\n")?;
     }
-    let temp = settings_path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(
-        &temp,
-        format!("{}\n", serde_json::to_string_pretty(&settings)?),
-    )?;
-    fs::rename(temp, settings_path)?;
+    let text = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+    maho_support::replace_file(settings_path, text.as_bytes(), None)?;
     Ok(backup)
 }
 
@@ -443,7 +439,7 @@ pub fn run_plugin_installer(
 pub fn run_plugin_uninstaller(
     options: &PluginInstallerOptions<'_>,
 ) -> Result<PluginInstallResult, Box<dyn std::error::Error + Send + Sync>> {
-    let mut settings: serde_json::Value = match fs::read_to_string(options.settings_path) {
+    let mut settings: serde_json::Value = match maho_support::read_text(options.settings_path) {
         Ok(raw) => serde_json::from_str(&raw)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => return Err(error.into()),
@@ -485,14 +481,8 @@ pub fn run_plugin_uninstaller(
     } else {
         fs::write(&backup_path, "{}\n")?;
     }
-    let temp = options
-        .settings_path
-        .with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(
-        &temp,
-        format!("{}\n", serde_json::to_string_pretty(&settings)?),
-    )?;
-    fs::rename(temp, options.settings_path)?;
+    let text = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+    maho_support::replace_file(options.settings_path, text.as_bytes(), None)?;
     uninstall_local_launcher(options.home_dir)?;
     let launchers_left_alone = left_alone_report(options.home_dir, options.platform);
     Ok(PluginInstallResult {
@@ -667,6 +657,44 @@ mod tests {
             validate_required_plugin_artifacts(temp.path()),
             Err(PluginArtifactError::MissingArtifact(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstalling_keeps_a_linked_utf16_settings_file_and_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let target = temp.path().join("dotfiles.json");
+        let settings = temp.path().join("settings.json");
+        let plugin = temp.path().join("plugin");
+        let text = serde_json::json!({"theme": "dark", "packages": [plugin.to_string_lossy()]});
+        let utf16: Vec<u8> = format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&target, utf16).expect("write settings");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("mode");
+        std::os::unix::fs::symlink(&target, &settings).expect("link");
+        run_plugin_uninstaller(&PluginInstallerOptions {
+            settings_path: &settings,
+            plugin_path: &plugin,
+            repo_root: temp.path(),
+            agent_dir: temp.path(),
+            home_dir: temp.path(),
+            cli_path: &temp.path().join("cli.js"),
+            version: None,
+            platform: "linux",
+        })
+        .expect("uninstall");
+        assert_eq!(fs::read_link(&settings).expect("still a link"), target);
+        let mode = fs::metadata(&target).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).expect("read")).expect("UTF-8 JSON");
+        assert_eq!(
+            written,
+            serde_json::json!({"theme": "dark", "packages": []})
+        );
     }
 
     #[test]
