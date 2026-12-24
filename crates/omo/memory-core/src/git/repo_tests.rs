@@ -420,6 +420,45 @@ fn line_ending_repair_restores_only_index_equivalent_copies() {
 }
 
 #[test]
+fn memory_git_ignores_an_inherited_repository_and_pins_line_endings() {
+    const STORE: &str = "MAHO_TEST_INHERITED_GIT_STORE";
+    let author = GitCommitAuthor {
+        agent_id: "agent-one".into(),
+        author_name: "Author".into(),
+        author_email: None,
+    };
+    if let Some(dir) = std::env::var_os(STORE) {
+        let repo = GitMemoryRepo::open(std::path::PathBuf::from(dir), "agent-one").unwrap();
+        repo.init(None).unwrap();
+        fs::write(repo.dir.join("one.md"), "one\n").unwrap();
+        repo.commit_write(&["one.md"], "note", &author).unwrap();
+        assert_eq!(repo.config_get("core.eol").unwrap().as_deref(), Some("lf"));
+        return;
+    }
+    // The inherited variables are set on a child process: this process's environment is shared.
+    let (_temp, decoy) = create_repo();
+    decoy.init(None).unwrap();
+    let before = decoy.head().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path().join("repo");
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "git::repo_tests::memory_git_ignores_an_inherited_repository_and_pins_line_endings",
+        ])
+        .env(STORE, &dir)
+        .env("GIT_DIR", decoy.dir.join(".git"))
+        .env("GIT_INDEX_FILE", decoy.dir.join(".git/index"))
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(decoy.head().unwrap(), before);
+    assert!(dir.join(".git").is_dir());
+}
+
+#[test]
 fn commit_times_ignore_follow_and_signature_settings() {
     let (_temp, repo) = create_repo();
     repo.init(None).unwrap();

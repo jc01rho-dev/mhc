@@ -30,10 +30,22 @@ pub fn ensure_repo_config_defaults(
             set(key, value)?;
         }
     }
-    if get("core.autocrlf")?.as_deref() != Some("false")
-        && restore_converted_checkouts(dir, run).unwrap_or(false)
-    {
-        set("core.autocrlf", "false")?;
+    let mut unpinned = Vec::new();
+    for (key, value) in LINE_ENDING_PINS {
+        if get(key)?.as_deref() != Some(value) {
+            unpinned.push((key, value));
+        }
+    }
+    if !unpinned.is_empty() {
+        // Restore first: the pin is what records that this checkout was looked at.
+        warn_unrestored(dir, restore_converted_checkouts(dir, run));
+        for (key, value) in unpinned {
+            // Memory git passes both settings itself, so a store that cannot be pinned now opens
+            // all the same and the next open tries again.
+            if let Err(error) = set(key, value) {
+                eprintln!("memory: {key} is not pinned in {}: {error}", dir.display());
+            }
+        }
     }
     // omo#15455 (S22): a repository created before the store was owner-only may hold files and
     // directories that others can read (git objects, hooks, notes). One walk drops those bits; an
@@ -43,6 +55,48 @@ pub fn ensure_repo_config_defaults(
         set(OWNER_ONLY_KEY, "1")?;
     }
     Ok(())
+}
+
+/// For a git the owner or an agent runs in the store by hand.
+const LINE_ENDING_PINS: [(&str, &str); 2] = [("core.autocrlf", "false"), ("core.eol", "lf")];
+
+/// The store whose writer lock is `lock_path` (`<identity>/runtime/locks/<writer lock>` guards
+/// `<identity>/repo`), or `None` for any other lock.
+fn store_of_writer_lock(lock_path: &Path) -> Option<std::path::PathBuf> {
+    let locks = lock_path.parent()?;
+    if lock_path != crate::locks::memory_writer_lock_path(locks) {
+        return None;
+    }
+    let repo = locks.parent()?.parent()?.join("repo");
+    repo.join(".git").is_dir().then_some(repo)
+}
+
+/// Undoes converted line endings once the writer lock at `lock_path` is held, so every writer reads
+/// and commits the committed text. A no-op for any other lock.
+pub(crate) fn restore_line_endings_under_writer_lock(lock_path: &Path) {
+    let Some(repo) = store_of_writer_lock(lock_path) else {
+        return;
+    };
+    let exec = super::exec::system_git_exec();
+    let run = |argv: &[String], stdin: Option<&[u8]>| {
+        let options = super::exec::GitExecOptions {
+            cwd: repo.clone(),
+            timeout_ms: 30_000,
+            stdin: stdin.map(<[u8]>::to_vec),
+            ..Default::default()
+        };
+        exec.run(argv, &options).map_err(GitError::Io)
+    };
+    warn_unrestored(&repo, restore_converted_checkouts(&repo, &run));
+}
+
+/// A file that cannot be restored stays as it is and holds nothing else back.
+fn warn_unrestored(dir: &Path, restored: Result<bool, GitError>) {
+    match restored {
+        Ok(true) => {}
+        Ok(false) => eprintln!("memory line endings: {} is not restored", dir.display()),
+        Err(error) => eprintln!("memory line endings: {}: {error}", dir.display()),
+    }
 }
 
 /// Drops every group/other bit under `path`, never following a symlink.
@@ -80,6 +134,7 @@ pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool,
     if listing.code != 0 {
         return Ok(false);
     }
+    let mut complete = true;
     for record in listing.stdout.split('\0') {
         let Some((eol, path)) = record.split_once('\t') else {
             continue;
@@ -102,19 +157,27 @@ pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool,
                 "{}.omo-eol.tmp",
                 target.file_name().unwrap_or_default().to_string_lossy()
             ));
-            std::fs::write(&temporary, &bytes)?;
-            std::fs::set_permissions(&temporary, permissions)?;
-            if let Err(error) = std::fs::rename(&temporary, &target) {
+            let replaced = std::fs::write(&temporary, &bytes)
+                .and_then(|()| std::fs::set_permissions(&temporary, permissions))
+                .and_then(|()| {
+                    // Not over an edit saved since the file was read.
+                    if std::fs::read(&target)? == copy {
+                        std::fs::rename(&temporary, &target)
+                    } else {
+                        std::fs::remove_file(&temporary)
+                    }
+                });
+            if replaced.is_err() {
+                // Best effort: the error that matters is the one returned.
                 let _ = std::fs::remove_file(&temporary);
-                return Err(error);
             }
-            Ok(())
+            replaced
         };
         if repair().is_err() {
-            return Ok(false);
+            complete = false;
         }
     }
-    reindex_unchanged_copies(dir, run)
+    Ok(reindex_unchanged_copies(dir, run)? && complete)
 }
 
 fn reindex_unchanged_copies(dir: &Path, run: &Runner<'_>) -> Result<bool, GitError> {

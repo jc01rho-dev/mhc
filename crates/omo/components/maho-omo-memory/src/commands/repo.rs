@@ -40,7 +40,9 @@ pub fn run_git(
 ) -> std::io::Result<GitExecResult> {
     let exec: Arc<dyn GitExec> = deps.exec.clone().unwrap_or_else(system_git_exec);
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(name, _)| !maho_support::is_repository_env(name))
+        .collect();
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     exec.run(
         &argv,
