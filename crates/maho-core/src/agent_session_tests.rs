@@ -33643,6 +33643,80 @@ mod boundary_context_roles {
     }
 
     #[tokio::test]
+    async fn a_settle_handler_gets_the_outcome_without_a_copy_of_the_conversation() {
+        let session = retry_session(
+            vec![maho_ai::providers::faux::faux_assistant_message(
+                "the whole answer",
+                Default::default(),
+            )],
+            0,
+        );
+        type Settle = (Value, Vec<Value>);
+        let seen: Arc<Mutex<Vec<Settle>>> = Arc::default();
+        let observed = seen.clone();
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:settle-payload>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentBeforeSettle,
+            vec![Arc::new(move |event, ctx| {
+                if let maho_ext_api::ExtensionEvent::AgentBeforeSettle { context, .. } = event {
+                    // The conversation is still there for a handler that asks for it.
+                    let branch = ctx
+                        .session_manager
+                        .get_branch()
+                        .into_iter()
+                        .map(|entry| entry.data)
+                        .collect();
+                    lock(&observed).push((context.clone(), branch));
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("the whole question", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        let seen = std::mem::take(&mut *lock(&seen));
+        assert_eq!(seen.len(), 1);
+        let (payload, branch) = &seen[0];
+        assert_eq!(
+            *payload,
+            json!({ "outcome": "completed", "canContinue": false, "pendingMessages": [] })
+        );
+        assert!(
+            session
+                .with_session_manager(|manager| manager.current_branch())
+                .starts_with(branch)
+        );
+        assert!(
+            branch
+                .iter()
+                .any(|entry| entry["message"]["role"] == "user")
+        );
+        assert!(
+            branch
+                .iter()
+                .any(|entry| entry["message"]["role"] == "assistant")
+        );
+        assert!(!session.with_session_manager(|manager| manager.has_materialized_view()));
+        session.dispose().await;
+    }
+
+    #[tokio::test]
     async fn the_boundary_check_reads_roles_and_queued_input_of_the_session_context() {
         let session = test_session();
         assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));

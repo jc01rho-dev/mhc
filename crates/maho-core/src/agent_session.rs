@@ -14995,26 +14995,21 @@ impl AgentSession {
                 continue;
             }
             if self.agent.signal().is_none() {
-                let messages = self.messages();
                 let outcome = if self.state().user_aborted {
                     "aborted"
-                } else if messages
-                    .iter()
-                    .rev()
-                    .find_map(AgentMessage::as_assistant)
-                    .is_some_and(|message| {
-                        matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
-                    })
-                {
+                } else if self.last_runtime_assistant().is_some_and(|message| {
+                    matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+                }) {
                     "error"
                 } else {
                     "completed"
                 };
                 let can_continue =
                     self.session_can_continue(ContinuationBoundary::AgentBeforeSettle);
-                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the whole settle payload
-                // before emitting; the branch copy and the JSON tree are only read by a handler, so
-                // they are built when a runner receives the event.
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream's settle payload also holds the
+                // context entries and messages. Here they would be two JSON copies of the
+                // conversation on every turn; a handler reads what it needs from
+                // `ctx.session_manager` instead.
                 let should_continue = self
                     .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
                         maho_ext_api::ExtensionEvent::AgentBeforeSettle {
@@ -15023,9 +15018,6 @@ impl AgentSession {
                             context: json!({
                                 "outcome": outcome,
                                 "canContinue": can_continue,
-                                "contextEntries": self
-                                    .with_session_manager(|manager| manager.branch(None)),
-                                "contextMessages": messages,
                                 "pendingMessages": [],
                             }),
                         }
