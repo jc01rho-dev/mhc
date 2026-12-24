@@ -22,7 +22,7 @@ use maho_ext_host::loader::{LoadExtensionsResult, NativeExtensionFactory, load_e
 pub const GLOBAL_DEFAULT_EXTENSION_IDS: [&str; 4] = ["diff", "files", "prompt-url-widget", "tps"];
 
 /// Builtin order, with search fallback routing before provider payload injection.
-pub const BUILTIN_EXTENSION_IDS: [&str; 52] = [
+pub const BUILTIN_EXTENSION_IDS: [&str; 53] = [
     "loop-guard",
     "moved-path-guard",
     "kill-guard",
@@ -46,6 +46,7 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 52] = [
     "recommended-models",
     "bash-timeout",
     "terminal",
+    "slow-command-reminder",
     "tool-pair-guard",
     "compaction",
     "history-search",
@@ -143,6 +144,9 @@ fn bash_timeout() -> Box<dyn Extension> {
 }
 fn terminal() -> Box<dyn Extension> {
     Box::new(maho_ext_terminal::TerminalExtension)
+}
+fn slow_command_reminder() -> Box<dyn Extension> {
+    Box::new(maho_ext_slow_command_reminder::SlowCommandReminderExtension)
 }
 fn tool_pair_guard() -> Box<dyn Extension> {
     Box::new(maho_ext_tool_pair_guard::ToolPairGuard)
@@ -332,6 +336,11 @@ static BUILTIN_FACTORIES: [NativeExtension; 34] = [
         id: "terminal",
         crate_name: "maho-ext-terminal",
         factory: terminal,
+    },
+    NativeExtension {
+        id: "slow-command-reminder",
+        crate_name: "maho-ext-slow-command-reminder",
+        factory: slow_command_reminder,
     },
     NativeExtension {
         id: "tool-pair-guard",

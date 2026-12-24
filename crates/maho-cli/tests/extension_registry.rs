@@ -11,13 +11,13 @@ use maho_cli::cli::extension_registry::{
 fn pinned_builtin_order_matches_upstream() {
     // senpi src/core/extensions/builtin/index.ts at v2026.10.27-2 adds schedule, html-render and
     // vertex-model-garden; `stop` (senpi#7084) comes after goal, before loop.
-    assert_eq!(BUILTIN_EXTENSION_IDS.len(), 52);
+    assert_eq!(BUILTIN_EXTENSION_IDS.len(), 53);
     let unique: BTreeSet<&str> = BUILTIN_EXTENSION_IDS.iter().copied().collect();
-    assert_eq!(unique.len(), 52);
+    assert_eq!(unique.len(), 53);
     assert_eq!(BUILTIN_EXTENSION_IDS[0], "loop-guard");
     assert_eq!(BUILTIN_EXTENSION_IDS[1], "moved-path-guard");
     assert_eq!(BUILTIN_EXTENSION_IDS[2], "kill-guard");
-    assert_eq!(BUILTIN_EXTENSION_IDS[51], "mcp");
+    assert_eq!(BUILTIN_EXTENSION_IDS[52], "mcp");
     assert_eq!(
         GLOBAL_DEFAULT_EXTENSION_IDS,
         ["diff", "files", "prompt-url-widget", "tps"]

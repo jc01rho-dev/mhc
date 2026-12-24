@@ -648,7 +648,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         None,
         |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
         "anthropic",
-        "claude-opus-4-8",
+        "claude-opus-5-6",
         true,
     );
     let session_id = session.session_id();
@@ -676,7 +676,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         AuthLifecycleEvent::LoginCompleted { provider_name, method: maho_interactive::login_outcome::LoginMethod::ApiKey, outcome: AuthLifecycleOutcome::Success } if provider_name == "anthropic")
     );
     assert_eq!(session.model().provider, "anthropic");
-    assert_eq!(session.model().id, "claude-opus-4-8");
+    assert_eq!(session.model().id, "claude-opus-5-6");
     assert_eq!(session.session_id(), session_id);
     assert!(matches!(
         next_auth_lifecycle_event(&mut mode, &mut events, |event| matches!(
@@ -691,7 +691,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         }
     ));
     assert_eq!(session.model().provider, "anthropic");
-    assert_eq!(session.model().id, "claude-opus-4-8");
+    assert_eq!(session.model().id, "claude-opus-5-6");
     assert_eq!(session.session_id(), session_id);
 }
 
