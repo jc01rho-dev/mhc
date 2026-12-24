@@ -201,6 +201,64 @@ async fn extension_shortcuts_skip_reserved_builtins_and_keep_free_keys() {
     assert!(session.extension_shortcut_context().await.is_some());
 }
 
+/// Appends a history whose compaction trims the resident mirror after the session navigated away from a branch, and
+/// returns the root-to-leaf entry ids of the branch it stayed on.
+fn append_compacted_history_with_an_abandoned_branch(manager: &mut SessionManager) -> Vec<String> {
+    fn append(manager: &mut SessionManager, role: &str) -> String {
+        let entry = manager
+            .append_message(serde_json::json!({ "role": role, "content": [], "timestamp": 1 }));
+        entry["id"].as_str().expect("entry id").to_owned()
+    }
+    let before = append(manager, "user");
+    let reply = append(manager, "assistant");
+    append(manager, "user");
+    manager.set_leaf(Some(&reply)).expect("rewind");
+    let kept = append(manager, "user");
+    let answer = append(manager, "assistant");
+    let compaction = manager.append_compaction("digest", &kept, 10, None, None, None);
+    let compaction = compaction["id"].as_str().expect("compaction id").to_owned();
+    vec![before, reply, kept, answer, compaction]
+}
+
+#[tokio::test]
+async fn extension_session_views_read_the_full_branch_across_a_compaction() {
+    // Given
+    use maho_ext_api::SessionManager as _;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir");
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    let expected =
+        session.with_session_manager_mut(append_compacted_history_with_an_abandoned_branch);
+    let bound = SessionContextManager::new(&session);
+    let weak = ExtensionSessionManagerView {
+        session: Arc::downgrade(&session.inner),
+        id: session.session_id(),
+        file: None,
+    };
+    let sdk = crate::sdk::extension_context::create(&session);
+    let views: [(&str, &dyn maho_ext_api::SessionManager); 3] = [
+        ("bound", &bound),
+        ("weak", &weak),
+        ("sdk", sdk.session_manager.as_ref()),
+    ];
+    for (name, view) in views {
+        // When
+        let trimmed = view.get_branch();
+        let full: Vec<String> = view
+            .get_full_branch()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        // Then
+        assert!(
+            !trimmed.iter().any(|entry| entry.id == expected[0]),
+            "{name}: the compaction trimmed the resident branch"
+        );
+        assert_eq!(full, expected, "{name}");
+    }
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn extension_session_views_project_cached_usage_totals() {
     // Given
