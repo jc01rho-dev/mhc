@@ -23,14 +23,14 @@ pub enum ForcedToolChoiceRecoveryDecision {
 
 static RATE_LIMIT_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)rate.?limit|(?:^429(?=\s+\{)|(?:\bHTTP/1\.[01]\s+|\bHTTP\s+|\bstatus(?:\s+code)?\s+|\berror\s+|\bcode\s+)429\b)|too many requests|resource.?exhausted",
+        r"(?i)rate.?limit|(?:^429\s+\{|(?:\bHTTP/1\.[01]\s+|\bHTTP\s+|\bstatus(?:\s+code)?\s+|\berror\s+|\bcode\s+)429\b)|too many requests|resource.?exhausted",
     )
     .unwrap_or_else(|error| panic!("{error}"))
 });
 
 static AUTH_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:authentication_error|invalid_api_key|permission_error|unauthorized)\b|invalid\s+api\s+key|(?:^40[13](?=\s+\{)|(?:\bHTTP/1\.[01]\s+|\bHTTP\s+|\bstatus(?:\s+code)?\s+|\berror\s+|\bcode\s+)40[13]\b)",
+        r"(?i)\b(?:authentication_error|invalid_api_key|permission_error|unauthorized)\b|invalid\s+api\s+key|(?:^40[13]\s+\{|(?:\bHTTP/1\.[01]\s+|\bHTTP\s+|\bstatus(?:\s+code)?\s+|\berror\s+|\bcode\s+)40[13]\b)",
     )
     .unwrap_or_else(|error| panic!("{error}"))
 });
@@ -355,5 +355,19 @@ mod tests {
             pending.decide(&failure_message(None), Some(&model), false),
             ForcedToolChoiceRecoveryDecision::Recover
         );
+    }
+
+    #[test]
+    fn a_leading_status_counts_only_before_a_json_body() {
+        for text in ["429 {\"error\":{}}", "HTTP 429", "status code 429"] {
+            assert!(RATE_LIMIT_ERROR_PATTERN.is_match(text), "{text}");
+        }
+        for text in ["401 {\"error\":{}}", "403 {}", "HTTP/1.1 403"] {
+            assert!(AUTH_ERROR_PATTERN.is_match(text), "{text}");
+        }
+        for text in ["429 tokens were sent", "401 lines", "line 403"] {
+            assert!(!RATE_LIMIT_ERROR_PATTERN.is_match(text), "{text}");
+            assert!(!AUTH_ERROR_PATTERN.is_match(text), "{text}");
+        }
     }
 }
