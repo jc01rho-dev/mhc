@@ -20545,9 +20545,9 @@ impl AgentSession {
     }
 
     /// senpi `_withFallbackModels` (senpi#9308): runs a request outside the session's turns - a compaction, a
-    /// branch summary or a session title - on `model`, then on its fallback models while it fails. An abort,
-    /// an overflow and a failure the session's own reasons exclude never move on. The last model's error is
-    /// the one returned.
+    /// branch summary or a session title - on `model`, then on its fallback models while it fails. An abort
+    /// and an exhausted overflow never move on. The last model's error is the one returned. senpi's
+    /// `permitsFallback` is not here: this port has no session `retryReasons` for it to judge by.
     async fn with_fallback_models<T, F, Fut>(
         &self,
         model: &Model,
