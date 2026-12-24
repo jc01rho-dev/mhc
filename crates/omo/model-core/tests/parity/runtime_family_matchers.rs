@@ -139,7 +139,7 @@ fn family_versions_sort_numerically_and_never_cross_providers() {
         "other/claude-opus-9-0",
     ]);
     assert_eq!(
-        newest_family_model_on_provider("claude-opus-5-5", "anthropic", &available).as_deref(),
+        newest_family_model_on_provider("claude-opus-5-6", "anthropic", &available).as_deref(),
         Some("anthropic/claude-opus-5-10")
     );
 }
@@ -147,11 +147,11 @@ fn family_versions_sort_numerically_and_never_cross_providers() {
 #[test]
 fn family_selection_accepts_a_btree_set_from_external_callers() {
     let available = BTreeSet::from([
-        "anthropic/claude-opus-5-5".to_string(),
         "anthropic/claude-opus-5-6".to_string(),
+        "anthropic/claude-opus-5-7".to_string(),
     ]);
     assert_eq!(
-        newest_family_model_on_provider("claude-opus-5-5", "anthropic", &available).as_deref(),
-        Some("anthropic/claude-opus-5-6")
+        newest_family_model_on_provider("claude-opus-5-6", "anthropic", &available).as_deref(),
+        Some("anthropic/claude-opus-5-7")
     );
 }

@@ -105,7 +105,7 @@ mod tests {
     fn anthropic_provider_override_does_not_rewrite_explicit_providers() {
         for (input, provider, model) in [
             ("sonnet", "kiro", "claude-sonnet-5-5"),
-            ("opus", "kiro", "claude-opus-5-5"),
+            ("opus", "kiro", "claude-opus-5-6"),
             ("haiku", "kiro", "claude-haiku-5-5"),
             ("claude-sonnet-5-5", "kiro", "claude-sonnet-5-5"),
             (

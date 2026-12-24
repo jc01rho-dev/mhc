@@ -345,12 +345,20 @@ fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[4],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[5],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[6],
         entry(
             &["google", "google-vertex", "opencode"],
             "gemini-4-argon",
@@ -358,15 +366,15 @@ fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6
         )
     );
     assert_eq!(
-        chain[6],
+        chain[7],
         entry(
             &["google", "github-copilot", "opencode"],
             "gemini-3.1-pro",
             Some("high")
         )
     );
-    assert_eq!(chain[7], entry(&["opencode-go"], "glm-5.2", None));
-    assert_eq!(chain.len(), 8);
+    assert_eq!(chain[8], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(chain.len(), 9);
     assert!(chain.iter().all(|entry| entry.model != "gpt-6-astra"));
     assert!(
         chain
