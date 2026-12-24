@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+use tokio::sync::OnceCell;
 
 /// SHA-256 of the exact bytes [`run_checker`] writes to the checker's stdin.
 fn payload_digest(input: &crate::checker::HookInput) -> Option<String> {
@@ -124,31 +125,96 @@ pub fn create_comment_checker_tool_result_handler(runner: CheckerRunner) -> Exte
     })
 }
 
+/// Finds the checker program; it stats files along `PATH`, so it runs on a blocking thread.
+pub type CheckerLookup = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// The session's one checker lookup, shared by the background prefetch and every edit result.
+#[derive(Clone)]
+struct LocatedChecker {
+    lookup: CheckerLookup,
+    found: Arc<OnceCell<Option<PathBuf>>>,
+}
+
+impl LocatedChecker {
+    async fn get(&self) -> Option<PathBuf> {
+        self.found
+            .get_or_init(|| async {
+                let lookup = Arc::clone(&self.lookup);
+                tokio::task::spawn_blocking(move || lookup())
+                    .await
+                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+            })
+            .await
+            .clone()
+    }
+
+    /// Starts the lookup in the background unless it already ran; an edit result that needs the
+    /// program meanwhile awaits that same attempt.
+    fn prefetch(&self) {
+        // Outside a runtime nothing starts here; the first edit result then looks it up.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.found.initialized() {
+            return;
+        }
+        let checker = self.clone();
+        drop(runtime.spawn(async move {
+            checker.get().await;
+        }));
+    }
+}
+
+/// Wires the checker to the session: the program is located in the background at session start
+/// (not for `sizes_only` starts) and at each turn start until it ran, once per registration.
+pub fn register_checker(api: &mut ExtensionApi, lookup: CheckerLookup) {
+    let checker = LocatedChecker {
+        lookup,
+        found: Arc::new(OnceCell::new()),
+    };
+    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream looks the program up when an edit
+    // result arrives; here the one lookup starts earlier so the first edit result usually finds it
+    // done. An edit result that arrives first awaits the same attempt.
+    let start_checker = checker.clone();
+    api.on(
+        EventKind::SessionStart,
+        Arc::new(move |event, ctx| {
+            if !matches!(&*event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
+                start_checker.prefetch();
+            }
+            Box::pin(async move {
+                crate::ui::sync_comment_checker_widget(ctx.ui.as_ref());
+                Ok(EventResult::None)
+            })
+        }),
+    );
+    let turn_checker = checker.clone();
+    api.on(
+        EventKind::TurnStart,
+        Arc::new(move |_, _| {
+            turn_checker.prefetch();
+            Box::pin(async { Ok(EventResult::None) })
+        }),
+    );
+    api.on(
+        EventKind::ToolResult,
+        create_comment_checker_tool_result_handler(Arc::new(move |input| {
+            let checker = checker.clone();
+            Box::pin(async move {
+                let binary = checker.get().await;
+                run_checker(&input, binary.as_deref()).await
+            })
+        })),
+    );
+}
+
 pub struct CommentChecker {
     pub source_path: PathBuf,
 }
 impl Extension for CommentChecker {
     fn register(&self, api: &mut ExtensionApi) {
-        api.on(
-            EventKind::SessionStart,
-            Arc::new(|_, ctx| {
-                Box::pin(async move {
-                    crate::ui::sync_comment_checker_widget(ctx.ui.as_ref());
-                    Ok(EventResult::None)
-                })
-            }),
-        );
         let source = self.source_path.clone();
-        api.on(
-            EventKind::ToolResult,
-            create_comment_checker_tool_result_handler(Arc::new(move |input| {
-                let source = source.clone();
-                Box::pin(async move {
-                    let binary = resolve_binary(&source);
-                    run_checker(&input, binary.as_deref()).await
-                })
-            })),
-        );
+        register_checker(api, Arc::new(move || resolve_binary(&source)));
         let source = self.source_path.clone();
         api.register_command("comment-checker", Some("Show comment-checker extension status and setup guidance.".into()), None, Arc::new(move |_, ctx| {
             let available = resolve_binary(&source).is_some();

@@ -481,4 +481,94 @@ mod tests {
             ])
         );
     }
+
+    #[cfg(unix)]
+    struct Located(maho_ext_pi_comment_checker::CheckerLookup);
+    #[cfg(unix)]
+    impl Extension for Located {
+        fn register(&self, api: &mut ExtensionApi) {
+            maho_ext_pi_comment_checker::register_checker(api, Arc::clone(&self.0));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_checker_is_located_once_at_session_start_and_an_edit_awaits_that_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bound = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("dir");
+        let binary = dir.path().join("checker");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ncat >/dev/null\nprintf found >&2\nexit 2\n",
+        )
+        .expect("write checker");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("executable checker");
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let started = Mutex::new(Some(started_tx));
+        let gate = Mutex::new(gate_rx);
+        let counted = Arc::clone(&lookups);
+        let lookup: maho_ext_pi_comment_checker::CheckerLookup = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if let Some(started) = started.lock().expect("started").take() {
+                started.send(()).expect("test awaits the start");
+            }
+            gate.lock()
+                .expect("gate")
+                .recv_timeout(bound)
+                .expect("gate opened");
+            Some(binary.clone())
+        });
+        let mut runner = maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(Located(lookup))],
+            context(Arc::new(Ui::default()), dir.path()),
+        );
+        runner
+            .emit(ExtensionEvent::SessionStart(SessionStartEvent {
+                sizes_only: false,
+                reason: SessionReason::Startup,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            }))
+            .await
+            .expect("session start");
+        tokio::time::timeout(bound, started_rx)
+            .await
+            .expect("lookup started in the background")
+            .expect("start signal");
+        let edit = |path: &str| ToolResultEvent {
+            tool_call_id: "write-1".into(),
+            parent_tool_call_id: None,
+            tool_name: "write".into(),
+            input: serde_json::json!({"path":path,"content":"x"}),
+            content: vec![ToolContent::text("written")],
+            details: None,
+            is_error: false,
+            usage: None,
+        };
+        // The edit is polled first, while the lookup is still held at the gate.
+        let (first, ()) = tokio::time::timeout(bound, async {
+            tokio::join!(runner.emit_tool_result(edit("a.py")), async {
+                gate_tx.send(()).expect("lookup awaits the gate");
+            })
+        })
+        .await
+        .expect("bounded edit");
+        let second = tokio::time::timeout(bound, runner.emit_tool_result(edit("b.py")))
+            .await
+            .expect("bounded edit");
+        for result in [first, second] {
+            let content = result
+                .expect("emit")
+                .and_then(|result| result.content)
+                .expect("the located checker warned");
+            assert_eq!(content.len(), 2);
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    }
 }
