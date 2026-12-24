@@ -1,0 +1,247 @@
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::MovedPathGuard;
+use crate::command_paths::is_own_stream;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("root");
+        let home = fs::canonicalize(root.path()).expect("real home");
+        Self { _root: root, home }
+    }
+
+    /// A home whose `~/.t3` data the desktop moved to `~/.omo/desktop`.
+    fn moved() -> Self {
+        let fixture = Self::new();
+        let (old, new) = (fixture.old(), fixture.new_root());
+        private_dir(&old);
+        private_dir(&new);
+        private_file(
+            &old.join("omo-desktop-moved.json"),
+            &json!({
+                "kind": "omo-desktop-moved", "schemaVersion": 1, "homeId": "home-a",
+                "movedTo": new, "moved": ["userdata", "worktrees/project"],
+            })
+            .to_string(),
+        );
+        private_file(
+            &new.join("omo-desktop-home.json"),
+            &json!({
+                "kind": "omo-desktop-data-home", "schemaVersion": 1, "appId": "com.omo.desktop",
+                "homeId": "home-a",
+            })
+            .to_string(),
+        );
+        fixture
+    }
+
+    fn old(&self) -> PathBuf {
+        self.home.join(".t3")
+    }
+
+    fn new_root(&self) -> PathBuf {
+        self.home.join(".omo").join("desktop")
+    }
+
+    fn guard(&self) -> MovedPathGuard {
+        MovedPathGuard::new(self.home.clone())
+    }
+
+    async fn bash(&self, guard: &MovedPathGuard, command: String) -> Option<String> {
+        guard
+            .check_call("bash", &json!({ "command": command }), &self.home)
+            .await
+    }
+
+    fn moved_to(&self, rest: &str) -> String {
+        format!("Use {}.", self.new_root().join(rest).display())
+    }
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir_all(path).expect("directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+}
+
+fn private_file(path: &Path, text: &str) {
+    fs::write(path, text).expect("file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+}
+
+#[tokio::test]
+async fn file_tools_refuse_writes_and_missing_reads_below_a_moved_folder() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let gone = fixture.old().join("userdata/db");
+    let read = guard.check_path(&gone, false).await.expect("refused");
+    assert!(read.ends_with(&fixture.moved_to("userdata/db")), "{read}");
+    private_dir(&fixture.old().join("userdata"));
+    private_file(&gone, "old");
+    assert_eq!(guard.check_path(&gone, false).await, None);
+    assert!(guard.check_path(&gone, true).await.is_some());
+    private_dir(&fixture.old().join("worktrees/project/.git"));
+    let reused = fixture.old().join("worktrees/project/src");
+    assert_eq!(guard.check_path(&reused, true).await, None);
+}
+
+#[tokio::test]
+async fn every_tool_that_names_paths_is_judged() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let old = fixture.old().join("userdata/db").display().to_string();
+    let unknown = guard
+        .check_call("third_party", &json!({"a": {"b": [old]}}), &fixture.home)
+        .await;
+    assert!(unknown.is_some());
+    let patch = format!("*** Begin Patch\n*** Add File: {old}\n*** End Patch");
+    let patched = guard
+        .check_call("apply_patch", &json!({ "input": patch }), &fixture.home)
+        .await;
+    assert!(patched.is_some());
+    let pathless = guard
+        .check_call("web_search", &json!({ "query": old }), &fixture.home)
+        .await;
+    assert_eq!(pathless, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_are_followed_before_and_across_a_dot_dot() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    private_dir(&fixture.old().join("userdata/sub"));
+    private_dir(&fixture.home.join("work"));
+    symlink(fixture.old().join("userdata"), fixture.home.join("alias")).expect("alias");
+    symlink(
+        fixture.old().join("userdata/sub"),
+        fixture.home.join("work/link"),
+    )
+    .expect("link");
+    for command in ["rm ~/alias/db", "cat ~/work/link/../db"] {
+        let reason = fixture.bash(&guard, command.to_owned()).await;
+        let reason = reason.expect(command);
+        assert!(
+            reason.ends_with(&fixture.moved_to("userdata/db")),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_that_does_not_answer_refuses_the_call() {
+    let fixture = Fixture::new();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let mut guard = fixture.guard();
+    guard.lookups.deadline = Duration::from_secs(1);
+    guard.lookups.before = Some(Arc::new(move |path: &Path| {
+        if path.ends_with("wedged") {
+            // Held until the test drops the sender.
+            let _released = held.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        }
+    }));
+    let reason = fixture.bash(&guard, "cat ~/wedged".to_owned()).await;
+    let reason = reason.expect("refused");
+    assert!(
+        reason.contains("did not finish within 1 seconds"),
+        "{reason}"
+    );
+    assert_eq!(fixture.bash(&guard, "cat ~/other".to_owned()).await, None);
+    drop(release);
+}
+
+#[tokio::test]
+async fn long_quoted_text_is_not_refused_but_a_long_moved_path_is() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let long = "y".repeat(5000);
+    let text = format!(
+        "git commit -m \"feat/{long}\" && echo '{}'",
+        "a/".repeat(5000)
+    );
+    assert_eq!(fixture.bash(&guard, text).await, None);
+    let moved = format!("echo \"{}/userdata/{long}\"", fixture.old().display());
+    let reason = fixture.bash(&guard, moved).await.expect("refused");
+    assert!(reason.starts_with("This folder moved to "), "{reason}");
+}
+
+#[tokio::test]
+async fn the_number_of_paths_does_not_refuse_a_call() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let many = (0..200)
+        .map(|index| format!("~/work/{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(fixture.bash(&guard, format!("cat {many}")).await, None);
+    let last = fixture.bash(&guard, format!("cat {many} ~/.t3/userdata/db"));
+    assert!(last.await.is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn own_standard_streams_are_not_looked_up() {
+    let fixture = Fixture::new();
+    let looked = Arc::new(Mutex::new(Vec::new()));
+    let mut guard = fixture.guard();
+    let seen = Arc::clone(&looked);
+    guard.lookups.before = Some(Arc::new(move |path: &Path| {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.to_path_buf());
+    }));
+    let command = "cat /dev/stdin >/dev/stdout 2>/dev/stderr 3</dev/fd/3".to_owned();
+    assert_eq!(fixture.bash(&guard, command).await, None);
+    let looked = looked.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        looked.iter().all(|path| !path.starts_with("/dev")),
+        "{looked:?}"
+    );
+    assert!(!is_own_stream(Path::new("/dev/stdin/x")));
+    assert!(!is_own_stream(Path::new("/dev/../dev/stdin")));
+}
+
+fn another_server(_host: &str) -> std::io::Result<Vec<IpAddr>> {
+    Ok(vec![IpAddr::from([203, 0, 113, 5])])
+}
+
+#[tokio::test]
+async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
+    for (fixture, moved) in [(Fixture::new(), false), (Fixture::moved(), true)] {
+        let mut guard = fixture.guard();
+        guard.windows = true;
+        guard.hosts = another_server;
+        for path in [
+            "//localhost/share/x",
+            "//server/C$/x",
+            "//?/UNC/server/share",
+        ] {
+            let reason = fixture.bash(&guard, format!("cat {path}")).await;
+            assert_eq!(reason.is_some(), moved, "{path}: {reason:?}");
+        }
+        let other = fixture
+            .bash(&guard, "cat //server/share/x".to_owned())
+            .await;
+        assert_eq!(other, None);
+    }
+}

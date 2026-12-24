@@ -11,12 +11,13 @@ use maho_cli::cli::extension_registry::{
 fn pinned_builtin_order_matches_upstream() {
     // senpi src/core/extensions/builtin/index.ts at v2026.10.27-2 adds schedule, html-render and
     // vertex-model-garden; `stop` (senpi#7084) comes after goal, before loop.
-    assert_eq!(BUILTIN_EXTENSION_IDS.len(), 51);
+    assert_eq!(BUILTIN_EXTENSION_IDS.len(), 52);
     let unique: BTreeSet<&str> = BUILTIN_EXTENSION_IDS.iter().copied().collect();
-    assert_eq!(unique.len(), 51);
+    assert_eq!(unique.len(), 52);
     assert_eq!(BUILTIN_EXTENSION_IDS[0], "loop-guard");
-    assert_eq!(BUILTIN_EXTENSION_IDS[1], "kill-guard");
-    assert_eq!(BUILTIN_EXTENSION_IDS[50], "mcp");
+    assert_eq!(BUILTIN_EXTENSION_IDS[1], "moved-path-guard");
+    assert_eq!(BUILTIN_EXTENSION_IDS[2], "kill-guard");
+    assert_eq!(BUILTIN_EXTENSION_IDS[51], "mcp");
     assert_eq!(
         GLOBAL_DEFAULT_EXTENSION_IDS,
         ["diff", "files", "prompt-url-widget", "tps"]
@@ -173,6 +174,20 @@ fn loop_guard_registers_the_pinned_notice_renderer() {
             .message_renderers
             .contains_key(maho_ext_loop_guard::notice::LOOP_GUARD_NOTICE_CUSTOM_TYPE)
     );
+}
+
+#[test]
+fn moved_path_guard_registers_its_policy_and_tool_call_handler() {
+    let dir = tempfile::tempdir().expect("isolated cwd");
+    let result =
+        load_native_extensions(dir.path(), maho_ext_api::ExtensionSessionProfile::default());
+    let guard = result
+        .extensions
+        .iter()
+        .find(|extension| extension.identity.path == "<builtin:moved-path-guard>")
+        .expect("moved-path-guard loaded");
+    assert_eq!(guard.filesystem_policies.len(), 1);
+    assert_eq!(guard.handlers[&maho_ext_api::EventKind::ToolCall].len(), 1);
 }
 
 #[test]
