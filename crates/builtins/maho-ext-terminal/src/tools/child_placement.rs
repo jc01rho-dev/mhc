@@ -1,6 +1,6 @@
 //! Places a terminal tool on the session's tool child (senpi#3566 todo 9): `placement: "child"` plus the job that runs
 //! the same body there (`terminal_jobs.rs`). The job's arguments are built on the server from what the body would read
-//! in-process - the shell environment with the session's PI_* overrides, the shell path, the default size, the cwd - so
+//! in-process - the shell environment with the session's PI_* overrides, the shell policy, the default size, the cwd - so
 //! the command sees the same environment wherever it runs. Under `--tool-runtime in-process` the placement is ignored and
 //! `execute` runs here, unchanged.
 use super::bash::session_env_overrides;
@@ -9,6 +9,7 @@ use crate::settings::TimeoutAction;
 use indexmap::IndexMap;
 use maho_pty::PtyExit;
 use maho_tools::ToolContext;
+use maho_tools::bash_sandbox::BashSandboxMode;
 use maho_tools::definition::{ToolChildJob, ToolChildJobPlacement, ToolContent, ToolResult};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -193,7 +194,12 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
         )),
         args: Arc::new(
             move |params: &Value, tool_call_id: &str, exec_ctx: Option<&dyn ToolContext>| {
+                let policy = args_ctx.policy();
                 let mut env = (args_ctx.get_env)();
+                // Here and not only on the child: the job's arguments must not carry the secrets.
+                if let Some(passthrough) = &policy.env_passthrough {
+                    maho_tools::env_scrub::scrub_secrets(&mut env, passthrough);
+                }
                 // The in-process body clears a stale inherited engine; a session that has one overrides it below.
                 env.remove("OMO_BROWSER_ENGINE");
                 env.extend(session_env_overrides(exec_ctx));
@@ -213,10 +219,28 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
                         TimeoutAction::Kill => "kill",
                     },
                 });
-                if let (Some(shell_path), Some(fields)) =
-                    (args_ctx.shell_path(), args.as_object_mut())
-                {
-                    fields.insert("shellPath".to_owned(), Value::String(shell_path));
+                if let Some(fields) = args.as_object_mut() {
+                    let agent_dir = policy
+                        .agent_dir
+                        .map(|dir| dir.to_string_lossy().into_owned());
+                    let sandbox = match policy.sandbox {
+                        BashSandboxMode::Off => "off",
+                        BashSandboxMode::Auto => "auto",
+                        BashSandboxMode::Required => "required",
+                    };
+                    fields.insert("bashSandbox".to_owned(), json!(sandbox));
+                    fields.insert(
+                        "bashEnvPassthrough".to_owned(),
+                        json!(policy.env_passthrough),
+                    );
+                    fields.insert("agentDir".to_owned(), json!(agent_dir));
+                    fields.insert("sessionId".to_owned(), json!(policy.session_id));
+                    if let Some(shell_path) = policy.shell_path {
+                        fields.insert("shellPath".to_owned(), Value::String(shell_path));
+                    }
+                    if let Some(error) = policy.load_error {
+                        fields.insert("policyError".to_owned(), Value::String(error));
+                    }
                 }
                 args
             },
@@ -313,13 +337,42 @@ mod tests {
 
     fn context() -> TerminalToolContext {
         TerminalToolContext::new(
-            Arc::new(Mutex::new((TERMINAL_SETTINGS_DEFAULTS, None))),
+            Arc::new(Mutex::new((
+                TERMINAL_SETTINGS_DEFAULTS,
+                crate::settings::ShellPolicy::default(),
+            ))),
             Arc::new(BTreeMap::new),
         )
     }
 
     fn text(text: &str) -> ToolResult {
         ToolResult::text(text)
+    }
+
+    #[test]
+    fn the_childs_job_carries_the_shell_policy_and_no_secret() {
+        let mut ctx = context();
+        ctx.get_env = Arc::new(|| {
+            BTreeMap::from([
+                ("GH_TOKEN".to_owned(), "value".to_owned()),
+                ("PATH".to_owned(), "value".to_owned()),
+            ])
+        });
+        {
+            let mut configuration = ctx.configuration.lock().expect("configuration");
+            configuration.1.sandbox = BashSandboxMode::Required;
+            configuration.1.agent_dir = Some("/agent".into());
+            configuration.1.session_id = "s1".to_owned();
+            configuration.1.load_error = Some("unreadable".to_owned());
+        }
+        let job = terminal_child_job(&ctx, TERMINAL_CHILD_JOB_KINDS.bash);
+        let args = (job.args)(&json!({}), "call", None);
+        assert_eq!(args["env"], json!({ "PATH": "value" }));
+        assert_eq!(args["bashEnvPassthrough"], json!([]));
+        assert_eq!(args["bashSandbox"], "required");
+        assert_eq!(args["agentDir"], "/agent");
+        assert_eq!(args["sessionId"], "s1");
+        assert_eq!(args["policyError"], "unreadable");
     }
 
     #[test]

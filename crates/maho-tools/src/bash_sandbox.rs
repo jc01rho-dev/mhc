@@ -113,6 +113,10 @@ fn profile_escape(value: &str) -> String {
 }
 
 /// Pure: the shell command that runs `command` under bwrap. All paths must already be canonical.
+///
+/// `--unshare-pid` ends everything the command started when bwrap ends; `--die-with-parent` alone ends
+/// only the first process. `--new-session` takes away the controlling terminal, so Ctrl+C typed into the
+/// session does not reach a sandboxed command.
 pub fn linux_command(
     bwrap: &Path,
     shell: &Path,
@@ -131,7 +135,7 @@ pub fn linux_command(
         text.push_str(&format!(" --bind {path} {path}"));
     }
     text.push_str(&format!(
-        " --chdir {cwd} --die-with-parent --new-session -- {} -c {}",
+        " --chdir {cwd} --unshare-pid --die-with-parent --new-session -- {} -c {}",
         sh_quote(&path_text(shell)),
         sh_quote(command)
     ));
@@ -265,7 +269,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "'/usr/bin/bwrap' --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind '/a/tmp/bash-s1' '/a/tmp/bash-s1' --setenv TMPDIR '/a/tmp/bash-s1' --bind '/work/proj' '/work/proj' --bind '/a/sessions' '/a/sessions' --bind '/a/cache' '/a/cache' --chdir '/work/proj' --die-with-parent --new-session -- '/bin/bash' -c 'echo '\\''hi'\\'''"
+            "'/usr/bin/bwrap' --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind '/a/tmp/bash-s1' '/a/tmp/bash-s1' --setenv TMPDIR '/a/tmp/bash-s1' --bind '/work/proj' '/work/proj' --bind '/a/sessions' '/a/sessions' --bind '/a/cache' '/a/cache' --chdir '/work/proj' --unshare-pid --die-with-parent --new-session -- '/bin/bash' -c 'echo '\\''hi'\\'''"
         );
     }
 

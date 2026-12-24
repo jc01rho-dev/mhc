@@ -6,7 +6,7 @@
 use crate::manager::TerminalManager;
 use crate::notify::NOTICE_TAIL_MAX_CHARS;
 use crate::output_format::sanitize_terminal_output;
-use crate::settings::{TERMINAL_SETTINGS_DEFAULTS, TimeoutAction};
+use crate::settings::{ShellPolicy, TERMINAL_SETTINGS_DEFAULTS, TimeoutAction};
 use crate::tools::bash::{execute_configured_bash_with_launch, pty_bash_schema};
 use crate::tools::bash_input::{BashInputInput, bash_input_schema, execute_bash_input};
 use crate::tools::bash_output::{bash_output_schema, execute_bash_output_view};
@@ -24,12 +24,15 @@ use maho_tool_child::entry::{
 };
 use maho_tool_child::launch_gate::LaunchRequest;
 use maho_tool_child::protocol::{LaunchApi, LaunchContainment, LaunchLifetime, LaunchOrigin};
+use maho_tools::bash_sandbox::BashSandboxMode;
 use maho_tools::definition::{ToolCall, ToolError, ToolResult, ToolUpdateCallback};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub use crate::tools::child_placement::TERMINAL_CHILD_JOB_KINDS as TERMINAL_JOB_KINDS;
 
@@ -41,6 +44,13 @@ pub struct TerminalJobArgs {
     pub cwd: String,
     pub env: HashMap<String, String>,
     pub shell_path: Option<String>,
+    /// Why the server could not load the shell settings; the command is refused.
+    pub policy_error: Option<String>,
+    /// `None` only when the server says scrubbing is off; absent scrubs everything.
+    pub env_passthrough: Option<Vec<String>>,
+    pub sandbox: BashSandboxMode,
+    pub agent_dir: Option<PathBuf>,
+    pub session_id: String,
     pub default_cols: f64,
     pub default_rows: f64,
     pub redact_secrets_in_output: bool,
@@ -79,6 +89,29 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         shell_path: field("shellPath")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        policy_error: field("policyError")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        env_passthrough: match field("bashEnvPassthrough") {
+            Some(Value::Null) => None,
+            names => Some(
+                names
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+        },
+        sandbox: field("bashSandbox")
+            .and_then(Value::as_str)
+            .map(BashSandboxMode::parse)
+            .unwrap_or_default(),
+        agent_dir: field("agentDir").and_then(Value::as_str).map(PathBuf::from),
+        session_id: field("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned(),
         default_cols: number_or_zero(field("defaultCols")),
         default_rows: number_or_zero(field("defaultRows")),
         redact_secrets_in_output: field("redactSecretsInOutput") == Some(&Value::Bool(true)),
@@ -89,6 +122,9 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         },
     })
 }
+
+/// This child runs for one session, which is warned once about a missing sandbox.
+static SANDBOX_WARNED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
 
 /// The execution barrier of one job: `admit` records the started session with the server (ledgered as `pty.spawn`);
 /// the command's go-line is written only once it resolves (`tools/bash.rs`).
@@ -388,6 +424,16 @@ async fn run_job(
                 .collect::<BTreeMap<_, _>>(),
             cwd: args.cwd.clone().into(),
         };
+        let policy = ShellPolicy {
+            load_error: args.policy_error,
+            shell_path: args.shell_path,
+            env_passthrough: args.env_passthrough,
+            sandbox: args.sandbox,
+            agent_dir: args.agent_dir,
+            session_id: args.session_id,
+            sandbox_warned: SANDBOX_WARNED.clone(),
+            ..Default::default()
+        };
         let result = execute_configured_bash_with_launch(
             manager.clone(),
             ToolCall {
@@ -399,7 +445,7 @@ async fn run_job(
             },
             std::env::var("PI_BASH_FOREGROUND_SECONDS").ok().as_deref(),
             &settings,
-            args.shell_path.as_deref(),
+            &policy,
             Some(&launch),
         )
         .await
