@@ -150,7 +150,7 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     let oauth = agent.join("oauth.json");
     let settings = agent.join("settings.json");
     let read_text = |path: &Path| -> std::io::Result<Option<String>> {
-        match fs::read_to_string(path) {
+        match maho_support::read_text(path) {
             Ok(text) => Ok(Some(text)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -258,13 +258,7 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         staged.persist_noclobber(&auth)?;
     }
     if let Some(value) = cleaned_settings {
-        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
-        serde_json::to_writer_pretty(&mut staged, &value)?;
-        staged
-            .as_file()
-            .set_permissions(fs::metadata(&settings)?.permissions())?;
-        staged.as_file().sync_all()?;
-        staged.persist(&settings)?;
+        maho_support::replace_file(&settings, &serde_json::to_vec_pretty(&value)?, None)?;
     }
     if archive_oauth {
         let mut archive = agent.join("oauth.json.migrated");
@@ -277,7 +271,7 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
             archive = agent.join(format!("oauth.json.migrated.{suffix}"));
             suffix += 1;
         }
-        fs::rename(oauth, archive)?;
+        maho_support::rename_over(&oauth, &archive)?;
     }
     fs::remove_file(pending)?;
     Ok(providers)

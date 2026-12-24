@@ -541,3 +541,40 @@ fn brand_dir_copy_runs_for_the_flat_layout_and_skips_a_relocated_brand_home() {
         b"{}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn moving_api_keys_keeps_a_symlinked_settings_file() {
+    let (_root, home, cwd, agent) = fixture();
+    let dotfile = home.join("settings-dotfile.json");
+    fs::write(&dotfile, r#"{"theme":"dark","apiKeys":{"openai":"k"}}"#).expect("write");
+    let link = agent.join("settings.json");
+    std::os::unix::fs::symlink(&dotfile, &link).expect("symlink");
+    run_migrations(&cwd, &home, &agent).expect("migrate");
+    assert_eq!(fs::read_link(&link).expect("still a link"), dotfile);
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&dotfile).expect("read")).expect("json");
+    assert_eq!(settings["theme"], "dark");
+    assert!(settings.get("apiKeys").is_none());
+}
+
+#[test]
+fn api_keys_move_out_of_a_utf16_settings_file_and_a_damaged_one_is_left_alone() {
+    let (_root, home, cwd, agent) = fixture();
+    let settings = agent.join("settings.json");
+    let damaged = b"{\"apiKeys\":{\"openai\":\"k\xff\"}}";
+    fs::write(&settings, damaged).expect("write");
+    assert!(run_migrations(&cwd, &home, &agent).is_err());
+    assert_eq!(fs::read(&settings).expect("read"), damaged);
+    assert!(!agent.join("auth.json").exists());
+
+    let utf16: Vec<u8> = "\u{feff}{\"theme\":\"dark\",\"apiKeys\":{\"openai\":\"k\"}}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&settings, utf16).expect("write");
+    run_migrations(&cwd, &home, &agent).expect("migrate");
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).expect("read")).expect("json");
+    assert_eq!(auth["openai"]["key"], "k");
+}

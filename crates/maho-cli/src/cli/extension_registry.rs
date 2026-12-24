@@ -856,7 +856,7 @@ fn package_name(source: &str) -> Option<&str> {
 }
 
 fn configured_package_names(agent_dir: &Path) -> BTreeSet<String> {
-    let Ok(text) = std::fs::read_to_string(agent_dir.join("settings.json")) else {
+    let Ok(text) = maho_support::read_text(&agent_dir.join("settings.json")) else {
         return BTreeSet::new();
     };
     let Ok(settings) = serde_json::from_str::<serde_json::Value>(&text) else {

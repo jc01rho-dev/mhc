@@ -30,7 +30,7 @@ struct LaneSettings {
 }
 
 fn lane_settings(agent_dir: &Path, env: &BTreeMap<String, String>) -> LaneSettings {
-    let settings_file: Option<Value> = std::fs::read_to_string(agent_dir.join("settings.json"))
+    let settings_file: Option<Value> = maho_support::read_text(&agent_dir.join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok());
     // Per-field, per-block fallback: parse and validate inside the search so a wrong-typed or
@@ -119,7 +119,7 @@ enum AuthRead {
 }
 
 fn classify_auth(agent_dir: &Path) -> AuthRead {
-    match std::fs::read_to_string(agent_dir.join("auth.json")) {
+    match maho_support::read_text(&agent_dir.join("auth.json")) {
         Ok(text) => {
             if serde_json::from_str::<Value>(&text).is_ok() {
                 AuthRead::Ok
@@ -133,7 +133,7 @@ fn classify_auth(agent_dir: &Path) -> AuthRead {
 }
 
 fn auth_entries(agent_dir: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(agent_dir.join("auth.json"))
+    maho_support::read_text(&agent_dir.join("auth.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
