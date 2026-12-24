@@ -127,8 +127,13 @@ pub fn prepare_overlay_images(
     if start >= end {
         return;
     }
-    for index in start as usize..end as usize {
-        let line = lines[index].clone();
+    for (index, slot) in lines
+        .iter_mut()
+        .enumerate()
+        .take(end as usize)
+        .skip(start as usize)
+    {
+        let line = slot.clone();
         if !is_image_line(&line) {
             continue;
         }
@@ -162,7 +167,7 @@ pub fn prepare_overlay_images(
             continue;
         }
         let sequence = &line[image.start..image.end];
-        lines[index] = format!("{}{}", &line[..image.start], &line[image.end..]);
+        *slot = format!("{}{}", &line[..image.start], &line[image.end..]);
         // Paint disjoint anchors after the text so padding cannot erase the image or inherit its cursor motion.
         if !covered {
             adjacent.insert(index, format!("\x1b[{}G{sequence}", col + 1));
