@@ -49,6 +49,9 @@ pub struct ServerConnection {
     renegotiating_forms: std::sync::atomic::AtomicBool,
     /// Upstream `#era`: outlives renew(), so later connects skip the era probe while it holds (D-36).
     era: Arc<crate::modern::era_memory::McpEraMemory>,
+    /// Upstream `#diagnosticReruns`: outlives renew(), so automatic reconnects of a crashing server share one
+    /// diagnostic rerun.
+    diagnostic_reruns: Mutex<crate::diagnose::McpDiagnosticReruns>,
 }
 impl ServerConnection {
     /// The resolved configuration this connection opens transports from.
@@ -102,7 +105,17 @@ impl ServerConnection {
             readiness: Mutex::new(None),
             renegotiating_forms: std::sync::atomic::AtomicBool::new(false),
             era: Arc::default(),
+            diagnostic_reruns: Mutex::default(),
         })
+    }
+    /// Upstream `forgetDiagnosis`: the next failure reruns the server for its message (after a connect, or when a
+    /// person asks for the current reason). A new map, so a rerun still in flight for a superseded attempt cannot
+    /// fill it.
+    pub fn forget_diagnosis(&self) {
+        *self
+            .diagnostic_reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
     }
     pub fn set_project_policy(&self, resolve: crate::transport::ProjectPolicyResolver) {
         *self
@@ -554,7 +567,13 @@ impl ServerConnection {
             inner.transport = Some(transport.clone());
             self.transition(&mut inner, ServerConnectionState::Connecting, None);
         }
-        let result = match connect_mcp_transport(&transport).await {
+        let connected = connect_mcp_transport(&transport).await;
+        let reruns = self
+            .diagnostic_reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let result = match connected {
             Ok(client) => Ok(client),
             // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
             Err(error)
@@ -569,6 +588,7 @@ impl ServerConnection {
                 self.env.as_ref(),
                 &error,
                 self.logger.clone(),
+                &reruns,
             )
             .await),
         };
@@ -583,6 +603,7 @@ impl ServerConnection {
                 match &result {
                     Ok(_) => {
                         inner.last_error = None;
+                        self.forget_diagnosis();
                         self.transition(&mut inner, ServerConnectionState::Connected, None);
                     }
                     Err(error) => {

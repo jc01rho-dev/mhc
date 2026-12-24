@@ -44,6 +44,7 @@ async fn diagnostic_overflow_kills_the_child_even_when_the_other_stream_stays_op
                 None,
                 &McpError::new(McpErrorKind::Connect, "failed"),
                 logger,
+                &Default::default(),
             ),
         )
         .await
@@ -147,4 +148,42 @@ async fn second_session_expiry_suspends_after_exactly_one_renewal() {
         .await
         .unwrap()
         .unwrap();
+}
+/// senpi#4377: a server that dies on startup is started once more for its message only once per connection.
+#[tokio::test]
+async fn a_crashing_server_is_rerun_for_diagnostics_once_per_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let mut config = config();
+    config.protocol = Some(ProtocolSetting::Legacy);
+    // Exits silently once it has read the first request (or at once on the rerun's closed stdin).
+    config.args = Some(vec![
+        "-e".into(),
+        "require('node:fs').appendFileSync(process.argv[1],'x');const stop=()=>process.exit(1);process.stdin.once('data',stop);process.stdin.once('end',stop);".into(),
+        starts.display().to_string(),
+    ]);
+    let connection = ServerConnection::new(
+        "crashing",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("crashing", root.path(), None).unwrap(),
+        )),
+    );
+    let count = || std::fs::read_to_string(&starts).unwrap().len();
+    let fail = || async {
+        tokio::time::timeout(Duration::from_secs(10), connection.renew())
+            .await
+            .unwrap()
+            .err()
+            .expect("crashing server fails");
+    };
+    fail().await;
+    assert_eq!(count(), 2, "the launch and its diagnostic rerun");
+    fail().await;
+    assert_eq!(count(), 3, "a repeated failure reuses the diagnosis");
+    connection.forget_diagnosis();
+    fail().await;
+    assert_eq!(count(), 5, "a forgotten diagnosis reruns");
+    connection.dispose().await.unwrap();
 }

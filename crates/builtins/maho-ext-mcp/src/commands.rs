@@ -208,9 +208,17 @@ async fn run_auth_command(
     }
 }
 
+/// Upstream `isSessionGone`: the session was closed or replaced, so there is nowhere left to attach or report to.
+fn is_session_gone(session: &dyn maho_ext_api::SessionManager) -> bool {
+    session
+        .extension_context_actions()
+        .is_some_and(|actions| actions.assert_active().is_err())
+}
+
 /// The reload attach a command runs (`service.attachSession({type:"session_start",reason:"reload"}, ctx, pi)`).
 #[derive(Clone)]
 pub(crate) struct ReattachContext {
+    session: Arc<dyn maho_ext_api::SessionManager>,
     cwd: std::path::PathBuf,
     agent_dir: std::path::PathBuf,
     project_trusted: bool,
@@ -219,9 +227,12 @@ pub(crate) struct ReattachContext {
 impl From<&ExtensionContext> for ReattachContext {
     fn from(ctx: &ExtensionContext) -> Self {
         Self {
+            session: ctx.session_manager.clone(),
             cwd: ctx.cwd.clone(),
             agent_dir: ctx.agent_dir.clone(),
-            project_trusted: ctx.is_project_trusted(),
+            // A stale context panics on this read; a gone session never attaches, so it needs no trust answer.
+            project_trusted: !is_session_gone(ctx.session_manager.as_ref())
+                && ctx.is_project_trusted(),
             declarations: ctx.registered_mcp_servers.clone(),
         }
     }
@@ -231,6 +242,10 @@ impl ReattachContext {
         &self,
         service: &mut McpService,
     ) -> Result<(), crate::service::McpServiceError> {
+        // senpi#9563: the session that replaced this one attaches by itself when it starts.
+        if is_session_gone(self.session.as_ref()) {
+            return Ok(());
+        }
         let env = std::env::vars().collect();
         service
             .attach_session(
@@ -278,7 +293,11 @@ async fn add_server(args: &[String], ctx: &ExtensionContext, host: &McpCommandHo
         return;
     }
     let mut service = host.service.lock().await;
-    if let Err(error) = ReattachContext::from(ctx).reattach(&mut service).await {
+    let result = ReattachContext::from(ctx).reattach(&mut service).await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
+    if let Err(error) = result {
         ui.notify(&redact(&error.to_string()), NotificationType::Error);
         return;
     }
@@ -293,6 +312,9 @@ async fn set_server_enabled(
 ) {
     let ui = &ctx.ui;
     let mut service = host.service.lock().await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
     if !ensure_known(name, &service, &|text| {
         ui.notify(text, NotificationType::Error)
     }) {
@@ -316,7 +338,11 @@ async fn set_server_enabled(
         &format!("MCP server {name} connecting"),
         NotificationType::Info,
     );
-    if let Err(error) = ReattachContext::from(ctx).reattach(&mut service).await {
+    let result = ReattachContext::from(ctx).reattach(&mut service).await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
+    if let Err(error) = result {
         ui.notify(&redact(&error.to_string()), NotificationType::Error);
         return;
     }
@@ -391,6 +417,9 @@ async fn reconnect_server(
 ) {
     let notify = notifier(ctx, notify);
     let mut service = host.service.lock().await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
     if !ensure_known(name, &service, &|text| {
         notify(text, NotificationType::Error)
     }) {
@@ -402,6 +431,9 @@ async fn reconnect_server(
     };
     if let Some(after) = &host.after_reconnect {
         after(service.wire_status_snapshot().await);
+    }
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
     }
     match result {
         Ok(()) => notify(
