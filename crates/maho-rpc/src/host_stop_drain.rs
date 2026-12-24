@@ -18,7 +18,11 @@
 //! A CONDITIONAL drain (`if_idle`, senpi#6819) has no signal or file fallback: only the host itself can decide,
 //! atomically, that it is idle, so it is asked over the socket and an unanswered or older host refuses
 //! `drain_unsupported` - an idle verdict that could not be proven is never taken as idle.
+//!
+//! The answer waits, briefly, until the generation holds its open sessions (`drain-held.json`, senpi#9537): only a run
+//! cut after that is a planned cut, so a caller that ends the host next must not outrun the holds.
 pub use crate::host_stop_intent::read_drain_watch;
+use crate::host_stop_intent::read_drain_watch_record;
 use crate::{
     host_daemon_paths::{HostDaemonPaths, generation_paths},
     host_daemon_registration::RegisteredHost,
@@ -29,6 +33,10 @@ use serde_json::Value;
 use std::{io, path::Path, time::Duration};
 /// How often a `wait_ms` drain re-checks whether the generation's process has gone.
 pub const EXIT_POLL_MS: u64 = 100;
+/// A healthy host holds its sessions within milliseconds of the request; a stalled one must not
+/// stall its asker (senpi#9528/#9537).
+pub const HELD_WAIT_MS: u64 = 1_500;
+const HELD_POLL_MS: u64 = 10;
 pub const DEFAULT_DRAIN_PROBE_TIMEOUT_MS: u64 = 10_000;
 pub struct DrainHostOptions {
     pub socket: String,
@@ -260,7 +268,11 @@ async fn ask_through_request(
     pid: u32,
 ) -> io::Result<bool> {
     let generation = generation_paths(paths, instance_id);
-    if read_drain_watch(&generation.drain_watch_file) != Some(pid) {
+    let Some((watched_pid, reports_held)) = read_drain_watch_record(&generation.drain_watch_file)
+    else {
+        return Ok(false);
+    };
+    if watched_pid != pid {
         return Ok(false);
     }
     match write_drain_request(
@@ -275,7 +287,27 @@ async fn ask_through_request(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    if reports_held {
+        wait_for_held(&generation.drain_held_file, pid).await;
+    }
     Ok(true)
+}
+/// Until the generation reported its holds, or left: a generation that is gone parked every
+/// session itself (senpi#9528/#9537).
+async fn wait_for_held(file: &Path, pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(HELD_WAIT_MS);
+    while !drain_held_reported(file) && process_is_live(pid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(HELD_POLL_MS))).await;
+    }
+}
+/// Whether the generation's `drain-held.json` names a JSON object: any marker means the drain
+/// reported its holds.
+fn drain_held_reported(file: &Path) -> bool {
+    parse_json(std::fs::read_to_string(file).ok().as_deref()).is_some()
 }
 /// The conditional drain's socket ask (senpi#6819): no file or signal fallback - a host that does not answer, or
 /// answers anything but `drained`/a named refusal, cannot prove it was idle and refuses `drain_unsupported`.
@@ -386,6 +418,32 @@ fn signal_drain(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn a_held_marker_settles_the_wait_at_once_and_a_missing_one_is_unread() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("drain-held.json");
+        assert!(!drain_held_reported(&file));
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(!drain_held_reported(&file));
+        crate::host_stop_intent::write_drain_held(&file, 99).unwrap();
+        assert!(drain_held_reported(&file));
+        let started = tokio::time::Instant::now();
+        wait_for_held(&file, std::process::id()).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_held_marker_waits_the_held_bound_while_the_generation_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("drain-held.json");
+        let started = tokio::time::Instant::now();
+        wait_for_held(&file, std::process::id()).await;
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(HELD_WAIT_MS), "{waited:?}");
+        assert!(
+            waited < Duration::from_millis(HELD_WAIT_MS + HELD_POLL_MS),
+            "{waited:?}"
+        );
+    }
     #[test]
     fn generation_ids_reject_traversal_and_bad_leading_characters() {
         assert!(is_generation_id("a1b2-c3.d_e"));

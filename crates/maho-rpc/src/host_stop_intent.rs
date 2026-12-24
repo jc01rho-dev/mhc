@@ -339,16 +339,31 @@ fn arm_directory_watch(
 }
 
 /// What a supervisor publishes once its watch is armed: the pid an asker must prove before asking.
+/// `reportsHeld` tells the asker that the generation writes `drain-held.json` once a drain
+/// holds its sessions (senpi#9528/#9537).
 pub fn write_drain_watch(file: &Path, pid: u32) -> std::io::Result<()> {
-    write_json_atomic(file, &serde_json::json!({"pid":pid,"at":now_iso()}))
+    write_json_atomic(
+        file,
+        &serde_json::json!({"pid":pid,"reportsHeld":true,"at":now_iso()}),
+    )
+}
+/// The advertised watcher pid and whether it reports its holds, or `None`: a generation without
+/// the marker cannot be asked this way.
+pub fn read_drain_watch_record(file: &Path) -> Option<(u32, bool)> {
+    let object = read_json_object(file)?;
+    let pid = object.get("pid")?.as_u64().filter(|pid| *pid > 0)?;
+    Some((
+        u32::try_from(pid).ok()?,
+        object.get("reportsHeld") == Some(&Value::Bool(true)),
+    ))
 }
 /// The advertised watcher pid, or `None`: a generation without the marker cannot be asked this way.
 pub fn read_drain_watch(file: &Path) -> Option<u32> {
-    let pid = read_json_object(file)?
-        .get("pid")?
-        .as_u64()
-        .filter(|pid| *pid > 0)?;
-    u32::try_from(pid).ok()
+    read_drain_watch_record(file).map(|(pid, _)| pid)
+}
+/// Written by the host child once a drain holds its open sessions (senpi#9528/#9537).
+pub fn write_drain_held(file: &Path, pid: u32) -> std::io::Result<()> {
+    write_json_atomic(file, &serde_json::json!({"pid":pid,"at":now_iso()}))
 }
 /// Where the supervisor's relay goes when its generation directory cannot take it (senpi#7044): `supervisor_dir` is the
 /// private directory only that supervisor writes, which its host child is told at spawn.
@@ -501,6 +516,21 @@ mod tests {
         assert!(read_drain_watch(&file).is_none());
         std::fs::write(&file, r#"{"pid":1.5}"#).unwrap();
         assert!(read_drain_watch(&file).is_none());
+        std::fs::write(&file, r#"{"pid":4242}"#).unwrap();
+        assert_eq!(read_drain_watch_record(&file), Some((4242, false)));
+        write_drain_watch(&file, 4242).unwrap();
+        assert_eq!(read_drain_watch_record(&file), Some((4242, true)));
+    }
+    #[test]
+    fn drain_held_marker_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("drain-held.json");
+        assert!(!file.exists());
+        write_drain_held(&file, 4242).unwrap();
+        let value =
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value["pid"], 4242);
+        assert!(value["at"].as_str().is_some_and(|at| !at.is_empty()));
     }
     #[test]
     fn child_relay_file_needs_daemon_dir_and_instance_id() {

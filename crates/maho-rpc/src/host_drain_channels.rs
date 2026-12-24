@@ -45,6 +45,8 @@ pub struct HostDrainChannelHooks {
 pub struct HostDrainChannels {
     drain_for_admitted_handoff: AdmittedDrainCallback,
     retire_endpoint: DrainCallback,
+    drain_held_file: Option<PathBuf>,
+    log: HostLogCallback,
     _watch: Option<crate::host_stop_intent::DrainRequestWatch>,
 }
 
@@ -59,6 +61,17 @@ impl HostDrainChannels {
         self.drain_for_admitted_handoff.clone()
     }
 
+    /// Run once the drain holds the open sessions: tells whoever asked for it (`drainHost`,
+    /// senpi#9528/#9537) that a cut from here on is a planned cut.
+    pub fn report_held(&self) {
+        let Some(file) = &self.drain_held_file else {
+            return;
+        };
+        if let Err(error) = crate::host_stop_intent::write_drain_held(file, std::process::id()) {
+            (self.log)(format!("could not report the drain's holds: {error}"));
+        }
+    }
+
     /// Run as every drain begins: marks what may start from it, unless an admitted drain already did.
     pub fn retire_endpoint(&self) {
         (self.retire_endpoint)();
@@ -70,6 +83,9 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
     let watch_file = generation
         .as_ref()
         .map(|generation| generation.child_drain_request_file.clone());
+    let drain_held_file = generation
+        .as_ref()
+        .map(|generation| generation.drain_held_file.clone());
     let supervisor_dir = crate::host_internal_transport::host_watchdog_binding()
         .and_then(|binding| binding.scratch_dir);
     let relays: Vec<PathBuf> = match &generation {
@@ -212,6 +228,8 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
     HostDrainChannels {
         drain_for_admitted_handoff,
         retire_endpoint,
+        drain_held_file,
+        log: hooks.log,
         _watch: watch,
     }
 }
@@ -265,6 +283,21 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// senpi#9528/#9537: reporting the holds writes this generation's `drain-held.json`.
+    #[tokio::test]
+    async fn reporting_held_writes_this_generations_drain_held_marker() {
+        let Some((_paths, generation)) = supervised() else {
+            run_supervised("reporting_held_writes_this_generations_drain_held_marker").await;
+            return;
+        };
+        let (channels, _heard) = armed();
+        channels.report_held();
+        let text = std::fs::read_to_string(&generation.drain_held_file)
+            .expect("drain-held marker is written");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("marker json");
+        assert_eq!(value["pid"], std::process::id());
     }
 
     /// The daemon directory of a supervised run, or `None` in the process that starts one.

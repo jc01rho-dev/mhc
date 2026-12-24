@@ -2108,6 +2108,50 @@ impl HostCore {
         }
         let _ = self.drain_sweep().await;
     }
+    /// Holds every open session at once: a run this host's end cuts from here on is a planned
+    /// cut (senpi#7098, senpi#9528/#9537). Each session is held once per drain; an attached
+    /// client may still steer the running turn and reopen the session on the successor.
+    pub async fn hold_for_drain(self: &std::sync::Arc<Self>) {
+        let rows = self.list_rows(true).await;
+        let targets = {
+            let mut held = self
+                .drain_held_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets = crate::session_drain_hold::drain_turn_targets(&rows, &held);
+            for handle in &targets {
+                held.insert(handle.clone());
+            }
+            targets
+        };
+        let mut sessions = Vec::new();
+        let mut missing = Vec::new();
+        {
+            let registry = self.registry.lock().await;
+            for handle in targets {
+                let session = self.workers.is_none().then(|| {
+                    registry
+                        .get(&handle)
+                        .and_then(|entry| entry.runtime.as_ref())
+                        .map(|runtime| runtime.session().clone())
+                });
+                match session.flatten() {
+                    Some(session) => sessions.push(session),
+                    None => missing.push(handle),
+                }
+            }
+        }
+        for handle in missing {
+            // senpi#8533: a worker-backed session has no in-process runtime to hold; it may still
+            // chain automatic turns here.
+            eprintln!(
+                "senpi rpc handoff cannot hold automatic turns of {handle}: no in-process runtime"
+            );
+        }
+        for session in sessions {
+            session.hold_automatic_turns();
+        }
+    }
     /// The prompt preflights one session has not answered yet (senpi `binding.pendingPrompts()`).
     fn session_preflights(
         &self,
@@ -2200,8 +2244,9 @@ impl HostCore {
         {
             return false;
         }
+        self.hold_for_drain().await;
         self.abandon_overdue_preflights(crate::connection_handler::now_ms());
-        let (active_open, open, unattended) = {
+        let (active_open, open) = {
             let rows = self.list_rows(true).await;
             let active_open = rows.iter().any(|row| row["status"] == "opening");
             let open = rows
@@ -2209,13 +2254,7 @@ impl HostCore {
                 .filter(|row| row["status"] == "open")
                 .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
-            let held = self
-                .drain_held_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let unattended = crate::session_drain_hold::unattended_turn_targets(&rows, &held);
-            (active_open, open, unattended)
+            (active_open, open)
         };
         let refused = self
             .refused_parks
@@ -2223,29 +2262,6 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if !active_open || !refused.is_empty() {
-            if !active_open && !unattended.is_empty() {
-                let mut sessions = Vec::new();
-                {
-                    let registry = self.registry.lock().await;
-                    let mut held = self
-                        .drain_held_sessions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for handle in unattended {
-                        if let Some(session) = registry
-                            .get(&handle)
-                            .and_then(|entry| entry.runtime.as_ref())
-                            .map(|runtime| runtime.session().clone())
-                            && held.insert(handle)
-                        {
-                            sessions.push(session);
-                        }
-                    }
-                }
-                for session in sessions {
-                    session.hold_automatic_turns();
-                }
-            }
             for handle in &open {
                 if active_open && !refused.contains(handle) {
                     continue;
@@ -10024,7 +10040,7 @@ mod handoff_tests {
         assert!(core.drain_sweep().await);
     }
     #[tokio::test]
-    async fn the_drain_holds_automatic_turns_of_unattended_sessions_only() {
+    async fn the_drain_holds_automatic_turns_of_every_open_session() {
         let temp = tempfile::tempdir().unwrap();
         let (core, gate, mut calls, _disposed) = gated_core(temp.path());
         let mut gone = peer(&core, "gone");
@@ -10118,7 +10134,7 @@ mod handoff_tests {
             (has_drain_hold(&unattended), has_drain_hold(&attended))
         };
         assert!(unattended_held);
-        assert!(!attended_held);
+        assert!(attended_held);
         assert!(core.has_session(&unattended).await);
         assert!(core.has_session(&attended).await);
 
@@ -12900,9 +12916,7 @@ async fn run_socket_host(
     signals: HostShutdownSignals,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
-    crate::protocol_identity::publish_host_instance_id(
-        crate::protocol_identity::host_instance_id(),
-    );
+    crate::protocol_identity::publish_host_instance_id(crate::protocol_identity::host_instance_id());
     #[cfg(unix)]
     let path = crate::host_ensure::normalize_socket_path(&listen).to_owned();
     #[cfg(windows)]
@@ -13341,6 +13355,10 @@ async fn run_socket_host(
                     draining=true;
                     tick=std::time::Duration::from_millis(crate::session_command_router::DRAIN_SWEEP_MS);
                     eprintln!("senpi rpc host: draining for a generation handoff");
+                    // Hold every open session, then tell whoever asked for the drain: from here on
+                    // a cut is a planned cut (senpi#9528/#9537).
+                    core.hold_for_drain().await;
+                    drain_channels.report_held();
                     // No successor starts from a drain this host did not admit (senpi#7044).
                     drain_channels.retire_endpoint();
                     let superseded=endpoint_superseded(&path,&bound_identity.lock().unwrap_or_else(std::sync::PoisonError::into_inner),handoff_public_socket.as_deref(),&public_owner);
