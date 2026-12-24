@@ -1,6 +1,6 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup)."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup, home directory, text decoding)."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,6 +8,10 @@ license = "MIT"
 
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+# home.rs: the account's home from the password database.
+nix = { version = "=0.28.0", features = ["user"] }
 
 [dev-dependencies]
 tempfile.workspace = true

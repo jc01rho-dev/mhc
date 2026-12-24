@@ -1,16 +1,22 @@
 //! Small helpers shared by the MIT harness crates (clean-room rewrite, see `PROVENANCE.md`).
 //!
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
-//! process-wide log hook and a safe PATH lookup, plus a few string helpers.
+//! process-wide log hook, a safe PATH lookup, the home directory and strict text files, plus a few
+//! string helpers.
 
 pub mod atomic;
+pub mod home;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+pub mod text;
 
 pub use atomic::{
-    AtomicStep, unique_temp_path, write_atomically, write_atomically_with, write_exclusive,
+    AtomicStep, is_sharing_violation, rename_over, rename_over_with, replace_file,
+    replace_file_with, replace_private_file, resolve_replace_target, unique_temp_path,
+    write_atomically, write_atomically_with, write_exclusive,
 };
+pub use home::{account_home, home_dir, home_dir_from};
 pub use jsonc::{JsoncError, JsoncParse, parse_jsonc, parse_jsonc_lenient, read_jsonc_file};
 pub use misc::{
     LogSink, escape_for_double_quotes, extract_semver, find_free_port, format_duration, log,
@@ -20,3 +26,4 @@ pub use paths::{
     canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within,
     normalize_lexically, resolve_symlink,
 };
+pub use text::{NotText, decode_text, read_text};
