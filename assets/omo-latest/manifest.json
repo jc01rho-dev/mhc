@@ -36,6 +36,7 @@
     "refactor",
     "remove-ai-slops",
     "review-work",
+    "test-audit",
     "ultimate-browsing",
     "ultrawork",
     "ulw-execute",
@@ -53,7 +54,7 @@
     "AGENTS.md": {
       "path": "skills/AGENTS.md",
       "source": "packages/omo-senpi/skills/AGENTS.md",
-      "sha256": "d2fa2cd0d5742f0d9b7c7bfb14422d5bd17b47a44c3ed6c3904b606f86aeb861",
+      "sha256": "0c093e690989d5a0ccbd7e5c6c4b9dfcb54ca8d951027835773c47fffec9d781",
       "note": "Pool-root developer doc; mirrored in the overlay, not a staged skill."
     }
   },
@@ -4344,6 +4345,32 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/review-work/SKILL.md"
       }
     ],
+    "test-audit": [
+      {
+        "path": "CAMPAIGN.md",
+        "bytes": 4193,
+        "sha256": "27d1bea5dc0596a1fae15e83cccddd0f0c573132ff9109596870f8fa078464b6",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/CAMPAIGN.md (MIT)"
+      },
+      {
+        "path": "LICENSE",
+        "bytes": 1076,
+        "sha256": "9efd316ecf1c4c60f6fd5d26433142fff2b6794d7d328e9bc6179b29bf9c82a4",
+        "source": "openclaw@a05f2cf1:LICENSE (MIT)"
+      },
+      {
+        "path": "SKILL.md",
+        "bytes": 2596,
+        "sha256": "d747d94d9eef4e6805535613bc7aa18d08011a6f3d55c2ffddf646456c4962f5",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/SKILL.md (MIT)"
+      },
+      {
+        "path": "references/audit.md",
+        "bytes": 3029,
+        "sha256": "814ac25f1889e477975430c02e02a8ca50db739a108501ba16fe29977e6a57a7",
+        "source": "openclaw@a05f2cf1:.agents/skills/test-audit/references/audit.md (MIT)"
+      }
+    ],
     "ultimate-browsing": [
       {
         "path": "ATTRIBUTION.md",
@@ -5421,8 +5448,8 @@
       },
       {
         "path": "scripts/image-diff.ts",
-        "bytes": 3771,
-        "sha256": "043a38c77b00c869f7f88de6a251483f07c17e645a8d338293f3aa9848574be1",
+        "bytes": 3880,
+        "sha256": "48ddb6898b3f8485951c9136c7656d5deab31499fcb98cb4bbbe690c89cfa511",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/scripts/image-diff.ts"
       },
       {
@@ -5463,8 +5490,8 @@
       },
       {
         "path": "scripts/visual-qa.mjs",
-        "bytes": 16502,
-        "sha256": "0cde7d1099dbb09d8f4a5c1cb6335d14e4fc51339692a6987c977d35440a8fc2",
+        "bytes": 16498,
+        "sha256": "0704e6ec1e19114cab31f78fb6c787275795c8153b4247b3b71cbc9b47115f85",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/scripts/visual-qa.mjs"
       }
     ],
@@ -6275,6 +6302,7 @@
     "refactor",
     "remove-ai-slops",
     "review-work",
+    "test-audit",
     "ultimate-browsing",
     "ultrawork",
     "ulw-execute",
@@ -9301,8 +9329,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
   },
   "contentBinding": {
-    "files": 1019,
-    "declaredSha256": 1019,
+    "files": 1023,
+    "declaredSha256": 1023,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }
