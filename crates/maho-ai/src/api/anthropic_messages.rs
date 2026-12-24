@@ -3444,7 +3444,8 @@ fn has_preferred_strict_tools(context: &Context, params: &Map<String, Value>) ->
     if strict_names.is_empty() {
         return false;
     }
-    crate::utils::transcript::get_declared_tools(&context.messages)
+    let normalized = crate::utils::transcript::normalize_context(context);
+    crate::utils::transcript::get_declared_tools(&normalized.messages)
         .iter()
         .any(|tool| {
             strict_names.contains(tool.name.as_str()) && prefers_json_schema_strict_sampling(tool)

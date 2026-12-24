@@ -135,14 +135,19 @@ fn reminder_content_matches_upstream_verbatim() {
 fn repeats_at_most_once_a_minute_and_starts_over_with_a_new_session() {
     let mut harness = Harness::new();
     assert!(harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, 0));
-    // Ends 30_016 ms after the first reminder: inside the minute, so quiet.
-    assert!(!harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, 15_015));
+    assert!(!harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, SLOW_COMMAND_MS + 1));
     assert_eq!(harness.sent().len(), 1);
-    // The next slow call ends 60_016 ms after the first reminder: at least a minute, so it sends.
-    assert!(harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, 45_015));
+    // A minute-long command ends well after the interval since the first reminder.
+    let third = 2 * (SLOW_COMMAND_MS + 1);
+    assert!(harness.run("bash", SLOW_COMMAND_REMINDER_INTERVAL_MS, OPUS_56, third));
     assert_eq!(harness.sent().len(), 2);
     harness.state.reset();
-    assert!(harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, 45_016));
+    assert!(harness.run(
+        "bash",
+        SLOW_COMMAND_MS + 1,
+        OPUS_56,
+        third + SLOW_COMMAND_REMINDER_INTERVAL_MS
+    ));
     assert_eq!(harness.sent().len(), 3);
 }
 

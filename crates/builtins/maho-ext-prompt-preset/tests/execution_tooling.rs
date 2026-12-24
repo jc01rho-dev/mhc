@@ -152,7 +152,7 @@ fn omitting_the_read_breadth_rationale_keeps_the_routing_directive() {
     );
     assert!(!omitted.contains("an extra read-only call in that wave is nearly free"));
     assert!(!omitted.contains("a stale assumption costs the turn"));
-    assert!(omitted.contains("goes into ONE `eval` cell via `parallel(thunks)`, while edits"));
+    assert!(omitted.contains("go into ONE `eval` cell via `parallel(thunks)`, while edits"));
     assert_eq!(omitted.matches("<execution_tooling>").count(), 1);
     assert_eq!(
         omitted.matches("`apply_patch`").count(),
