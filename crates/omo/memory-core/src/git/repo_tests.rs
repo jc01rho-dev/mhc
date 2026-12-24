@@ -407,7 +407,11 @@ fn line_ending_repair_restores_only_index_equivalent_copies() {
     repo.config_set("core.autocrlf", "true").unwrap();
     fs::write(repo.dir.join("one.md"), "one\r\ntwo\r\n").unwrap();
     fs::write(repo.dir.join("edited.md"), "real edit\r\n").unwrap();
+    // Another writer's temporary file: a restore must neither overwrite nor rename it.
+    let foreign = repo.dir.join("one.md.omo-eol.tmp");
+    fs::write(&foreign, "theirs").unwrap();
     repo.init(None).unwrap();
+    assert_eq!(fs::read(&foreign).unwrap(), b"theirs");
     assert_eq!(fs::read(repo.dir.join("one.md")).unwrap(), b"one\ntwo\n");
     assert_eq!(
         fs::read(repo.dir.join("edited.md")).unwrap(),
@@ -432,7 +436,9 @@ fn memory_git_ignores_an_inherited_repository_and_pins_line_endings() {
         repo.init(None).unwrap();
         fs::write(repo.dir.join("one.md"), "one\n").unwrap();
         repo.commit_write(&["one.md"], "note", &author).unwrap();
-        assert_eq!(repo.config_get("core.eol").unwrap().as_deref(), Some("lf"));
+        // The file itself: the pin has to be persisted, whatever memory git passes with `-c`.
+        let config = fs::read_to_string(repo.dir.join(".git/config")).unwrap();
+        assert!(config.contains("eol = lf"), "{config}");
         return;
     }
     // The inherited variables are set on a child process: this process's environment is shared.

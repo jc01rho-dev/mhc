@@ -37,13 +37,18 @@ pub fn ensure_repo_config_defaults(
         }
     }
     if !unpinned.is_empty() {
-        // Restore first: the pin is what records that this checkout was looked at.
-        warn_unrestored(dir, restore_converted_checkouts(dir, run));
-        for (key, value) in unpinned {
-            // Memory git passes both settings itself, so a store that cannot be pinned now opens
-            // all the same and the next open tries again.
-            if let Err(error) = set(key, value) {
-                eprintln!("memory: {key} is not pinned in {}: {error}", dir.display());
+        // Restore first: the pin is what records that this checkout was looked at, so a checkout
+        // that could not be restored stays unpinned and the next open tries again.
+        let restored = restore_converted_checkouts(dir, run, true);
+        let looked_at = matches!(restored, Ok(true));
+        warn_unrestored(dir, restored);
+        if looked_at {
+            for (key, value) in unpinned {
+                // Memory git passes both settings itself, so a store that cannot be pinned now
+                // opens all the same and the next open tries again.
+                if let Err(error) = set(key, value) {
+                    eprintln!("memory: {key} is not pinned in {}: {error}", dir.display());
+                }
             }
         }
     }
@@ -67,7 +72,7 @@ fn store_of_writer_lock(lock_path: &Path) -> Option<std::path::PathBuf> {
     if lock_path != crate::locks::memory_writer_lock_path(locks) {
         return None;
     }
-    let repo = locks.parent()?.parent()?.join("repo");
+    let repo = super::git_activity_lock::identity_repo_for_locks_dir(locks)?;
     repo.join(".git").is_dir().then_some(repo)
 }
 
@@ -87,7 +92,8 @@ pub(crate) fn restore_line_endings_under_writer_lock(lock_path: &Path) {
         };
         exec.run(argv, &options).map_err(GitError::Io)
     };
-    warn_unrestored(&repo, restore_converted_checkouts(&repo, &run));
+    // Every writer passes here, so a checkout with nothing to convert leaves the index alone.
+    warn_unrestored(&repo, restore_converted_checkouts(&repo, &run, false));
 }
 
 /// A file that cannot be restored stays as it is and holds nothing else back.
@@ -129,12 +135,19 @@ fn restrict_to_owner(_path: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool, GitError> {
+/// Rewrites every tracked file whose checkout differs from the index only by converted line
+/// endings. `reindex_unconverted` refreshes the index even when no file needed that.
+pub fn restore_converted_checkouts(
+    dir: &Path,
+    run: &Runner<'_>,
+    reindex_unconverted: bool,
+) -> Result<bool, GitError> {
     let listing = run(&["ls-files".into(), "--eol".into(), "-z".into()], None)?;
     if listing.code != 0 {
         return Ok(false);
     }
     let mut complete = true;
+    let mut converted = false;
     for record in listing.stdout.split('\0') {
         let Some((eol, path)) = record.split_once('\t') else {
             continue;
@@ -151,22 +164,21 @@ pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool,
         if !matches_index_blob(run, path, &bytes)? {
             continue;
         }
+        converted = true;
         let repair = || -> std::io::Result<()> {
             let permissions = std::fs::metadata(&target)?.permissions();
-            let temporary = target.with_file_name(format!(
-                "{}.omo-eol.tmp",
-                target.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            let replaced = std::fs::write(&temporary, &bytes)
-                .and_then(|()| std::fs::set_permissions(&temporary, permissions))
-                .and_then(|()| {
-                    // Not over an edit saved since the file was read.
-                    if std::fs::read(&target)? == copy {
-                        std::fs::rename(&temporary, &target)
-                    } else {
-                        std::fs::remove_file(&temporary)
-                    }
-                });
+            // A path of this call alone, created exclusively: two processes can restore the same
+            // file at once, and neither may truncate what the other is about to rename into place.
+            let temporary = maho_support::unique_temp_path(&target);
+            maho_support::write_exclusive(&temporary, &bytes)?;
+            let replaced = std::fs::set_permissions(&temporary, permissions).and_then(|()| {
+                // Not over an edit saved since the file was read.
+                if std::fs::read(&target)? == copy {
+                    std::fs::rename(&temporary, &target)
+                } else {
+                    std::fs::remove_file(&temporary)
+                }
+            });
             if replaced.is_err() {
                 // Best effort: the error that matters is the one returned.
                 let _ = std::fs::remove_file(&temporary);
@@ -176,6 +188,9 @@ pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool,
         if repair().is_err() {
             complete = false;
         }
+    }
+    if !converted && !reindex_unconverted {
+        return Ok(complete);
     }
     Ok(reindex_unchanged_copies(dir, run)? && complete)
 }
@@ -244,6 +259,63 @@ fn drop_carriage_returns_before_line_feeds(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn exit(code: i32) -> Result<GitExecResult, GitError> {
+        Ok(GitExecResult {
+            code,
+            stdout: String::new(),
+            stderr: String::new(),
+            termination: None,
+        })
+    }
+
+    /// The keys written when an unpinned store is opened and every git call exits with `code`.
+    fn keys_pinned(code: i32) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("dir");
+        let written = std::cell::RefCell::new(Vec::new());
+        ensure_repo_config_defaults(
+            dir.path(),
+            "agent",
+            "Agent",
+            |key| {
+                let pin = LINE_ENDING_PINS.iter().any(|(name, _)| *name == key);
+                Ok((!pin).then(|| if key == OWNER_ONLY_KEY { "1" } else { "agent" }.to_owned()))
+            },
+            |key, _| {
+                written.borrow_mut().push(key.to_owned());
+                Ok(())
+            },
+            &|_, _| exit(code),
+        )
+        .expect("defaults");
+        written.into_inner()
+    }
+
+    #[test]
+    fn line_endings_are_pinned_only_after_the_checkout_was_looked_at() {
+        assert_eq!(keys_pinned(128), Vec::<String>::new());
+        assert_eq!(keys_pinned(0), ["core.autocrlf", "core.eol"]);
+    }
+
+    #[test]
+    fn a_checkout_with_nothing_to_convert_is_reindexed_only_on_request() {
+        for (reindex, expected) in [
+            (false, vec!["ls-files"]),
+            (true, vec!["ls-files", "diff-files"]),
+        ] {
+            let called = std::cell::RefCell::new(Vec::new());
+            let run = |argv: &[String], _: Option<&[u8]>| {
+                called.borrow_mut().push(argv[0].clone());
+                exit(0)
+            };
+
+            assert!(
+                restore_converted_checkouts(Path::new("unused"), &run, reindex).expect("restore")
+            );
+
+            assert_eq!(called.into_inner(), expected, "reindex: {reindex}");
+        }
+    }
+
     #[test]
     fn only_cr_before_lf_is_removed() {
         assert_eq!(
