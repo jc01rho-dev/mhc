@@ -1788,7 +1788,9 @@ fn near_match_reads_copied_display_tags() {
             panic!("expected ran for {query}");
         };
         assert!(
-            notes.contains("**MATCHED \"Deploy API\" (NEAR). COPY EXACT TEXT.**"),
+            notes
+                .iter()
+                .any(|note| note == "**MATCHED \"Deploy API\" (NEAR). COPY EXACT TEXT.**"),
             "{query}: {notes:?}"
         );
         let TodoResolved::Refused { reason, recovery } =
