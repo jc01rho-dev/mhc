@@ -73,6 +73,8 @@ pub struct TransportResponse {
 pub type TransportFuture = Pin<Box<dyn Future<Output = Result<TransportResponse, String>> + Send>>;
 /// POST transport; an `Err` is a network failure.
 pub type ReportTransport = Arc<dyn Fn(TransportRequest) -> TransportFuture + Send + Sync>;
+/// Called with the exact body and idempotency key of a report that is about to leave the process.
+pub type SubmitCapture = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// The production transport: one reqwest POST.
 pub fn default_transport() -> ReportTransport {
@@ -186,6 +188,19 @@ pub struct SubmitOptions {
     /// The key of an earlier send whose answer was lost. Retrying a fresh draft under it lets the
     /// intake keep one report: another body is a 409 conflict, meaning the first send landed.
     pub idempotency_key: Option<String>,
+    /// Receives the serialized body and key just before transmission, so a failed send can be kept
+    /// for an explicit retry.
+    pub capture: Option<SubmitCapture>,
+}
+
+/// What one send over the transport needs. The first send and a saved-report retry share it.
+#[derive(Clone)]
+pub struct TransmitOptions {
+    pub redact: UploadRedactor,
+    pub state_dir: PathBuf,
+    pub api_origin: String,
+    pub access_token: Option<String>,
+    pub transport: ReportTransport,
 }
 
 /// The report intake origin, or empty in local mode (no origin configured, or one the endpoint guard
@@ -234,8 +249,27 @@ fn private_write(path: &Path, contents: &str) -> std::io::Result<()> {
     fs::write(path, contents)
 }
 
+pub(crate) fn write_private_new(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -244,7 +278,7 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 
@@ -290,7 +324,7 @@ enum Mapped {
     Service(ServiceRefusal),
 }
 
-const SERVICE_REFUSALS: [(&str, Mapped); 27] = [
+const SERVICE_REFUSALS: [(&str, Mapped); 28] = [
     ("secret_detected", Mapped::SecretDetected),
     ("rate_limited", Mapped::RateLimited),
     ("unauthorized", Mapped::SignInRequired),
@@ -332,6 +366,10 @@ const SERVICE_REFUSALS: [(&str, Mapped); 27] = [
         Mapped::Service(ServiceRefusal::Rejected),
     ),
     ("access_not_open", Mapped::Service(ServiceRefusal::Rejected)),
+    (
+        "reports_disabled",
+        Mapped::Service(ServiceRefusal::Unavailable),
+    ),
     (
         "not_available",
         Mapped::Service(ServiceRefusal::Unavailable),
@@ -453,20 +491,39 @@ pub async fn submit_report(options: SubmitOptions) -> SubmitResult {
         .as_deref()
         .filter(|key| is_feedback_idempotency_key(key))
         .map(str::to_string);
+    let key = kept_key
+        .clone()
+        .unwrap_or_else(|| format!("feedback-{}", options.draft.draft_id));
+    if let Some(capture) = &options.capture {
+        capture(&json_body, &key);
+    }
+    let transmit = TransmitOptions {
+        redact: options.redact,
+        state_dir: options.state_dir,
+        api_origin: options.api_origin,
+        access_token: options.access_token,
+        transport: options.transport,
+    };
+    transmit_report(&transmit, &json_body, &key, kept_key.is_some()).await
+}
+
+/// Sends one already-built report body under `key`. A kept-key retry accepts a 409 conflict as proof
+/// that the earlier send landed.
+pub async fn transmit_report(
+    options: &TransmitOptions,
+    json_body: &str,
+    key: &str,
+    accept_conflict: bool,
+) -> SubmitResult {
     let mut headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
+        ("idempotency-key".to_string(), key.to_string()),
+        ("content-length".to_string(), json_body.len().to_string()),
         (
-            "idempotency-key".to_string(),
-            kept_key
-                .clone()
-                .unwrap_or_else(|| format!("feedback-{}", options.draft.draft_id)),
+            "x-omo-content-sha256".to_string(),
+            format!("{:x}", Sha256::digest(json_body.as_bytes())),
         ),
     ];
-    headers.push(("content-length".to_string(), json_body.len().to_string()));
-    headers.push((
-        "x-omo-content-sha256".to_string(),
-        format!("{:x}", Sha256::digest(json_body.as_bytes())),
-    ));
     if let Some(token) = &options.access_token {
         headers.push(("authorization".to_string(), format!("Bearer {token}")));
     }
@@ -476,7 +533,7 @@ pub async fn submit_report(options: SubmitOptions) -> SubmitResult {
     let request = TransportRequest {
         url: format!("{}/v1/reports", options.api_origin.trim_end_matches('/')),
         headers,
-        body: json_body,
+        body: json_body.to_string(),
     };
     let Ok(response) = (options.transport)(request).await else {
         return SubmitResult::Refused(FeedbackSubmitRefusal::Unavailable);
@@ -490,7 +547,7 @@ pub async fn submit_report(options: SubmitOptions) -> SubmitResult {
         let request_id = error
             .and_then(|error| error.get("requestId"))
             .and_then(Value::as_str);
-        if kept_key.is_some() && response.status == 409 && code == Some("conflict") {
+        if accept_conflict && response.status == 409 && code == Some("conflict") {
             return SubmitResult::AlreadySent;
         }
         return refusal_for(response.status, code, request_id, &options.redact);
@@ -571,6 +628,7 @@ mod tests {
             install_hash: Some("ih".into()),
             session_hash: None,
             idempotency_key: key.map(str::to_string),
+            capture: None,
         }
     }
 
@@ -638,6 +696,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_receives_the_exact_body_and_key_before_send() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (transport, seen) = scripted(201, r#"{"id":"rep_1"}"#);
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = Arc::clone(&captured);
+        let capture: SubmitCapture = Arc::new(move |body: &str, key: &str| {
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((body.to_string(), key.to_string()));
+        });
+        let mut report = options(dir.path(), BTreeMap::new(), None, transport);
+        report.capture = Some(capture);
+        let result = submit_report(report).await;
+        assert_eq!(
+            result,
+            SubmitResult::Sent {
+                report_id: "rep_1".into()
+            }
+        );
+        let requests = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let body = requests[0].body.clone();
+        let captured = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, body);
+        assert_eq!(captured[0].1, "feedback-drf_abcd");
+    }
+
+    #[tokio::test]
     async fn kept_idempotency_key_turns_conflict_into_already_sent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (transport, seen) = scripted(409, r#"{"error":{"code":"conflict"}}"#);
@@ -701,6 +791,16 @@ mod tests {
             SubmitResult::ServiceRefused {
                 reason: ServiceRefusal::Unavailable,
                 code: "unknown".into(),
+                request_id: None,
+            }
+        );
+        let (transport, _) = scripted(503, r#"{"error":{"code":"reports_disabled"}}"#);
+        let result = submit_report(options(dir.path(), BTreeMap::new(), None, transport)).await;
+        assert_eq!(
+            result,
+            SubmitResult::ServiceRefused {
+                reason: ServiceRefusal::Unavailable,
+                code: "reports_disabled".into(),
                 request_id: None,
             }
         );
