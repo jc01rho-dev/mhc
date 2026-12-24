@@ -1719,7 +1719,7 @@ pub(crate) async fn connect_web_socket_typed(
         }
     }
     let connect = async {
-        let connect = tokio_tungstenite::connect_async(request);
+        let connect = crate::utils::http_client::connect_websocket(request);
         match connect_timeout_ms {
             Some(ms) if ms > 0 => {
                 match tokio::time::timeout(Duration::from_millis(ms), connect).await {

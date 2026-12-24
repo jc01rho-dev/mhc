@@ -163,6 +163,8 @@ pub mod startup_loading_indicator;
 pub mod supervisor_route;
 #[path = "syntax_highlight.rs"]
 pub mod syntax_highlight;
+#[path = "system_certificates.rs"]
+pub mod system_certificates;
 #[cfg(feature = "omo")]
 #[path = "task_runners.rs"]
 pub mod task_runners;

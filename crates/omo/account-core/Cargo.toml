@@ -22,6 +22,7 @@ maho-service-endpoints = { path = "../../maho-service-endpoints" }
 maho-team-core.workspace = true
 maho-memory-core.workspace = true
 regex.workspace = true
+maho-support = { path = "../../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

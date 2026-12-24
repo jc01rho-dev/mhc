@@ -11,6 +11,7 @@ maho-memory-core.workspace = true
 maho-mcp-stdio-core.workspace = true
 maho-model-core = { path = "../../model-core", version = "=0.0.0" }
 regex.workspace = true
+maho-support = { path = "../../../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 url.workspace = true
 base64.workspace = true

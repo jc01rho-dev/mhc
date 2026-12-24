@@ -78,7 +78,7 @@ pub type ReportTransport = Arc<dyn Fn(TransportRequest) -> TransportFuture + Sen
 pub fn default_transport() -> ReportTransport {
     Arc::new(|request: TransportRequest| {
         Box::pin(async move {
-            let client = reqwest::Client::new();
+            let client = maho_support::http::client();
             let mut builder = client.post(&request.url).body(request.body);
             for (name, value) in &request.headers {
                 builder = builder.header(name.as_str(), value.as_str());

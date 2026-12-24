@@ -96,7 +96,7 @@ pub fn create_cli_account_source(
     let api = resolved.origin;
     let store =
         store.unwrap_or_else(|| super::credential_store::OsCredentialStore::for_origin(&api));
-    let client = reqwest::Client::new();
+    let client = maho_support::http::client();
     // A keychain waiting for its approval dialog is not a signed-out device: sync defers this pass and retries.
     Ok(Arc::new(move || {
         let (api, store, client) = (api.clone(), store.clone(), client.clone());

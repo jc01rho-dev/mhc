@@ -12,6 +12,7 @@ workspace = true
 maho-ext-api = { path = "../../../maho-ext-api" }
 base64.workspace = true
 flate2.workspace = true
+maho-support = { path = "../../../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
