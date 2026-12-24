@@ -184,7 +184,14 @@ async fn strict_grammar_rejection_is_retried_without_strict_on_preferred_tools()
     ]);
     let result = server.run(&context, Some("strict-fallback-session")).await;
 
-    assert_eq!(result.stop_reason, StopReason::Stop);
+    assert_eq!(
+        result.stop_reason,
+        StopReason::Stop,
+        "error={:?} diagnostics={:?} bodies={:?}",
+        result.error_message,
+        result.diagnostics,
+        server.bodies()
+    );
     let bodies = server.bodies();
     assert_eq!(bodies.len(), 2);
     assert_eq!(
@@ -248,7 +255,14 @@ async fn a_rejected_session_sends_preferred_tools_non_strict_on_the_next_request
     let first = server
         .run(&context, Some("strict-remembered-session"))
         .await;
-    assert_eq!(first.stop_reason, StopReason::Stop);
+    assert_eq!(
+        first.stop_reason,
+        StopReason::Stop,
+        "error={:?} diagnostics={:?} bodies={:?}",
+        first.error_message,
+        first.diagnostics,
+        server.bodies()
+    );
     assert_eq!(fallback_diagnostics(&first).len(), 1);
 
     let second = server
@@ -271,7 +285,14 @@ async fn a_request_without_a_session_does_not_remember_the_rejection() {
     .await;
     let context = context(vec![tool("preferred", Some(JsonSchemaStrictness::Prefer))]);
     let first = server.run(&context, None).await;
-    assert_eq!(first.stop_reason, StopReason::Stop);
+    assert_eq!(
+        first.stop_reason,
+        StopReason::Stop,
+        "error={:?} diagnostics={:?} bodies={:?}",
+        first.error_message,
+        first.diagnostics,
+        server.bodies()
+    );
     let second = server.run(&context, None).await;
     assert_eq!(second.stop_reason, StopReason::Stop);
     let bodies = server.bodies();
@@ -304,7 +325,13 @@ async fn schema_enforcement_failed_fails_retryably_and_disables_preferred_strict
             .contains("schema_enforcement_failed")
     );
     let diagnostics = fallback_diagnostics(&result);
-    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "all diagnostics={:?} bodies={:?}",
+        result.diagnostics,
+        server.bodies()
+    );
     assert_eq!(
         diagnostics[0]["details"]["reason"],
         json!("schema_enforcement_failed")
