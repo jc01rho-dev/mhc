@@ -1101,6 +1101,9 @@ struct AgentSessionState {
     /// senpi `_triggerTurnAdmissionAbortGeneration`: the user-abort generation an idle
     /// `triggerTurn` custom message is being admitted under.
     trigger_turn_admission_abort_generation: Option<u64>,
+    /// senpi `_activeWakeTurnClaim` (senpi#9274): the engine wake that is starting or streaming now, whose
+    /// follow-up queue a plain prompt joins instead of waiting for the wake's session work.
+    active_wake_turn_claim: Option<Arc<WakeTurnClaim>>,
     /// senpi `_requiredCompactionTurnError`: the message of the `RequiredCompactionError` that
     /// ended the current run from the next-turn preparation.
     required_compaction_turn_error: Option<String>,
@@ -5691,6 +5694,54 @@ fn upgrade_session_cell(cell: &SessionCell) -> Option<AgentSession> {
 /// Claims a released wake once its turn is admitted; `false` leaves the wake in custody.
 type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// senpi `_activeWakeTurnClaim` (senpi#9274): one engine wake's turn, from its admission until it ends, shared
+/// with the plain prompts that join its follow-up queue meanwhile.
+#[derive(Default)]
+struct WakeTurnClaim {
+    ended: AtomicBool,
+    joined: AtomicBool,
+}
+
+impl WakeTurnClaim {
+    /// Marks input queued behind this wake; `true` when the wake ended before that, so the caller drains it.
+    fn join(&self) -> bool {
+        self.joined.store(true, Ordering::SeqCst);
+        self.ended.load(Ordering::SeqCst) && self.joined.swap(false, Ordering::SeqCst)
+    }
+
+    /// Ends the claim; `true` when joined input is left for the caller to drain. Of a racing `join` and `end`
+    /// exactly one answers `true`.
+    fn end(&self) -> bool {
+        self.ended.store(true, Ordering::SeqCst);
+        self.joined.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Ends a wake's claim however its delivery exits, and starts the input that joined it when the wake's own run
+/// did not take that input.
+struct WakeTurnGuard {
+    session: AgentSession,
+    claim: Arc<WakeTurnClaim>,
+}
+
+impl Drop for WakeTurnGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.session.state();
+            if state
+                .active_wake_turn_claim
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.claim))
+            {
+                state.active_wake_turn_claim = None;
+            }
+        }
+        if self.claim.end() {
+            self.session.drain_joined_input();
+        }
+    }
+}
+
 /// A peer's guarded resume (senpi#7104), asked again wherever its turn is finally admitted: `true` while no newer Stop,
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -6055,6 +6106,7 @@ impl AgentSession {
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
             trigger_turn_admission_abort_generation: None,
+            active_wake_turn_claim: None,
             required_compaction_turn_error: None,
             required_compaction_admission_error: None,
             auto_compaction_session_override: None,
@@ -10324,6 +10376,26 @@ impl AgentSession {
         });
     }
 
+    /// senpi `_drainJoinedInput` (senpi#9274): starts input that joined a wake whose own run did not take it. A
+    /// prompt start or another wake that is pending takes the queue itself when it runs.
+    fn drain_joined_input(&self) {
+        if self.is_streaming() || self.is_compacting() {
+            return;
+        }
+        self.flush_post_compaction_deferred_messages();
+        let (starting, next_wake) = {
+            let state = self.state();
+            (
+                state.prompt_start_pending,
+                state.active_wake_turn_claim.clone(),
+            )
+        };
+        let taken_over = starting || next_wake.is_some_and(|wake| !wake.join());
+        if !taken_over && self.can_run_kept_queue() {
+            self.run_kept_queue();
+        }
+    }
+
     async fn continue_kept_queue(&self) {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         if let Err(error) = heap_future(|| self.continue_session_internal(Some(generation))).await {
@@ -10452,16 +10524,32 @@ impl AgentSession {
             pending_compaction.is_some() || compaction_generation.is_some();
         let streaming = self.is_streaming();
         let compacting = self.is_compacting();
+        // senpi#9274: a plain prompt arriving while an engine wake is starting or streaming joins that wake's
+        // follow-up queue and is acknowledged at once. During a person's turn, or while the wake compacts, it waits
+        // as before.
+        let wake_claim = if compacting {
+            None
+        } else {
+            self.state().active_wake_turn_claim.clone()
+        };
+        let wake_turn_active = wake_claim.is_some();
+        let queue_behavior = options
+            .streaming_behavior
+            .or(wake_turn_active.then_some(StreamingBehavior::FollowUp));
         let (had_prompt_start_pending, _prompt_start) = {
             let mut state = self.state();
             let already_pending = state.prompt_start_pending;
-            let guard =
-                if !waits_for_manual_compaction && !streaming && !compacting && !already_pending {
-                    state.prompt_start_pending = true;
-                    Some(PromptStartGuard(self))
-                } else {
-                    None
-                };
+            let guard = if !waits_for_manual_compaction
+                && !streaming
+                && !compacting
+                && !already_pending
+                && !wake_turn_active
+            {
+                state.prompt_start_pending = true;
+                Some(PromptStartGuard(self))
+            } else {
+                None
+            };
             (already_pending, guard)
         };
         // senpi `prompt()`: a prompt that cannot queue waits for the running turn, auto-compaction and
@@ -10469,6 +10557,7 @@ impl AgentSession {
         // task that already holds a work guard, so they keep the queue route below.
         if !waits_for_manual_compaction
             && options.streaming_behavior.is_none()
+            && !wake_turn_active
             && options.source != Some(InputSource::Extension)
             && (self.is_streaming() || self.is_compacting() || self.work_barrier.has_active_work())
         {
@@ -10494,15 +10583,16 @@ impl AgentSession {
             }
         }
         let queues_behind_pending_prompt = (had_prompt_start_pending
-            || self.agent_run_active.load(Ordering::SeqCst))
-            && options.streaming_behavior.is_some();
+            || self.agent_run_active.load(Ordering::SeqCst)
+            || wake_turn_active)
+            && queue_behavior.is_some();
         if !waits_for_manual_compaction
             && (self.is_streaming() || self.is_compacting() || queues_behind_pending_prompt)
         {
             if options.thinking_level.is_some() {
                 return Err("Cannot set thinkingLevel on a queued prompt; set it after the current turn completes.".to_owned());
             }
-            let mode = options.streaming_behavior.ok_or_else(||
+            let mode = queue_behavior.ok_or_else(||
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned())?;
             let queued_disposition = heap_future(|| {
                 self.queue_user_input(
@@ -10541,9 +10631,15 @@ impl AgentSession {
             }
             // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
-            // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
-            if !self.work_barrier.has_active_work()
+            // own turn. A pending prompt start or active wake turn takes the queue itself when it runs, so it is
+            // left alone. Input that joined a wake is drained by that wake's end unless the end came first.
+            let undrained = match &wake_claim {
+                Some(claim) => claim.join(),
+                None => !self.work_barrier.has_active_work(),
+            };
+            if undrained
                 && !self.state().prompt_start_pending
+                && self.state().active_wake_turn_claim.is_none()
                 && self.can_run_kept_queue()
             {
                 self.session_logger.warn(
@@ -10557,6 +10653,8 @@ impl AgentSession {
                     )])),
                 );
                 self.run_kept_queue();
+            } else if undrained && wake_claim.is_some() {
+                self.drain_joined_input();
             }
             return Ok(PromptDisposition::Queued);
         }
@@ -26646,6 +26744,15 @@ impl AgentSession {
                     "custom message turn dropped before settlement",
                 )
             });
+            // senpi#9274: on an idle session the wake is claimed before its task runs, so a plain prompt accepted
+            // right after this message joins it. Behind other session work the turn claims once it is admitted, and
+            // a held session's next prompt must release the hold, not queue behind a wake the hold keeps back.
+            let held = lock(&self.engine_turn_hold).held();
+            let starts_now =
+                !held && !self.work_barrier.has_active_work() && !self.state().prompt_start_pending;
+            let wake_turn = starts_now
+                .then(|| self.claim_wake_turn(&message.custom_type))
+                .flatten();
             let guard = self.work_barrier.begin();
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
             let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
@@ -26653,6 +26760,7 @@ impl AgentSession {
             let deliver_as = options.deliver_as;
             let turn_flight = flight_guard.take();
             self.spawn_session_task(async move {
+                let _wake_turn = wake_turn;
                 if session.state().disposed
                     || session.monitor_generation.load(Ordering::SeqCst) != runtime_generation
                 {
@@ -26808,6 +26916,22 @@ impl AgentSession {
             .map(|_| ())
     }
 
+    /// Claims the turn an engine wake is about to start (senpi#9274). A person's own custom turn and a TTSR
+    /// correction claim nothing: a plain prompt waits for those.
+    fn claim_wake_turn(&self, custom_type: &str) -> Option<WakeTurnGuard> {
+        if crate::input_origin::custom_turn_origin(custom_type) != InputOrigin::Engine
+            || custom_type == "ttsr-injection"
+        {
+            return None;
+        }
+        let claim = Arc::new(WakeTurnClaim::default());
+        self.state().active_wake_turn_claim = Some(claim.clone());
+        Some(WakeTurnGuard {
+            session: self.clone(),
+            claim,
+        })
+    }
+
     /// `released`: set when the turn delivers a held wake; it claims the wake once the turn is admitted and
     /// the wake never rides a native queue. `Ok(true)` means the run started and settled.
     async fn trigger_custom_message_turn_with(
@@ -26867,6 +26991,7 @@ impl AgentSession {
             }
             return Ok(false);
         }
+        let _wake_turn = self.claim_wake_turn(&message.custom_type);
         {
             let mut state = self.state();
             state.user_aborted = false;
