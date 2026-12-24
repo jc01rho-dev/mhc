@@ -7,6 +7,7 @@ pub mod atomic;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+pub mod program;
 
 pub use atomic::{
     AtomicStep, unique_temp_path, write_atomically, write_atomically_with, write_exclusive,
@@ -20,3 +21,4 @@ pub use paths::{
     canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within,
     normalize_lexically, resolve_symlink,
 };
+pub use program::{ProgramSearch, find_program, spawn_program};
