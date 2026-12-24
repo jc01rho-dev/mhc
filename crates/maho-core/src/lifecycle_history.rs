@@ -431,7 +431,7 @@ mod last_run_end_tests {
             "stopReason": stop_reason, "timestamp": 1
         });
         if let Some(error_message) = error_message {
-            message["errorMessage"] = json!(error_message);
+            message["errorMessage"] = serde_json::json!(error_message);
         }
         serde_json::json!({"type": "message", "message": message})
     }
