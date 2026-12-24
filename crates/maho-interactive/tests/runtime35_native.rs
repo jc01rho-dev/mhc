@@ -5036,11 +5036,24 @@ fn show_tips_setting_hides_and_restores_the_mounted_startup_tip() {
 fn show_tips_setting_hides_a_live_working_tip_without_caching_disabled() {
     use maho_interactive::interactive_extension_ui::UiRequest;
     use maho_tui::tui::Component;
-    let (mut mode, _directory) = native_mode();
-    mode.handle_ui_request(UiRequest::SettingChanged(
-        "tips".into(),
-        serde_json::json!(false),
-    ));
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    // The settings menu stores the value before it tells the screen.
+    let set_tips = |mode: &mut maho_interactive::interactive_mode::InteractiveMode, on: bool| {
+        session
+            .with_settings_manager_mut(|settings| settings.set_tips_enabled(on))
+            .expect("store the tips setting");
+        mode.handle_ui_request(UiRequest::SettingChanged(
+            "tips".into(),
+            serde_json::json!(on),
+        ));
+    };
+    set_tips(&mut mode, false);
     mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
     let hidden = mode.render(80).join("\n");
     assert!(
@@ -5052,10 +5065,7 @@ fn show_tips_setting_hides_a_live_working_tip_without_caching_disabled() {
         "a disabled working tip is not recorded"
     );
 
-    mode.handle_ui_request(UiRequest::SettingChanged(
-        "tips".into(),
-        serde_json::json!(true),
-    ));
+    set_tips(&mut mode, true);
     let shown = mode.render(80).join("\n");
     assert!(
         shown.contains("Tip:"),
@@ -5063,10 +5073,7 @@ fn show_tips_setting_hides_a_live_working_tip_without_caching_disabled() {
     );
     assert_eq!(mode.tips_history().len(), 1);
 
-    mode.handle_ui_request(UiRequest::SettingChanged(
-        "tips".into(),
-        serde_json::json!(false),
-    ));
+    set_tips(&mut mode, false);
     let hidden_again = mode.render(80).join("\n");
     assert!(
         !hidden_again.contains("Tip:"),
