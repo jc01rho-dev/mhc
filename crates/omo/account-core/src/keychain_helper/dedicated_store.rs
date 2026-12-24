@@ -50,8 +50,12 @@ pub fn dedicated_store_state(home: &str) -> DedicatedStoreState {
             DedicatedStoreState::Unreadable
         }
     };
-    if let Err(error) = root.symlink_metadata() {
-        return missing(error, DedicatedStoreState::Absent);
+    match root.symlink_metadata() {
+        Ok(info) if info.is_dir() => {}
+        // A link or a file is not the helper's folder, and a lookup through it may answer "not
+        // found" for a marker that was never checked.
+        Ok(_) => return DedicatedStoreState::Unreadable,
+        Err(error) => return missing(error, DedicatedStoreState::Absent),
     }
     match root.join("active").symlink_metadata() {
         Ok(_) => DedicatedStoreState::Active,

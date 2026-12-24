@@ -6,7 +6,7 @@
 //! it atomically.
 
 use std::io::{self, ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::signature::SignatureVerdict;
 
@@ -30,7 +30,18 @@ impl PathKind {
     }
 }
 
-fn outside_temp(path: &Path, roots: &[&Path]) -> io::Result<()> {
+/// The temporary directories, each as given and as the filesystem resolves it: macOS answers
+/// `/var/folders/...` for a directory whose real path is `/private/var/folders/...`.
+fn temp_roots(temp_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in [Path::new("/tmp"), Path::new("/private/tmp"), temp_dir] {
+        roots.push(root.to_path_buf());
+        roots.extend(std::fs::canonicalize(root));
+    }
+    roots
+}
+
+fn outside_temp(path: &Path, roots: &[PathBuf]) -> io::Result<()> {
     if roots.iter().any(|root| path.starts_with(root)) {
         return Err(io::Error::other(
             "The keychain helper cannot live in a temporary directory",
@@ -45,8 +56,9 @@ fn outside_temp(path: &Path, roots: &[&Path]) -> io::Result<()> {
 #[allow(unsafe_code)]
 fn is_private(info: &std::fs::Metadata, kind: PathKind) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    // SAFETY: getuid takes no argument, cannot fail and touches no memory.
-    let uid = unsafe { libc::getuid() };
+    // The effective user owns what this process creates.
+    // SAFETY: geteuid takes no argument, cannot fail and touches no memory.
+    let uid = unsafe { libc::geteuid() };
     let mode = info.mode() & 0o7777;
     info.uid() == uid
         && match kind {
@@ -115,7 +127,17 @@ pub fn pin_dir_under(
             "The keychain helper needs an absolute home directory",
         ));
     }
-    let forbidden = [Path::new("/tmp"), Path::new("/private/tmp"), temp_dir];
+    // The check below resolves the nearest ancestor that exists, so a `..` behind a missing
+    // directory would lead somewhere it never looked at. `OMO_HOME` is already normalized.
+    if root
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(io::Error::other(
+            "The keychain helper needs a home directory without `..`",
+        ));
+    }
+    let forbidden = temp_roots(temp_dir);
     outside_temp(&root, &forbidden)?;
     // The nearest existing ancestor is checked before mkdir: even a home that does not exist yet
     // can point through a symlink.

@@ -8,7 +8,7 @@ use std::fmt;
 use crate::machine_sign_in_decision::{
     BlockedReason, CredentialReadState, MachineSignInDecision, decide_machine_sign_in,
 };
-use crate::protocol::SignInError;
+use crate::protocol::{DeviceRef, SignInError};
 use crate::session::{
     AccessSnapshot, DeviceServiceHandoff, MachineDeviceState, REFRESH_RECOVERY_EXPIRED,
     SessionError,
@@ -151,6 +151,16 @@ fn unreadable_refusal() -> MachineCredentialUnreadable {
     }
 }
 
+/// The service cannot bind a fresh grant to the held identity.
+fn held_refusal(device: &DeviceRef) -> MachineHeldByDeviceService {
+    MachineHeldByDeviceService {
+        message: format!(
+            "The device service holds {}, but omo has no usable sign-in. {HELD_RECOVERY}",
+            terminal_text(&device.name)
+        ),
+    }
+}
+
 fn lowercase_first(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -217,16 +227,9 @@ pub async fn refuse_second_machine_device(
             CredentialReadState::Missing
         };
         match decide_machine_sign_in(credential, None, &held) {
-            // The service cannot bind a fresh grant to the held identity, so refuse before
-            // requesting a code.
+            // Refused before a code is requested.
             MachineSignInDecision::HeldByDeviceService { device } => {
-                return Err(MachineHeldByDeviceService {
-                    message: format!(
-                        "The device service holds {}, but omo has no usable sign-in. {HELD_RECOVERY}",
-                        terminal_text(&device.name)
-                    ),
-                }
-                .into());
+                return Err(held_refusal(&device).into());
             }
             MachineSignInDecision::SignedOut => return Ok(()),
             MachineSignInDecision::Blocked {
@@ -298,6 +301,7 @@ pub async fn refuse_second_machine_device(
             }
             .into())
         }
-        MachineDeviceState::Held { .. } | MachineDeviceState::Absent => Ok(()),
+        MachineDeviceState::Held { device } => Err(held_refusal(&device).into()),
+        MachineDeviceState::Absent => Ok(()),
     }
 }

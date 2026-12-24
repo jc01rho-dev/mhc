@@ -215,7 +215,8 @@ impl HelperBinding {
         }
         let state = (self.store_state)();
         if state == DedicatedStoreState::Unreadable {
-            return Err(dedicated_store_unreadable_error(&account_home()));
+            let home = self.home.clone().unwrap_or_else(account_home);
+            return Err(dedicated_store_unreadable_error(&home));
         }
         let dedicated = state == DedicatedStoreState::Active;
         let known = self
