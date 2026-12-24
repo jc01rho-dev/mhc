@@ -341,7 +341,6 @@ fn recovery_stream_options(session_id: &str) -> StreamOptions {
 #[tokio::test]
 async fn changed_system_prefix_recovers_after_binding_controls_and_thinking_rejection()
 -> anyhow::Result<()> {
-    use axum::response::IntoResponse;
     let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let requests = captured.clone();
     let app = axum::Router::new().route(

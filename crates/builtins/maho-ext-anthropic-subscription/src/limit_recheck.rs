@@ -123,7 +123,11 @@ mod tests {
             }],
             entry_at,
         );
-        let rechecked = recheck_selection(&[account.clone()], &HashSet::new(), now as f64 + 2.0);
+        let rechecked = recheck_selection(
+            std::slice::from_ref(&account),
+            &HashSet::new(),
+            now as f64 + 2.0,
+        );
         assert_eq!(rechecked[0].block_reason, None);
 
         let account = slot("recheck-9074-account", now as f64);

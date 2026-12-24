@@ -467,6 +467,7 @@ mod tests {
     use super::*;
     use crate::subscription_limits::usage_endpoints::UsageHttpError;
     use serde_json::json;
+    use std::sync::atomic::Ordering;
 
     const INTERVAL: i64 = 1000;
 
@@ -866,7 +867,7 @@ mod tests {
         write_usage_cache(
             &cache_path,
             &UsageCacheFile {
-                accounts: HashMap::from([(
+                accounts: BTreeMap::from([(
                     "anthropic-subscription/my".to_owned(),
                     CachedReading {
                         windows: vec![],
@@ -880,7 +881,7 @@ mod tests {
                         token_expired_at: None,
                     },
                 )]),
-                fetching: HashMap::new(),
+                fetching: BTreeMap::new(),
             },
         );
         let state = fill_state(AccessOutcome::Access("dummy-access".into()));
@@ -897,7 +898,7 @@ mod tests {
         write_usage_cache(
             &cache_path,
             &UsageCacheFile {
-                accounts: HashMap::from([(
+                accounts: BTreeMap::from([(
                     "anthropic-subscription/my".to_owned(),
                     CachedReading {
                         windows: vec![],
@@ -911,7 +912,7 @@ mod tests {
                         token_expired_at: None,
                     },
                 )]),
-                fetching: HashMap::new(),
+                fetching: BTreeMap::new(),
             },
         );
         let state = fill_state(AccessOutcome::Access("dummy-access".into()));
@@ -969,8 +970,8 @@ mod tests {
         write_usage_cache(
             &cache_path,
             &UsageCacheFile {
-                accounts: HashMap::new(),
-                fetching: HashMap::from([(
+                accounts: BTreeMap::new(),
+                fetching: BTreeMap::from([(
                     "anthropic-subscription/my".to_owned(),
                     crate::subscription_limits::usage_cache::FetchClaim {
                         claimed_at: now,

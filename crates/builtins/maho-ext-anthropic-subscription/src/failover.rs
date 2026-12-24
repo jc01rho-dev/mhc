@@ -1983,7 +1983,7 @@ mod tests {
         let failure = serde_json::json!("You've hit your Fable limit · resets 1pm (UTC)");
         for model in [Some("claude-fable-5-1"), None] {
             let clean = slot("solo");
-            let store = seeded(&[clean.clone()]).await;
+            let store = seeded(std::slice::from_ref(&clean)).await;
             let mut stale = clean;
             stale.blocked_until = Some(start + 7.0 * 24.0 * hour);
             stale.block_reason = Some("rate_limit".into());
@@ -2127,7 +2127,7 @@ mod tests {
         let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
         let selected = cli_slot_dir("login", CLI_DIR_OLD);
         let replaced = cli_slot_dir("login", CLI_DIR_NEW);
-        let store = seeded(&[replaced.clone()]).await;
+        let store = seeded(std::slice::from_ref(&replaced)).await;
         let accounts = [selected.clone()];
         let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
         turn.on_failure(
