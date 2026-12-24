@@ -259,13 +259,14 @@ mod tests {
     fn render_cache_is_keyed_by_terminal_capabilities() {
         use crate::terminal_capabilities::ImageProtocol;
         use crate::terminal_image::{TerminalCapabilities, with_capabilities};
+        use crate::tui::Component;
 
         let kitty = TerminalCapabilities {
             images: Some(ImageProtocol::Kitty),
             true_color: true,
             hyperlinks: false,
-            tmux_passthrough: None,
-            kitty_unicode_placeholders: None,
+            tmux_passthrough: false,
+            kitty_unicode_placeholders: false,
             image_probe: None,
         };
         let plain = TerminalCapabilities {

@@ -143,8 +143,8 @@ mod tests {
     #[test]
     fn rejects_a_cursor_that_no_longer_matches_the_previous_frame() {
         let previous = lines(&["first", "second", "third", "fourth", "editor"]);
-        let snapshot = snapshot(&["other", "editor"]);
-        assert_eq!(live_start(&snapshot, &previous, 4, 0, &previous), None);
+        let changed = snapshot(&["other", "editor"]);
+        assert_eq!(live_start(&changed, &previous, 4, 0, &previous), None);
         let missing = lines(&["first", "second"]);
         assert_eq!(
             live_start(&snapshot(&["second"]), &missing, 2, 0, &missing),

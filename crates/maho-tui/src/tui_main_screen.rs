@@ -677,7 +677,7 @@ mod tests {
             fn set_progress(&mut self, _active: bool) {}
         }
 
-        let mut screen = TuiMainScreen::new();
+        let mut screen = super::TuiMainScreen::new();
         let mut terminal = WriteTerminal::default();
         {
             let mut state = screen.base.state.borrow_mut();

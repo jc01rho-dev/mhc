@@ -220,8 +220,8 @@ fn regular_image_guard_keeps_explicit_capabilities_when_released() {
         images: Some(ImageProtocol::Kitty),
         true_color: true,
         hyperlinks: false,
-        tmux_passthrough: None,
-        kitty_unicode_placeholders: None,
+        tmux_passthrough: false,
+        kitty_unicode_placeholders: false,
         image_probe: None,
     };
     reset_capabilities_cache();

@@ -140,8 +140,8 @@ fn kitty_caps() -> TerminalCapabilities {
         images: Some(ImageProtocol::Kitty),
         true_color: true,
         hyperlinks: false,
-        tmux_passthrough: None,
-        kitty_unicode_placeholders: None,
+        tmux_passthrough: false,
+        kitty_unicode_placeholders: false,
         image_probe: None,
     }
 }
@@ -151,8 +151,8 @@ fn iterm_caps() -> TerminalCapabilities {
         images: Some(ImageProtocol::Iterm2),
         true_color: true,
         hyperlinks: false,
-        tmux_passthrough: None,
-        kitty_unicode_placeholders: None,
+        tmux_passthrough: false,
+        kitty_unicode_placeholders: false,
         image_probe: None,
     }
 }
