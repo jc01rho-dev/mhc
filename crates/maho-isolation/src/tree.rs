@@ -198,11 +198,13 @@ pub fn refresh_cargo_sources(root: &Path) -> io::Result<bool> {
     Ok(!sources.is_empty())
 }
 
-/// Size and modification time of one entry of a manifest.
+/// What one entry of a manifest looked like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryMeta {
     pub len: u64,
-    pub mtime_ns: u128,
+    /// The modification time. A symlink has a hash of its target instead: a copied link gets a new
+    /// time, so its time never matches the original.
+    pub stamp: u128,
     pub symlink: bool,
 }
 
@@ -213,15 +215,22 @@ impl EntryMeta {
         if meta.is_dir() {
             return None;
         }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
+        let symlink = meta.file_type().is_symlink();
+        let stamp = if symlink {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            fs::read_link(path).ok()?.hash(&mut hasher);
+            hasher.finish().into()
+        } else {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
         Some(Self {
             len: meta.len(),
-            mtime_ns,
-            symlink: meta.file_type().is_symlink(),
+            stamp,
+            symlink,
         })
     }
 }

@@ -1215,6 +1215,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_link_the_parent_pointed_elsewhere_meanwhile_is_kept() {
+        let link = |to: &'static str| {
+            move |path: &Path| std::os::unix::fs::symlink(to, path).expect("symlink")
+        };
+        let (_dir, target, result) = replace_a(link("old"), |copy, target| {
+            write("replacement")(copy);
+            std::fs::remove_file(target).expect("remove");
+            link("new")(target);
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_link(target).expect("link"),
+            PathBuf::from("new")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_replacement_that_is_a_symlink_stays_one() {
         let (_dir, target, result) = replace_a(write("original"), |copy, _| {
             std::os::unix::fs::symlink("new-target", copy).expect("symlink");
