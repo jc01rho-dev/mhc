@@ -4,13 +4,15 @@ use std::process::Command;
 
 /// What git exports to its hooks and aliases, or a caller sets, to choose a repository, its
 /// index and objects, the file `git config` writes, or the author of a commit.
-const REPOSITORY_VARIABLES: [&str; 19] = [
+const REPOSITORY_VARIABLES: [&str; 20] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    // Set for receive hooks; git refuses every ref update while it is present.
+    "GIT_QUARANTINE_PATH",
     "GIT_PREFIX",
     "GIT_NAMESPACE",
     "GIT_GRAFT_FILE",
@@ -78,6 +80,27 @@ mod tests {
         }
         for name in kept {
             assert_eq!(value(name), Some(Some(OsStr::new("set"))), "{name}");
+        }
+    }
+
+    #[test]
+    fn repository_variables_are_named_in_any_case() {
+        for name in [
+            "GIT_DIR",
+            "git_index_file",
+            "Git_Work_Tree",
+            "GIT_QUARANTINE_PATH",
+        ] {
+            assert!(is_repository_env(name), "{name}");
+        }
+        for name in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_DIRECTORY",
+            "PATH",
+        ] {
+            assert!(!is_repository_env(name), "{name}");
         }
     }
 
