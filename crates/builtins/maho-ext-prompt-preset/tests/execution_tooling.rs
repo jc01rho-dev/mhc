@@ -1,5 +1,6 @@
 use maho_ext_prompt_preset::execution_tooling::{
-    EXECUTION_TOOLING_RULES, ExecutionToolingDialect, build_execution_tooling_paragraph,
+    EXECUTION_TOOLING_RULES, ExecutionToolingDialect, ExecutionToolingOptions,
+    build_execution_tooling_paragraph, build_execution_tooling_paragraph_with,
     build_execution_tooling_section, render_execution_tooling_directive,
 };
 
@@ -126,4 +127,45 @@ fn clause_markers_never_reach_a_rendered_section() {
             }
         }
     }
+}
+
+/// Claude Opus 5.6 (senpi#9393): the read-breadth rationale is dropped from the Claude wording
+/// and nothing else changes.
+#[test]
+fn omitting_the_read_breadth_rationale_keeps_the_routing_directive() {
+    let names = tool_names(&["eval", "apply_patch", "read"]);
+    let default = build_execution_tooling_paragraph_with(
+        &names,
+        ExecutionToolingOptions::new(ExecutionToolingDialect::Claude),
+    );
+    assert_eq!(
+        default,
+        build_execution_tooling_paragraph(&names, ExecutionToolingDialect::Claude)
+    );
+    assert!(default.contains("an extra read-only call in that wave is nearly free"));
+    let omitted = build_execution_tooling_paragraph_with(
+        &names,
+        ExecutionToolingOptions {
+            dialect: ExecutionToolingDialect::Claude,
+            omit_read_breadth_rationale: true,
+        },
+    );
+    assert!(!omitted.contains("an extra read-only call in that wave is nearly free"));
+    assert!(!omitted.contains("a stale assumption costs the turn"));
+    assert!(omitted.contains("go into ONE `eval` cell via `parallel(thunks)`, while edits"));
+    assert_eq!(omitted.matches("<execution_tooling>").count(), 1);
+    assert_eq!(
+        omitted.matches("`apply_patch`").count(),
+        default.matches("`apply_patch`").count()
+    );
+    // The Kimi wording never carried the rationale, so the flag changes nothing there.
+    let kimi_default = build_execution_tooling_paragraph(&names, ExecutionToolingDialect::Kimi);
+    let kimi_omitted = build_execution_tooling_paragraph_with(
+        &names,
+        ExecutionToolingOptions {
+            dialect: ExecutionToolingDialect::Kimi,
+            omit_read_breadth_rationale: true,
+        },
+    );
+    assert_eq!(kimi_default, kimi_omitted);
 }
