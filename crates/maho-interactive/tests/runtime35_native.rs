@@ -5123,8 +5123,8 @@ async fn settings_menu_toggles_tips_and_persists_without_resetting_history() {
         "the live startup tip hides after the settings toggle: {hidden}"
     );
     assert_eq!(
-        session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
-        Some(&expected_history),
+        session.with_settings_manager(|settings| settings.get_value("tipsHistory").cloned()),
+        Some(expected_history.clone()),
         "toggling tips leaves tipsHistory untouched"
     );
 
@@ -5157,8 +5157,8 @@ async fn settings_menu_toggles_tips_and_persists_without_resetting_history() {
         "the startup tip returns after enabling tips: {restored}"
     );
     assert_eq!(
-        session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
-        Some(&expected_history),
+        session.with_settings_manager(|settings| settings.get_value("tipsHistory").cloned()),
+        Some(expected_history.clone()),
         "restoring tips preserves the recorded history"
     );
 }
