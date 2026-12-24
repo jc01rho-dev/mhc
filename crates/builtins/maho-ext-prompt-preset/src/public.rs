@@ -58,7 +58,7 @@ mod tests {
 
     #[test]
     fn exports_the_runtime_resolver_not_a_second_implementation() {
-        for id in ["claude-opus-5-5", "gpt-5.4", "unknown"] {
+        for id in ["claude-opus-5-6", "claude-opus-5-5", "gpt-5.4", "unknown"] {
             let exported =
                 public::resolve_preset(model(id, None), public::PromptPresetName::Auto, options());
             let runtime = crate::presets::resolve_preset(
@@ -77,7 +77,12 @@ mod tests {
     #[test]
     fn renders_each_models_actual_body() {
         type Builder = fn(public::BuildDynamicSystemPromptOptions<'_>) -> String;
-        let builders: [(&str, public::PromptPresetName, Builder); 3] = [
+        let builders: [(&str, public::PromptPresetName, Builder); 4] = [
+            (
+                "claude-opus-5-6",
+                public::PromptPresetName::ClaudeOpus56,
+                crate::claude_opus_5_6::build_claude_opus56_prompt,
+            ),
             (
                 "claude-opus-5-5",
                 public::PromptPresetName::ClaudeOpus55,
