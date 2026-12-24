@@ -204,7 +204,7 @@ fn strict_policy_checks_nested_schema_nodes() {
         output_schema: None,
         freeform: None,
     };
-    let converted = convert_tools(std::slice::from_ref(&tool), false, true, None, false)
+    let converted = convert_tools(std::slice::from_ref(&tool), false, true, None, false, false)
         .expect("prefer falls back");
     assert!(converted[0].get("strict").is_none());
     let required = Tool {
@@ -215,7 +215,7 @@ fn strict_policy_checks_nested_schema_nodes() {
         )),
         ..tool
     };
-    assert!(convert_tools(&[required], false, true, None, false).is_err());
+    assert!(convert_tools(&[required], false, true, None, false, false).is_err());
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn strict_policy_accepts_supported_array_and_format_constraints() {
         output_schema: None,
         freeform: None,
     };
-    let converted = convert_tools(&[tool], false, true, None, false).expect("strict");
+    let converted = convert_tools(&[tool], false, true, None, false, false).expect("strict");
     assert_eq!(converted[0]["strict"], true);
     assert_eq!(converted[0]["input_schema"]["additionalProperties"], false);
 }

@@ -92,7 +92,7 @@ impl ScriptedServer {
     async fn run(&self, context: &Context, session_id: Option<&str>) -> AssistantMessage {
         let stream =
             anthropic_messages::stream(&self.model(), context, Some(self.options(session_id)));
-        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(event) = stream.next().await.expect("event stream") {
                 if let maho_ai::types::AssistantMessageEvent::Error { error, .. } = &event {
                     return error.clone();
@@ -101,8 +101,7 @@ impl ScriptedServer {
             stream.result().await.expect("stream result")
         })
         .await
-        .expect("stream settles within the bound");
-        settled
+        .expect("stream settles within the bound")
     }
 }
 

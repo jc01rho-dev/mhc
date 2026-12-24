@@ -110,10 +110,9 @@ mod tests {
 
     #[test]
     fn preserves_explicit_settings_and_metadata_precedence() {
-        let model = model("gpt-5.4", "openai", Some("claude-opus-5-5"));
-        let automatic =
-            resolve_preset(model, PromptPresetName::Auto, options()).expect("automatic");
-        let forced = resolve_preset(model, PromptPresetName::Gpt52, options()).expect("forced");
+        let base = model("gpt-5.4", "openai", Some("claude-opus-5-5"));
+        let automatic = resolve_preset(base, PromptPresetName::Auto, options()).expect("automatic");
+        let forced = resolve_preset(base, PromptPresetName::Gpt52, options()).expect("forced");
         assert_eq!(automatic.name, PromptPresetName::ClaudeOpus55);
         assert_eq!(forced.name, PromptPresetName::Gpt52);
         assert_eq!(

@@ -3506,7 +3506,7 @@ fn claude_5_6_catalog_rows_keep_the_adaptive_thinking_contract() {
         let compat = model
             .compat
             .as_ref()
-            .and_then(|compat| compat.anthropic_messages());
+            .map(|compat| compat.anthropic_messages());
         assert_eq!(
             compat.and_then(|compat| compat.supports_strict_tools),
             Some(true)
@@ -3529,7 +3529,10 @@ fn claude_5_6_catalog_rows_keep_the_adaptive_thinking_contract() {
     let fallbacks = compat.allowed_fallback_models.unwrap_or_default();
     let fallback_ids: Vec<&str> = fallbacks
         .iter()
-        .map(|fallback| fallback.model.as_str())
+        .map(|fallback| match fallback {
+            crate::types::AllowedFallbackModel::Model(entry) => entry.model.as_str(),
+            crate::types::AllowedFallbackModel::Id(id) => id.as_str(),
+        })
         .collect();
     assert_eq!(fallback_ids, ["claude-opus-5", "claude-opus-5-5"]);
 }
