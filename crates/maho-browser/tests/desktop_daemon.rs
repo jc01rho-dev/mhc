@@ -83,9 +83,45 @@ fn the_daemon_script_lives_in_a_folder_only_this_user_can_use() {
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("mode");
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &link).expect("link");
-    let error = install_daemon_script(&link).err().unwrap_or_default();
-    assert!(error.contains("it is a link"), "{error}");
+    for link in [link.clone(), link.join("")] {
+        let error = install_daemon_script(&link).err().unwrap_or_default();
+        assert!(
+            error.contains("it is a link"),
+            "{}: {error}",
+            link.display()
+        );
+    }
     assert_eq!(mode(&target), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_others_could_have_put_beside_the_script_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("daemon");
+    let open = || {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).expect("open it")
+    };
+    // A link to a script that is right now and can be changed later
+    let script = install_daemon_script(&folder).expect("installed");
+    let elsewhere = dir.path().join("elsewhere.py");
+    std::fs::rename(&script, &elsewhere).expect("move away");
+    std::os::unix::fs::symlink(&elsewhere, &script).expect("link");
+    open();
+    assert_eq!(install_daemon_script(&folder), Ok(script.clone()));
+    assert!(
+        std::fs::symlink_metadata(&script)
+            .expect("script")
+            .is_file()
+    );
+    // A module Python would import instead of its own
+    let module = folder.join("json.py");
+    std::fs::write(&module, "").expect("module");
+    open();
+    let error = install_daemon_script(&folder).err().unwrap_or_default();
+    assert!(error.contains("json.py"), "{error}");
+    assert!(module.exists());
 }
 
 #[test]

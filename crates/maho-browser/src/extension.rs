@@ -1026,11 +1026,14 @@ fn define(
 /// `exec`; the `browser` viewport needs none. A call without `backend` may reach the desktop, so it
 /// is asked for as a desktop action.
 pub fn computer_permission(params: &Value) -> Vec<ToolPermissionRequest> {
-    let action = params.get("action").and_then(Value::as_str);
+    let action = str_param(params, "action");
     let read = match str_param(params, "backend").as_deref() {
         Some("browser") => return Vec::new(),
         None | Some("desktop") => {
-            matches!(action, Some("screenshot" | "status" | "sandbox_list"))
+            matches!(
+                action.as_deref(),
+                Some("screenshot" | "status" | "sandbox_list")
+            )
         }
         Some(_) => false,
     };
@@ -1290,13 +1293,15 @@ done
         // When the user stops computer input, then resumes and turns computer use off
         host.command("stop");
         let stopped = run_computer(&mut session, &click).err();
+        assert_eq!(clicks().len(), 1);
         host.command("resume");
+        run_computer(&mut session, &click).expect("resumed");
         host.command("off");
         let off = run_computer(&mut session, &click).err();
-        // Then both clicks are refused and never sent
+        // Then only the click after the resume is sent
         assert_eq!(stopped.as_deref(), Some(host_desktop::USER_STOPPED));
         assert_eq!(off.as_deref(), Some(host_desktop::HOST_DESKTOP_OFF));
-        assert_eq!(clicks().len(), 1);
+        assert_eq!(clicks(), [json!("localhost"), json!("localhost")]);
 
         // When a sandbox becomes the target while computer use is off
         run_computer(&mut session, &json!({"action": "sandbox_start"})).expect("sandbox");
@@ -1306,11 +1311,14 @@ done
             sandboxed,
             Ok("left click x1 at (1, 2) on sandbox sb".into())
         );
-        assert_eq!(clicks(), [json!("localhost"), json!("sandbox")]);
+        assert_eq!(
+            clicks(),
+            [json!("localhost"), json!("localhost"), json!("sandbox")]
+        );
         run_computer(&mut session, &json!({"action": "sandbox_stop"})).expect("sandbox stop");
         let refused = run_computer(&mut session, &click).err();
         assert_eq!(refused.as_deref(), Some(host_desktop::HOST_DESKTOP_OFF));
-        assert_eq!(clicks().len(), 2);
+        assert_eq!(clicks().len(), 3);
     }
 
     #[test]
