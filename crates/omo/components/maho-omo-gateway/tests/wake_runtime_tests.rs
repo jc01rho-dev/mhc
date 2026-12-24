@@ -443,6 +443,8 @@ fn wake_start(
             minimum_engine: Some(ENGINE.into()),
             chain_count_limit: None,
             memory_headroom: Some(no_memory_reading()),
+            registration_pending: None,
+            wait_for_registration: None,
             schedule: Some(schedule.schedule()),
             on_wake: None,
         },

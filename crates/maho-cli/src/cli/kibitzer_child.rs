@@ -72,6 +72,17 @@ enum KibitzerRuntimeFactory {
 /// session has no bound memory identity.
 pub type SessionRecallDir = Arc<dyn Fn(&str) -> Option<std::path::PathBuf> + Send + Sync>;
 
+/// The parent session's project-trust decision; `None` before a hook context was captured for it,
+/// which the child treats as untrusted.
+pub type SessionProjectTrusted = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+/// What a child reads from its own parent session when it starts.
+pub type KibitzerSessionPorts = (
+    SessionModelRegistry,
+    SessionRecallDir,
+    SessionProjectTrusted,
+);
+
 /// senpi `sidecar-sweep.ts` `sidecarSessionDir`: `<recall>/sidecars/<base64url(parentSessionId)>`.
 /// Keeping child transcripts here (not the project session dir) keeps them out of `/resume`.
 pub fn kibitzer_session_dir(recall: &std::path::Path, session_id: &str) -> std::path::PathBuf {
@@ -93,6 +104,7 @@ pub struct CliKibitzerChildSpawner {
     registry_for: SessionModelRegistry,
     resources: KibitzerChildResourcesFactory,
     recall_dir_for: SessionRecallDir,
+    project_trusted_for: SessionProjectTrusted,
     children: ChildRegistry,
     inflight: Mutex<BTreeSet<String>>,
 }
@@ -104,7 +116,7 @@ impl CliKibitzerChildSpawner {
         paths: (String, String),
         config: super::memory_runtime::LiveMemoryConfig,
         category: Option<String>,
-        per_session: (SessionModelRegistry, SessionRecallDir),
+        per_session: KibitzerSessionPorts,
         resources: KibitzerChildResourcesFactory,
     ) -> Arc<Self> {
         Self::with_factory(
@@ -124,11 +136,11 @@ impl CliKibitzerChildSpawner {
         paths: (String, String),
         config: super::memory_runtime::LiveMemoryConfig,
         category: Option<String>,
-        per_session: (SessionModelRegistry, SessionRecallDir),
+        per_session: KibitzerSessionPorts,
         resources: KibitzerChildResourcesFactory,
     ) -> Arc<Self> {
         let (cwd, agent_dir) = paths;
-        let (registry_for, recall_dir_for) = per_session;
+        let (registry_for, recall_dir_for, project_trusted_for) = per_session;
         Arc::new(Self {
             executor,
             factory,
@@ -139,6 +151,7 @@ impl CliKibitzerChildSpawner {
             registry_for,
             resources,
             recall_dir_for,
+            project_trusted_for,
             children: Arc::new(Mutex::new(BTreeMap::new())),
             inflight: Mutex::new(BTreeSet::new()),
         })
@@ -155,7 +168,7 @@ impl CliKibitzerChildSpawner {
         agent_dir: String,
         config: super::memory_runtime::LiveMemoryConfig,
         category: Option<String>,
-        per_session: (SessionModelRegistry, SessionRecallDir),
+        per_session: KibitzerSessionPorts,
         resources: KibitzerChildResourcesFactory,
     ) -> Result<Arc<Self>, maho_ai::models::ModelsError> {
         let factory = KibitzerRuntimeFactory::Lazy(std::sync::OnceLock::new());
@@ -244,6 +257,7 @@ impl CliKibitzerChildSpawner {
         // pipeline). A missing snapshot is a typed transient refusal, never a factory/model fallback.
         let registry = (self.registry_for)(&input.session_id)
             .map(maho_omo_memory::model_registry_resolver::NativeMemoryModelRegistry);
+        let project_trusted = (self.project_trusted_for)(&input.session_id).unwrap_or(false);
         let config = (self.config)().map_err(|message| {
             KibitzerSidecarStartError::new(KibitzerSidecarStartCode::RuntimeUnavailable, message)
         })?;
@@ -324,9 +338,11 @@ impl CliKibitzerChildSpawner {
                         legacy_variant_id: None,
                     }),
                 };
-                let settings = super::task_runners::native_child_settings(
+                let settings = super::task_runners::native_child_settings_with_project_trust(
                     &senpi_task::runners::in_process::runtime_fallback_settings::create_runtime_fallback_settings(
-                        chain.selected_model.as_deref(), chain.fallback_models.as_deref(), chain.retry.as_ref()));
+                        chain.selected_model.as_deref(), chain.fallback_models.as_deref(), chain.retry.as_ref()),
+                    project_trusted,
+                );
                 (native_model, thinking_selection, Some(settings))
             }
             KibitzerSidecarModelResolution::Unavailable {

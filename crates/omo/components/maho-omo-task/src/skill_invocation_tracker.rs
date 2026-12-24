@@ -358,7 +358,7 @@ impl SkillInvocationTracker {
                     Box::pin(async move {
                         match event {
                             ExtensionEvent::SessionStart(_) => {
-                                tracker.replay(&session, &context.session_manager.get_branch())
+                                tracker.replay(&session, &context.session_manager.get_full_branch())
                             }
                             ExtensionEvent::Input(input) => {
                                 tracker.input(&session, &input.text, input.source)

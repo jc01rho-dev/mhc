@@ -570,3 +570,79 @@ fn explicit_plan_symlinked_out_of_the_plans_directory_is_denied() {
         "{verdict:?}"
     );
 }
+
+struct CompactedSession;
+impl maho_ext_api::ToolSessionManager for CompactedSession {
+    fn session_id(&self) -> &str {
+        "session"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+impl maho_ext_api::SessionManager for CompactedSession {
+    fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+        vec![persisted(json!({
+            "inputSource": "interactive",
+            "message": {"role": "user", "content": "/skill:ulw-plan"}
+        }))]
+    }
+    fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        vec![persisted(json!({
+            "message": {"role": "assistant", "content": []}
+        }))]
+    }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        vec![
+            persisted(json!({
+                "message": {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "skill", "name": "read", "arguments": {"path": "/repo/skills/ulw-execute/SKILL.md"}},
+                    {"type": "toolCall", "id": "plan", "name": "write", "arguments": {"path": ".omo/plans/a.md"}}
+                ]}
+            })),
+            persisted(
+                json!({"message": {"role": "toolResult", "toolCallId": "skill", "isError": false}}),
+            ),
+            persisted(
+                json!({"message": {"role": "toolResult", "toolCallId": "plan", "isError": false}}),
+            ),
+            maho_ext_api::SessionEntry {
+                id: "compaction".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "compaction".into(),
+                data: json!({"type": "compaction"}),
+            },
+        ]
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn registered_session_start_replays_the_full_branch_without_navigated_away_entries() {
+    use maho_ext_api::{EventKind, ExtensionEvent, SessionReason, SessionStartEvent};
+    let tracker = SkillInvocationTracker::new().expect("tracker");
+    let mut api = support::api();
+    tracker.register(&mut api);
+    let mut context = support::context();
+    context.session_manager = std::sync::Arc::new(CompactedSession);
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Resume,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    api.registered.handlers[&EventKind::SessionStart][0](&mut start, &context)
+        .await
+        .expect("session_start");
+    let state = tracker.state_for("session");
+    assert!(state.has_invoked("ulw-execute"));
+    assert_eq!(state.plan_artifact_references()[0].path, ".omo/plans/a.md");
+    assert!(!state.has_user_requested("ulw-plan"));
+}

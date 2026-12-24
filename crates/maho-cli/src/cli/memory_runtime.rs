@@ -556,6 +556,17 @@ impl MemoryRuntime {
             .map(|context| context.model_registry.clone())
     }
 
+    /// The parent session's project-trust decision, read from the SAME retained
+    /// `ExtensionContext` the member tools read. `None` means no hook context has been captured
+    /// for this session yet.
+    pub fn session_project_trusted_for(&self, session_id: &str) -> Option<bool> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .map(|context| (context.is_project_trusted_fn)())
+    }
+
     /// Config-driven people gate for `/palace`, mirroring upstream `resolvePalacePeople`
     /// (`wiring.ts`): the resolved `memory.people` block drives the viewer's people panel and caps.
     /// Fields the resolved block omits fall back to the schema defaults.
@@ -2600,5 +2611,26 @@ mod tests {
             (runtime.options().wiring_options.reconcile)(identity).await,
             Ok(())
         );
+    }
+
+    #[test]
+    fn session_project_trust_is_read_from_the_retained_context() {
+        let runtime = runtime(serde_json::json!({}));
+        let root = tempfile::tempdir().unwrap();
+        let mut trusted = test_context("trusted-session", root.path(), root.path());
+        trusted.is_project_trusted_fn = Arc::new(|| true);
+        runtime.capture_context(&trusted);
+        let mut untrusted = test_context("untrusted-session", root.path(), root.path());
+        untrusted.is_project_trusted_fn = Arc::new(|| false);
+        runtime.capture_context(&untrusted);
+        assert_eq!(
+            runtime.session_project_trusted_for("trusted-session"),
+            Some(true)
+        );
+        assert_eq!(
+            runtime.session_project_trusted_for("untrusted-session"),
+            Some(false)
+        );
+        assert_eq!(runtime.session_project_trusted_for("missing-session"), None);
     }
 }

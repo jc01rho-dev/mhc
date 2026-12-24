@@ -2638,6 +2638,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session.upgrade().map_or_else(Vec::new, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(session_entry_from_value)
+                    .collect()
+            })
+        })
+    }
     fn get_branch_tail(
         &self,
         min_entries: usize,
@@ -5052,6 +5065,18 @@ impl maho_ext_api::SessionManager for SessionContextManager {
     fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
         self.session
             .with_session_manager(|manager| manager.current_branch())
+            .into_iter()
+            .map(session_entry_from_value)
+            .collect()
+    }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+            })
             .into_iter()
             .map(session_entry_from_value)
             .collect()
