@@ -10,7 +10,7 @@ use maho_ext_api::{
     ExtensionFailure, SendMessageOptions, ToolContent,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const SLOW_COMMAND_REMINDER_CUSTOM_TYPE: &str = "slow-command:reminder";
@@ -121,18 +121,37 @@ pub fn send_slow_command_reminder(api: &ExtensionApi) -> Result<(), ExtensionFai
 }
 
 /// One `tool_execution_end`: updates the state and steers the reminder when it is due.
+///
+/// The reminder is sent with the state unlocked, so a send that runs other handlers cannot deadlock. The interval
+/// is claimed before the send, so two calls ending together steer one reminder, and given back when the send fails.
 pub fn finish_tool(
-    state: &mut SlowCommandReminder,
+    state: &Mutex<SlowCommandReminder>,
     api: &ExtensionApi,
     tool_call_id: &str,
     model_id: Option<&str>,
     now: Instant,
 ) -> Result<bool, ExtensionFailure> {
-    if !state.tool_finished(tool_call_id, model_id, now) {
-        return Ok(false);
+    let previous = {
+        let mut state = lock_state(state)?;
+        let previous = state.last_reminder_at;
+        if !state.tool_finished(tool_call_id, model_id, now) {
+            return Ok(false);
+        }
+        previous
+    };
+    if let Err(error) = send_slow_command_reminder(api) {
+        lock_state(state)?.last_reminder_at = previous;
+        return Err(error);
     }
-    send_slow_command_reminder(api)?;
     Ok(true)
+}
+
+fn lock_state(
+    state: &Mutex<SlowCommandReminder>,
+) -> Result<MutexGuard<'_, SlowCommandReminder>, ExtensionFailure> {
+    state
+        .lock()
+        .map_err(|error| ExtensionFailure::new(error.to_string()))
 }
 
 pub struct SlowCommandReminderExtension;
@@ -196,11 +215,8 @@ impl Extension for SlowCommandReminderExtension {
                 Box::pin(async move {
                     if let ExtensionEvent::ToolExecutionEnd { tool_call_id, .. } = event {
                         let model_id = ctx.model.as_ref().map(|model| model.id.as_str());
-                        let mut state = state
-                            .lock()
-                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         finish_tool(
-                            &mut state,
+                            &state,
                             &actions,
                             tool_call_id.as_str(),
                             model_id,

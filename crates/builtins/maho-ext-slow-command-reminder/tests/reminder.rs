@@ -1,17 +1,21 @@
 //! Port of senpi `test/suite/slow-command-reminder.test.ts`.
 use maho_ext_api::*;
 use maho_ext_slow_command_reminder::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-struct Capture(Mutex<Vec<(CustomMessage, SendMessageOptions)>>);
+struct Capture(Mutex<Vec<(CustomMessage, SendMessageOptions)>>, AtomicBool);
 impl ExtensionActions for Capture {
     fn send_message(
         &self,
         message: CustomMessage,
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err("send refused".into());
+        }
         self.0.lock().expect("capture").push((message, options));
         Ok(())
     }
@@ -48,7 +52,7 @@ fn api_with_capture() -> (ExtensionApi, Arc<Capture>) {
 }
 
 struct Harness {
-    state: SlowCommandReminder,
+    state: Mutex<SlowCommandReminder>,
     api: ExtensionApi,
     capture: Arc<Capture>,
     base: Instant,
@@ -59,7 +63,7 @@ impl Harness {
     fn new() -> Self {
         let (api, capture) = api_with_capture();
         Self {
-            state: SlowCommandReminder::default(),
+            state: Mutex::default(),
             api,
             capture,
             base: Instant::now(),
@@ -73,8 +77,11 @@ impl Harness {
         let id = format!("call-{}", self.calls);
         let start = self.base + Duration::from_millis(at_ms);
         let end = start + Duration::from_millis(ms);
-        self.state.tool_started(&id, tool_name, start);
-        finish_tool(&mut self.state, &self.api, &id, model_id, end).expect("finish tool")
+        self.state
+            .lock()
+            .expect("state")
+            .tool_started(&id, tool_name, start);
+        finish_tool(&self.state, &self.api, &id, model_id, end).expect("finish tool")
     }
 
     fn sent(&self) -> Vec<(String, bool, Option<DeliverAs>, bool)> {
@@ -141,7 +148,7 @@ fn repeats_at_most_once_a_minute_and_starts_over_with_a_new_session() {
     let third = 2 * (SLOW_COMMAND_MS + 1);
     assert!(harness.run("bash", SLOW_COMMAND_REMINDER_INTERVAL_MS, OPUS_56, third));
     assert_eq!(harness.sent().len(), 2);
-    harness.state.reset();
+    harness.state.lock().expect("state").reset();
     assert!(harness.run(
         "bash",
         SLOW_COMMAND_MS + 1,
@@ -149,6 +156,23 @@ fn repeats_at_most_once_a_minute_and_starts_over_with_a_new_session() {
         third + SLOW_COMMAND_REMINDER_INTERVAL_MS
     ));
     assert_eq!(harness.sent().len(), 3);
+}
+
+#[test]
+fn a_refused_send_does_not_use_up_the_interval() {
+    let mut harness = Harness::new();
+    let end = harness.base + Duration::from_millis(SLOW_COMMAND_MS + 1);
+    harness
+        .state
+        .lock()
+        .expect("state")
+        .tool_started("refused", "bash", harness.base);
+    harness.capture.1.store(true, Ordering::SeqCst);
+    assert!(finish_tool(&harness.state, &harness.api, "refused", OPUS_56, end).is_err());
+    assert!(harness.sent().is_empty());
+    harness.capture.1.store(false, Ordering::SeqCst);
+    assert!(harness.run("bash", SLOW_COMMAND_MS + 1, OPUS_56, SLOW_COMMAND_MS + 1));
+    assert_eq!(harness.sent().len(), 1);
 }
 
 #[test]

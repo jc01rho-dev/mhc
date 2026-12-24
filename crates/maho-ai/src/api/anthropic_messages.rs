@@ -3560,7 +3560,8 @@ async fn attempt_request(
             disable_preferred_strict_tools,
         )
         .await?;
-        sent_preferred_strict_tools = has_preferred_strict_tools(context, &prepared.params);
+        sent_preferred_strict_tools =
+            has_preferred_strict_tools(&stripped_context, &prepared.params);
         if thinking_recovery.binding_allowed()
             && thinking_enabled(options) == Some(true)
             && model.reasoning
