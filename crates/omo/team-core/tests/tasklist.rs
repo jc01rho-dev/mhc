@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use team_core::TeamModeConfig;
 use team_core::error::TeamCoreError;
-use team_core::team_registry::{get_tasks_dir, resolve_base_dir};
+use team_core::team_registry::{get_task_claim_lock_path, get_tasks_dir, resolve_base_dir};
+use team_core::team_state_store::locks::{atomic_write, with_lock};
 use team_core::team_tasklist::{
     TaskInput, TaskListFilter, can_claim, claim_task, create_task, get_task, list_tasks,
     update_task_status,
@@ -437,4 +438,60 @@ fn update_task_status_rejects_traversal_task_id() {
     )
     .expect_err("traversal");
     assert_eq!(error.to_string(), "team path escapes base directory");
+}
+
+/// omo 2c132c3aee: a status update waits for the claim lock and judges the record as it then is,
+/// so a write made from a pre-lock read can never undo a deletion that won meanwhile.
+#[test]
+fn update_task_status_rejects_a_stale_write_after_a_concurrent_deletion_wins() {
+    let fx = fixture();
+    let task = create_task(
+        &fx.team_run_id,
+        owned(TaskStatus::Claimed, "member-a"),
+        &fx.config,
+    )
+    .expect("create");
+    let tasks_dir =
+        get_tasks_dir(&resolve_base_dir(&fx.config), &fx.team_run_id).expect("tasks dir");
+    let claim_lock =
+        get_task_claim_lock_path(&resolve_base_dir(&fx.config), &fx.team_run_id, &task.id)
+            .expect("claim lock path");
+
+    let stale = with_lock(
+        &claim_lock,
+        || {
+            let (team_run_id, task_id) = (fx.team_run_id.clone(), task.id.clone());
+            let config = fx.config.clone();
+            let stale = thread::spawn(move || {
+                update_task_status(
+                    &team_run_id,
+                    &task_id,
+                    TaskStatus::InProgress,
+                    "member-a",
+                    &config,
+                )
+            });
+            let mut deleted = task.clone();
+            deleted.status = TaskStatus::Deleted;
+            atomic_write(
+                &tasks_dir.join(format!("{}.json", task.id)),
+                serde_json::to_string(&deleted).expect("serialize"),
+            )?;
+            Ok(stale)
+        },
+        None,
+    )
+    .expect("deletion");
+
+    let error = stale.join().expect("join").expect_err("stale write");
+    assert_eq!(
+        error.to_string(),
+        "no reverse transitions from deleted to in_progress"
+    );
+    assert_eq!(
+        get_task(&fx.team_run_id, &task.id, &fx.config)
+            .expect("get")
+            .status,
+        TaskStatus::Deleted
+    );
 }

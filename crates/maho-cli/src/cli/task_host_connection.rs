@@ -46,8 +46,18 @@ impl LiveClient {
         turn: TurnState,
     ) -> Arc<Self> {
         let observed = turn.clone();
+        let limit_reset = Mutex::new(None);
         let subscription = client.on_event(Arc::new(move |event| {
             let mut state = observed.0.lock().expect("host turn state lock poisoned");
+            let mut limit_reset = limit_reset.lock().expect("host limit reset lock poisoned");
+            match event["type"].as_str() {
+                Some("agent_start" | "turn_start" | "agent_idle") => *limit_reset = None,
+                Some("turn_end") => {
+                    *limit_reset =
+                        senpi_task::runners::rpc::turn_outcome::turn_limit_reset(&event["message"]);
+                }
+                _ => {}
+            }
             if event["type"] == "agent_start" {
                 state.generation += 1;
                 state.outcome = None;
@@ -56,8 +66,12 @@ impl LiveClient {
                 }
             }
             if event["type"] == "agent_end" && event["willRetry"] != true {
-                let outcome =
-                    senpi_task::runners::rpc::turn_outcome::agent_end_outcome(event, None, None);
+                let outcome = senpi_task::runners::rpc::turn_outcome::agent_end_outcome(
+                    event,
+                    None,
+                    None,
+                    limit_reset.take().as_ref(),
+                );
                 state.outcome = Some(outcome.clone());
                 state.watches.retain(|_, (started, tx)| {
                     if *started {
@@ -224,6 +238,22 @@ impl HostRpcClient for LiveClient {
             listener(&event);
         }));
         Box::new(move || drop(subscription))
+    }
+    fn list_sessions(&self) -> Result<Option<Vec<String>>, HostError> {
+        let client = self.client.clone();
+        let rows = self.call(async move {
+            client
+                .list_sessions(maho_rpc::rpc_client::ListSessionsOptions {
+                    observe: None,
+                    include_workers: Some(true),
+                })
+                .await
+        })?;
+        Ok(Some(
+            rows.iter()
+                .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
+                .collect(),
+        ))
     }
     fn close(&self, _: &str) -> Result<(), HostError> {
         let client = self.client.clone();

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -9,48 +9,9 @@ use serde_json::Value;
 /// Detects whether a delivered peer_message envelope has landed in the member's session JSONL.
 /// This is the delivery ack the self-poller uses before committing a reservation.
 pub fn session_jsonl_contains_message(session_dir: &Path, message_id: &str) -> io::Result<bool> {
-    let read_dir = match fs::read_dir(session_dir) {
-        Ok(read_dir) => read_dir,
-        Err(error) if is_missing_path(&error) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let mut entries: Vec<String> = Vec::new();
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if is_missing_path(&error) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".jsonl") {
-            entries.push(name);
-        }
-    }
-    entries.sort();
-
-    let needle = format!("messageId=\"{message_id}\"");
-    let mut buf: Vec<u8> = Vec::new();
-    for entry in &entries {
-        let mut reader = BufReader::new(fs::File::open(session_dir.join(entry))?);
-        loop {
-            buf.clear();
-            if reader.read_until(b'\n', &mut buf)? == 0 {
-                break;
-            }
-            let raw = buf.strip_suffix(b"\n").unwrap_or(buf.as_slice());
-            let line = String::from_utf8_lossy(raw);
-            // The marker embeds the id verbatim, so lines without it can never match.
-            if !line.contains(message_id) {
-                continue;
-            }
-            if let Some(value) = parse_json_line(&line)
-                && contains_envelope_marker(&value, &needle)
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    let mut scan = SessionAckScan::default();
+    scan.refresh(session_dir)?;
+    Ok(scan.contains(message_id))
 }
 
 /// Sorted `(name, len, mtime)` of every `*.jsonl` in the session dir. Transcripts are
@@ -87,10 +48,9 @@ fn parse_json_line(line: &str) -> Option<Value> {
     serde_json::from_str(line).ok()
 }
 
-/// Incremental form of [`session_jsonl_contains_message`] for the repeated ack poll: per file it
-/// keeps the scanned byte offset and the envelope message ids seen in complete lines, so each
-/// refresh reads only appended bytes. The unterminated tail is rescanned on growth, matching the
-/// full scan, which also treats it as a line.
+/// Incremental ack index: per file it keeps the inode, the scanned byte offset and the envelope
+/// message ids seen in complete lines, so each refresh reads only appended bytes. An unterminated
+/// trailing line is withheld until its newline arrives.
 #[derive(Default)]
 pub struct SessionAckScan {
     files: HashMap<String, FileAckScan>,
@@ -98,10 +58,21 @@ pub struct SessionAckScan {
 
 #[derive(Default)]
 struct FileAckScan {
+    ino: u64,
     offset: u64,
     residual: Vec<u8>,
     seen: HashSet<String>,
-    tail_seen: HashSet<String>,
+}
+
+#[cfg(unix)]
+fn file_inode(metadata: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(metadata)
+}
+
+/// No stable inode here: a replaced file is detected by shrinking only.
+#[cfg(not(unix))]
+fn file_inode(_metadata: &fs::Metadata) -> u64 {
+    0
 }
 
 impl SessionAckScan {
@@ -126,8 +97,8 @@ impl SessionAckScan {
         self.files.retain(|name, _| names.contains(name));
         for name in names {
             let path = session_dir.join(&name);
-            let len = match fs::metadata(&path) {
-                Ok(metadata) => metadata.len(),
+            let (len, ino) = match fs::metadata(&path) {
+                Ok(metadata) => (metadata.len(), file_inode(&metadata)),
                 Err(error) if is_missing_path(&error) => {
                     self.files.remove(&name);
                     continue;
@@ -135,8 +106,11 @@ impl SessionAckScan {
                 Err(error) => return Err(error),
             };
             let state = self.files.entry(name).or_default();
-            if len < state.offset {
-                *state = FileAckScan::default();
+            if ino != state.ino || len < state.offset {
+                *state = FileAckScan {
+                    ino,
+                    ..FileAckScan::default()
+                };
             }
             if len == state.offset {
                 continue;
@@ -156,8 +130,6 @@ impl SessionAckScan {
                 collect_line_marker_ids(line, &mut state.seen);
             }
             state.residual.drain(..complete);
-            state.tail_seen.clear();
-            collect_line_marker_ids(&state.residual, &mut state.tail_seen);
         }
         Ok(())
     }
@@ -166,14 +138,14 @@ impl SessionAckScan {
     pub fn contains(&self, message_id: &str) -> bool {
         self.files
             .values()
-            .any(|state| state.seen.contains(message_id) || state.tail_seen.contains(message_id))
+            .any(|state| state.seen.contains(message_id))
     }
 }
 
 const MARKER_PREFIX: &str = "messageId=\"";
 
-/// Ids `X` for which a string value holding `<peer_message ` also holds `messageId="X"`; the same
-/// predicate [`session_jsonl_contains_message`] applies per id (ids never contain a quote).
+/// Ids `X` for which a string value holding `<peer_message ` also holds `messageId="X"` (ids never
+/// contain a quote).
 fn collect_line_marker_ids(raw: &[u8], out: &mut HashSet<String>) {
     let line = String::from_utf8_lossy(raw);
     // The JSON line escapes the quote after `=`, so pre-filter on the unquoted prefix.
@@ -203,18 +175,5 @@ fn collect_value_marker_ids(value: &Value, out: &mut HashSet<String>) {
             .values()
             .for_each(|entry| collect_value_marker_ids(entry, out)),
         _ => {}
-    }
-}
-
-fn contains_envelope_marker(value: &Value, needle: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains("<peer_message ") && text.contains(needle),
-        Value::Array(items) => items
-            .iter()
-            .any(|entry| contains_envelope_marker(entry, needle)),
-        Value::Object(map) => map
-            .values()
-            .any(|entry| contains_envelope_marker(entry, needle)),
-        _ => false,
     }
 }

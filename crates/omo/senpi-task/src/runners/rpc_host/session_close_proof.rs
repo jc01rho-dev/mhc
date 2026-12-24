@@ -1,6 +1,10 @@
 //! `runners/rpc-host/session-close-proof.ts`: a close acknowledgement may only detach our
 //! attachment; the host's live session table owns absence.
 
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
 use super::host_command_dispatch::HostRpcClient;
 use super::session_wire::host_session_unresponsive_error;
 use crate::host::HostError;
@@ -12,28 +16,80 @@ fn detached() -> HostError {
     }
 }
 
-/// `confirmHostSessionAbsent`: send `close_session`, then list the host's live sessions
-/// (`include_workers: true`) and succeed only when `routing_id` is absent. Even a refused or lost
-/// acknowledgement may follow an actual close, so the listing runs AFTER that attempt.
+const FIRST_LISTING_DELAY: Duration = Duration::from_millis(50);
+const MAX_LISTING_DELAY: Duration = Duration::from_secs(1);
+
+/// `confirmHostSessionAbsent`: send `close_session` and succeed only when the host's live session
+/// table (`include_workers: true`) no longer lists `routing_id`. The table is also read while the
+/// close is unanswered (omo#17695): the host sends the connection that asked for a close no
+/// `session_closed` frame, so when that answer is late or lost, asking again is the only way to
+/// learn of the end. Only a listing asked for after the close attempt ended may refuse.
 pub fn confirm_host_session_absent(
-    client: &dyn HostRpcClient,
+    client: &Arc<dyn HostRpcClient>,
     routing_id: &str,
     connected: &dyn Fn() -> bool,
 ) -> Result<(), HostError> {
-    let close_error = client.close(routing_id).err();
-    if !connected() {
-        return Err(detached());
+    confirm_with_delay(client, routing_id, connected, FIRST_LISTING_DELAY)
+}
+
+fn confirm_with_delay(
+    client: &Arc<dyn HostRpcClient>,
+    routing_id: &str,
+    connected: &dyn Fn() -> bool,
+    first_delay: Duration,
+) -> Result<(), HostError> {
+    let (answer, closed) = mpsc::sync_channel(1);
+    let closer = Arc::clone(client);
+    let route = routing_id.to_string();
+    std::thread::Builder::new()
+        .name("senpi-task-host-session-close".to_string())
+        .spawn(move || {
+            // The receiver is gone once a listing already proved the end.
+            let _ = answer.send(closer.close(&route));
+        })
+        .map_err(|error| HostError {
+            message: error.to_string(),
+        })?;
+    let lost = || Err(host_session_unresponsive_error());
+    let mut close_error = None;
+    let mut delay = first_delay;
+    loop {
+        let attempt_ended = match closed.recv_timeout(delay) {
+            Ok(result) => {
+                close_error = result.err();
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+        if !connected() {
+            return Err(detached());
+        }
+        let sessions = match client.list_sessions() {
+            Ok(Some(sessions)) => Some(sessions),
+            Ok(None) => {
+                if !attempt_ended {
+                    close_error = closed.recv().unwrap_or_else(|_| lost()).err();
+                }
+                if !connected() {
+                    return Err(detached());
+                }
+                return Err(close_error.unwrap_or_else(host_session_unresponsive_error));
+            }
+            Err(error) if attempt_ended => return Err(error),
+            Err(_) => None,
+        };
+        if !connected() {
+            return Err(detached());
+        }
+        if sessions.is_some_and(|sessions| !sessions.iter().any(|session| session == routing_id)) {
+            return Ok(());
+        }
+        if attempt_ended {
+            return Err(close_error.unwrap_or_else(host_session_unresponsive_error));
+        }
+        delay = (delay * 2).min(MAX_LISTING_DELAY);
     }
-    let Some(sessions) = client.list_sessions()? else {
-        return Err(close_error.unwrap_or_else(host_session_unresponsive_error));
-    };
-    if !connected() {
-        return Err(detached());
-    }
-    if sessions.iter().any(|session| session == routing_id) {
-        return Err(close_error.unwrap_or_else(host_session_unresponsive_error));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -44,6 +100,16 @@ mod tests {
 
     use super::*;
     use crate::manager::child_handle::{ManagedChildListener, Unsubscribe};
+
+    const ANSWERED_FIRST: Duration = Duration::from_secs(30);
+
+    fn confirm<C: HostRpcClient + 'static>(
+        client: &Arc<C>,
+        connected: &dyn Fn() -> bool,
+    ) -> Result<(), HostError> {
+        let client: Arc<dyn HostRpcClient> = client.clone();
+        confirm_with_delay(&client, "route", connected, ANSWERED_FIRST)
+    }
 
     struct Host {
         close_fails: bool,
@@ -73,30 +139,29 @@ mod tests {
         }
     }
 
-    fn host(close_fails: bool, listing: Option<&[&str]>) -> Host {
-        Host {
+    fn host(close_fails: bool, listing: Option<&[&str]>) -> Arc<Host> {
+        Arc::new(Host {
             close_fails,
             listing: listing.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
             calls: Mutex::new(Vec::new()),
-        }
+        })
     }
 
     /// `session-confirmed-close.test.ts`: only the post-close listing releases ownership.
     #[test]
     fn absence_is_proven_by_the_listing_not_the_ack() {
         let gone = host(true, Some(&["other"]));
-        assert!(confirm_host_session_absent(&gone, "route", &|| true).is_ok());
+        assert!(confirm(&gone, &|| true).is_ok());
         assert_eq!(
             *gone.calls.lock().expect("calls"),
             vec!["close_session", "list_sessions"]
         );
         let still_listed = host(false, Some(&["route"]));
-        let error =
-            confirm_host_session_absent(&still_listed, "route", &|| true).expect_err("still live");
+        let error = confirm(&still_listed, &|| true).expect_err("still live");
         assert!(crate::runners::rpc_host::session_wire::is_host_session_unresponsive(&error));
         let refused_and_listed = host(true, Some(&["route"]));
         assert_eq!(
-            confirm_host_session_absent(&refused_and_listed, "route", &|| true)
+            confirm(&refused_and_listed, &|| true)
                 .expect_err("still live")
                 .message,
             "close refused"
@@ -106,9 +171,9 @@ mod tests {
     #[test]
     fn an_engine_without_the_listing_cannot_prove_absence() {
         let blind = host(false, None);
-        assert!(confirm_host_session_absent(&blind, "route", &|| true).is_err());
+        assert!(confirm(&blind, &|| true).is_err());
         let detached_host = host(false, Some(&[]));
-        assert!(confirm_host_session_absent(&detached_host, "route", &|| false).is_err());
+        assert!(confirm(&detached_host, &|| false).is_err());
     }
 
     /// A host whose `close_session` answers are scripted per call; the listing reports `route`
@@ -201,14 +266,14 @@ mod tests {
     /// proof, and neither the dead listing nor a detached connection confirms absence.
     #[test]
     fn a_transport_cut_swallowed_by_the_engine_close_never_proves_a_retained_session_ended() {
-        let host = CutHost {
+        let host = Arc::new(CutHost {
             cut: Mutex::new(false),
             sessions: Mutex::new(vec!["route".to_string()]),
             calls: Mutex::new(Vec::new()),
-        };
+        });
         let cut = || !*host.cut.lock().expect("cut");
-        let unconfirmed = confirm_host_session_absent(&host, "route", &|| true)
-            .expect_err("a cut transport cannot list the session away");
+        let unconfirmed =
+            confirm(&host, &|| true).expect_err("a cut transport cannot list the session away");
         assert_eq!(unconfirmed.message, "RPC transport is gone");
         assert_eq!(
             *host.calls.lock().expect("calls"),
@@ -216,8 +281,7 @@ mod tests {
         );
         *host.cut.lock().expect("cut") = false;
         host.calls.lock().expect("calls").clear();
-        let gone = confirm_host_session_absent(&host, "route", &cut)
-            .expect_err("the connection that closed is gone");
+        let gone = confirm(&host, &cut).expect_err("the connection that closed is gone");
         assert_eq!(gone.message, detached().message);
         assert_eq!(*host.calls.lock().expect("calls"), vec!["close_session"]);
         assert_eq!(*host.sessions.lock().expect("sessions"), vec!["route"]);
@@ -227,19 +291,91 @@ mod tests {
     /// on that route is confirmed once the host no longer lists it.
     #[test]
     fn a_refused_confirmed_close_keeps_the_same_session_route_available_for_retry() {
-        let host = ScriptedHost::new(vec![Err(HostError {
+        let host = Arc::new(ScriptedHost::new(vec![Err(HostError {
             message: "host_draining".into(),
-        })]);
-        let refused =
-            confirm_host_session_absent(&host, "route", &|| true).expect_err("close refused");
+        })]));
+        let refused = confirm(&host, &|| true).expect_err("close refused");
         assert_eq!(refused.message, "host_draining");
         assert!(*host.open.lock().expect("open"));
 
-        confirm_host_session_absent(&host, "route", &|| true).expect("retry confirmed");
+        confirm(&host, &|| true).expect("retry confirmed");
         assert_eq!(
             *host.closed_routes.lock().expect("routes"),
             vec!["route".to_string(), "route".to_string()]
         );
         assert_eq!(*host.listings.lock().expect("listings"), 2);
+    }
+
+    /// `close_session` stays unanswered until the test releases it.
+    struct HeldClose {
+        release: Mutex<mpsc::Sender<()>>,
+        held: Mutex<mpsc::Receiver<()>>,
+        answered: Mutex<bool>,
+        release_on_listing: bool,
+    }
+
+    impl HeldClose {
+        fn new(release_on_listing: bool) -> Arc<Self> {
+            let (release, held) = mpsc::channel();
+            Arc::new(Self {
+                release: Mutex::new(release),
+                held: Mutex::new(held),
+                answered: Mutex::new(false),
+                release_on_listing,
+            })
+        }
+    }
+
+    impl HostRpcClient for HeldClose {
+        fn command(&self, _command: Value) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn on_event(&self, _listener: ManagedChildListener) -> Unsubscribe {
+            Box::new(|| {})
+        }
+        fn close(&self, _routing_id: &str) -> Result<(), HostError> {
+            let released = self
+                .held
+                .lock()
+                .expect("held")
+                .recv_timeout(Duration::from_secs(10));
+            *self.answered.lock().expect("answered") = true;
+            released.map_err(|_| HostError {
+                message: "never released".into(),
+            })
+        }
+        fn list_sessions(&self) -> Result<Option<Vec<String>>, HostError> {
+            if !self.release_on_listing {
+                return Ok(Some(Vec::new()));
+            }
+            // Still listed while the close is unanswered: that must not refuse the confirmation.
+            if *self.answered.lock().expect("answered") {
+                return Ok(Some(Vec::new()));
+            }
+            let _ = self.release.lock().expect("release").send(());
+            Ok(Some(vec!["route".to_string()]))
+        }
+    }
+
+    #[test]
+    fn a_listing_without_the_session_settles_while_the_close_is_unanswered() {
+        let host = HeldClose::new(false);
+        let client: Arc<dyn HostRpcClient> = host.clone();
+
+        confirm_host_session_absent(&client, "route", &|| true).expect("absent");
+
+        assert!(!*host.answered.lock().expect("answered"));
+        host.release
+            .lock()
+            .expect("release")
+            .send(())
+            .expect("close");
+    }
+
+    #[test]
+    fn a_session_listed_before_the_close_answered_does_not_refuse() {
+        let client: Arc<dyn HostRpcClient> = HeldClose::new(true);
+
+        confirm_host_session_absent(&client, "route", &|| true).expect("confirmed after answer");
     }
 }

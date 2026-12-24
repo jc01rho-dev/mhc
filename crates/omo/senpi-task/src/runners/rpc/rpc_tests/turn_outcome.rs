@@ -2,7 +2,7 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 use crate::runners::rpc::turn_outcome::{
-    agent_end_outcome, exit_turn_outcome, extract_assistant_text,
+    agent_end_outcome, exit_turn_outcome, extract_assistant_text, turn_limit_reset,
 };
 use crate::runners::types::{ChildExitFacts, ChildExitOutcome};
 use crate::runners::{RunnerFailureKind, RunnerOutcome};
@@ -24,28 +24,28 @@ fn failure_kind(outcome: &RunnerOutcome) -> Option<RunnerFailureKind> {
 
 #[test]
 fn absent_messages_degrade_to_terminal_error() {
-    let outcome = agent_end_outcome(&malformed_agent_end(json!({})), None, None);
+    let outcome = agent_end_outcome(&malformed_agent_end(json!({})), None, None, None);
     assert!(matches!(outcome, RunnerOutcome::Error { .. }));
 }
 
 #[test]
 fn non_array_messages_degrade_to_terminal_error() {
     let event = malformed_agent_end(json!({ "messages": { "role": "assistant" } }));
-    let outcome = agent_end_outcome(&event, None, None);
+    let outcome = agent_end_outcome(&event, None, None, None);
     assert!(matches!(outcome, RunnerOutcome::Error { .. }));
 }
 
 #[test]
 fn null_messages_with_fresh_observed_text_complete() {
     let event = malformed_agent_end(json!({ "messages": null }));
-    let outcome = agent_end_outcome(&event, Some("old"), Some("fresh"));
+    let outcome = agent_end_outcome(&event, Some("old"), Some("fresh"), None);
     assert_eq!(outcome, RunnerOutcome::completed("fresh"));
 }
 
 #[test]
 fn malformed_aborted_agent_end_keeps_abort_classification() {
     let event = malformed_agent_end(json!({ "aborted": true }));
-    let outcome = agent_end_outcome(&event, None, None);
+    let outcome = agent_end_outcome(&event, None, None, None);
     assert_eq!(
         failure_kind(&outcome),
         Some(RunnerFailureKind::ChildTurnFailed)
@@ -60,7 +60,7 @@ fn assistant_text_prefers_the_last_assistant_message() {
         { "role": "assistant", "content": [{ "type": "text", "text": "a" }, { "type": "image" }, { "type": "text", "text": "b" }] }
     ] }));
     assert_eq!(
-        agent_end_outcome(&event, None, None),
+        agent_end_outcome(&event, None, None, None),
         RunnerOutcome::completed("ab")
     );
     assert_eq!(
@@ -75,7 +75,7 @@ fn error_stop_reason_is_a_turn_failure_with_the_error_message() {
         { "role": "assistant", "content": [], "stopReason": "error", "errorMessage": "boom" }
     ] }));
     assert_eq!(
-        agent_end_outcome(&event, None, None),
+        agent_end_outcome(&event, None, None, None),
         RunnerOutcome::error(RunnerFailureKind::ChildTurnFailed, "boom")
     );
 }
@@ -134,4 +134,47 @@ fn clean_process_exit_without_output_carries_confirmation_facts() {
     assert_eq!(facts.kind, "clean");
     assert_eq!(facts.code, Some(0));
     assert_eq!(facts.signal, None);
+}
+
+fn limited_message(error_message: &str) -> serde_json::Value {
+    json!({
+        "role": "assistant", "stopReason": "error", "provider": "gateway", "model": "opus",
+        "timestamp": 7, "errorMessage": error_message,
+        "errorCause": {"type": "usage_limit", "scope": "model"}
+    })
+}
+
+#[test]
+fn a_model_limit_keeps_the_reset_clock_its_turn_end_carried() {
+    let reset = turn_limit_reset(&limited_message("Opus weekly limit reached, resets 3pm."))
+        .expect("reset clock");
+    let event = json!({"type": "agent_end", "messages": [limited_message("gateway/opus hit its usage limit")]});
+
+    let outcome = agent_end_outcome(&event, None, None, Some(&reset));
+
+    assert_eq!(
+        outcome,
+        RunnerOutcome::error(
+            RunnerFailureKind::ChildTurnFailed,
+            "gateway/opus hit its usage limit (resets 3pm)"
+        )
+    );
+}
+
+#[test]
+fn a_reset_clock_never_rewrites_another_explanation() {
+    let reset = turn_limit_reset(&limited_message("Opus weekly limit reached, resets 15:30"))
+        .expect("reset clock");
+    let event =
+        json!({"type": "agent_end", "messages": [limited_message("Add credits to continue")]});
+
+    let outcome = agent_end_outcome(&event, None, None, Some(&reset));
+
+    assert_eq!(
+        outcome,
+        RunnerOutcome::error(
+            RunnerFailureKind::ChildTurnFailed,
+            "Add credits to continue"
+        )
+    );
 }

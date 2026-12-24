@@ -335,32 +335,43 @@ pub fn update_task_status(
     config: &TeamModeConfig,
 ) -> Result<Task> {
     let task = get_task(team_run_id, task_id, config)?;
-    if task.status == new_status {
-        return Ok(task);
-    }
     if task.status == TaskStatus::Pending && new_status == TaskStatus::InProgress {
         claim_task(team_run_id, task_id, member_name, config)?;
         return update_task_status(team_run_id, task_id, new_status, member_name, config);
     }
-    if !is_valid_task_transition(task.status, new_status) {
-        return Err(TeamCoreError::InvalidTaskTransition {
-            from: task.status,
-            to: new_status,
-        });
-    }
-    if new_status != TaskStatus::Deleted && task.owner.as_deref() != Some(member_name) {
-        return Err(TeamCoreError::CrossOwnerUpdate);
-    }
-    let updated = Task {
-        status: new_status,
-        updated_at: now_ms(),
-        ..task
-    }
-    .validated()
-    .map_err(|issues| schema_error(&issues))?;
-    atomic_write(
-        &get_task_file_path(&resolve_base_dir(config), team_run_id, task_id)?,
-        serialize_task(&updated)?,
-    )?;
-    Ok(updated)
+
+    let base_dir = resolve_base_dir(config);
+    let task_path = get_task_file_path(&base_dir, team_run_id, task_id)?;
+    let claim_lock_path = get_task_claim_lock_path(&base_dir, team_run_id, task_id)?;
+    create_private_dir_all(&get_task_claims_dir(&base_dir, team_run_id)?)?;
+
+    with_lock(
+        &claim_lock_path,
+        || {
+            let refreshed = get_task(team_run_id, task_id, config)?;
+            if refreshed.status == new_status {
+                return Ok(refreshed);
+            }
+            if !is_valid_task_transition(refreshed.status, new_status) {
+                return Err(TeamCoreError::InvalidTaskTransition {
+                    from: refreshed.status,
+                    to: new_status,
+                });
+            }
+            if new_status != TaskStatus::Deleted && refreshed.owner.as_deref() != Some(member_name)
+            {
+                return Err(TeamCoreError::CrossOwnerUpdate);
+            }
+            let updated = Task {
+                status: new_status,
+                updated_at: now_ms(),
+                ..refreshed
+            }
+            .validated()
+            .map_err(|issues| schema_error(&issues))?;
+            atomic_write(&task_path, serialize_task(&updated)?)?;
+            Ok(updated)
+        },
+        Some(&LockOptions::owner(member_name)),
+    )
 }

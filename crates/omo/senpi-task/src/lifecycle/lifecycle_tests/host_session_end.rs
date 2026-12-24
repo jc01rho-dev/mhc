@@ -196,6 +196,56 @@ fn not_listed_is_not_an_end_while_the_records_generation_still_runs() {
     assert_eq!(opens(&fixture), 0);
 }
 
+struct Serving(&'static str);
+
+impl HostSessionProbe for Serving {
+    fn daemon_alive(&self, _host_session: &HostSessionIdentity) -> bool {
+        true
+    }
+    fn session_live(&self, _host_session: &HostSessionIdentity) -> bool {
+        false
+    }
+    fn session_liveness(&self, _host_session: &HostSessionIdentity) -> HostSessionLiveness {
+        HostSessionLiveness::Gone
+    }
+    fn session_liveness_with_host(
+        &self,
+        host_session: &HostSessionIdentity,
+    ) -> crate::lifecycle::HostSessionLivenessReport {
+        crate::lifecycle::HostSessionLivenessReport {
+            liveness: self.session_liveness(host_session),
+            serving_instance_id: Some(self.0.to_string()),
+        }
+    }
+    fn refresh(&self, _socket: Option<&str>) {}
+}
+
+#[test]
+fn a_listing_answered_by_the_records_own_generation_proves_the_session_absent() {
+    for (serving, expected) in [
+        (
+            "inst-1",
+            HostSessionEnd::Ended(HostSessionEndVia::NotListed),
+        ),
+        (
+            "inst-2",
+            HostSessionEnd::NotEnded("generation_cannot_cancel"),
+        ),
+    ] {
+        let view = View {
+            generation: true,
+            parked: false,
+        };
+        let fixture = fixture(HostSessionLiveness::Gone, Some(view), &[], |deps| {
+            deps.host_session_probe = Some(Arc::new(Serving(serving)));
+        });
+        let record = seed(&fixture, "st_0000e00a");
+
+        assert_eq!(end_host_session_child(&fixture.context, &record), expected);
+        assert_eq!(opens(&fixture), 0);
+    }
+}
+
 #[test]
 fn a_session_parked_for_the_successor_is_closed_there() {
     let fixture = fixture(
