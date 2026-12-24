@@ -109,6 +109,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "Credential store is busy: lock",
         "temporarily.?busy",
         r#""type"\s*:\s*"api_error""#,
+        "schema_enforcement_failed",
         "overloaded",
         "rate.?limit",
         "too many requests",
@@ -1964,6 +1965,15 @@ mod tests {
             Some(
                 "The provider sent no bytes at all (not even keep-alives) within 60s, so the request was cancelled."
             )
+        );
+    }
+
+    #[test]
+    fn schema_enforcement_failed_is_classified_retryable() {
+        assert!(is_retryable_error_message("schema_enforcement_failed"));
+        assert_eq!(
+            classify_error_message("provider returned error: schema_enforcement_failed"),
+            ErrorMessageClass::Retryable
         );
     }
 }

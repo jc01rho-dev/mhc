@@ -281,9 +281,9 @@ pub fn final_text_sse() -> String {
 
 /// Joins `(event, data)` frames the way senpi's `createSseResponse` does.
 pub fn sse(frames: &[(&str, &str)]) -> String {
-    let mut body = String::new();
-    for (event, data) in frames {
-        body.push_str(&format!("event: {event}\ndata: {data}\n"));
-    }
-    body
+    frames
+        .iter()
+        .map(|(event, data)| format!("event: {event}\ndata: {data}\n"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
