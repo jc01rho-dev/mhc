@@ -356,3 +356,7 @@ impl RecallTextStore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "text_store_tests.rs"]
+mod tests;

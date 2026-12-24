@@ -138,3 +138,48 @@ fn a_corrupt_store_reads_as_empty_without_error() {
     assert!(errors.lock().expect("errors").is_empty());
     unregister(&corpus);
 }
+
+#[test]
+fn a_change_to_one_note_in_many_does_not_rewrite_the_store() {
+    let dir = memory_dir(true);
+    let note = |index: usize, body: &str| RecallDocument {
+        path: format!("n{index}.md"),
+        description: format!("unsaved share {index}"),
+        body: format!("{body} {index}").into(),
+    };
+    let corpus_of = |changed: usize| {
+        Arc::new(RecallCorpus {
+            revision: Some(format!("share{changed}")),
+            documents: (0..200)
+                .map(|index| {
+                    note(
+                        index,
+                        if index < changed {
+                            "rewritten"
+                        } else {
+                            "shared"
+                        },
+                    )
+                })
+                .collect(),
+        })
+    };
+    let store = dir.path().join(".git").join(RECALL_TERM_STORE_NAME);
+    let (persistence, errors) = persistence(dir.path());
+    let save = |corpus: &Arc<RecallCorpus>| {
+        register(corpus);
+        persistence.attach(corpus);
+        rank(corpus);
+        persistence.settled();
+        unregister(corpus);
+        std::fs::read(&store).expect("store")
+    };
+
+    let first = save(&corpus_of(0));
+    let after_one = save(&corpus_of(1));
+    let after_three = save(&corpus_of(3));
+
+    assert_eq!(after_one, first);
+    assert_ne!(after_three, first);
+    assert!(errors.lock().expect("errors").is_empty());
+}
