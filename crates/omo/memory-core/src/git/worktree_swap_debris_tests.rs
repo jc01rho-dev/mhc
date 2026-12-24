@@ -8,7 +8,10 @@ use super::super::errors::GitError;
 use super::super::exec::GitExecResult;
 use super::super::repo::GitMemoryRepo;
 use super::super::repo_types::{GitSeedFile, InitializeGitRepoOptions};
-use super::{KeptWorktreeSwapReason, recover_stranded_worktree_swaps};
+use super::{
+    KeptWorktreeSwapReason, WorktreeSwapRecovery, recover_stranded_worktree_swaps,
+    unquote_porcelain_path,
+};
 
 /// Above every real pid limit, so no process ever answers for it.
 const DEAD_PID: u32 = 2_147_483_646;
@@ -154,4 +157,162 @@ fn a_reservation_no_writer_can_be_named_for_is_kept_when_the_host_cannot_answer(
         KeptWorktreeSwapReason::OwnerUnknown
     );
     assert!(temp.path().join("note.md/.omo-reservation").exists());
+}
+
+const OTHER_ID: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+/// Settles what `git status` lists, as a host that found no other user of the repository.
+fn settle(dir: &Path, repo: &GitMemoryRepo) -> WorktreeSwapRecovery {
+    let porcelain = repo.status(&[] as &[&str]).expect("status");
+    recover_stranded_worktree_swaps(dir, &run_git(dir), &porcelain, &|_| Some(Vec::new()))
+        .expect("recovery")
+}
+
+fn reasons(recovery: &WorktreeSwapRecovery) -> Vec<KeptWorktreeSwapReason> {
+    recovery.kept.iter().map(|kept| kept.reason).collect()
+}
+
+#[test]
+fn copies_that_differ_and_are_not_in_git_are_all_kept() {
+    let (temp, repo) = repo_with("note.md");
+    let first = strand_moved(temp.path(), "note.md", DEAD_PID);
+    let second = temp
+        .path()
+        .join(format!(".note.md.omo-moved-{DEAD_PID}-{OTHER_ID}"));
+    fs::write(&first, "one\n").expect("first");
+    fs::write(&second, "two\n").expect("second");
+
+    let recovery = settle(temp.path(), &repo);
+
+    assert_eq!(reasons(&recovery), [KeptWorktreeSwapReason::Ambiguous; 2]);
+    assert!(first.exists() && second.exists());
+    assert!(!temp.path().join("note.md").exists());
+}
+
+#[test]
+fn the_copy_git_has_is_restored_and_the_other_one_is_kept() {
+    let (temp, repo) = repo_with("note.md");
+    let committed = strand_moved(temp.path(), "note.md", DEAD_PID);
+    let other = temp
+        .path()
+        .join(format!(".note.md.omo-reserved-{DEAD_PID}-{OTHER_ID}"));
+    fs::write(&other, "only copy\n").expect("other");
+
+    let recovery = settle(temp.path(), &repo);
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("note.md")).expect("restored"),
+        NOTE
+    );
+    assert!(!committed.exists());
+    assert_eq!(
+        reasons(&recovery),
+        [KeptWorktreeSwapReason::ContentNotInGit]
+    );
+    assert_eq!(fs::read_to_string(other).expect("kept"), "only copy\n");
+}
+
+#[test]
+fn a_copy_that_git_still_has_is_deleted_beside_a_newer_file() {
+    let (temp, repo) = repo_with("note.md");
+    let moved = strand_moved(temp.path(), "note.md", DEAD_PID);
+    fs::write(temp.path().join("note.md"), "newer\n").expect("target");
+
+    let recovery = settle(temp.path(), &repo);
+
+    assert!(recovery.kept.is_empty(), "{recovery:?}");
+    assert!(!moved.exists());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("note.md")).expect("target"),
+        "newer\n"
+    );
+}
+
+#[test]
+fn a_reservation_gives_way_to_the_moved_file_and_a_used_one_is_kept() {
+    for extra in [false, true] {
+        let (temp, repo) = repo_with("note.md");
+        let moved = strand_moved(temp.path(), "note.md", DEAD_PID);
+        let target = temp.path().join("note.md");
+        let claim = temp
+            .path()
+            .join(format!(".note.md.omo-reserved-{DEAD_PID}-{OTHER_ID}"));
+        for directory in [&target, &claim] {
+            fs::create_dir(directory).expect("reservation");
+            fs::write(directory.join(".omo-reservation"), ID).expect("marker");
+            if extra {
+                fs::write(directory.join("mine.md"), "mine\n").expect("extra");
+            }
+        }
+
+        let recovery = settle(temp.path(), &repo);
+
+        if extra {
+            assert!(target.join("mine.md").exists() && claim.join("mine.md").exists());
+            assert!(moved.exists());
+            assert!(recovery.restored.is_empty() && recovery.removed.is_empty());
+            assert!(reasons(&recovery).contains(&KeptWorktreeSwapReason::NotSwapDebris));
+        } else {
+            assert_eq!(fs::read_to_string(&target).expect("restored"), NOTE);
+            assert!(!claim.exists() && !moved.exists());
+            assert!(recovery.kept.is_empty(), "{recovery:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_under_a_swap_name_is_neither_followed_nor_deleted() {
+    let outside = tempfile::tempdir().expect("outside");
+    fs::write(outside.path().join("secret"), NOTE).expect("outside file");
+    for link_target in ["secret", "missing"] {
+        for kind in ["omo-moved", "omo-reserved", "omo"] {
+            let (temp, repo) = repo_with("note.md");
+            fs::remove_file(temp.path().join("note.md")).expect("remove");
+            let link = temp.path().join(format!(".note.md.{kind}-{DEAD_PID}-{ID}"));
+            std::os::unix::fs::symlink(outside.path().join(link_target), &link).expect("symlink");
+
+            let recovery = settle(temp.path(), &repo);
+
+            assert_eq!(
+                reasons(&recovery),
+                [KeptWorktreeSwapReason::NotSwapDebris],
+                "{kind} to {link_target}"
+            );
+            assert!(fs::symlink_metadata(&link).expect("link").is_symlink());
+            assert!(!temp.path().join("note.md").exists());
+        }
+    }
+    assert!(outside.path().join("secret").exists());
+}
+
+#[test]
+fn a_name_whose_target_is_no_memory_file_is_not_debris() {
+    let parent = tempfile::tempdir().expect("parent");
+    let dir = parent.path().join("repo");
+    fs::create_dir(&dir).expect("repo");
+    let unused = |_: &[String]| -> Result<GitExecResult, GitError> { panic!("no git call") };
+    for target in [".", "..", ".git", ".GIT"] {
+        for name in [
+            format!(".{target}.omo-moved-{DEAD_PID}-{ID}"),
+            format!(".{target}.omo-{DEAD_PID}-{ID}"),
+            format!(".{target}.omo-reserved-{DEAD_PID}-{ID}/.omo-reservation"),
+        ] {
+            let recovery =
+                recover_stranded_worktree_swaps(&dir, &unused, &format!("?? {name}\n"), &|_| {
+                    Some(Vec::new())
+                })
+                .expect("recovery");
+            assert_eq!(recovery, WorktreeSwapRecovery::default(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn octal_escapes_decode_to_the_bytes_of_the_name() {
+    assert_eq!(
+        unquote_porcelain_path(r#""caf\303\251\t\"a\".md""#),
+        "café\t\"a\".md"
+    );
+    assert_eq!(unquote_porcelain_path("plain.md"), "plain.md");
 }

@@ -35,7 +35,13 @@ impl Roots {
 }
 
 fn canonical_file(path: &Path) -> Option<PathBuf> {
-    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent = std::fs::canonicalize(parent).ok()?;
     Some(parent.join(path.file_name()?))
 }
 
@@ -117,6 +123,19 @@ mod tests {
                 .map(|(_, value)| value.clone())
         })
         .expect("reflection child policy")
+    }
+
+    #[test]
+    fn a_bare_commit_message_name_is_in_the_working_directory() {
+        assert_eq!(
+            canonical_file(Path::new("commit-message.txt")),
+            Some(
+                std::env::current_dir()
+                    .and_then(std::fs::canonicalize)
+                    .unwrap()
+                    .join("commit-message.txt")
+            )
+        );
     }
 
     #[tokio::test]

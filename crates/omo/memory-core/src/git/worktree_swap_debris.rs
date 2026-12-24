@@ -219,6 +219,12 @@ fn unquote_porcelain_path(raw: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Whether a swap name can have been made for `name`. The store never swaps these, and `..` or `.git`
+/// as a target would reach outside the memory files.
+fn is_swappable(name: &str) -> bool {
+    !matches!(name, "." | "..") && !name.eq_ignore_ascii_case(".git")
+}
+
 fn find_artifacts(porcelain: &str) -> Vec<Artifact> {
     let mut found = BTreeMap::new();
     for line in porcelain.lines() {
@@ -242,6 +248,7 @@ fn find_artifacts(porcelain: &str) -> Vec<Artifact> {
                     target: holder.to_string(),
                     pid: None,
                 },
+                Some(claim) if !is_swappable(&claim[1]) => continue,
                 Some(claim) => Artifact {
                     kind: ArtifactKind::ClaimDirectory,
                     path: holder.to_string(),
@@ -260,7 +267,8 @@ fn find_artifacts(porcelain: &str) -> Vec<Artifact> {
         ]
         .into_iter()
         .find_map(|(kind, names)| names.captures(name).map(|captures| (kind, captures)));
-        let Some((kind, captures)) = matched else {
+        let Some((kind, captures)) = matched.filter(|(_, captures)| is_swappable(&captures[1]))
+        else {
             continue;
         };
         let artifact = Artifact {
@@ -332,7 +340,26 @@ impl TargetGroup<'_> {
             self.keep(artifacts, KeptWorktreeSwapReason::TargetOccupied);
             return Ok(());
         }
+        // The store writes these names as regular files; a symlink is not its own and is not followed.
+        let mut settled = Vec::new();
         for artifact in artifacts {
+            if matches!(
+                artifact.kind,
+                ArtifactKind::Temporary | ArtifactKind::Moved | ArtifactKind::Claimed
+            ) {
+                match entry_at(&self.abs(&artifact.path))? {
+                    Entry::File => {}
+                    Entry::Missing => continue,
+                    Entry::Directory(_) | Entry::Other => {
+                        self.keep([artifact], KeptWorktreeSwapReason::NotSwapDebris);
+                        continue;
+                    }
+                }
+            }
+            settled.push(artifact);
+        }
+        let artifacts = settled;
+        for artifact in &artifacts {
             match artifact.kind {
                 ArtifactKind::Temporary => self.remove(&artifact.path)?,
                 ArtifactKind::ClaimDirectory => {
@@ -343,10 +370,12 @@ impl TargetGroup<'_> {
         }
         let files: Vec<&Artifact> = artifacts
             .iter()
+            .copied()
             .filter(|a| matches!(a.kind, ArtifactKind::Moved | ArtifactKind::Claimed))
             .collect();
         let reservation = artifacts
             .iter()
+            .copied()
             .find(|a| a.kind == ArtifactKind::Reservation);
         let at_target = entry_at(&self.abs(self.target))?;
         if matches!(at_target, Entry::Directory(_)) && (reservation.is_some() || !files.is_empty())

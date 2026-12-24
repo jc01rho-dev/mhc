@@ -224,7 +224,7 @@ fn hooks_refuse_when_there_is_no_repository_to_scan() {
 
 #[cfg(unix)]
 #[test]
-fn pre_commit_refuses_when_the_index_cannot_be_read() {
+fn hooks_refuse_when_the_index_cannot_be_read() {
     let dir = tempdir().unwrap();
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -243,6 +243,17 @@ fn pre_commit_refuses_when_the_index_cannot_be_read() {
             &[("GIT_INDEX_FILE", index.to_str().unwrap())],
         ),
         "memory pre-commit:",
+    );
+    let message = dir.path().join("COMMIT_EDITMSG");
+    std::fs::write(&message, "manual edit\n").unwrap();
+    assert_refused(
+        run_script(
+            COMMIT_MSG_HOOK_SCRIPT,
+            &[message.to_str().unwrap()],
+            dir.path(),
+            &[("GIT_INDEX_FILE", index.to_str().unwrap())],
+        ),
+        "memory commit-msg:",
     );
 }
 

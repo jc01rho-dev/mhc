@@ -435,21 +435,22 @@ mod tests {
     #[test]
     fn reflection_binds_the_worktree_and_never_the_parent_git_directory() {
         let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        let git = root.path().join("git");
-        for path in [&work, &git] {
-            std::fs::create_dir(path).unwrap();
-        }
-        let work =
-            memory_core::support::paths::strip_verbatim_prefix(&work.canonicalize().unwrap());
-        let git = memory_core::support::paths::strip_verbatim_prefix(&git.canonicalize().unwrap());
+        // One identity's store: the parent repository lies beside what the child may write.
+        let create = |path: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            memory_core::support::paths::strip_verbatim_prefix(&path.canonicalize().unwrap())
+        };
+        let work = create("agent/worktrees/run");
+        let git = create("agent/repo/.git");
+        let runtime_writes = [create("agent/runtime/run")];
         let env = BTreeMap::new();
         let transform = build_sandbox_transform(
             &ReflectionSandboxInput {
                 policy: SandboxPolicy::Required,
                 worktree_dir: &work,
                 payload_paths: &[],
-                runtime_writes: &[],
+                runtime_writes: &runtime_writes,
                 foreign_roots: &[],
                 command: "/bin/sh",
                 env: &env,
@@ -467,14 +468,21 @@ mod tests {
             cwd: work.clone(),
             env,
         });
-        assert_eq!(
-            args.args
-                .iter()
-                .filter(|arg| arg.as_str() == "--bind")
-                .count(),
-            1
+        let writable: Vec<&Path> = args
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--bind")
+            .map(|pair| Path::new(&pair[1]))
+            .collect();
+        assert!(writable.contains(&work.as_path()), "{writable:?}");
+        assert!(
+            writable.contains(&runtime_writes[0].as_path()),
+            "{writable:?}"
         );
-        assert!(!args.args.contains(&git.to_string_lossy().into_owned()));
+        assert!(
+            writable.iter().all(|bound| !git.starts_with(bound)),
+            "{writable:?}"
+        );
     }
     #[test]
     fn facts_linux_required_refuses_without_bwrap_and_auto_warns() {
