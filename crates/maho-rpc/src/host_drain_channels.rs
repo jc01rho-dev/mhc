@@ -45,8 +45,6 @@ pub struct HostDrainChannelHooks {
 pub struct HostDrainChannels {
     drain_for_admitted_handoff: AdmittedDrainCallback,
     retire_endpoint: DrainCallback,
-    held_file: Option<PathBuf>,
-    log: HostLogCallback,
     _watch: Option<crate::host_stop_intent::DrainRequestWatch>,
 }
 
@@ -65,17 +63,6 @@ impl HostDrainChannels {
     pub fn retire_endpoint(&self) {
         (self.retire_endpoint)();
     }
-
-    /// Tells whoever asked for this drain that its open sessions are held (senpi#9528): from here on a run
-    /// this host's end cuts is a planned cut.
-    pub fn report_held(&self) {
-        let Some(file) = &self.held_file else {
-            return;
-        };
-        if let Err(error) = crate::host_stop_intent::write_drain_held(file) {
-            (self.log)(format!("could not report the drain's holds: {error}"));
-        }
-    }
 }
 
 pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannels {
@@ -83,9 +70,6 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
     let watch_file = generation
         .as_ref()
         .map(|generation| generation.child_drain_request_file.clone());
-    let held_file = generation
-        .as_ref()
-        .map(|generation| generation.drain_held_file.clone());
     let supervisor_dir = crate::host_internal_transport::host_watchdog_binding()
         .and_then(|binding| binding.scratch_dir);
     let relays: Vec<PathBuf> = match &generation {
@@ -228,8 +212,6 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
     HostDrainChannels {
         drain_for_admitted_handoff,
         retire_endpoint,
-        held_file,
-        log: hooks.log,
         _watch: watch,
     }
 }

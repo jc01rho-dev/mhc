@@ -26232,22 +26232,34 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     assert!(!session.requires_human_continuation());
 }
 
-/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that ended on a provider error is
-/// held with that reason when the drain planned the change over, and with no reason when nothing planned it (a crash).
+/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that an earlier restart continued
+/// without progress is held with that reason when the drain planned the change over, and with no reason when nothing
+/// planned it (a crash). A run that ended on a provider error names that either way (senpi#9537).
 #[tokio::test]
 async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
-    for (planned, expected) in [
-        (true, Some(json!({ "reason": "ended_on_provider_error" }))),
-        (false, None),
+    for (provider_error, planned, expected) in [
+        (false, true, Some("repeated_restart_no_progress")),
+        (false, false, None),
+        (true, true, Some("ended_on_provider_error")),
+        (true, false, Some("ended_on_provider_error")),
     ] {
         let mut manager = SessionManager::in_memory("/tmp", None, None);
         manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 0 }));
-        manager.append_message(json!({
-            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
-            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
-                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
-            "stopReason": "error", "timestamp": 1
-        }));
+        if provider_error {
+            manager.append_message(json!({
+                "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+                "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+                "stopReason": "error", "timestamp": 1
+            }));
+        } else {
+            manager.append_custom_message(
+                crate::stop_resume_directive::STOP_RESUME_CUSTOM_TYPE,
+                json!("resume"),
+                false,
+                Some(json!({ "resumeCause": "interrupted" })),
+            );
+        }
         let session = test_session_with_manager(manager);
         session.set_continued_start(true);
         if planned {
@@ -26259,7 +26271,11 @@ async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
             .into_iter()
             .find(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
             .expect("interrupted-run hold");
-        assert_eq!(hold.data, expected, "planned={planned}");
+        assert_eq!(
+            hold.data,
+            expected.map(|reason| json!({ "reason": reason })),
+            "provider_error={provider_error} planned={planned}"
+        );
     }
 }
 

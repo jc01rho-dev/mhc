@@ -80,10 +80,9 @@ pub fn accept_drain_requests(
         },
         None,
     );
-    if let Err(error) = crate::host_stop_intent::write_drain_watch_reports_held(
-        &generation.drain_watch_file,
-        std::process::id(),
-    ) {
+    if let Err(error) =
+        crate::host_stop_intent::write_drain_watch(&generation.drain_watch_file, std::process::id())
+    {
         supervisor_log(&format!("cannot advertise the drain request: {error}"));
     }
     watch
@@ -280,7 +279,7 @@ impl SupervisorDrain {
             },
             None,
         );
-        if let Err(error) = crate::host_stop_intent::write_drain_watch_reports_held(
+        if let Err(error) = crate::host_stop_intent::write_drain_watch(
             &generation.drain_watch_file,
             std::process::id(),
         ) {

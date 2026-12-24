@@ -1910,12 +1910,16 @@ mod tests {
                 .is_ok()
         );
 
+        // The reopened transcript names the inputs; without that no journal is opened.
+        let reopened_session = Arc::new(MemorySession::default());
+        for record in journal.records() {
+            reopened_session.append_custom_entry(
+                PENDING_INPUT_TRANSITION,
+                serde_json::to_value(&record).unwrap_or_default(),
+            );
+        }
         let restored = Arc::new(Mutex::new(Vec::new()));
-        let after = inputs_with_restore(
-            Arc::new(MemorySession::default()),
-            Some(journal.clone()),
-            restored.clone(),
-        );
+        let after = inputs_with_restore(reopened_session, Some(journal.clone()), restored.clone());
         let snapshot = after.snapshot(&[]).await.expect("snapshot");
         let ids: Vec<&str> = snapshot
             .inputs

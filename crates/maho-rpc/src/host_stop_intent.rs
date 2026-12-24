@@ -338,49 +338,17 @@ fn arm_directory_watch(
     Some(watcher)
 }
 
-/// What a supervisor publishes once its watch is armed: the pid an asker must prove before asking, and
-/// whether the generation reports its drain holds so an asker knows to wait for them (senpi#9528).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostDrainWatch {
-    pub pid: u32,
-    pub reports_held: bool,
-}
-/// Writes the supervisor's drain watch: the pid an asker must prove before asking.
+/// What a supervisor publishes once its watch is armed: the pid an asker must prove before asking.
 pub fn write_drain_watch(file: &Path, pid: u32) -> std::io::Result<()> {
     write_json_atomic(file, &serde_json::json!({"pid":pid,"at":now_iso()}))
 }
-/// Writes the supervisor's drain watch, advertising that the generation reports when a drain holds its open
-/// sessions (`drain-held.json`), so `drain_host` waits for that report before answering.
-pub fn write_drain_watch_reports_held(file: &Path, pid: u32) -> std::io::Result<()> {
-    write_json_atomic(
-        file,
-        &serde_json::json!({"pid":pid,"at":now_iso(),"reportsHeld":true}),
-    )
-}
-/// The advertised watcher pid and whether it reports held sessions, or `None`: a generation without the
-/// marker cannot be asked this way.
-pub fn read_host_drain_watch(file: &Path) -> Option<HostDrainWatch> {
-    let parsed = read_json_object(file)?;
-    let pid = parsed.get("pid")?.as_u64().filter(|pid| *pid > 0)?;
-    Some(HostDrainWatch {
-        pid: u32::try_from(pid).ok()?,
-        reports_held: parsed.get("reportsHeld") == Some(&Value::Bool(true)),
-    })
-}
 /// The advertised watcher pid, or `None`: a generation without the marker cannot be asked this way.
 pub fn read_drain_watch(file: &Path) -> Option<u32> {
-    read_host_drain_watch(file).map(|watch| watch.pid)
-}
-/// Written by the host child once a drain holds its open sessions (senpi#9528).
-pub fn write_drain_held(file: &Path) -> std::io::Result<()> {
-    write_json_atomic(
-        file,
-        &serde_json::json!({"pid":std::process::id(),"at":now_iso()}),
-    )
-}
-/// Whether the generation reported its drain holds.
-pub fn read_drain_held(file: &Path) -> bool {
-    read_json_object(file).is_some()
+    let pid = read_json_object(file)?
+        .get("pid")?
+        .as_u64()
+        .filter(|pid| *pid > 0)?;
+    u32::try_from(pid).ok()
 }
 /// Where the supervisor's relay goes when its generation directory cannot take it (senpi#7044): `supervisor_dir` is the
 /// private directory only that supervisor writes, which its host child is told at spawn.
@@ -533,24 +501,6 @@ mod tests {
         assert!(read_drain_watch(&file).is_none());
         std::fs::write(&file, r#"{"pid":1.5}"#).unwrap();
         assert!(read_drain_watch(&file).is_none());
-    }
-    #[test]
-    fn drain_watch_advertises_held_reports_and_held_file_is_readable() {
-        let temp = tempfile::tempdir().unwrap();
-        let watch = temp.path().join("drain-watch.json");
-        write_drain_watch_reports_held(&watch, 4242).unwrap();
-        assert_eq!(
-            read_host_drain_watch(&watch),
-            Some(HostDrainWatch {
-                pid: 4242,
-                reports_held: true,
-            })
-        );
-        assert_eq!(read_drain_watch(&watch), Some(4242));
-        let held = temp.path().join("drain-held.json");
-        assert!(!read_drain_held(&held));
-        write_drain_held(&held).unwrap();
-        assert!(read_drain_held(&held));
     }
     #[test]
     fn child_relay_file_needs_daemon_dir_and_instance_id() {

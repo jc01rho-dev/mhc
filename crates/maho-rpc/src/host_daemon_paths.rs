@@ -48,8 +48,6 @@ pub struct HostGenerationPaths {
     pub child_drain_request_file: PathBuf,
     /// The supervisor's marker that it reads drain requests, naming its pid.
     pub drain_watch_file: PathBuf,
-    /// Written by the host child once a drain holds its open sessions: from then on a cut run is a planned cut.
-    pub drain_held_file: PathBuf,
     /// The newest stall the host's loop-lag watchdog measured.
     pub stalled_file: PathBuf,
     /// The host loop's heartbeat, refreshed on every healthy watchdog tick.
@@ -136,7 +134,6 @@ pub fn generation_paths(paths: &HostDaemonPaths, instance_id: &str) -> HostGener
         drain_request_file: dir.join("drain-request.json"),
         child_drain_request_file: dir.join("host-drain-request.json"),
         drain_watch_file: dir.join("drain-watch.json"),
-        drain_held_file: dir.join("drain-held.json"),
         stalled_file: dir.join("host-stalled.json"),
         alive_file: dir.join("host-alive.json"),
         stop_progress_file: dir.join("stop-progress.json"),
@@ -458,10 +455,6 @@ mod tests {
         assert_eq!(
             generation.drain_watch_file,
             generation.dir.join("drain-watch.json")
-        );
-        assert_eq!(
-            generation.drain_held_file,
-            generation.dir.join("drain-held.json")
         );
         assert_eq!(
             generation.alive_file,

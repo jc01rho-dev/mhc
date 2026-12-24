@@ -18,7 +18,7 @@
 //! A CONDITIONAL drain (`if_idle`, senpi#6819) has no signal or file fallback: only the host itself can decide,
 //! atomically, that it is idle, so it is asked over the socket and an unanswered or older host refuses
 //! `drain_unsupported` - an idle verdict that could not be proven is never taken as idle.
-pub use crate::host_stop_intent::{read_drain_watch, read_host_drain_watch};
+pub use crate::host_stop_intent::read_drain_watch;
 use crate::{
     host_daemon_paths::{HostDaemonPaths, generation_paths},
     host_daemon_registration::RegisteredHost,
@@ -29,9 +29,6 @@ use serde_json::Value;
 use std::{io, path::Path, time::Duration};
 /// How often a `wait_ms` drain re-checks whether the generation's process has gone.
 pub const EXIT_POLL_MS: u64 = 100;
-/// A healthy host holds its sessions within milliseconds of the request; a stalled one must not stall its asker.
-const HELD_WAIT_MS: u64 = 1_500;
-const HELD_POLL_MS: u64 = 10;
 pub const DEFAULT_DRAIN_PROBE_TIMEOUT_MS: u64 = 10_000;
 pub struct DrainHostOptions {
     pub socket: String,
@@ -263,10 +260,7 @@ async fn ask_through_request(
     pid: u32,
 ) -> io::Result<bool> {
     let generation = generation_paths(paths, instance_id);
-    let Some(watch) = read_host_drain_watch(&generation.drain_watch_file) else {
-        return Ok(false);
-    };
-    if watch.pid != pid {
+    if read_drain_watch(&generation.drain_watch_file) != Some(pid) {
         return Ok(false);
     }
     match write_drain_request(
@@ -281,21 +275,7 @@ async fn ask_through_request(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if watch.reports_held {
-        wait_for_held(&generation.drain_held_file, pid).await;
-    }
     Ok(true)
-}
-
-/// Until the generation reported its holds, or left: a generation that is gone parked every session itself.
-async fn wait_for_held(file: &Path, pid: u32) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(HELD_WAIT_MS);
-    while !crate::host_stop_intent::read_drain_held(file)
-        && process_is_live(pid)
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(HELD_POLL_MS)).await;
-    }
 }
 /// The conditional drain's socket ask (senpi#6819): no file or signal fallback - a host that does not answer, or
 /// answers anything but `drained`/a named refusal, cannot prove it was idle and refuses `drain_unsupported`.
@@ -468,18 +448,6 @@ mod tests {
         assert_eq!(read_drain_watch(&file), Some(9));
         std::fs::write(&file, r#"{"pid":0}"#).unwrap();
         assert_eq!(read_drain_watch(&file), None);
-    }
-    #[tokio::test]
-    async fn wait_for_held_returns_once_the_generation_reported_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("drain-held.json");
-        crate::host_stop_intent::write_drain_held(&file).unwrap();
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            wait_for_held(&file, std::process::id()),
-        )
-        .await
-        .expect("the hold report ends the wait");
     }
     #[tokio::test]
     async fn naming_an_invalid_or_unregistered_generation_refuses_unknown_owner() {
