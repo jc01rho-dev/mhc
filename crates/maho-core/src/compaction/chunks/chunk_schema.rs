@@ -85,6 +85,7 @@ pub fn parse_chunk_answer(
     seq: u64,
     known_todo_ids: &[String],
 ) -> ValidationResult {
+    let inner;
     let mut text = answer.trim();
     if text.starts_with("```") {
         let lines: Vec<&str> = text.split('\n').collect();
@@ -94,7 +95,7 @@ pub fn parse_chunk_answer(
                 errors: vec!["unclosed code fence".to_owned()],
             };
         }
-        let inner = if lines.len() > 1 {
+        inner = if lines.len() > 1 {
             lines[1..lines.len() - 1].join("\n")
         } else {
             String::new()
