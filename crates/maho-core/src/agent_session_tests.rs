@@ -31129,6 +31129,65 @@ async fn a_notice_is_written_without_a_turn_when_its_run_ends_without_a_tool_bou
     session.dispose().await;
 }
 
+/// A bare "." is the person's own input: it ends the pause and delivers what was held, instead of
+/// running the turn while the session still reads as paused.
+#[tokio::test]
+async fn a_manual_continue_ends_the_pause_it_resumes_from() {
+    let reply =
+        |text: &str| maho_ai::providers::faux::faux_assistant_message(text, Default::default());
+    let session = retry_session(vec![reply("first"), reply("second"), reply("third")], 0);
+    session
+        .prompt("start", PromptOptions::default())
+        .await
+        .expect("first turn");
+    session.stop().await;
+    session
+        .send_custom_message(
+            maho_ext_api::CustomMessage {
+                custom_type: "outside-update".into(),
+                content: vec![maho_ext_api::ToolContent::text("news")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .await
+        .expect("held update");
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 1);
+
+    let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentIdle) {
+            let _receiver_dropped = idle_tx.send(());
+        }
+    }));
+    session
+        .prompt(".", PromptOptions::default())
+        .await
+        .expect("manual continue");
+    assert!(!session.engine_turn_hold.lock().held());
+    tokio::time::timeout(std::time::Duration::from_secs(10), idle.recv())
+        .await
+        .expect("the continued turn settles")
+        .expect("channel open");
+
+    assert!(session.holds().is_empty());
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 0);
+    let delivered = session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .filter(|entry| entry["customType"] == "outside-update")
+        .count();
+    assert_eq!(
+        delivered, 1,
+        "the held update rides the continued turn once"
+    );
+    session.dispose().await;
+}
+
 /// The RPC host answers a pause and a resume with a snapshot that reads the holds.
 #[tokio::test]
 async fn a_listener_told_of_a_pause_or_resume_can_read_the_holds() {

@@ -1101,6 +1101,10 @@ struct AgentSessionState {
     /// senpi `_triggerTurnAdmissionAbortGeneration`: the user-abort generation an idle
     /// `triggerTurn` custom message is being admitted under.
     trigger_turn_admission_abort_generation: Option<u64>,
+    /// The holds the current run started under (`EngineTurnHold::own_hold_keys`).
+    run_start_holds: BTreeSet<String>,
+    /// The stream-rule interruption whose continuation has not been sent yet.
+    stream_rule_interruption: Option<StreamRuleInterruption>,
     /// senpi `_requiredCompactionTurnError`: the message of the `RequiredCompactionError` that
     /// ended the current run from the next-turn preparation.
     required_compaction_turn_error: Option<String>,
@@ -3290,6 +3294,22 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn get_compaction_preparation(&self) -> Option<maho_ext_api::CompactionPreparationDetails> {
         EXTENSION_COMPACTION_PREPARATION.try_with(Clone::clone).ok()
     }
+    fn interrupt_for_stream_rule(&self, rule: &str) {
+        let Ok(session) = self.session() else {
+            return;
+        };
+        let reason = maho_agent::StreamRuleAbortError {
+            rule: rule.to_owned(),
+        };
+        let user_abort_generation = session.user_abort_generation.load(Ordering::SeqCst);
+        if session.abort_as_system(Some(reason.into_abort_reason())) {
+            let mut state = session.state();
+            state.stream_rule_interruption = Some(StreamRuleInterruption {
+                user_abort_generation,
+                holds: state.run_start_holds.clone(),
+            });
+        }
+    }
     fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
         if let Ok(session) = self.session() {
             if source == Some(maho_ext_api::AbortSource::User) {
@@ -3308,17 +3328,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     session.begin_and_spawn_keep_queued_abort(None);
                 }
             } else if source == Some(maho_ext_api::AbortSource::System) {
-                session.state().abort_source = source;
-                let streaming = session.is_streaming();
-                let joined = session
-                    .state()
-                    .abort_provenance
-                    .join(maho_ext_api::AbortSource::System, streaming);
-                if joined.abort_current_agent {
-                    session.agent.abort(None);
-                }
-                session.abort_retry();
-                session.abort_compaction();
+                session.abort_as_system(None);
             } else if let Some(pending) = session.begin_user_abort(false)
                 && let Ok(runtime) = tokio::runtime::Handle::try_current()
             {
@@ -4364,6 +4374,24 @@ impl SessionExtensionActions {
     }
 }
 
+/// A turn a stream rule cut off, kept until its continuation is sent. The continuation passes the
+/// holds that turn already ran under; a user abort or a newer hold stops it like any other wake.
+#[derive(Debug, Clone)]
+struct StreamRuleInterruption {
+    user_abort_generation: u64,
+    holds: BTreeSet<String>,
+}
+
+fn extension_custom_message(
+    message: maho_ext_api::CustomMessage,
+) -> Result<maho_agent::harness::messages::CustomMessage, maho_ext_api::ExtensionFailure> {
+    serde_json::from_value(serde_json::json!({
+        "role":"custom","customType":message.custom_type,"content":message.content,"display":message.display,
+        "details":message.details,"timestamp":maho_ai::utils::diagnostics::now_ms(),
+    }))
+    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
+}
+
 impl maho_ext_api::ExtensionActions for SessionExtensionActions {
     fn redact_for_upload(
         &self,
@@ -4403,6 +4431,22 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
         let _ = self.send_message_with_receipt(message, options)?;
         Ok(())
+    }
+    fn continue_interrupted_turn(
+        &self,
+        message: maho_ext_api::CustomMessage,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        let session = self.session()?;
+        let interruption = session.state().stream_rule_interruption.take();
+        session.send_custom_message_content_with_receipt(
+            extension_custom_message(message)?,
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+            None,
+            interruption,
+        )
     }
     fn relocation_offered(&self) -> Result<bool, maho_ext_api::ExtensionFailure> {
         Ok(self.session()?.relocation_offered())
@@ -4482,15 +4526,13 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
         message: maho_ext_api::CustomMessage,
         options: maho_ext_api::SendMessageOptions,
     ) -> Result<maho_ext_api::MessageDeliveryReceipt, maho_ext_api::ExtensionFailure> {
-        let custom: maho_agent::harness::messages::CustomMessage = serde_json::from_value(serde_json::json!({
-            "role":"custom","customType":message.custom_type,"content":message.content,"display":message.display,
-            "details":message.details,"timestamp":maho_ai::utils::diagnostics::now_ms(),
-        })).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+        let custom = extension_custom_message(message)?;
         let receipt = maho_ext_api::MessageDeliveryReceipt::pending();
         self.session()?.send_custom_message_content_with_receipt(
             custom,
             options,
             Some(receipt.clone()),
+            None,
         )?;
         Ok(receipt)
     }
@@ -6070,6 +6112,8 @@ impl AgentSession {
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
             trigger_turn_admission_abort_generation: None,
+            run_start_holds: BTreeSet::new(),
+            stream_rule_interruption: None,
             required_compaction_turn_error: None,
             required_compaction_admission_error: None,
             auto_compaction_session_override: None,
@@ -6868,7 +6912,11 @@ impl AgentSession {
                     Some(mut runner) => runner.emit_message_end(message.clone()).await,
                     None => Ok(None),
                 }
-            };
+            }
+            .map(|replacement| {
+                self.user_owned_interruption(replacement.as_ref().unwrap_or(message))
+                    .or(replacement)
+            });
             match replacement {
                 Ok(Some(mut replacement)) => {
                     match (&*message, &mut replacement) {
@@ -7683,6 +7731,7 @@ impl AgentSession {
                                 }),
                             },
                             delivery_receipt,
+                            None,
                         )
                         .map_err(|e| e.message);
                     // senpi `port.note` is fire-and-forget: a failed write is logged, not answered, since
@@ -9679,6 +9728,33 @@ impl AgentSession {
         }
     }
 
+    /// Marks a run active and records the holds it starts under.
+    fn begin_agent_run(&self) {
+        let holds = self.engine_turn_hold.lock().own_hold_keys();
+        let mut state = self.state();
+        state.run_start_holds = holds;
+        state.stream_rule_interruption = None;
+        drop(state);
+        self.agent_run_active.store(true, Ordering::SeqCst);
+    }
+
+    /// A user abort that joined a stream-rule interruption owns the stop, though the rule's reason
+    /// reached the provider first: the message then reads like any other user abort.
+    fn user_owned_interruption(&self, message: &AgentMessage) -> Option<AgentMessage> {
+        let assistant = message.as_assistant()?;
+        if assistant.abort_source != Some(maho_ai::types::AbortSource::StreamRule)
+            || self.current_abort_source() != Some(maho_ext_api::AbortSource::User)
+        {
+            return None;
+        }
+        let mut stopped = assistant.clone();
+        stopped.abort_source = None;
+        stopped.error_message = Some(maho_ai::utils::abort::AbortReason::dom_default().message);
+        Some(AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            Arc::new(stopped),
+        )))
+    }
+
     /// A person's input (prompt, steer, follow-up, answer) attends the session and releases what it holds.
     fn begin_person_input(&self) {
         self.record_user_activity(UserActivityKind::Prompt);
@@ -10431,6 +10507,9 @@ impl AgentSession {
                 .is_some_and(|images| !images.is_empty())
                 || !options.media.is_empty(),
         ) {
+            // The "." is the person's accepted input though it reports `Handled`: without this its
+            // release would be given back and the session would run on while paused.
+            self.admit_engine_turn_input(true);
             heap_future(|| {
                 self.send_custom_message_content(
                     crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.to_owned(),
@@ -11239,7 +11318,7 @@ impl AgentSession {
         {
             self.agent.set_messages(kept);
         }
-        self.agent_run_active.store(true, Ordering::SeqCst);
+        self.begin_agent_run();
         if race_prep_abort(
             &prep_signal,
             self.hydrate_runtime_messages_for_run_offloaded(),
@@ -12119,7 +12198,7 @@ impl AgentSession {
             return Vec::new();
         }
         let _work = self.work_barrier.begin();
-        self.agent_run_active.store(true, Ordering::SeqCst);
+        self.begin_agent_run();
         self.hydrate_runtime_messages_for_run_offloaded().await;
         // Parked after the last await, so nothing queued while this waited runs through the Stop's hold.
         let parked = self.park_non_person_queued();
@@ -12593,6 +12672,23 @@ impl AgentSession {
         {
             self.wait_for_idle_after_abort(turn).await;
         }
+    }
+
+    /// An extension's system abort. Returns whether it is what stopped the running agent: an abort
+    /// that joins an earlier one does not own the stop.
+    fn abort_as_system(&self, reason: Option<maho_ai::utils::abort::AbortReason>) -> bool {
+        self.state().abort_source = Some(maho_ext_api::AbortSource::System);
+        let streaming = self.is_streaming();
+        let joined = self
+            .state()
+            .abort_provenance
+            .join(maho_ext_api::AbortSource::System, streaming);
+        if joined.abort_current_agent {
+            self.agent.abort(reason);
+        }
+        self.abort_retry();
+        self.abort_compaction();
+        joined.abort_current_agent
     }
 
     fn begin_user_abort(&self, keep_queued: bool) -> Option<bool> {
@@ -24566,7 +24662,7 @@ impl AgentSession {
                 self.state().message_revision += 1;
             }
         }
-        self.agent_run_active.store(true, Ordering::SeqCst);
+        self.begin_agent_run();
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
@@ -26433,7 +26529,7 @@ impl AgentSession {
         message: maho_agent::harness::messages::CustomMessage,
         options: maho_ext_api::SendMessageOptions,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
-        self.send_custom_message_content_with_receipt(message, options, None)
+        self.send_custom_message_content_with_receipt(message, options, None, None)
     }
 
     fn send_custom_message_content_with_receipt(
@@ -26441,8 +26537,11 @@ impl AgentSession {
         message: maho_agent::harness::messages::CustomMessage,
         options: maho_ext_api::SendMessageOptions,
         receipt: Option<maho_ext_api::MessageDeliveryReceipt>,
+        continues: Option<StreamRuleInterruption>,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
-        self.send_custom_message_content_with_receipt_and_flight(message, options, receipt, None)
+        self.send_custom_message_content_with_receipt_and_flight(
+            message, options, receipt, None, continues,
+        )
     }
 
     fn send_custom_message_content_with_receipt_and_flight(
@@ -26451,6 +26550,7 @@ impl AgentSession {
         options: maho_ext_api::SendMessageOptions,
         receipt: Option<maho_ext_api::MessageDeliveryReceipt>,
         mut flight_guard: Option<PeerReleaseFlightGuard>,
+        continues: Option<StreamRuleInterruption>,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
         // senpi `sendCustomMessage`: an engine wake that would start a turn while its source is held is
         // kept in notice custody, not delivered (`triggerTurn` is a bool here, so "undefined" reads as false).
@@ -26489,7 +26589,12 @@ impl AgentSession {
                 }
                 lock(&self.engine_turn_input).begin(&mut hold);
             }
-            if hold.holds_source(&source)
+            let continues_held_run = continues.as_ref().is_some_and(|interrupted| {
+                interrupted.user_abort_generation
+                    == self.user_abort_generation.load(Ordering::SeqCst)
+                    && hold.held_only_by(&interrupted.holds)
+            });
+            if (hold.holds_source(&source) && !continues_held_run)
                 || crate::run_holds::RunHolds::new(&mut hold)
                     .holds_wake(message.details.as_ref().unwrap_or(&Value::Null))
                 || (peer_delivery && !self.is_streaming() && !peer_holds.is_empty())
@@ -26566,6 +26671,7 @@ impl AgentSession {
                                     deferred_options,
                                     deferred_receipt.clone(),
                                     deferred_flight,
+                                    continues,
                                 )
                             {
                                 if let Some(receipt) = &deferred_receipt {
@@ -26608,6 +26714,7 @@ impl AgentSession {
                                 deferred_options,
                                 deferred_receipt.clone(),
                                 None,
+                                continues,
                             )
                         {
                             if let Some(receipt) = &deferred_receipt {
@@ -27037,7 +27144,7 @@ impl AgentSession {
         if let Some(tracker) = self.deadline_tracker.get() {
             tracker.arm();
         }
-        self.agent_run_active.store(true, Ordering::SeqCst);
+        self.begin_agent_run();
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
@@ -31008,7 +31115,7 @@ impl AgentSession {
             }
         });
         let result = self
-            .send_custom_message_content_with_receipt(message, options, Some(receipt.clone()))
+            .send_custom_message_content_with_receipt(message, options, Some(receipt.clone()), None)
             .map_err(|e| e.message);
         if let Err(error) = &result {
             receipt.resolve_failed(error.clone());
