@@ -1131,19 +1131,20 @@ mod tests {
         )
         .await;
 
-        let recorded = requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(recorded.len(), 1);
-        let key = recorded[0]
-            .headers
-            .iter()
-            .find(|(name, _)| name == "idempotency-key")
-            .expect("idempotency key")
-            .1
-            .clone();
-        let first_body = recorded[0].body.clone();
-        drop(recorded);
+        let (key, first_body) = {
+            let recorded = requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 1);
+            let key = recorded[0]
+                .headers
+                .iter()
+                .find(|(name, _)| name == "idempotency-key")
+                .expect("idempotency key")
+                .1
+                .clone();
+            (key, recorded[0].body.clone())
+        };
         let path = dir.path().join("feedback").join(format!("{key}.json"));
         assert!(path.exists());
         #[cfg(unix)]
@@ -1167,14 +1168,15 @@ mod tests {
         assert_eq!(pending["signedIn"].as_bool(), Some(false));
         assert_eq!(pending["origin"].as_str().expect("origin").len(), 64);
         assert_eq!(pending["project"].as_str().expect("project").len(), 64);
-        let notices = ui
-            .notices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let notice = &notices.last().expect("notice").0;
-        assert!(notice.starts_with(says), "{notice}");
-        assert!(notice.contains(&format!("/bug retry {key}")));
-        drop(notices);
+        {
+            let notices = ui
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let notice = &notices.last().expect("notice").0;
+            assert!(notice.starts_with(says), "{notice}");
+            assert!(notice.contains(&format!("/bug retry {key}")));
+        }
 
         let retry_ui = ScriptedUi::new(&[], &[Some(CHOICE_SEND)]);
         let retry_args = format!("retry {key}");
