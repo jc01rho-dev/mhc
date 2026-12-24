@@ -213,9 +213,10 @@ fn grapheme_counter_handles_combining_append_and_reset() {
 fn smooth_reveal_buffers_then_converges_with_explicit_ticks() {
     let target = json!({"content":[{"type":"text","text":"x".repeat(1000)}]});
     let mut controller = StreamingRevealController::new(true, 60., false);
+    // senpi#9209: the arrival frame shows the first glyph; the reserve still holds back the rest.
     assert_eq!(
         controller.begin(target.clone(), 0.)["content"][0]["text"],
-        ""
+        "x"
     );
     assert!(controller.tick(40.).is_none());
     let mut display = Value::Null;

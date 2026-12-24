@@ -140,7 +140,10 @@ fn hyperlink_leaves_oversized_targets_as_plain_text_at_the_js_string_length_boun
     let at_limit = "a".repeat(8192);
     let linked = hyperlink("label", &at_limit);
     assert!(linked.starts_with("\x1b]8;;"));
-    assert!(!linked.contains("b"));
+    assert_eq!(
+        linked,
+        format!("\x1b]8;;{at_limit}\x1b\\label\x1b]8;;\x1b\\")
+    );
     let over_limit = "a".repeat(8193);
     assert_eq!(hyperlink("label", &over_limit), "label");
     // JS `.length` counts UTF-16 units: 4097 astral characters are 8194 units.
@@ -171,7 +174,7 @@ fn tmux_ready_state(rgb: bool) -> crate::tmux_image_probe::TmuxImageState {
             window_active: true,
             visible: true,
             client_count: 1,
-            client_termname: "xterm-ghostty".to_string(),
+            client_termname: "xterm-kitty".to_string(),
             nested: false,
             hyperlinks: false,
             rgb,

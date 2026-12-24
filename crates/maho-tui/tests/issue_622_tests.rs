@@ -395,7 +395,17 @@ fn stationary_kitty_placement_is_emitted_after_row_text() {
             "placement must follow row text: {:?}",
             terminal.out
         );
-        assert!(terminal.out.contains("left right"), "{:?}", terminal.out);
+        // The row is written without the placement, which is then anchored at its own column.
+        assert!(
+            terminal.out.contains("\x1b[2;1Hleft \x1b[31mright\x1b[0m"),
+            "{:?}",
+            terminal.out
+        );
+        assert!(
+            terminal.out.contains(&format!("\x1b[2;6H{sequence}")),
+            "{:?}",
+            terminal.out
+        );
     });
 }
 
