@@ -3,9 +3,13 @@
 //! A lock is staged in a temporary file and hard-linked into place, so it is never observable
 //! half written. Every removal renames the file to a tombstone first and verifies that it is
 //! still the record that was inspected.
+//!
+//! Divergence from `lock.ts`: the mutation guard is an OS file lock instead of a pid file. A guard
+//! that has to be reaped itself can be moved aside while its live owner releases it, which lets a
+//! second starter in or leaves a guard nobody can remove.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,10 +43,14 @@ impl LockHandle {
 
     fn try_release(&self) -> io::Result<()> {
         let dependencies = LockDependencies::default();
-        let Some(_guard) = acquire_mutation_guard(&self.path)? else {
-            return Ok(());
+        let _guard = match acquire_mutation_guard(&self.path) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return Ok(()),
+            // The version directory is gone, and the lock with it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         };
-        if let Some(snapshot) = read_lock_snapshot(&self.path)
+        if let Some(snapshot) = read_lock_snapshot(&self.path)?
             && snapshot.identity == self.identity
             && snapshot.nonce() == Some(&self.nonce)
         {
@@ -88,14 +96,19 @@ impl LockSnapshot {
     }
 }
 
-/// TS `MutationGuard`: serializes acquisition, reaping and release of one lock path.
+/// TS `MutationGuard`: serializes acquisition, reaping and release of one lock path. The kernel
+/// drops the lock of a process that dies. The file stays: a starter that opened it before an unlink
+/// would lock an inode nobody else sees.
 struct MutationGuard {
-    path: PathBuf,
+    file: File,
 }
 
 impl Drop for MutationGuard {
     fn drop(&mut self) {
-        unlink_quietly(&self.path);
+        // Closing would leave the lock with a child forked meanwhile until that child execs.
+        if let Err(error) = self.file.unlock() {
+            eprintln!("lsp-daemon: cannot unlock the startup guard: {error}");
+        }
     }
 }
 
@@ -153,24 +166,15 @@ pub fn try_acquire_lock_with(
 }
 
 fn acquire_mutation_guard(lock_path: &Path) -> io::Result<Option<MutationGuard>> {
-    let guard_path = with_suffix(lock_path, ".mutation");
-    for _attempt in 0..2 {
-        let record = lock_record_line(std::process::id(), &random_uuid()?);
-        match create_private_file(&guard_path, &record) {
-            Ok(()) => return Ok(Some(MutationGuard { path: guard_path })),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        let Some(snapshot) = read_lock_snapshot(&guard_path) else {
-            break;
-        };
-        if !snapshot.is_stale()
-            || !remove_path_matching(&guard_path, &snapshot, None, &LockDependencies::default())?
-        {
-            break;
-        }
+    let file = private_file_options()
+        .create(true)
+        .truncate(false)
+        .open(with_suffix(lock_path, ".mutation"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(MutationGuard { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
     }
-    Ok(None)
 }
 
 fn write_lock_file(
@@ -185,29 +189,25 @@ fn write_lock_file(
             if let Some(before_write) = dependencies.before_write {
                 before_write(lock_path);
             }
-            std::fs::hard_link(&temporary, lock_path)
+            // The link shares the inode, so this is the published lock's identity.
+            let identity = platform::path_identity(&temporary)?;
+            std::fs::hard_link(&temporary, lock_path)?;
+            Ok(identity)
         });
     unlink_quietly(&temporary);
     match published {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    match read_lock_snapshot(lock_path) {
-        Some(snapshot) if snapshot.nonce() == Some(&nonce) => Ok(Some(LockHandle {
+        Ok(identity) => Ok(Some(LockHandle {
             path: lock_path.to_path_buf(),
-            identity: snapshot.identity,
+            identity,
             nonce,
         })),
-        Some(_) | None => {
-            unlink_quietly(lock_path);
-            Ok(None)
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 fn reap_stale_lock(lock_path: &Path, dependencies: &LockDependencies<'_>) -> io::Result<bool> {
-    let Some(snapshot) = read_lock_snapshot(lock_path) else {
+    let Some(snapshot) = read_lock_snapshot(lock_path)? else {
         return Ok(true);
     };
     if !snapshot.is_stale() {
@@ -235,11 +235,13 @@ fn remove_path_matching(
     if let Some(after_reap_rename) = dependencies.after_reap_rename {
         after_reap_rename(path);
     }
-    let matches = read_lock_snapshot(&tombstone).is_some_and(|current| {
-        current.identity == expected.identity
+    // A tombstone that cannot be read is not proven to be the expected record, so it goes back.
+    let matches = matches!(
+        read_lock_snapshot(&tombstone),
+        Ok(Some(current)) if current.identity == expected.identity
             && current.content == expected.content
             && nonce.is_none_or(|nonce| current.nonce() == Some(nonce))
-    });
+    );
     if matches {
         return match std::fs::remove_file(&tombstone) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -263,16 +265,26 @@ fn restore_tombstone(tombstone: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
-fn read_lock_snapshot(lock_path: &Path) -> Option<LockSnapshot> {
-    let identity = platform::path_identity(lock_path).ok()?;
-    let modified = std::fs::metadata(lock_path).ok()?.modified().ok()?;
-    let content = std::fs::read_to_string(lock_path).ok()?;
+/// The lock file as it is now, `None` when there is none.
+fn read_lock_snapshot(lock_path: &Path) -> io::Result<Option<LockSnapshot>> {
+    match read_existing_lock(lock_path) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_existing_lock(lock_path: &Path) -> io::Result<LockSnapshot> {
+    let identity = platform::path_identity(lock_path)?;
+    let modified = std::fs::metadata(lock_path)?.modified()?;
+    // Like Node's utf8 read: a corrupt lock is one that names no owner, not an unreadable one.
+    let content = String::from_utf8_lossy(&std::fs::read(lock_path)?).into_owned();
     let record = parse_lock_record(&content);
     let pid = record
         .as_ref()
         .map(|record| record.pid)
         .or_else(|| parse_leading_int(content.trim()));
-    Some(LockSnapshot {
+    Ok(LockSnapshot {
         identity,
         content,
         record,
@@ -302,15 +314,22 @@ fn lock_record_line(pid: u32, nonce: &str) -> String {
     )
 }
 
-fn create_private_file(path: &Path, content: &str) -> io::Result<()> {
+fn private_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(content.as_bytes())
+    options
+}
+
+fn create_private_file(path: &Path, content: &str) -> io::Result<()> {
+    private_file_options()
+        .create_new(true)
+        .open(path)?
+        .write_all(content.as_bytes())
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
