@@ -171,9 +171,11 @@ mod tests {
 
     #[test]
     fn app_surface_opens_the_intent_gate_with_the_plan_first_sentence() {
-        let mut options = BuildDynamicSystemPromptOptions::default();
-        options.surface = PromptSurface::App;
-        let app = crate::claude_opus_5_6::build_claude_opus56_prompt(options);
+        let app =
+            crate::claude_opus_5_6::build_claude_opus56_prompt(BuildDynamicSystemPromptOptions {
+                surface: PromptSurface::App,
+                ..Default::default()
+            });
         assert!(app.contains(
             "Before you start, tell the user in a sentence or two what you plan to do. Only the user's explicit request commits you to implementation."
         ));
