@@ -6,12 +6,17 @@ Moved verbatim from `AGENTS.md` so the always-loaded agent context stays small.
 The repo is public, so GitHub-hosted runners are unmetered. `.github/workflows/ci.yml` runs `cargo clippy --workspace --all-targets -D warnings` on Linux, macOS and Windows, builds `maho-cli`, and runs the whole nextest suite in 6 Linux crate shards and 3 Windows crate shards in parallel (`scripts/ci-shard.py` puts every workspace member in exactly one shard, balanced by test-file count), each on a fresh VM. Nothing is shared with other sessions.
 
 ```bash
+scripts/gh-verify.sh --quick     # compile + lint only (cargo fmt, clippy --all-targets); no tests
 scripts/gh-verify.sh             # push HEAD + local changes to verify/<user>-<ts>, wait, print per-job result
 scripts/gh-verify.sh --keep      # keep the verify/* branch afterwards
 scripts/gh-verify.sh --no-wait   # print the run URL and return
 ```
 
 - It snapshots HEAD plus staged, unstaged and untracked files into one commit with a temporary index; the local branch and working tree are untouched. It exits non-zero when any job fails and prints the failed step logs.
+- Fix compile and lint errors with `--quick` first: one job instead of twelve. The full run stays required before a merge.
+- A draft PR runs clippy and the light checks only; marking it ready (`gh pr ready`) starts the full run on the same head. The required `tests` check appears only in a run that ran the tests, so a draft run alone never makes the PR mergeable.
+- When clippy fails on a PR or a `verify/**` branch, it cancels the rest of the run, so clippy itself can end as "cancelled" too: look for its failed step, or read the end of the `gh-verify.sh` output. Fix clippy first; a cancelled test job says nothing about the tests.
+- CodeQL runs from `.github/workflows/codeql.yml`: Rust weekly on `main` (about 2.5 hours; on demand with `gh workflow run codeql.yml`), the other languages on every PR. Keep CodeQL default setup disabled in the repository settings, or GitHub rejects this workflow's uploads.
 - Pushes use the repo owner's gh account (`Indosaram`, the globally active gh account).
 - Build cache: `Swatinem/rust-cache` per job, saved only on `main` (other refs cannot see their own caches after the run, but can read main's). Workspace crates are never cached, so most of a build is compiling them; that is the floor caching cannot remove. sccache with the Actions cache backend was tried (2026-10-19) and was slower: per-object uploads plus 429 rate limiting dropped 40-55% of writes. Warm the release cache with `gh workflow run release.yml --ref main` (no tag).
 - Tests that compare against upstream read a pinned senpi checkout at `~/code/senpi`. CI clones `code-yeongyu/senpi` at `SENPI_PIN` (must match `tools/golden/pin.mjs`) and runs `bun install`.
