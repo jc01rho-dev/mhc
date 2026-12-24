@@ -847,8 +847,8 @@ mod compacting_and_person_tests {
             person: true,
             overflowed: false,
         };
-        let restored =
-            LifecycleLedger::new_with_run_end("s", None, &[entry.clone()], Some(&answered));
+        let entries = [entry];
+        let restored = LifecycleLedger::new_with_run_end("s", None, &entries, Some(&answered));
         assert!(!restored.interrupted);
         assert!(restored.restored_run_over);
         let overflowed = LatestRunEnd {
@@ -857,7 +857,7 @@ mod compacting_and_person_tests {
             person: true,
             overflowed: true,
         };
-        let restored = LifecycleLedger::new_with_run_end("s", None, &[entry], Some(&overflowed));
+        let restored = LifecycleLedger::new_with_run_end("s", None, &entries, Some(&overflowed));
         assert!(restored.interrupted);
         assert!(!restored.restored_run_over);
     }

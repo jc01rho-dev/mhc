@@ -34535,8 +34535,7 @@ fn last_lifecycle_record(session: &AgentSession) -> Value {
         manager
             .entries()
             .into_iter()
-            .filter(|entry| entry["customType"] == "session-lifecycle")
-            .next_back()
+            .rfind(|entry| entry["customType"] == "session-lifecycle")
             .and_then(|entry| entry.get("data").cloned())
             .unwrap_or(Value::Null)
     })
