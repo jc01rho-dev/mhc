@@ -277,6 +277,58 @@ impl ChildTool for CuratedReadonlyBashTool {
         DESCRIPTION
     }
 
+    /// `CuratedReadonlyBashParams`.
+    fn parameters(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "program": {
+                    "anyOf": [
+                        { "type": "string", "const": "curl" },
+                        { "type": "string", "const": "gh" }
+                    ],
+                    "description": "Read-only client to invoke directly. No shell is used."
+                },
+                "args": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Argument vector. Shell syntax, writes, uploads, and mutation-capable flags are rejected.",
+                    "minItems": 1,
+                    "maxItems": 64
+                },
+                "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 120 }
+            },
+            "required": ["program", "args"]
+        }))
+    }
+
+    /// The client runs on the blocking pool, so the async caller's worker thread is not held for it.
+    fn execute_async<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        input: &'a Value,
+        signal: Option<maho_ai::utils::abort::AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, HostError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if let Some(signal) = signal {
+                signal.throw_if_aborted().map_err(|error| HostError {
+                    message: error.to_string(),
+                })?;
+            }
+            let tool = Self {
+                cwd: self.cwd.clone(),
+                executor: Arc::clone(&self.executor),
+            };
+            let (tool_call_id, input) = (tool_call_id.to_owned(), input.clone());
+            tokio::task::spawn_blocking(move || ChildTool::execute(&tool, &tool_call_id, &input))
+                .await
+                .map_err(|error| HostError {
+                    message: error.to_string(),
+                })?
+        })
+    }
+
     fn execute(&self, _tool_call_id: &str, input: &Value) -> Result<Value, HostError> {
         let input = parse_input(input).map_err(|message| HostError { message })?;
         let text = CuratedReadonlyBashTool::execute(self, &input)

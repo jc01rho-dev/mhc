@@ -347,6 +347,9 @@ pub fn mount_team_runtime(
     Ok(())
 }
 
+type SessionAccessor =
+    Arc<dyn Fn() -> Option<maho_core::agent_session::AgentSession> + Send + Sync>;
+
 type ReopenChildSession =
     Arc<dyn Fn() -> Result<Arc<maho_core::agent_session::AgentSession>, HostError> + Send + Sync>;
 
@@ -843,6 +846,60 @@ fn create_native_child_session(
         .as_ref()
         .and_then(|runtime| runtime.downcast_ref::<maho_core::model_runtime::ModelRuntime>())
         .cloned();
+    let caller = parent();
+    // Child sessions follow the parent's `bashEnvScrub`/`bashEnvPassthrough` (scrub by default) and its
+    // `bashSandbox` (default off).
+    let (env_passthrough, bash_sandbox) = caller.as_ref().map_or_else(
+        || (Some(Vec::new()), Default::default()),
+        |session| {
+            session.with_settings_manager(|manager| {
+                (
+                    manager.get_bash_env_scrub_passthrough(),
+                    manager.get_bash_sandbox(),
+                )
+            })
+        },
+    );
+    let settings = super::task_runners::task_child_settings(&options.settings, caller.as_ref());
+    // The child's builtins read "their" session through this accessor. While they register the child session
+    // does not exist yet, so the settings read then come from the parent, whose rules the child follows.
+    let child_session: Arc<std::sync::OnceLock<SessionAccessor>> = Arc::default();
+    let extension_session: SessionAccessor = Arc::new({
+        let child_session = Arc::clone(&child_session);
+        let parent = Arc::clone(parent);
+        move || match child_session.get() {
+            Some(child) => child(),
+            None => parent(),
+        }
+    });
+    let builtin_extensions = super::default_extensions::task_child_factories(
+        Arc::new(std::sync::OnceLock::from(extension_session)),
+        &settings,
+        env_passthrough.clone(),
+        bash_sandbox != maho_tools::bash_sandbox::BashSandboxMode::Off,
+    );
+    // Upstream shares only omo's own tools; every builtin tool is the child's own instance. A parent tool that
+    // comes from an extension the child loads itself is therefore not shared.
+    let own_tools: std::collections::BTreeSet<String> = caller
+        .as_ref()
+        .map(|session| {
+            session
+                .get_all_tools()
+                .into_iter()
+                .filter(|tool| {
+                    builtin_extensions
+                        .iter()
+                        .any(|factory| factory.path == tool.source_info.path)
+                })
+                .map(|tool| tool.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut child_options = options.clone();
+    child_options
+        .custom_tools
+        .retain(|tool| tool.parameters().is_some() || !own_tools.contains(tool.name()));
+    let options = &child_options;
     let mut child_builtins = None;
     let custom = options
         .custom_tools
@@ -852,16 +909,8 @@ fn create_native_child_session(
             let builtins = child_builtins.get_or_insert_with(|| {
                 let shell_options = maho_tools::bash::BashToolOptions {
                     shell_env: Some(Arc::new(maho_core::utils::shell::get_shell_env)),
-                    // Child sessions follow the parent's `bashEnvScrub`/`bashEnvPassthrough`; scrub by default.
-                    env_passthrough: parent()
-                        .map(|session| session.with_settings_manager(|manager| manager.get_bash_env_scrub_passthrough()))
-                        .unwrap_or_else(|| Some(Vec::new())),
-                    // Child sessions follow the parent's `bashSandbox` (default off).
-                    sandbox: Some(
-                        parent()
-                            .map(|session| session.with_settings_manager(|manager| manager.get_bash_sandbox()))
-                            .unwrap_or_default(),
-                    ),
+                    env_passthrough: env_passthrough.clone(),
+                    sandbox: Some(bash_sandbox),
                     sandbox_agent_dir: Some(std::path::PathBuf::from(
                         parent()
                             .map(|session| session.with_settings_manager(|manager| manager.agent_dir()))
@@ -878,7 +927,11 @@ fn create_native_child_session(
                     },
                 )
             });
-            if let Some(definition) = builtins.get(&name) {
+            // A tool that brings its own schema (the curated read-only bash, a parent kernel tool) is not a
+            // parent tool to re-create: it runs as given.
+            if tool.parameters().is_none()
+                && let Some(definition) = builtins.get(&name)
+            {
                 return Ok(definition.clone());
             }
             let parent_definition = parent().and_then(|parent| parent.get_tool_definition(&name));
@@ -926,6 +979,16 @@ fn create_native_child_session(
         })
         .collect::<Result<Vec<_>, HostError>>()?;
     let mut sdk_options = super::task_runners::native_child_sdk_options(options, custom)?;
+    sdk_options.settings_manager = Some(settings);
+    sdk_options
+        .child_extension_factories
+        .extend(builtin_extensions);
+    // The extensions start once the flags are set and their session accessor names the child.
+    sdk_options.defer_extension_start = true;
+    // A child handed a concrete model was pinned to it, so model-aware builtins never switch it (omo#9722).
+    if model.is_some() {
+        sdk_options.initial_model_provenance = Some("cli".to_owned());
+    }
     if let Some(identity) = &options.workpool_identity {
         sdk_options
             .custom_tools
@@ -969,6 +1032,31 @@ fn create_native_child_session(
     *compaction_session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&session));
+    assert!(
+        child_session.set(session.weak_accessor()).is_ok(),
+        "child session accessor set once"
+    );
+    let flags = caller
+        .as_ref()
+        .map(super::task_runners::inherited_permission_flags)
+        .unwrap_or_default();
+    let starting = Arc::clone(&session);
+    block_on_sync(executor.clone(), async move {
+        // Process children start with `--no-ask-user`: only the parent asks the user.
+        starting
+            .set_extension_flag_value("no-ask-user", maho_ext_api::FlagValue::Boolean(true))
+            .await;
+        for (name, value) in flags {
+            starting.set_extension_flag_value(name, value).await;
+        }
+        starting
+            .bind_extensions(maho_core::agent_session::ExtensionBindings {
+                mode: Some(maho_ext_api::ExtensionMode::Print),
+                ..Default::default()
+            })
+            .await;
+        Ok(())
+    })?;
     Ok(session)
 }
 

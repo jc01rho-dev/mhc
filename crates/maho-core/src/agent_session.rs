@@ -22586,6 +22586,15 @@ impl AgentSession {
     ) {
         {
             let mut state = self.state();
+            // senpi `buildToolRegistry` lists the SDK's `customTools` after the extensions' tools, so a caller's
+            // own definition of a name wins (a curated child's read-only `bash` over the terminal's).
+            if state
+                .custom_tools
+                .iter()
+                .any(|custom| custom.name == definition.name)
+            {
+                return;
+            }
             if (source_info.source == "builtin" || source_info.path.starts_with("<builtin:"))
                 && state
                     .default_tool_names

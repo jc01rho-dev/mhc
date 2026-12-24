@@ -713,6 +713,72 @@ pub fn factories_with_mcp_registry(
         }).collect()
 }
 
+/// Builtins an in-process task child does not load. omo's child loader (`createChildResourceLoader`) loads every
+/// builtin and turns only `ask-user` off, through its flag. Here a child also runs no hooks, and it uses the
+/// parent's own model runtime and MCP tools: loading the provider lanes or `mcp` again would register the
+/// parent's providers a second time and start a second set of MCP servers.
+pub const TASK_CHILD_EXCLUDED_BUILTINS: [&str; 6] = [
+    "hooks",
+    "mcp",
+    "claude-sdk-oauth",
+    "cursor-cli-oauth",
+    "vertex-model-garden",
+    "google-per-user-quota",
+];
+
+/// The builtin extensions of one in-process task child, new instances for every child, in senpi's builtin order.
+/// User, project and inline extensions are never among them. `env_passthrough` is the parent's `bashEnvScrub`
+/// rule. With `bash_sandboxed` the terminal is left out: its PTY commands cannot run in the `bashSandbox`
+/// wrapper, so the child keeps the plain, sandboxed bash.
+pub fn task_child_factories(
+    parent: TaskParent,
+    settings: &maho_core::settings_manager::SettingsManager,
+    env_passthrough: Option<Vec<String>>,
+    bash_sandboxed: bool,
+) -> Vec<NativeAsyncExtensionFactory> {
+    // No interface reads the child's widget frames; a send to the closed channel is dropped.
+    let (widget_sender, _) = tokio::sync::mpsc::unbounded_channel();
+    let mut assembled = factories(widget_sender, parent);
+    let mounted: std::collections::BTreeSet<String> = assembled
+        .iter()
+        .map(|factory| factory.path.clone())
+        .collect();
+    let mut native: Vec<NativeExtensionFactory> = super::extension_registry::builtin_extensions()
+        .iter()
+        .filter(|entry| entry.id != "terminal")
+        .filter_map(|entry| {
+            let path = format!("<builtin:{}>", entry.id);
+            (!mounted.contains(&path)).then(|| NativeExtensionFactory {
+                source_info: builtin_source_info(&path),
+                path,
+                extension: (entry.factory)(),
+            })
+        })
+        .collect();
+    if !bash_sandboxed {
+        native.push(factory(
+            "terminal",
+            maho_ext_terminal::extension::TaskChildTerminalExtension { env_passthrough },
+        ));
+    }
+    assembled.extend(async_factories(native));
+    let selection = BuiltinExtensionSelection::from_settings(settings);
+    assembled.retain(|factory| {
+        builtin_id(&factory.path).is_some_and(|id| {
+            !TASK_CHILD_EXCLUDED_BUILTINS.contains(&id)
+                && !super::extension_registry::GLOBAL_DEFAULT_EXTENSION_IDS.contains(&id)
+                && selection.is_active(id)
+        })
+    });
+    assembled.sort_by_key(|factory| {
+        let order = &super::extension_registry::BUILTIN_EXTENSION_IDS;
+        builtin_id(&factory.path)
+            .and_then(|id| order.iter().position(|candidate| *candidate == id))
+            .unwrap_or(order.len())
+    });
+    assembled
+}
+
 #[doc(hidden)]
 pub struct ServiceTierHost;
 impl maho_ext_builtin_loose::service_tier::ServiceTierHost for ServiceTierHost {

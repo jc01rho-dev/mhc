@@ -19,6 +19,11 @@ use serde_json::Value;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 pub struct TerminalExtension;
+/// The terminal an in-process task child loads. `env_passthrough` is the parent's `bashEnvScrub` rule: the
+/// child's plain bash follows it, so the PTY bash that takes its place does too.
+pub struct TaskChildTerminalExtension {
+    pub env_passthrough: Option<Vec<String>>,
+}
 fn bind_completion(
     id: String,
     manager: Arc<Mutex<TerminalManager>>,
@@ -770,14 +775,31 @@ impl Extension for TerminalExtension {
     }
 }
 
+impl Extension for TaskChildTerminalExtension {
+    fn register(&self, api: &mut ExtensionApi) {
+        TerminalExtension.register_with_manager(
+            api,
+            TerminalManager::default().with_env_passthrough(self.env_passthrough.clone()),
+        );
+    }
+}
+
 impl TerminalExtension {
     /// [`Extension::register`] that hands back the completion signal of the telemetry handler's
     /// first manifest sync, so a test waits for that task instead of guessing how many scheduler
     /// turns it needs.
     pub fn register_with_first_sync(&self, api: &mut ExtensionApi) -> FirstMonitorSync {
+        self.register_with_manager(api, TerminalManager::default())
+    }
+
+    fn register_with_manager(
+        &self,
+        api: &mut ExtensionApi,
+        manager: TerminalManager,
+    ) -> FirstMonitorSync {
         // The session cwd the child placement reads, set by the first session-start handler.
         let session_cwd: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
-        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let manager = Arc::new(Mutex::new(manager));
         let backgrounds: Backgrounds = Arc::new(Mutex::new(indexmap::IndexMap::new()));
         let configuration = Arc::new(Mutex::new((
             crate::settings::TERMINAL_SETTINGS_DEFAULTS,

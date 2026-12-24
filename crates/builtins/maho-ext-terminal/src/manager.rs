@@ -315,6 +315,8 @@ pub struct TerminalManager {
     max_sessions: usize,
     scrollback: usize,
     redact_secrets_in_output: bool,
+    /// `Some(passthrough)`: every session starts without the secret-looking variables outside `passthrough`.
+    env_passthrough: Option<Vec<String>>,
     id_counters: BTreeMap<String, u64>,
     id_scope: Option<String>,
     sequence: u64,
@@ -348,6 +350,19 @@ impl Drop for ClosingGuard {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+/// Drops the secret-looking variables from a session's environment and names them in `env_remove`, so a
+/// backend that merges the host environment does not put them back.
+fn scrub_session_env(options: &mut PtySessionOptions, passthrough: &[String]) {
+    let mut removed = Vec::new();
+    options.env.retain(|(name, _)| {
+        let secret = maho_tools::env_scrub::is_secret_key(name, passthrough);
+        if secret {
+            removed.push(name.clone());
+        }
+        !secret
+    });
+    options.env_remove.append(&mut removed);
+}
 impl Default for TerminalManager {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_SESSIONS)
@@ -361,6 +376,7 @@ impl TerminalManager {
             max_sessions,
             scrollback: crate::shared::DEFAULT_SCROLLBACK,
             redact_secrets_in_output: false,
+            env_passthrough: None,
             id_counters: BTreeMap::new(),
             id_scope: None,
             sequence: 0,
@@ -379,6 +395,12 @@ impl TerminalManager {
     /// `SessionRegistryOptions.stopExitGraceMs` / `forcedExitGraceMs` / `detachedExitGraceMs`.
     pub fn with_stop_graces(mut self, graces: StopGraces) -> Self {
         self.graces = Graces::normalize(graces);
+        self
+    }
+    /// SAFETY-DIVERGENCE(terminal/registry.ts): the bash tool's `env_passthrough` rule (`bashEnvScrub`) for
+    /// every session this manager starts, monitor commands and restored ones included.
+    pub fn with_env_passthrough(mut self, passthrough: Option<Vec<String>>) -> Self {
+        self.env_passthrough = passthrough;
         self
     }
     /// `SessionRegistryOptions.killProcess`: how a tracked detached child is signalled.
@@ -604,10 +626,13 @@ impl TerminalManager {
         &mut self,
         command: &str,
         id_command: &str,
-        options: PtySessionOptions,
+        mut options: PtySessionOptions,
         redact_secrets_in_output: bool,
         go_line: Option<&str>,
     ) -> Result<String, ManagerError> {
+        if let Some(passthrough) = &self.env_passthrough {
+            scrub_session_env(&mut options, passthrough);
+        }
         // A teardown holds this manager's lock, so a spawn cannot register during one (senpi#8297).
         self.refuse_while_closing()?;
         if self.active_size()? >= self.max_sessions {
@@ -1128,6 +1153,18 @@ pub(crate) mod tests {
         manager.teardown()?;
         Ok(())
     }
+    #[test]
+    fn a_scrubbing_manager_drops_secret_looking_variables_and_keeps_the_passthrough() {
+        let mut options = PtySessionOptions::new("/bin/sh")
+            .env("DEPLOY_TOKEN", "withheld")
+            .env("NPM_TOKEN", "kept")
+            .env("PLAIN", "kept");
+        scrub_session_env(&mut options, &["NPM_TOKEN".to_owned()]);
+        let names: Vec<&str> = options.env.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["NPM_TOKEN", "PLAIN"]);
+        assert_eq!(options.env_remove, ["DEPLOY_TOKEN"]);
+    }
+
     #[test]
     fn reservation_counts_until_release() -> Result<(), RuntimeError> {
         let mut manager = TerminalManager::new(1);
