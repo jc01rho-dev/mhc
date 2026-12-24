@@ -46,7 +46,7 @@ mod tests {
             ),
             (Some("sonnet"), Some(("anthropic", "claude-sonnet-5-5"))),
             (Some("Sonnet"), Some(("anthropic", "claude-sonnet-5-5"))),
-            (Some("opus"), Some(("anthropic", "claude-opus-5-5"))),
+            (Some("opus"), Some(("anthropic", "claude-opus-5-6"))),
             (Some("haiku"), Some(("anthropic", "claude-haiku-5-5"))),
             (
                 Some("claude-3.5-sonnet"),
