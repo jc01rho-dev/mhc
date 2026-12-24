@@ -5124,7 +5124,7 @@ async fn settings_menu_toggles_tips_and_persists_without_resetting_history() {
     );
     assert_eq!(
         session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
-        Some(expected_history.clone()),
+        Some(&expected_history),
         "toggling tips leaves tipsHistory untouched"
     );
 
@@ -5158,7 +5158,7 @@ async fn settings_menu_toggles_tips_and_persists_without_resetting_history() {
     );
     assert_eq!(
         session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
-        Some(expected_history),
+        Some(&expected_history),
         "restoring tips preserves the recorded history"
     );
 }

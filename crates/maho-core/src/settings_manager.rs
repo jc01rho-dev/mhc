@@ -3972,7 +3972,7 @@ mod tests {
             assert_eq!(reopened.get_tips_enabled(), enabled);
             assert_eq!(
                 reopened.get_value("tipsHistory"),
-                Some(json!({"welcome-tip": 1_700_000_000_000u64})),
+                Some(&json!({"welcome-tip": 1_700_000_000_000u64})),
                 "the tips visibility write does not reset tipsHistory"
             );
         }
