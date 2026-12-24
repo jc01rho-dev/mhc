@@ -102,15 +102,6 @@ pub fn register_memory_rpc_bridge(
         })
     }))
 }
-/// Sessions an RPC client subscribed to. A reload builds a new bridge but keeps the client's subscription and does
-/// not announce it again, so the set outlives the bridge.
-static SUBSCRIBED_SESSIONS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-fn subscribed_sessions() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
-    SUBSCRIBED_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 #[derive(Default)]
 pub struct MemoryRpcBridge {
     pub sync_status: Option<ArcSyncStatus>,
@@ -134,9 +125,6 @@ impl MemoryRpcBridge {
             return;
         }
         self.subscribed = true;
-        if let Some(session) = &self.session_id {
-            subscribed_sessions().insert(session.clone());
-        }
     }
     /// The subscriber's full snapshot, sent at once to that client alone. The first subscriber's becomes the last
     /// published one, so pushes that repeat it are skipped; a later one's does not, because the earlier clients did
@@ -161,11 +149,6 @@ impl MemoryRpcBridge {
             return;
         }
         self.session_id = Some(session.into());
-        if self.subscribed {
-            subscribed_sessions().insert(session.into());
-        } else {
-            self.subscribed = subscribed_sessions().contains(session);
-        }
         self.last_snapshot = None;
         self.binding_generation += 1;
     }
@@ -502,21 +485,21 @@ mod tests {
         assert_eq!(emitter.0.len(), 1);
     }
     #[test]
-    fn a_reloaded_bridge_keeps_pushing_to_the_sessions_subscriber() {
+    fn a_subscription_belongs_to_its_bridge_and_ends_with_it() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut before = MemoryRpcBridge::default();
-        before.attach("reloaded");
-        before.replay_full(&deps, 0).unwrap().expect("replay");
-        before.detach();
-        // The reload builds a new bridge; the client's subscription is not announced again.
-        let mut after = MemoryRpcBridge::default();
+        let mut subscribed = MemoryRpcBridge::default();
+        subscribed.attach("shared-session");
+        subscribed.replay_full(&deps, 0).unwrap().expect("replay");
+        // Another bridge on the same session has no subscriber of its own, so it reads and pushes nothing.
+        let mut other = MemoryRpcBridge::default();
         let mut emitter = Emitter::default();
-        after.attach("reloaded");
-        after.sync(&deps, Some(&mut emitter), 0).unwrap();
-        assert_eq!(emitter.0.len(), 1);
-        after.dispose();
-        assert!(after.replay_full(&deps, 0).unwrap().is_none());
+        other.attach("shared-session");
+        other.sync(&deps, Some(&mut emitter), 0).unwrap();
+        assert!(emitter.0.is_empty());
+        assert!(other.repos.is_empty());
+        subscribed.dispose();
+        assert!(subscribed.replay_full(&deps, 0).unwrap().is_none());
     }
     #[test]
     fn a_new_subscriber_gets_the_full_snapshot_at_once_and_repeats_are_not_pushed() {
