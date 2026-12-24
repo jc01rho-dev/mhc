@@ -1,6 +1,6 @@
 use crate::{
     family::tool_name,
-    format::{format_result_details, format_result_text, format_user_message},
+    format::{format_result_details, format_result_text, format_user_message, required_gated},
     notify::*,
     pending::PendingTimer,
     registry::*,
@@ -50,11 +50,7 @@ fn result(
     response: &QuestionResponse,
     required: bool,
 ) -> AgentToolResult {
-    let text = if required
-        && !matches!(
-            response.status,
-            QuestionStatus::Answered | QuestionStatus::CommentSubmitted
-        ) {
+    let text = if required_gated(response, required) {
         crate::format::format_required_no_answer(response, &request.questions)
     } else if response.status == QuestionStatus::Cancelled
         && !maho_ext_api::shows_partial_answers(response)
@@ -62,9 +58,9 @@ fn result(
         response
             .comment
             .clone()
-            .unwrap_or_else(|| format_result_text(response, &request.questions))
+            .unwrap_or_else(|| format_result_text(response, &request.questions, required))
     } else {
-        format_result_text(response, &request.questions)
+        format_result_text(response, &request.questions, required)
     };
     let mut content = vec![ContentBlock::Text(TextContent {
         text,
@@ -101,6 +97,7 @@ pub(crate) fn answer_delivery(
     request: &QuestionRequest,
     response: &QuestionResponse,
     resuming: bool,
+    required: bool,
 ) -> Option<String> {
     if request.wait_for_answer && !resuming {
         return None;
@@ -114,6 +111,7 @@ pub(crate) fn answer_delivery(
         response,
         &request.request_id,
         &request.questions,
+        required,
     ))
 }
 fn publish(
@@ -122,6 +120,7 @@ fn publish(
     response: &QuestionResponse,
     variant: AskUserVariant,
     resuming: bool,
+    required: bool,
 ) {
     emit_closed(&owner.sender.events, &request.request_id, response);
     owner.sender.events.emit(
@@ -130,7 +129,7 @@ fn publish(
     );
     if !request.wait_for_answer
         && let Err(error) = owner.sender.append_entry(ASK_USER_SETTLEMENT_ENTRY, Some(json!({"requestId":request.request_id,"status":crate::format::status_name(response.status)}))) { owner.context.ui.notify(&error.message, NotificationType::Error); }
-    if let Some(text) = answer_delivery(request, response, resuming) {
+    if let Some(text) = answer_delivery(request, response, resuming, required) {
         let content = UserMessageContent::Text(text);
         let options = SendUserMessageOptions {
             deliver_as: Some(if owner.context.is_idle() {
@@ -586,11 +585,20 @@ pub(crate) async fn start_question(
             let outcome = response.clone();
             queue_outcome(
                 &session,
-                Box::new(move |owner| publish(owner, &request, &outcome, variant, resuming)),
+                Box::new(move |owner| {
+                    publish(owner, &request, &outcome, variant, resuming, required)
+                }),
             );
         });
         if let Some(owner) = owner {
-            publish(owner, &owner_request, &response, variant, resuming);
+            publish(
+                owner,
+                &owner_request,
+                &response,
+                variant,
+                resuming,
+                required,
+            );
         }
         publication
             .lock()
@@ -692,7 +700,7 @@ mod tests {
             Some(QuestionCancelOrigin::AskUserDisabled),
         ] {
             assert_eq!(
-                answer_delivery(&request(false), &cancelled(origin, None), false),
+                answer_delivery(&request(false), &cancelled(origin, None), false, false),
                 None
             );
         }
@@ -700,6 +708,7 @@ mod tests {
             answer_delivery(
                 &request(false),
                 &cancelled(Some(QuestionCancelOrigin::User), None),
+                false,
                 false
             )
             .as_deref(),
@@ -714,6 +723,7 @@ mod tests {
                     Some(QuestionCancelOrigin::UiFailure),
                     Some("Question UI failed: boom")
                 ),
+                false,
                 false
             )
             .as_deref(),
@@ -722,8 +732,80 @@ mod tests {
             )
         );
         let user = cancelled(Some(QuestionCancelOrigin::User), None);
-        assert_eq!(answer_delivery(&request(true), &user, false), None);
-        assert!(answer_delivery(&request(true), &user, true).is_some());
+        assert_eq!(answer_delivery(&request(true), &user, false, false), None);
+        assert!(answer_delivery(&request(true), &user, true, false).is_some());
+    }
+    // senpi#2966 / senpi#6283: a required result with an unanswered question refuses the gated action and names
+    // the missing question; the non-required result keeps today's partial answer text.
+    #[test]
+    fn required_result_gates_a_partial_answer_and_names_the_missing_question() {
+        let response = QuestionResponse {
+            status: QuestionStatus::Answered,
+            answers: [(
+                "q1".to_owned(),
+                QuestionAnswer {
+                    selected: vec!["A".into()],
+                    text: None,
+                },
+            )]
+            .into(),
+            comment: None,
+            unanswered: vec!["q2".into()],
+            auto_resolved_after_ms: None,
+            cancel_origin: None,
+            resolved_by: None,
+        };
+        let ContentBlock::Text(text) =
+            &result(AskUserVariant::Claude, &request(true), &response, true).content[0]
+        else {
+            panic!("text result")
+        };
+        assert!(
+            text.text
+                .contains("The user answered only part of the question."),
+            "{}",
+            text.text
+        );
+        assert!(text.text.contains("Auth: A"), "{}", text.text);
+        assert!(text.text.contains("Unanswered: Library"), "{}", text.text);
+        assert!(text.text.contains("until it is answered"), "{}", text.text);
+        assert!(!text.text.contains("No answer:"), "{}", text.text);
+        let ContentBlock::Text(plain) =
+            &result(AskUserVariant::Claude, &request(true), &response, false).content[0]
+        else {
+            panic!("text result")
+        };
+        assert_eq!(plain.text, "Auth: A\nUnanswered: Library");
+    }
+    // senpi#3774: a typed message answers the whole question, so even a required call is never gated.
+    #[test]
+    fn required_result_never_gates_a_typed_message_answer() {
+        let response = QuestionResponse {
+            status: QuestionStatus::CommentSubmitted,
+            answers: Default::default(),
+            comment: Some("ship it".into()),
+            unanswered: vec!["q1".into(), "q2".into()],
+            auto_resolved_after_ms: None,
+            cancel_origin: None,
+            resolved_by: Some(QuestionResolvedBy::TypedMessage),
+        };
+        let ContentBlock::Text(text) =
+            &result(AskUserVariant::Claude, &request(true), &response, true).content[0]
+        else {
+            panic!("text result")
+        };
+        assert!(
+            text.text
+                .starts_with("The user answered with a message: ship it"),
+            "{}",
+            text.text
+        );
+        assert!(!text.text.contains("Unanswered:"), "{}", text.text);
+        assert!(
+            !text.text.contains("do not take the action it gates"),
+            "{}",
+            text.text
+        );
     }
     // A waiting question's tool result shows the partial answers instead of the bare comment.
     #[test]

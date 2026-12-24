@@ -15249,7 +15249,7 @@ impl InteractiveMode {
             })
             .collect();
         Some(maho_ext_ask_user::format::format_user_message(
-            response, request_id, &questions,
+            response, request_id, &questions, false,
         ))
     }
 

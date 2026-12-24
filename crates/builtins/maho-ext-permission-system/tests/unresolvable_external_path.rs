@@ -4,15 +4,22 @@
 //! was evaluated, so full-access and an explicit external_directory=allow still asked.
 #![cfg(unix)]
 
+use maho_core::settings_manager::{
+    InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
+};
 use maho_ext_permission_system::{
     config::rules_for_preset,
     events::PermissionEventEmitter,
     parsers::create_builtin_parser_registry,
     service::{DecisionOptions, PermissionService},
+    settings::resolve_permission_config,
     types::*,
 };
 use serde_json::json;
-use std::{os::unix::fs::symlink, path::PathBuf};
+use std::{
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
+};
 
 fn reply() -> String {
     format!(
@@ -52,7 +59,12 @@ fn fixture() -> Fixture {
 
 /// Parse and decide one bash call the way the tool_call hook does: the external_directory request, decided per
 /// pattern with its rule aliases, most restrictive wins.
-fn decide_bash(rules: Ruleset, command: &str, f: &Fixture) -> (Action, Vec<String>) {
+fn decide_bash_with_preset(
+    rules: Ruleset,
+    command: &str,
+    f: &Fixture,
+    preset: Option<ActivePermissionPreset>,
+) -> (Action, Vec<String>) {
     let request = create_builtin_parser_registry()
         .parse(
             "bash",
@@ -62,7 +74,8 @@ fn decide_bash(rules: Ruleset, command: &str, f: &Fixture) -> (Action, Vec<Strin
         .into_iter()
         .find(|request| request.permission == "external_directory")
         .unwrap_or_else(|| panic!("no external_directory request for: {command}"));
-    let service = PermissionService::new(rules, vec![], PermissionEventEmitter::default());
+    let service =
+        PermissionService::with_preset(rules, vec![], PermissionEventEmitter::default(), preset);
     let options = DecisionOptions {
         rule_aliases: request.rule_aliases.clone(),
         original_paths: request.original_paths.clone(),
@@ -83,6 +96,9 @@ fn decide_bash(rules: Ruleset, command: &str, f: &Fixture) -> (Action, Vec<Strin
         }
     }
     (action, request.patterns)
+}
+fn decide_bash(rules: Ruleset, command: &str, f: &Fixture) -> (Action, Vec<String>) {
+    decide_bash_with_preset(rules, command, f, None)
 }
 
 #[test]
@@ -214,4 +230,292 @@ fn a_request_with_any_incompletely_resolved_path_never_allows_in_either_order() 
     assert_eq!(long_patterns.len(), 2, "{long_patterns:?}");
     assert_eq!(long_first, Action::Ask);
     assert_eq!(loop_first, Action::Ask);
+}
+
+/// Restores a temporary folder's mode when the test ends (even on an early return or panic).
+struct ModeGuard(PathBuf, u32);
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+/// A folder this user cannot read: `<root>/closed/tool` behind mode 000 (senpi#6825). `None` when the
+/// account reads through mode 000 (root), which leaves nothing to test.
+fn closed_folder(f: &Fixture) -> Option<(PathBuf, ModeGuard)> {
+    let closed = f.root.join("closed");
+    std::fs::create_dir(&closed).expect("closed");
+    std::fs::write(closed.join("tool"), "x").expect("tool");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let guard = ModeGuard(closed.clone(), 0o755);
+    if std::fs::metadata(closed.join("tool")).is_ok() {
+        return None;
+    }
+    Some((closed, guard))
+}
+fn settings_manager(global: serde_json::Value, project: serde_json::Value) -> SettingsManager {
+    let storage = InMemorySettingsStorage::default();
+    storage
+        .with_lock(SettingsScope::Global, &mut |_| Some(global.to_string()))
+        .expect("global");
+    storage
+        .with_lock(SettingsScope::Project, &mut |_| Some(project.to_string()))
+        .expect("project");
+    SettingsManager::from_storage(Box::new(storage), true)
+}
+/// Decide with the rules and preset a session loads from its settings files and flags.
+fn decide_with_settings(
+    global: serde_json::Value,
+    project: serde_json::Value,
+    cli_rules: Ruleset,
+    cli_preset: Option<PermissionPresetName>,
+    path: &std::path::Path,
+    f: &Fixture,
+) -> Action {
+    let manager = settings_manager(global, project);
+    let loaded = resolve_permission_config(&manager, &cli_rules, "/home/user", cli_preset)
+        .expect("settings load");
+    let preset = ActivePermissionPreset {
+        name: loaded.preset,
+        layer: loaded.preset_layer,
+    };
+    decide_bash_with_preset(
+        loaded.rules,
+        &format!("echo '{}'", path.display()),
+        f,
+        Some(preset),
+    )
+    .0
+}
+
+// senpi#6825: under full access a path in a folder this user cannot read keeps the allow; any rule that could
+// decide the hidden path differently (a deny or an ask), a loop, or another lookup failure still asks.
+#[test]
+fn full_access_runs_a_path_in_a_folder_closed_to_this_user() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let unreadable = closed.join("tool");
+    let readable = f.root.join("readable.txt");
+    std::fs::write(&readable, "x").expect("readable");
+    let full = rules_for_preset(PermissionPresetName::FullAccess);
+
+    for command in [
+        format!("echo '{}'", unreadable.display()),
+        format!("echo '{}' '{}'", readable.display(), unreadable.display()),
+        format!("echo '{}' '{}'", unreadable.display(), readable.display()),
+    ] {
+        assert_eq!(
+            decide_bash(full.clone(), &command, &f).0,
+            Action::Allow,
+            "{command}"
+        );
+    }
+    let mut with_allow = full;
+    with_allow.push(allow_external());
+    assert_eq!(
+        decide_bash(with_allow, &format!("echo '{}'", unreadable.display()), &f).0,
+        Action::Allow
+    );
+}
+
+#[test]
+fn full_access_still_asks_when_a_rule_could_decide_the_hidden_path_differently() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let unreadable = closed.join("tool");
+    let command = format!("echo '{}'", unreadable.display());
+    let full = rules_for_preset(PermissionPresetName::FullAccess);
+    let every_tool_deny = Rule {
+        preset: false,
+        narrow_only: false,
+        permission: "*".into(),
+        pattern: "/elsewhere/*".into(),
+        action: Action::Deny,
+    };
+    let cases: [(&str, Vec<Rule>); 4] = [
+        ("a deny", vec![external_rule("/elsewhere/*", Action::Deny)]),
+        ("an ask", vec![external_rule("/elsewhere/*", Action::Ask)]),
+        ("a deny for every tool", vec![every_tool_deny]),
+        (
+            "a deny a later allow overrides",
+            vec![
+                external_rule("/elsewhere/*", Action::Deny),
+                allow_external(),
+            ],
+        ),
+    ];
+    for (name, extra) in cases {
+        let mut rules = full.clone();
+        rules.extend(extra);
+        assert_eq!(
+            decide_bash(rules, &command, &f).0,
+            Action::Ask,
+            "still asks when the rules hold {name}"
+        );
+    }
+}
+
+#[test]
+fn full_access_still_asks_when_no_rule_allows_every_path() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let readable = f.root.join("readable.txt");
+    std::fs::write(&readable, "x").expect("readable");
+    let rules = vec![external_rule(
+        &format!("{}/*", f.root.display()),
+        Action::Allow,
+    )];
+
+    assert_eq!(
+        decide_bash(rules.clone(), &format!("echo '{}'", readable.display()), &f).0,
+        Action::Allow
+    );
+    assert_eq!(
+        decide_bash(
+            rules,
+            &format!("echo '{}'", closed.join("tool").display()),
+            &f
+        )
+        .0,
+        Action::Ask
+    );
+}
+
+#[test]
+fn full_access_still_denies_a_path_a_rule_names() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let mut rules = rules_for_preset(PermissionPresetName::FullAccess);
+    rules.push(external_rule(
+        &format!("{}/*", closed.display()),
+        Action::Deny,
+    ));
+    assert_eq!(
+        decide_bash(
+            rules,
+            &format!("echo '{}'", closed.join("tool").display()),
+            &f
+        )
+        .0,
+        Action::Deny
+    );
+}
+
+#[test]
+fn full_access_still_asks_for_a_lookup_that_failed_for_another_reason() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let unreadable = closed.join("tool");
+    symlink("loop-b", f.root.join("loop-a")).expect("loop-a");
+    symlink("loop-a", f.root.join("loop-b")).expect("loop-b");
+    let looped = f.root.join("loop-a").join("file");
+    let full = rules_for_preset(PermissionPresetName::FullAccess);
+
+    for command in [
+        format!("echo '{}' '{}'", unreadable.display(), looped.display()),
+        format!("echo '{}' '{}'", looped.display(), unreadable.display()),
+    ] {
+        assert_eq!(
+            decide_bash(full.clone(), &command, &f).0,
+            Action::Ask,
+            "{command}"
+        );
+    }
+}
+
+// senpi#6825: --permission-preset full-access over a stricter permissionPreset keeps asking for an unreadable path
+// because the superseded preset's ask rules stay in the rule list. Full access the person chose answers every ask,
+// so only a deny can decide a hidden path otherwise; a project's own full-access and auto-bound calls stay strict.
+#[test]
+fn chosen_full_access_answers_the_asks_of_a_stricter_settings_preset() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let unreadable = closed.join("tool");
+    let readable = f.root.join("readable.txt");
+    std::fs::write(&readable, "x").expect("readable");
+    let settings: [(&str, serde_json::Value, serde_json::Value); 3] = [
+        (
+            "a global preset",
+            json!({"permissionPreset":"workspace"}),
+            json!({}),
+        ),
+        (
+            "a project preset",
+            json!({}),
+            json!({"permissionPreset":"workspace"}),
+        ),
+        (
+            "a global ask rule",
+            json!({"permission":{"external_directory":"ask"}}),
+            json!({}),
+        ),
+    ];
+    for (name, global, project) in settings {
+        assert_eq!(
+            decide_with_settings(
+                global.clone(),
+                project.clone(),
+                vec![],
+                Some(PermissionPresetName::FullAccess),
+                &readable,
+                &f
+            ),
+            Action::Allow,
+            "{name}"
+        );
+        assert_eq!(
+            decide_with_settings(
+                global.clone(),
+                project.clone(),
+                vec![],
+                Some(PermissionPresetName::FullAccess),
+                &unreadable,
+                &f
+            ),
+            Action::Allow,
+            "{name}"
+        );
+        assert_eq!(
+            decide_with_settings(
+                global,
+                project,
+                vec![external_rule("/elsewhere/*", Action::Deny)],
+                Some(PermissionPresetName::FullAccess),
+                &unreadable,
+                &f
+            ),
+            Action::Ask,
+            "{name} with a deny"
+        );
+    }
+}
+
+#[test]
+fn project_full_access_does_not_answer_the_persons_asks() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    assert_eq!(
+        decide_with_settings(
+            json!({"permissionPreset":"workspace"}),
+            json!({"permissionPreset":"full-access"}),
+            vec![],
+            None,
+            &closed.join("tool"),
+            &f
+        ),
+        Action::Ask
+    );
 }

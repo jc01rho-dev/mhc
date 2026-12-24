@@ -267,3 +267,80 @@ async fn file_written_before_a_new_directory_watch_is_still_reported() {
     assert!(file.directories.is_empty());
     engine.close_async().await.unwrap();
 }
+/// senpi#9524: on macOS a target that names its entries is stat-polled on those entries; the
+/// directory above the project is never handed to FSEvents.
+#[tokio::test]
+async fn darwin_engine_polls_named_entries_instead_of_watching_the_directory() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    let root = tempfile::tempdir().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let source = FsWatchEventSource::with_platform_factory(
+        "darwin",
+        Arc::new(move |path, _, _| {
+            recorded.lock().unwrap().push(path.to_path_buf());
+            Ok(Box::new(()))
+        }),
+    );
+    let target = WatchTarget {
+        id: "presence".into(),
+        kind: WatchKind::Dir,
+        path: root.path().into(),
+        allow_list: Some(vec![".omo".into()]),
+        filter: None,
+    };
+    let mut engine = NativeWatchEngine::with_source(
+        vec![target],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        source,
+    )
+    .unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    std::fs::create_dir(root.path().join(".omo")).unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.created, [root.path().join(".omo")]);
+    assert!(calls.lock().unwrap().is_empty());
+    engine.close_async().await.unwrap();
+}
+/// A recursive target naming `.omo` still watches only `.omo`'s own directory once it exists.
+#[tokio::test]
+async fn darwin_engine_watches_only_the_discovered_directory_below_a_named_entry() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    let root = tempfile::tempdir().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let source = FsWatchEventSource::with_platform_factory(
+        "darwin",
+        Arc::new(move |path, _, _| {
+            recorded.lock().unwrap().push(path.to_path_buf());
+            Ok(Box::new(()))
+        }),
+    );
+    let target = WatchTarget {
+        id: "presence".into(),
+        kind: WatchKind::DirRecursive,
+        path: root.path().into(),
+        allow_list: Some(vec![".omo".into()]),
+        filter: None,
+    };
+    let mut engine = NativeWatchEngine::with_source(
+        vec![target],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        source,
+    )
+    .unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    std::fs::create_dir(root.path().join(".omo")).unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.created, [root.path().join(".omo")]);
+    assert_eq!(*calls.lock().unwrap(), [root.path().join(".omo")]);
+    engine.close_async().await.unwrap();
+}

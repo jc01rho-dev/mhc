@@ -1,4 +1,6 @@
-use super::watch_event_source::{FsWatchEventSource, WatchErrorListener, WatchSubscription};
+use super::watch_event_source::{
+    FsWatchEventSource, WatchErrorListener, WatchSubscribeOptions, WatchSubscription,
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -174,9 +176,34 @@ impl NativeWatchEngine {
                     )
                 })
                 .collect();
-            let subscription = self.source.subscribe(
+            // senpi#9524: on macOS a root target that names its entries is stat-polled on those
+            // entries instead of opening a directory watch that FSEvents makes recursive anyway.
+            // A target at the same directory without an allow list still needs the whole directory.
+            let mut entries: Option<Vec<PathBuf>> = Some(Vec::new());
+            for target in &self.engine.targets {
+                if target.path != path {
+                    continue;
+                }
+                match &target.allow_list {
+                    Some(allowed) => {
+                        if let Some(entries) = entries.as_mut() {
+                            for entry in allowed {
+                                if !entries.contains(entry) {
+                                    entries.push(entry.clone());
+                                }
+                            }
+                        }
+                    }
+                    None => entries = None,
+                }
+            }
+            let entries = entries.filter(|entries| !entries.is_empty());
+            let subscription = self.source.subscribe_with_options(
                 path.clone(),
-                false,
+                WatchSubscribeOptions {
+                    recursive: false,
+                    entries,
+                },
                 Arc::new(move |_, filename| {
                     let mut affected = None;
                     if let Some(filename) = filename {
