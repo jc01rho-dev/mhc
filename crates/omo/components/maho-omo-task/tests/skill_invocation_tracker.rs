@@ -499,20 +499,31 @@ fn eval_plan_write_counts_once_live_and_after_replay() {
         &json!({"path":"/repo/.omo/plans/a.md"}),
         false,
     );
-    tracker.tool_result("live-eval", "eval", &json!({"code":"write(plan)"}), false);
+    tracker.tool_result(
+        "live-eval",
+        "eval",
+        &json!({"code":"write('/repo/.omo/plans/a.md', plan)"}),
+        false,
+    );
     let live = tracker.state_for("live-eval").plan_artifact_references();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].count, 1);
 
-    // Replay: the eval result's writtenFiles counts once per event, failed events never count.
+    // Replay: the eval result's writtenFiles counts once per event, whichever separator it is written
+    // with; failed events never count.
     let entries = vec![
         persisted(json!({"message":{"role":"assistant","content":[
             {"type":"toolCall","id":"ev","name":"eval","arguments":{"language":"js","code":"write(plan)"}},
+            {"type":"toolCall","id":"again","name":"eval","arguments":{"language":"js","code":"write(plan)"}},
             {"type":"toolCall","id":"bad","name":"eval","arguments":{"language":"js","code":"write(plan)"}}
         ]}})),
         persisted(
             json!({"message":{"role":"toolResult","toolCallId":"ev","isError":false,
-            "details":{"writtenFiles":{"files":["/repo/.omo/plans/a.md","/repo/.omo/plans/a.md","/repo/src/main.rs"]}}}}),
+            "details":{"writtenFiles":{"files":["/repo/.omo/plans/a.md",r"\repo\.omo\plans\a.md","/repo/src/main.rs"]}}}}),
+        ),
+        persisted(
+            json!({"message":{"role":"toolResult","toolCallId":"again","isError":false,
+            "details":{"writtenFiles":{"files":[r"\repo\.omo\plans\a.md"]}}}}),
         ),
         persisted(
             json!({"message":{"role":"toolResult","toolCallId":"bad","isError":true,
@@ -524,7 +535,7 @@ fn eval_plan_write_counts_once_live_and_after_replay() {
         let references = tracker.state_for("eval-replay").plan_artifact_references();
         assert_eq!(references.len(), 1, "{references:?}");
         assert_eq!(references[0].path, "/repo/.omo/plans/a.md");
-        assert_eq!(references[0].count, 1);
+        assert_eq!(references[0].count, 2);
     }
 }
 

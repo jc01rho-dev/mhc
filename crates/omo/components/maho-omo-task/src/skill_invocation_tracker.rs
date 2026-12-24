@@ -316,12 +316,14 @@ impl SkillInvocationTracker {
                         self.tool_result(session, name, args, is_error);
                         if name == "eval" && !is_error {
                             let paths = self.written_plan_paths(&message["details"]);
-                            let mut sessions =
-                                self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-                            self.touch_plan_paths(
-                                sessions.entry(session.to_owned()).or_default(),
-                                paths,
-                            );
+                            if !paths.is_empty() {
+                                let mut sessions =
+                                    self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                                self.touch_plan_paths(
+                                    sessions.entry(session.to_owned()).or_default(),
+                                    paths,
+                                );
+                            }
                         }
                     }
                 }
