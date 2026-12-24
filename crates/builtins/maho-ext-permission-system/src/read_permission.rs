@@ -68,6 +68,7 @@ pub fn parse_read_permission(
     let executed = |pattern: &str| {
         Some(ExecutedPaths {
             cwd: cwd.to_owned(),
+            home: home.to_owned(),
             opened: vec![(pattern.to_owned(), PathBuf::from(&read_path))],
         })
     };

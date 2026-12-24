@@ -144,6 +144,7 @@ fn executed_paths(
     let (cwd, home) = location;
     Some(ExecutedPaths {
         cwd: cwd.to_owned(),
+        home: home.to_owned(),
         opened: paths
             .iter()
             .flat_map(|path| {
@@ -546,6 +547,11 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path, shell: ShellKind) -> 
                             vec![path.clone()],
                             vec![if permission == "read" {
                                 to_parent_directory_pattern(path, false)
+                            } else if matches!(resolver, TargetResolver::Patch)
+                                && path.starts_with('~')
+                            {
+                                // A patch opens `~/x` below the working directory; a stored `~` is the home directory.
+                                format!("./{path}")
                             } else {
                                 path.clone()
                             }],

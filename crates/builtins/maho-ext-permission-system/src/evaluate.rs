@@ -136,12 +136,15 @@ pub fn evaluate_last_match(
 
 /// `docs/../secret/x` and `docs/link` read like `docs/*` but may open `secret/x`: where the opened file is known, only
 /// that file can earn such a spelling an allow. A rule holding exactly the text of the call still allows it, since that
-/// is how an "Allow always" answer for a quoted or `@` spelling is stored.
+/// is how an "Allow always" answer for a quoted or `@` spelling is stored. A leading `~` is the home directory for one
+/// tool and a folder of the project for another, so its text shows nothing either.
 /// SAFETY-DIVERGENCE(permission-system/identity-decision.ts): upstream lets an allow glob match the text of a link.
 fn allows_by_spelling_alone(rule: &Rule, value: &str) -> bool {
     rule.action == Action::Allow
         && rule.pattern != "*"
-        && (rule.pattern.contains(['*', '?']) || value.split(['/', '\\']).any(|part| part == ".."))
+        && (rule.pattern.contains(['*', '?'])
+            || value.starts_with('~')
+            || value.split(['/', '\\']).any(|part| part == ".."))
 }
 
 fn matches_pattern(value: &str, pattern: &str, windows_path: bool) -> bool {

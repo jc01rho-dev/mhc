@@ -40,7 +40,7 @@ pub fn matches_path_text(value: &str, pattern: &str, windows: bool) -> bool {
     }
 }
 
-/// `path` with this system's separator; on Windows a rooted path without a drive gets the current one.
+/// `path` with this system's separator; on Windows a rooted path without a drive gets the session's.
 pub(crate) fn native_path(path: &str) -> Cow<'_, str> {
     if !cfg!(windows) {
         return Cow::Borrowed(path);
@@ -49,7 +49,7 @@ pub(crate) fn native_path(path: &str) -> Cow<'_, str> {
     let native = Path::new(&text);
     if native.has_root()
         && !native.is_absolute()
-        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(cwd) = crate::path_facts::session_cwd()
     {
         return Cow::Owned(cwd.join(native).to_string_lossy().into_owned());
     }
@@ -580,6 +580,20 @@ mod tests {
         assert_eq!(resolved, path_str);
         if case_sensitive {
             assert!(opened.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_without_a_drive_is_on_the_drive_of_the_session() {
+        for (cwd, expected) in [
+            (r"D:\project", r"D:\secret\key"),
+            (r"E:\", r"E:\secret\key"),
+        ] {
+            let native = crate::path_facts::decide_in(Some(Path::new(cwd)), || {
+                native_path("/secret/key").into_owned()
+            });
+            assert_eq!(native, expected);
         }
     }
 

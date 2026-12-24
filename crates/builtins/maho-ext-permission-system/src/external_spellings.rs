@@ -37,7 +37,7 @@ fn absolute(value: &str) -> String {
     if is_absolute(&value) {
         return value.into_owned();
     }
-    let cwd = std::env::current_dir()
+    let cwd = crate::path_facts::session_cwd()
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!("{cwd}{MAIN_SEPARATOR}{value}")
@@ -242,7 +242,14 @@ pub fn decide_external_paths(
                         if !add(&mut spellings, intermediate, &resolved) {
                             return Ok(false);
                         }
-                        native_path(&std::fs::read_link(&candidate)?.to_string_lossy()).into_owned()
+                        let link = std::fs::read_link(&candidate)?;
+                        // On Windows a rooted target without a drive is on the drive of its link.
+                        let link = if link.has_root() {
+                            Path::new(&root_of(&candidate)).join(link)
+                        } else {
+                            link
+                        };
+                        native_path(&link.to_string_lossy()).into_owned()
                     }
                     Err(error) if crate::external_pattern::is_missing(&error) => {
                         // No links can be followed inside a missing tail.

@@ -1,5 +1,6 @@
 use crate::{
-    external_pattern::{native_path, stat_identity},
+    external_pattern::stat_identity,
+    path_facts::{canonical_path, is_worker_unavailable},
     path_identity::{fold_case, opened_names, windows_file_name},
 };
 use std::{
@@ -62,7 +63,7 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
         &['/', '\\']
     };
     let trailing_separator = input.ends_with(separators);
-    if directory || original.ends_with('/') || original.ends_with('\\') {
+    if directory || original.ends_with(separators) {
         return if trailing_separator {
             format!("{input}*")
         } else {
@@ -217,6 +218,12 @@ fn walk_without_open(absolute: &Path) -> PathBuf {
                 match std::fs::read_link(&candidate) {
                     Ok(link) => {
                         resolved.pop();
+                        // On Windows a rooted target without a drive is on the drive of its link.
+                        let link = if link.has_root() {
+                            Path::new(&root).join(link)
+                        } else {
+                            link
+                        };
                         let (link_root, link_separator, parts) = split_root(&link);
                         if link.has_root() {
                             root = link_root;
@@ -258,11 +265,8 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
         return (folded != base && !folded.starts_with(&prefix)).then_some(target);
     }
     let cwd = resolve_without_open(cwd);
-    let target = resolve_without_open(&if expanded.has_root() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    });
+    // A join keeps an absolute path, and puts a Windows path without a drive on the drive of `cwd`.
+    let target = resolve_without_open(&cwd.join(expanded));
     if target.starts_with(&cwd) {
         return None;
     }
@@ -295,28 +299,42 @@ const CREDENTIAL_FILES: [&str; 2] = ["auth.json", "auth.json.lock"];
 pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path) -> bool {
     let cwd = resolve_without_open(cwd);
     let expanded = opened_names(expand_home(input, home));
-    let target = resolve_without_open(&if expanded.has_root() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    });
+    // A join keeps an absolute path, and puts a Windows path without a drive on the drive of `cwd`.
+    let target = resolve_without_open(&cwd.join(expanded));
     let agent_dir = resolve_without_open(agent_dir);
     CREDENTIAL_FILES
         .iter()
         .any(|name| is_same_file(&target, &agent_dir.join(name)))
 }
-/// The same file on disk (a hard link, another case), or for a missing one the same name where names ignore case.
+/// The same file on disk (a hard link, another case), or the same name for one that does not exist yet. A path nothing
+/// can answer for is taken as the credential file.
 fn is_same_file(target: &Path, file: &Path) -> bool {
     if target == file {
         return true;
     }
-    let (target, file) = (target.to_string_lossy(), file.to_string_lossy());
-    match (stat_identity(&target), stat_identity(&file)) {
-        (Ok(target), Ok(file)) => target == file,
-        _ => {
-            cfg!(any(windows, target_os = "macos"))
-                && fold_case(&native_path(&target)) == fold_case(&native_path(&file))
-        }
+    let target_identity = stat_identity(&target.to_string_lossy());
+    let file_identity = stat_identity(&file.to_string_lossy());
+    if let (Ok(target), Ok(file)) = (&target_identity, &file_identity) {
+        return target == file;
+    }
+    if [target_identity.err(), file_identity.err()]
+        .iter()
+        .flatten()
+        .any(is_worker_unavailable)
+    {
+        return true;
+    }
+    let name = |path: &Path| {
+        opened_names(path.to_path_buf())
+            .file_name()
+            .map(|name| fold_case(&name.to_string_lossy()))
+    };
+    if name(target) != name(file) {
+        return false;
+    }
+    match (canonical_path(target), canonical_path(file)) {
+        (Ok(target), Ok(file)) => target.is_same_file(&file),
+        _ => true,
     }
 }
 pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<String> {

@@ -394,3 +394,20 @@ fn a_credential_file_is_protected_behind_a_windows_name_ending() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_credential_file_that_does_not_exist_yet_is_known_by_where_it_would_be() {
+    let root = tempfile::tempdir().expect("root");
+    let (project, agent) = (root.path().join("project"), root.path().join("agent"));
+    std::fs::create_dir(&project).expect("project");
+    std::fs::create_dir(&agent).expect("agent");
+    std::os::unix::fs::symlink(&agent, project.join("link")).expect("link");
+    let credential = |path: &str| is_credential_path(path, &project, root.path(), &agent);
+    assert!(credential("link/auth.json"));
+    assert!(credential("../agent/auth.json.lock"));
+    // A project's own file of that name is not one of them.
+    assert!(!credential("auth.json"));
+    std::fs::write(project.join("auth.json"), "{}").expect("file");
+    assert!(!credential("auth.json"));
+}

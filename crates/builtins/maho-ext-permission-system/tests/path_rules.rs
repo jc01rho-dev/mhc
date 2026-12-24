@@ -31,14 +31,24 @@ fn project() -> (tempfile::TempDir, PathBuf) {
 
 /// The strictest decision over every request one call makes.
 fn decide(rules: &[Rule], approved: &[Rule], cwd: &Path, tool: &str, input: &Value) -> Action {
+    decide_at(rules, approved, (cwd, Path::new("/home/u")), tool, input)
+}
+
+/// [`decide`] for a call made in `location`, the working directory and the home directory.
+fn decide_at(
+    rules: &[Rule],
+    approved: &[Rule],
+    location: (&Path, &Path),
+    tool: &str,
+    input: &Value,
+) -> Action {
     let service = PermissionService::new(
         rules.to_vec(),
         approved.to_vec(),
         PermissionEventEmitter::default(),
     );
     let mut action = Action::Allow;
-    for request in create_builtin_parser_registry().parse(tool, input, (cwd, Path::new("/home/u")))
-    {
+    for request in create_builtin_parser_registry().parse(tool, input, location) {
         let options = DecisionOptions {
             rule_aliases: request.rule_aliases.clone(),
             original_paths: request.original_paths.clone(),
@@ -554,4 +564,73 @@ fn the_approvals_store_is_protected_in_a_relative_spelling() {
             Action::Deny
         );
     }
+}
+
+/// "Allow always" for `~/x` stores the text `~/x`. It means the home directory, never a folder or link of the project
+/// that is named `~`.
+#[cfg(unix)]
+#[test]
+fn a_remembered_home_path_grants_the_home_directory_and_nothing_in_the_project() {
+    let (_root, project) = project();
+    std::os::unix::fs::symlink("secret", project.join("~")).expect("link");
+    // The tools read `~` from this variable.
+    let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
+    let rules = [
+        rule("*", "*", Action::Ask),
+        rule("external_directory", "*", Action::Allow),
+    ];
+    let write = |remembered: &str, path: &str| {
+        decide_at(
+            &rules,
+            &[rule("edit", remembered, Action::Allow)],
+            (&project, &home),
+            "write",
+            &json!({ "path": path }),
+        )
+    };
+    let in_home = |name: &str| home.join(name).display().to_string();
+    for remembered in ["~/mhc-absent/key", "~/mhc-absent/*"] {
+        for path in ["~/mhc-absent/key", in_home("mhc-absent/key").as_str()] {
+            assert_eq!(
+                write(remembered, path),
+                Action::Allow,
+                "{remembered} {path}"
+            );
+        }
+        assert_eq!(write(remembered, "~/other/key"), Action::Ask);
+    }
+    assert_eq!(write("~/key", "secret/key"), Action::Ask);
+    assert_eq!(write("~/*", "secret/key"), Action::Ask);
+}
+
+/// A patch opens `~/x` below the working directory, so its answers and those of the other tools stay apart.
+#[cfg(unix)]
+#[test]
+fn a_patch_and_a_write_of_a_home_path_do_not_share_an_approval() {
+    let (_root, project) = project();
+    let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
+    let rules = [
+        rule("*", "*", Action::Ask),
+        rule("external_directory", "*", Action::Allow),
+    ];
+    let patch =
+        json!({ "input": "*** Begin Patch\n*** Add File: ~/mhc-absent/key\n+x\n*** End Patch" });
+    let write = json!({ "path": "~/mhc-absent/key" });
+    let remember = |tool: &str, input: &Value| -> Vec<Rule> {
+        create_builtin_parser_registry()
+            .parse(tool, input, (&project, &home))
+            .into_iter()
+            .filter(|request| request.permission == "edit")
+            .flat_map(|request| request.always)
+            .map(|pattern| rule("edit", &pattern, Action::Allow))
+            .collect()
+    };
+    let decide = |approved: &[Rule], tool: &str, input: &Value| {
+        decide_at(&rules, approved, (&project, &home), tool, input)
+    };
+    let (patched, written) = (remember("apply_patch", &patch), remember("write", &write));
+    assert_eq!(decide(&patched, "apply_patch", &patch), Action::Allow);
+    assert_eq!(decide(&written, "write", &write), Action::Allow);
+    assert_eq!(decide(&patched, "write", &write), Action::Ask);
+    assert_eq!(decide(&written, "apply_patch", &patch), Action::Ask);
 }

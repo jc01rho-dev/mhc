@@ -193,6 +193,12 @@ impl PermissionService {
     }
     fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
+        let session_cwd = options.executed.as_ref().map(|executed| &*executed.cwd);
+        crate::path_facts::decide_in(session_cwd, || {
+            self.decide_rules(permission, pattern, options)
+        })
+    }
+    fn decide_rules(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
             return decide_external_paths(
@@ -238,6 +244,9 @@ impl PermissionService {
             .filter(|(written, _)| written == pattern)
             .map(|(_, opened)| opened.as_path())
             .collect();
+        if opened.is_empty() {
+            return None;
+        }
         if self.protected_store_path.as_deref().is_some_and(|store| {
             opened
                 .iter()
@@ -258,7 +267,7 @@ impl PermissionService {
         if !path_rules {
             return None;
         }
-        let identities = RuleIdentities::new(&executed.cwd);
+        let identities = RuleIdentities::new(&executed.cwd, &executed.home);
         opened
             .into_iter()
             .map(|opened| {

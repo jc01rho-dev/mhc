@@ -23,11 +23,23 @@ pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
     let converted = normalize_unicode_spaces(path);
     if converted != path {
         let literal = expand_path_with(path, home);
-        if std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok() {
+        // A probe of a network path opens a connection to a host that only the text of a call names (senpi#6509).
+        if !is_network_path(&literal)
+            && std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok()
+        {
             return literal;
         }
     }
     expand_path_with(&converted, home)
+}
+
+fn is_network_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
 }
 
 pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {

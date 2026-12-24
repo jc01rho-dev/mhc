@@ -1208,3 +1208,35 @@ async fn an_approval_does_not_cover_a_link_re_pointed_during_the_prompt() {
         }
     }
 }
+
+/// The link of a command leads inside the project when the prompt opens, so nothing external was asked about.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approval_does_not_cover_a_command_whose_link_leaves_the_project_during_the_prompt() {
+    use std::os::unix::fs::symlink;
+    for leaves in [false, true] {
+        let project = tempfile::tempdir().expect("project");
+        let outside = tempfile::tempdir().expect("outside");
+        let folder = project.path().to_path_buf();
+        std::fs::create_dir(folder.join("docs")).expect("folder");
+        symlink("docs", folder.join("link")).expect("link");
+        let (api, ui, ctx) = start_with_flags(
+            &folder,
+            &[
+                ("permission-preset", "workspace"),
+                ("permission", "bash:cat*=ask"),
+            ],
+        )
+        .await;
+        let (link, target) = (folder.join("link"), outside.path().to_path_buf());
+        *ui.on_select.lock().expect("on select") = Some(Box::new(move || {
+            if leaves {
+                std::fs::remove_file(&link).expect("unlink");
+                symlink(&target, &link).expect("relink");
+            }
+        }));
+        let input = json!({ "command": "cat link/key" });
+        let reason = block_reason(tool_call(&api, &ctx, "bash", input).await);
+        assert_eq!(reason.is_some(), leaves, "leaves: {leaves}: {reason:?}");
+    }
+}

@@ -49,6 +49,7 @@ fn loop_stops() {
     assert!(!is_external_path("a/file.txt", root.path(), root.path()));
 }
 /// The tools split a Unix path only at `/`, so `a\b\c` is one folder name and three `..` leave the project.
+#[cfg(not(windows))]
 #[test]
 fn a_backslash_does_not_hide_a_path_that_leaves_the_project() {
     let root = tempfile::tempdir().expect("dir");

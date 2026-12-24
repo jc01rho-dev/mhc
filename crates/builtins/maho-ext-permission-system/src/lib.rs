@@ -178,8 +178,9 @@ async fn authorize_tool_call(
         &event.input,
         (&ctx.cwd, std::path::Path::new(&home)),
     );
-    let opened = path_identity::opened_files(&requests);
-    let mut prompted = false;
+    let executed = path_identity::executed_of(&requests);
+    // Read only once a prompt opens: a call that is decided at once waits for no extra path probe.
+    let mut opened = None;
     for parsed in requests {
         // The auto allowlist judges the parsed request itself, so it runs before `parsed` moves into the
         // `Request` below (senpi index.ts passes `approveBlanketAsk` into the same ask).
@@ -252,7 +253,7 @@ async fn authorize_tool_call(
             (future, pending, policy.preset_bound)
         };
         if pending {
-            prompted = true;
+            opened.get_or_insert_with(|| path_identity::opened_files(&executed));
             // senpi passes the dispatch abort signal into the prompt; here dropping this future (a
             // dispatch abort or retirement) rejects the pending request instead of leaving it open.
             let mut unanswered = PendingRequest {
@@ -317,13 +318,13 @@ async fn authorize_tool_call(
     }
     // SAFETY-DIVERGENCE(permission-system/index.ts): a prompt can stay open for minutes. A link or folder replaced
     // meanwhile would send the call to a file nobody judged, so the whole call is read again and must open the same.
-    if prompted && !opened.is_empty() {
+    if let Some(opened) = opened {
         let requests = registry.parse(
             &event.tool_name,
             &event.input,
             (&ctx.cwd, std::path::Path::new(&home)),
         );
-        if path_identity::opened_files(&requests) != opened {
+        if path_identity::opened_files(&path_identity::executed_of(&requests)) != opened {
             return Ok(Some(ToolCallEventResult {
                 block: Some(true),
                 reason: Some(TARGET_REPLACED.into()),

@@ -558,6 +558,33 @@ pub fn decide_with_path_facts<T>(decide: impl FnOnce() -> T) -> T {
     decide()
 }
 
+thread_local! {
+    /// The working directory of the session whose call is being decided. One process hosts sessions on several drives.
+    static SESSION_CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Restores the enclosing decision's working directory, also when a decision unwinds.
+struct SessionCwdEnd(Option<PathBuf>);
+
+impl Drop for SessionCwdEnd {
+    fn drop(&mut self) {
+        SESSION_CWD.set(self.0.take());
+    }
+}
+
+/// Runs `decide` for a session working in `cwd`, so a Windows path without a drive is read on that session's drive.
+pub(crate) fn decide_in<T>(cwd: Option<&Path>, decide: impl FnOnce() -> T) -> T {
+    let _end = SessionCwdEnd(SESSION_CWD.replace(cwd.map(Path::to_path_buf)));
+    decide()
+}
+
+/// The deciding session's working directory, else the process's own.
+pub(crate) fn session_cwd() -> std::io::Result<PathBuf> {
+    SESSION_CWD
+        .with_borrow(Clone::clone)
+        .map_or_else(std::env::current_dir, Ok)
+}
+
 /// The walk of `absolute_path`, answered from the walk of an earlier call within the same decision when
 /// there was one, and remembered for the decision's later calls (senpi dcb20941b3).
 pub(crate) fn remember_walk(absolute_path: &Path, walk: impl FnOnce() -> PathBuf) -> PathBuf {

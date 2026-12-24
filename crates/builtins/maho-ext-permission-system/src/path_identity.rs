@@ -15,7 +15,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     path::{Component, Path, PathBuf},
 };
@@ -26,6 +26,8 @@ use unicode_normalization::UnicodeNormalization;
 pub struct ExecutedPaths {
     /// The folder relative rules are anchored at.
     pub cwd: PathBuf,
+    /// The folder a remembered `~` stands for, as in the tools.
+    pub home: PathBuf,
     pub opened: Vec<(String, PathBuf)>,
 }
 
@@ -35,6 +37,14 @@ pub struct CanonicalPath {
     path: String,
     /// Two spellings that differ in case name one file on this volume.
     folds_case: bool,
+}
+
+impl CanonicalPath {
+    /// Both name one file, whether it exists yet or not.
+    pub(crate) fn is_same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            || (self.folds_case && fold_case(&self.path) == fold_case(&other.path))
+    }
 }
 
 /// What Windows opens for one written name: trailing dots and spaces are dropped, and `:stream` is a part of the file.
@@ -132,12 +142,23 @@ pub(crate) fn canonical_path_with(
 
 /// Every file the requests of one call open, by its written path and its canonical form (`None` when it cannot be
 /// resolved). Two readings differ when a link or folder on one of the paths was replaced in between.
-pub fn opened_files(requests: &[PermissionRequest]) -> Vec<(PathBuf, Option<CanonicalPath>)> {
+pub fn opened_files(executed: &[ExecutedPaths]) -> BTreeMap<PathBuf, Option<CanonicalPath>> {
+    let opened: BTreeSet<&PathBuf> = executed
+        .iter()
+        .flat_map(|executed| &executed.opened)
+        .map(|(_, opened)| opened)
+        .collect();
+    opened
+        .into_iter()
+        .map(|opened| (opened.clone(), canonical_path(opened).ok()))
+        .collect()
+}
+
+/// What the requests of one call open.
+pub fn executed_of(requests: &[PermissionRequest]) -> Vec<ExecutedPaths> {
     requests
         .iter()
-        .filter_map(|request| request.executed.as_ref())
-        .flat_map(|executed| &executed.opened)
-        .map(|(_, opened)| (opened.clone(), canonical_path(opened).ok()))
+        .filter_map(|request| request.executed.clone())
         .collect()
 }
 
@@ -170,8 +191,25 @@ struct RuleForm {
     glob: String,
 }
 
-fn rule_form(pattern: &str, cwd: &Path, unavailable: &Cell<bool>) -> RuleForm {
-    let mut pattern = maho_tools::path_utils::native_shell_path(pattern).into_owned();
+/// `pattern` with a leading `~` read as the home directory. "Allow always" stores the argument as it was written, and
+/// the tools open `~/x` in the home directory. A patch does not, so its parser stores `./~/x`. `$HOME` is only text to
+/// all of them.
+fn from_home(pattern: String, home: &Path) -> String {
+    match pattern.strip_prefix('~') {
+        Some("") => home.to_string_lossy().into_owned(),
+        Some(rest) if rest.starts_with(std::path::is_separator) => {
+            let home = home.to_string_lossy();
+            format!("{}{rest}", home.trim_end_matches(std::path::is_separator))
+        }
+        _ => pattern,
+    }
+}
+
+fn rule_form(pattern: &str, cwd: &Path, home: &Path, unavailable: &Cell<bool>) -> RuleForm {
+    let mut pattern = from_home(
+        maho_tools::path_utils::native_shell_path(pattern).into_owned(),
+        home,
+    );
     if cfg!(windows) {
         pattern = pattern.replace('\\', "/");
     }
@@ -199,16 +237,18 @@ fn rule_form(pattern: &str, cwd: &Path, unavailable: &Cell<bool>) -> RuleForm {
 /// The path rules of one decision, by the files they name.
 pub struct RuleIdentities<'a> {
     cwd: &'a Path,
+    home: &'a Path,
     canonical_cwd: Option<String>,
     forms: RefCell<HashMap<String, RuleForm>>,
     unavailable: Cell<bool>,
 }
 
 impl<'a> RuleIdentities<'a> {
-    pub fn new(cwd: &'a Path) -> Self {
+    pub fn new(cwd: &'a Path, home: &'a Path) -> Self {
         let unavailable = Cell::new(false);
         Self {
             cwd,
+            home,
             canonical_cwd: known_form(cwd, &unavailable),
             forms: RefCell::default(),
             unavailable,
@@ -230,7 +270,7 @@ impl<'a> RuleIdentities<'a> {
             .forms
             .borrow_mut()
             .entry(rule.pattern.clone())
-            .or_insert_with(|| rule_form(&rule.pattern, self.cwd, &self.unavailable))
+            .or_insert_with(|| rule_form(&rule.pattern, self.cwd, self.home, &self.unavailable))
             .clone();
         let fold = |text: &str| {
             if target.folds_case {
