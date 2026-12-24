@@ -45,6 +45,8 @@ struct Change {
     path: String,
     /// A file that still holds content: not a deletion, rename, copy or merge conflict.
     content: bool,
+    /// `HEAD` has this path, so its committed version decides whether it may be rewritten.
+    in_head: bool,
 }
 
 /// Commits leaked edits that are stale and valid and reports the rest. Either every change is
@@ -83,17 +85,21 @@ fn settle_locked(
     author: &GitCommitAuthor,
     now: SystemTime,
 ) -> Result<ParentState, String> {
-    let changes = changes(repo)?;
-    if changes.is_empty() {
+    let pending = changes(repo)?;
+    if pending.is_empty() {
         return Ok(ParentState::Clean);
     }
-    let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
-    if !changes.iter().all(|change| recoverable(repo, change, now)) {
+    let paths: Vec<String> = pending.iter().map(|change| change.path.clone()).collect();
+    if !pending.iter().all(|change| recoverable(repo, change, now)) {
         return Ok(ParentState::Dirty { paths });
     }
     let mut add = vec!["add", "--"];
     add.extend(paths.iter().map(String::as_str));
     git(repo, &add)?;
+    // Staging can cancel out: a staged edit that the file on disk had already undone.
+    if changes(repo)?.is_empty() {
+        return Ok(ParentState::Clean);
+    }
     match repo.commit_prepared(&paths, RECOVERY_MESSAGE, author) {
         Ok(_) => Ok(ParentState::Recovered { paths }),
         Err(error) => {
@@ -140,12 +146,15 @@ fn changes(repo: &GitMemoryRepo) -> Result<Vec<Change>, String> {
         changes.push(Change {
             path: path.to_owned(),
             content,
+            // Untracked and added paths are new; so is the destination of a rename or copy.
+            in_head: !moved && codes != "??" && !codes.contains('A'),
         });
         // A rename or copy is followed by the path it came from.
         if moved && let Some(from) = records.next() {
             changes.push(Change {
                 path: from.to_owned(),
                 content: false,
+                in_head: true,
             });
         }
     }
@@ -175,10 +184,13 @@ fn recoverable(repo: &GitMemoryRepo, change: &Change, now: SystemTime) -> bool {
     if !stale {
         return false;
     }
-    let locked = repo.show("HEAD", &change.path).is_ok_and(|committed| {
-        parse_memory_file(&committed)
-            .is_ok_and(|file| file.frontmatter.read_only.as_deref() == Some("true"))
-    });
+    // Fail closed: a committed version that cannot be read or parsed may be `read_only`.
+    let locked = change.in_head
+        && repo
+            .show("HEAD", &change.path)
+            .ok()
+            .and_then(|committed| parse_memory_file(&committed).ok())
+            .is_none_or(|file| file.frontmatter.read_only.as_deref() == Some("true"));
     !locked
         && std::fs::read_to_string(&target)
             .is_ok_and(|text| describe_frontmatter_violation(&text).is_none())

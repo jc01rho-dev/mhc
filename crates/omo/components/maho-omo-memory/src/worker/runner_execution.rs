@@ -73,7 +73,13 @@ pub async fn execute_reflection_run(
     )
     .map_err(|error| error.to_string())?;
     // The merge refuses a dirty repository only after the model has run, so settle it first.
-    if let Some(held_back) = settle_parent_repository(&input, &engine) {
+    if let Some(held_back) = settle_parent_repository(
+        engine.repo.clone(),
+        input.identity.paths.locks.clone(),
+        engine.author.clone(),
+    )
+    .await
+    {
         return Ok(ReflectionExecutionResult::Failed(held_back));
     }
     let worktree = match create(&engine.repo, input.run) {
@@ -234,24 +240,27 @@ pub async fn execute_reflection_run(
 }
 
 /// Commits leaked memory edits; returns the run's result when the repository cannot take a merge.
-fn settle_parent_repository(
-    input: &ReflectionExecutionInput<'_>,
-    engine: &crate::engine_session::MemoryEngineSession,
+/// Runs on a blocking thread: it waits for the writer lock and runs git.
+async fn settle_parent_repository(
+    repo: GitMemoryRepo,
+    locks: std::path::PathBuf,
+    author: memory_core::git::GitCommitAuthor,
 ) -> Option<ExecutionResult> {
     use memory_core::reflection::dirty_recovery::{ParentState, settle_parent};
-    let (outcome, reason, detail) = match settle_parent(
-        &engine.repo,
-        &input.identity.paths.locks,
-        &engine.author,
-        std::time::SystemTime::now(),
-    ) {
+    let settled = tokio::task::spawn_blocking(move || {
+        settle_parent(&repo, &locks, &author, std::time::SystemTime::now())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let (outcome, reason, detail) = match settled {
         Ok(ParentState::Clean | ParentState::Recovered { .. }) => return None,
         Ok(ParentState::Dirty { paths }) => (
             "parent_dirty",
             "integration_failed",
             format!("uncommitted memory edits: {}", paths.join(", ")),
         ),
-        Err(error) => ("failed", "spawn_failed", error),
+        // The lock or git failed before any child existed, so nothing failed to spawn.
+        Err(error) => ("failed", "integration_failed", error),
     };
     Some(ExecutionResult {
         outcome: outcome.into(),
@@ -601,5 +610,28 @@ mod tests {
         assert_eq!(result.outcome, "parent_dirty");
         assert_eq!(launched.get(), 0);
         assert!(!identity.paths.reflection.join("runs/run").exists());
+    }
+    #[tokio::test]
+    async fn a_repository_that_cannot_be_read_is_not_reported_as_a_spawn_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &paths,
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::write(engine.repo.dir.join(".git/index"), "not an index").unwrap();
+
+        let result = settle_parent_repository(
+            engine.repo.clone(),
+            paths.locks.clone(),
+            engine.author.clone(),
+        )
+        .await
+        .expect("held back");
+
+        assert_eq!(result.outcome, "failed");
+        assert_eq!(result.reason.as_deref(), Some("integration_failed"));
     }
 }
