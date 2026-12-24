@@ -142,12 +142,11 @@ fn read_phased_field(value: Option<&Value>, field: &str, notes: &mut Vec<String>
     {
         return TodoReadField::Absent;
     }
-    let mut candidate = value.clone();
-    if let Value::String(text) = &candidate
-        && let Some(parsed) = parse_json_text(text)
-    {
-        candidate = parsed;
-    }
+    // The parsed text only tells the shape: the decoders read the field as sent, and note what they decoded.
+    let candidate = value
+        .as_str()
+        .and_then(parse_json_text)
+        .unwrap_or_else(|| value.clone());
     if let Some(array) = candidate.as_array()
         && array.iter().any(is_phase_record)
     {
@@ -156,10 +155,13 @@ fn read_phased_field(value: Option<&Value>, field: &str, notes: &mut Vec<String>
                 reason: format!("\"{field}\" mixes task texts with phase entries."),
             };
         }
-        return from_list_decode(decode_phase_list(&candidate, field, notes));
+        return from_list_decode(decode_phase_list(value, field, notes));
     }
     if candidate.is_object() {
         if is_phase_record(&candidate) {
+            if value.is_string() {
+                notes.push(format!("**DECODED JSON \"{field}\" STRING.**"));
+            }
             let single = Value::Array(vec![candidate.clone()]);
             return from_list_decode(decode_phase_list(&single, field, notes));
         }
@@ -167,10 +169,10 @@ fn read_phased_field(value: Option<&Value>, field: &str, notes: &mut Vec<String>
             && record.len() == 1
             && record.contains_key("list")
         {
-            return from_list_decode(decode_phase_list(&candidate, field, notes));
+            return from_list_decode(decode_phase_list(value, field, notes));
         }
     }
-    match decode_text_list(Some(&candidate), field, notes) {
+    match decode_text_list(Some(value), field, notes) {
         DecodedTexts::Texts { texts, .. } => TodoReadField::Texts {
             texts,
             from_array: candidate.is_array(),
@@ -220,6 +222,16 @@ fn is_blank_string(value: Option<&Value>) -> bool {
     value
         .and_then(Value::as_str)
         .is_some_and(|text| js_trim(text).is_empty())
+}
+
+/// A blank `task`, or a `task` array that holds nothing but blanks.
+fn is_blank_task(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Array(entries)) => {
+            !entries.is_empty() && entries.iter().all(|entry| is_blank_string(Some(entry)))
+        }
+        other => is_blank_string(other),
+    }
 }
 
 pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
@@ -298,8 +310,7 @@ pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
             || !texts_of_field(&items).is_empty()
             || !texts_of_field(&list).is_empty()
             || !texts_of_field(&init_alias).is_empty()
-            || !texts_of_field(&append_alias).is_empty()
-            || matches!(&list, TodoReadField::Empty | TodoReadField::Taskless);
+            || !texts_of_field(&append_alias).is_empty();
         let needs_target = matches!(
             candidate,
             TodoOperation::Rm | TodoOperation::Done | TodoOperation::Drop | TodoOperation::Start
@@ -344,7 +355,7 @@ pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
         op_issue,
         phase,
         phase_issue,
-        blank_task: is_blank_string(raw_task_value),
+        blank_task: is_blank_task(raw_task_value),
         blank_phase: is_blank_string(raw_phase_value),
         task,
         items,

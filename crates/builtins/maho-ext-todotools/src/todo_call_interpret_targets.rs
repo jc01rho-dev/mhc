@@ -3,7 +3,7 @@ use crate::todo_call_command::{
     RecoveryCall, TodoCommand, TodoDecision, refuse_decision, run_decision,
 };
 use crate::todo_call_decode::json_quote;
-use crate::todo_call_read::TodoCallRead;
+use crate::todo_call_read::{TodoCallRead, TodoReadField};
 use crate::todo_call_targets::{
     AllTargets, PhaseOp, TargetOp, collect_targets, field_has_data, resolve_all_texts,
     resolve_phase_name, resolve_task_text,
@@ -48,12 +48,39 @@ impl StatusOp {
     }
 }
 
+/// Why a target the call did send cannot be read.
+///
+/// SAFETY-DIVERGENCE(senpi `todo-call-interpret-targets.ts`): upstream reads such a call as one without a target,
+/// so `rm` clears the list and `done`/`drop` close the current task.
+fn unreadable_target(read: &TodoCallRead, texts: &[String]) -> Option<String> {
+    let invalid = |field: &TodoReadField| match field {
+        TodoReadField::Invalid { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    if let Some(reason) = invalid(&read.task) {
+        return Some(reason);
+    }
+    if !texts.is_empty() {
+        return None;
+    }
+    invalid(&read.items)
+        .or_else(|| invalid(&read.list))
+        .or_else(|| read.alias.as_ref().and_then(|alias| invalid(&alias.value)))
+        .or_else(|| {
+            let issue = read.alias_issue.as_ref()?;
+            Some(format!("the call names no target: {issue}"))
+        })
+}
+
 pub fn interpret_start(
     read: &TodoCallRead,
     current: &[TodoPhase],
     notes: &mut Vec<String>,
 ) -> TodoDecision {
     let collected = collect_targets(read, notes, "start");
+    if let Some(reason) = unreadable_target(read, &collected.texts) {
+        return refuse_decision(reason, vec![RecoveryCall::View]);
+    }
     if collected.texts.is_empty() {
         let reason = if read.phase.is_some() || read.phase_issue.is_some() {
             "start takes one task; \"phase\" alone cannot start a task. Pass the task text in \"task\"."
@@ -102,6 +129,9 @@ pub fn interpret_status(
     notes: &mut Vec<String>,
 ) -> TodoDecision {
     let collected = collect_targets(read, notes, op.as_str());
+    if let Some(reason) = unreadable_target(read, &collected.texts) {
+        return refuse_decision(reason, vec![RecoveryCall::View]);
+    }
     if !collected.texts.is_empty() {
         match resolve_all_texts(current, &collected.texts, op.target(), notes) {
             AllTargets::Failed { failure, recovery } => {
@@ -158,6 +188,9 @@ pub fn interpret_rm(
     notes: &mut Vec<String>,
 ) -> TodoDecision {
     let collected = collect_targets(read, notes, "rm");
+    if let Some(reason) = unreadable_target(read, &collected.texts) {
+        return refuse_decision(reason, vec![RecoveryCall::View]);
+    }
     if !collected.texts.is_empty() {
         match resolve_all_texts(current, &collected.texts, TargetOp::Rm, notes) {
             AllTargets::Failed { failure, recovery } => {
@@ -188,6 +221,12 @@ pub fn interpret_rm(
             format!(
                 "rm got a blank \"{blank_field}\" and no other target; nothing was removed. Name the task or phase to remove, or send rm with no target to clear the whole list."
             ),
+            vec![RecoveryCall::View, RecoveryCall::RmAll],
+        );
+    }
+    if matches!(&read.list, TodoReadField::Taskless) {
+        return refuse_decision(
+            "rm got a \"list\" without tasks; nothing was removed. Name the task or phase to remove, or send rm with no target to clear the whole list.",
             vec![RecoveryCall::View, RecoveryCall::RmAll],
         );
     }

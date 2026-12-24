@@ -200,7 +200,7 @@ pub fn interpret_init(
         let phases = canonicalize_phases(list_phases, notes, "list");
         return run_decision(TodoCommand::Init { phases }, notes.clone());
     }
-    if items_phases.is_some() && alias_value.is_some_and(field_has_data) {
+    if field_has_data(&read.items) && alias_value.is_some_and(field_has_data) {
         return refuse_decision(
             "\"init\" received tasks in both \"items\" and an items alias; use one.",
             vec![RecoveryCall::View],
@@ -211,20 +211,8 @@ pub fn interpret_init(
         .clone()
         .unwrap_or_else(|| DEFAULT_INIT_PHASE.to_owned());
     if let Some(items_phases) = items_phases {
-        let mut extras: Vec<&str> = Vec::new();
         if field_has_data(&read.task) {
-            extras.push("task");
-        }
-        if let Some(alias) = &read.alias
-            && field_has_data(&alias.value)
-        {
-            extras.push(alias.name.as_str());
-        }
-        if !extras.is_empty() {
-            notes.push(format!(
-                "**IGNORED STRAY {} ON init: USED \"items\" PHASES.**",
-                extras.join(", ")
-            ));
+            notes.push("**IGNORED STRAY task ON init: USED \"items\" PHASES.**".to_owned());
         }
         notes.push("**READ \"items\" PHASE RECORDS AS PHASES. PASS \"list\".**".to_owned());
         let phases = canonicalize_phases(items_phases, notes, "items");
@@ -250,12 +238,6 @@ pub fn interpret_init(
         ));
         let phases = canonicalize_phases(alias_phases, notes, "alias");
         return run_decision(TodoCommand::Init { phases }, notes.clone());
-    }
-    if items_texts.is_some() && alias_texts.is_some() {
-        return refuse_decision(
-            "\"init\" received tasks in both \"items\" and an items alias; use one.",
-            vec![RecoveryCall::View],
-        );
     }
     let flat_source: Option<&str> = if items_texts.is_some() {
         Some("items")
@@ -320,7 +302,7 @@ pub fn interpret_init(
     }
     let entries = [TodoPhaseSpec {
         phase: phase_name,
-        items: unique_preserving_order(&flat_texts),
+        items: flat_texts,
     }];
     let phases = canonicalize_phases(&entries, notes, "init");
     run_decision(TodoCommand::Init { phases }, notes.clone())
@@ -384,8 +366,29 @@ pub fn interpret_append(
         TodoReadField::Texts { texts, .. } => Some(texts),
         _ => None,
     });
-    let phased = list_phases.or(items_phases).or(alias_phases);
-    if let Some(phased) = phased {
+    let alias_name = read
+        .alias
+        .as_ref()
+        .map_or("alias", |alias| alias.name.as_str());
+    let phased_fields: Vec<(&str, &Vec<TodoPhaseSpec>)> = [
+        ("list", list_phases),
+        ("items", items_phases),
+        (alias_name, alias_phases),
+    ]
+    .into_iter()
+    .filter_map(|(name, phases)| Some((name, phases?)))
+    .collect();
+    if phased_fields.len() > 1 {
+        let names: Vec<&str> = phased_fields.iter().map(|(name, _)| *name).collect();
+        return refuse_decision(
+            format!(
+                "\"append\" received phases in {}; use one.",
+                names.join(" and ")
+            ),
+            vec![RecoveryCall::View],
+        );
+    }
+    if let Some(&(phased_name, phased)) = phased_fields.first() {
         let mut flat_carriers: Vec<&str> = Vec::new();
         if items_texts.is_some() {
             flat_carriers.push("items");
@@ -394,11 +397,7 @@ pub fn interpret_append(
             flat_carriers.push("task");
         }
         if alias_texts.is_some() {
-            flat_carriers.push(
-                read.alias
-                    .as_ref()
-                    .map_or("alias", |alias| alias.name.as_str()),
-            );
+            flat_carriers.push(alias_name);
         }
         if !flat_carriers.is_empty() {
             return refuse_decision(
@@ -413,16 +412,15 @@ pub fn interpret_append(
             notes.push("**\"list\" READ AS PHASES FOR append. PASS \"items\".**".to_owned());
         } else if items_phases.is_some() {
             notes.push("**READ \"items\" PHASE RECORDS AS PHASES.**".to_owned());
-        } else if let Some(alias) = &read.alias {
+        } else {
             notes.push(format!(
-                "**\"{}\" READ AS PHASES ALIAS. PASS \"items\".**",
-                alias.name.as_str()
+                "**\"{alias_name}\" READ AS PHASES ALIAS. PASS \"items\".**"
             ));
         }
         if read.phase.is_some() {
-            notes.push(
-                "**IGNORED STRAY phase ON append: USED \"list\". PASS \"list\" ONLY.**".to_owned(),
-            );
+            notes.push(format!(
+                "**IGNORED STRAY phase ON append: USED \"{phased_name}\". PASS \"{phased_name}\" ONLY.**"
+            ));
         }
         let entries = collect_new_entry_items(phased, current);
         return run_decision(TodoCommand::Append { entries }, notes.clone());
@@ -436,12 +434,8 @@ pub fn interpret_append(
     let flat: Option<&Vec<String>> = if let Some(texts) = items_texts {
         Some(texts)
     } else if let Some(texts) = alias_texts {
-        let name = read
-            .alias
-            .as_ref()
-            .map_or("alias", |alias| alias.name.as_str());
         notes.push(format!(
-            "**\"{name}\" READ AS ITEMS ALIAS. PASS \"items\".**"
+            "**\"{alias_name}\" READ AS ITEMS ALIAS. PASS \"items\".**"
         ));
         Some(texts)
     } else if let Some(texts) = task_texts {
@@ -464,10 +458,15 @@ pub fn interpret_append(
             vec![RecoveryCall::View],
         );
     }
-    if task_texts.is_some() && items_texts.is_some() {
-        notes.push(
-            "**IGNORED STRAY task ON append: USED \"items\". PASS \"items\" ONLY.**".to_owned(),
-        );
+    if task_texts.is_some() && (items_texts.is_some() || alias_texts.is_some()) {
+        let used = if items_texts.is_some() {
+            "items"
+        } else {
+            alias_name
+        };
+        notes.push(format!(
+            "**IGNORED STRAY task ON append: USED \"{used}\". PASS \"{used}\" ONLY.**"
+        ));
     }
     let phase_name = read
         .phase

@@ -101,15 +101,6 @@ fn phase_label(entry: &Map<String, Value>) -> String {
 }
 
 fn decode_phase_entries(input: &[Value], field: &str, notes: &mut Vec<String>) -> DecodedPhaseList {
-    let mut used_names: HashSet<String> = HashSet::new();
-    for entry in input {
-        if is_phase_record(entry)
-            && let Some(Value::String(phase)) = entry.get("phase")
-            && !js_trim(phase).is_empty()
-        {
-            used_names.insert(phase.clone());
-        }
-    }
     let beside_phases = input.iter().any(is_phase_record);
     let mut pending: Vec<PendingPhase> = Vec::new();
     let mut strays = 0usize;
@@ -244,6 +235,11 @@ fn decode_phase_entries(input: &[Value], field: &str, notes: &mut Vec<String>) -
             reason: format!("\"{field}\" mixes task texts with nested phase entries in one phase."),
         };
     }
+    // Taken after nested phases moved to the top, so a default name never joins one of them.
+    let mut used_names: HashSet<String> = pending
+        .iter()
+        .filter_map(|entry| entry.phase.clone())
+        .collect();
     let mut phases: Vec<TodoPhaseSpec> = Vec::new();
     for pending_entry in pending {
         if pending_entry.items.is_empty() {

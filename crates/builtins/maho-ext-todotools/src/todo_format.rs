@@ -247,7 +247,8 @@ pub fn format_todo_summaries(
     }
     let (list, meta) = list_summary(phases, errors, read_only);
     let full = format!("{header}{list}");
-    let receipt = match meta {
+    // As for an empty list: errors and a view are never shortened.
+    let receipt = match meta.filter(|_| errors.is_empty() && !read_only) {
         Some(meta) => {
             let rewind = if meta.worked_ahead {
                 " (pointer rewound)"

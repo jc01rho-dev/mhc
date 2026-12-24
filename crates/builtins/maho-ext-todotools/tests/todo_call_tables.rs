@@ -1926,3 +1926,126 @@ fn near_match_phases_and_rm_never_near_matches() {
         "{\"op\":\"rm\",\"task\":\"Ship config migration to service 24\"}"
     );
 }
+
+/// The rows below differ from senpi on purpose (TODO-UNREADABLE-TARGET in docs/divergences.md): each of these calls
+/// removed the list, closed the current task or dropped tasks without a word.
+#[test]
+fn an_unreadable_or_missing_target_never_falls_back_to_the_whole_list_or_the_current_task() {
+    for args in [
+        json!({"op": "rm", "task": 1}),
+        json!({"op": "rm", "task": {"id": 1}}),
+        json!({"op": "rm", "task": 1, "phase": "P1"}),
+        json!({"op": "rm", "task": [""]}),
+        json!({"op": "rm", "items": 3}),
+        json!({"op": "rm", "list": "not json"}),
+        json!({"op": "rm", "list": [{"phase": "P2", "items": []}]}),
+        json!({"op": "rm", "init": ["Deploy API"], "append": ["Write docs"]}),
+        json!({"op": "done", "task": 2}),
+        json!({"op": "drop", "task": {"id": 2}}),
+        json!({"op": "done", "list": "not json"}),
+        json!({"op": "start", "task": true}),
+        json!({"op": "rm!", "list": []}),
+        json!({"op": "drop!", "list": [], "task": "", "phase": "", "items": []}),
+        json!({"op": "done!", "list": [{"phase": "P1", "items": []}]}),
+        json!({"list": [{"phase": "P1", "items": []}], "items": ["Follow up"]}),
+        json!({"list": [], "items": ["Deploy API"]}),
+        json!({"op": "init", "items": ["A"], "init": [{"phase": "P1", "items": ["B"]}]}),
+        json!({
+            "op": "append",
+            "list": [{"phase": "P1", "items": ["A"]}],
+            "items": [{"phase": "P2", "items": ["B"]}],
+        }),
+    ] {
+        let TodoResolved::Refused { reason, recovery } = resolve_todo_call(&args, &open_list())
+        else {
+            panic!("{args} must be refused");
+        };
+        assert!(!reason.is_empty() && !recovery.is_empty(), "{args}");
+    }
+    assert!(matches!(
+        resolve_todo_call(&json!({"op": "rm", "task": 1}), &open_list()),
+        TodoResolved::Refused { reason, .. } if reason.contains("must hold task text")
+    ));
+}
+
+#[test]
+fn an_empty_list_beside_an_omitted_op_is_padding() {
+    for args in [
+        json!({"list": []}),
+        json!({"list": [], "items": [], "task": "", "phase": ""}),
+    ] {
+        let TodoResolved::Ran { op, phases, .. } = resolve_todo_call(&args, &open_list()) else {
+            panic!("{args} views the list");
+        };
+        assert_eq!((op, phases), (TodoOperation::View, open_list()), "{args}");
+    }
+    let TodoResolved::Ran { op, phases, .. } = resolve_todo_call(
+        &json!({"list": [], "items": ["Follow up"], "phase": "P2"}),
+        &open_list(),
+    ) else {
+        panic!("new items are appended");
+    };
+    assert_eq!(op, TodoOperation::Append);
+    assert_eq!(
+        phases[1],
+        ph("P2", &[("Ship release", PENDING), ("Follow up", PENDING)])
+    );
+    assert_eq!(phases[0], open_list()[0]);
+}
+
+#[test]
+fn a_near_match_needs_its_margin_over_every_other_task() {
+    let phases = list_of(&[
+        ("Deploy service 24", IN_PROGRESS),
+        ("Deploy service 35", PENDING),
+    ]);
+    let query = "Deploy service 25";
+    assert!(similarity("Deploy service 24", query) >= 0.9);
+    let runner_up = similarity("Deploy service 35", query);
+    assert!((0.7..0.9).contains(&runner_up), "{runner_up}");
+    assert_eq!(
+        match_task(
+            &phases,
+            query,
+            MatchOptions {
+                near: true,
+                near_open_only: false
+            }
+        ),
+        TaskMatch::AmbiguousNear {
+            candidates: vec!["Deploy service 24".into(), "Deploy service 35".into()],
+        }
+    );
+}
+
+#[test]
+fn json_text_in_items_is_noted_and_default_names_avoid_promoted_phases() {
+    let TodoResolved::Ran { notes, phases, .. } = resolve_todo_call(
+        &json!({"op": "append", "items": "[\"Follow up\"]"}),
+        &open_list(),
+    ) else {
+        panic!("a JSON array of tasks is read");
+    };
+    assert_eq!(phases[0].tasks[2].content, "Follow up");
+    assert!(
+        notes.contains(&"**DECODED JSON \"items\" STRING AS AN ARRAY.**".to_owned()),
+        "{notes:?}"
+    );
+
+    let TodoResolved::Ran { phases, .. } = resolve_todo_call(
+        &json!({"op": "init", "list": [
+            {"items": ["A"]},
+            {"phase": "Outer", "items": [{"phase": "Tasks", "items": ["B"]}]},
+        ]}),
+        &empty_list(),
+    ) else {
+        panic!("nested phases are promoted");
+    };
+    assert_eq!(
+        phases,
+        vec![
+            ph("Tasks 2", &[("A", IN_PROGRESS)]),
+            ph("Tasks", &[("B", PENDING)]),
+        ]
+    );
+}

@@ -492,6 +492,9 @@ pub fn render_raw_call_label(params: &serde_json::Value) -> String {
         let mut all = texts_of_field(&read.task);
         all.extend(texts_of_field(&read.items));
         all.extend(texts_of_field(&read.list));
+        if let Some(alias) = &read.alias {
+            all.extend(texts_of_field(&alias.value));
+        }
         all
     };
     match op {
@@ -522,15 +525,13 @@ pub fn render_raw_call_label(params: &serde_json::Value) -> String {
                 .or_else(|| read.phase.clone())
                 .unwrap_or_default();
             let clean = crate::todo_format::sanitize_todo_text(&target);
-            format!(
-                "todo {}: {}",
-                crate::todo_call_decode::operation_name(op),
-                if clean.is_empty() {
-                    "(missing target)".to_owned()
-                } else {
-                    clean
-                }
-            )
+            let name = crate::todo_call_decode::operation_name(op);
+            match (clean.is_empty(), op) {
+                (false, _) => format!("todo {name}: {clean}"),
+                (true, TodoOperation::Start) => format!("todo {name}: (missing target)"),
+                // Without a target these act on the current task.
+                (true, _) => format!("todo {name}"),
+            }
         }
         TodoOperation::Rm => {
             let target = texts
@@ -1662,6 +1663,19 @@ mod tests {
             render_raw_call_label(&serde_json::json!({"op":"done","task":"","phase":"Setup"})),
             "todo done: Setup"
         );
+        for (raw, label) in [
+            (serde_json::json!({"op":"done"}), "todo done"),
+            (
+                serde_json::json!({"op":"start"}),
+                "todo start: (missing target)",
+            ),
+            (
+                serde_json::json!({"op":"init","init":["Plan"]}),
+                "todo init (1 phase, 1 task)",
+            ),
+        ] {
+            assert_eq!(render_raw_call_label(&raw), label, "{raw}");
+        }
         assert_eq!(
             render_raw_call_label(&serde_json::json!({"op":"init","list":[],"items":["Work"]})),
             "todo init (1 phase, 1 task)"

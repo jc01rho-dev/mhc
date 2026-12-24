@@ -158,20 +158,20 @@ enum NearDecision {
     Missing,
 }
 
+/// SAFETY-DIVERGENCE(senpi `todo-near-match.ts`): upstream measures the margin only against candidates that also
+/// reach the threshold, so of two tasks that differ in a number the closer one is changed without a word.
 fn near_decision(candidates: &[String], query: &str) -> NearDecision {
-    let mut ranked: Vec<(String, f64)> = Vec::new();
-    for candidate in candidates {
-        let score = similarity(candidate, query);
-        if score >= NEAR_THRESHOLD {
-            ranked.push((candidate.clone(), score));
-        }
-    }
-    ranked.sort_by(|left, right| right.1.partial_cmp(&left.1).unwrap_or(Ordering::Equal));
-    let Some((_, best_score)) = ranked.first() else {
+    let mut scores: Vec<f64> = candidates
+        .iter()
+        .map(|candidate| similarity(candidate, query))
+        .collect();
+    scores.sort_by(|left, right| right.partial_cmp(left).unwrap_or(Ordering::Equal));
+    let best_score = scores.first().copied().unwrap_or(0.0);
+    if best_score < NEAR_THRESHOLD {
         return NearDecision::Missing;
-    };
-    let runner_up_score = ranked.get(1).map_or(0.0, |(_, score)| *score);
-    if *best_score - runner_up_score >= NEAR_MARGIN {
+    }
+    let runner_up_score = scores.get(1).copied().unwrap_or(0.0);
+    if best_score - runner_up_score >= NEAR_MARGIN {
         NearDecision::Near
     } else {
         NearDecision::AmbiguousNear

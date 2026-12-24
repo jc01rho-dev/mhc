@@ -30,9 +30,17 @@ fn infer_operation(
         ));
     }
     match &read.list {
-        TodoReadField::Phases { .. } | TodoReadField::Empty | TodoReadField::Taskless => {
+        TodoReadField::Phases { .. } => {
             notes.push("**OP OMITTED: READ AS init. PASS op.**".to_owned());
             return Ok(TodoOperation::Init);
+        }
+        // SAFETY-DIVERGENCE(senpi `todo-call-interpret.ts`): upstream reads a list without tasks as init too,
+        // which drops the current list. An empty `list` is serializer padding here, so the other fields decide.
+        TodoReadField::Taskless => {
+            return Err(refuse_decision(
+                "Missing \"op\" and \"list\" has no tasks. Pass \"op\" explicitly.",
+                vec![RecoveryCall::View],
+            ));
         }
         TodoReadField::Invalid { reason } => {
             return Err(refuse_decision(reason.clone(), vec![RecoveryCall::View]));
