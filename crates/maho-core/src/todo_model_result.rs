@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "camelCase")]
 pub struct TodoReceipt {
     pub source_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_length: Option<usize>,
     pub text: String,
 }
 
@@ -21,14 +23,51 @@ fn digest(text: &str) -> String {
 pub fn todo_receipt(source: &str, text: String) -> TodoReceipt {
     TodoReceipt {
         source_hash: digest(source),
+        source_length: Some(source.encode_utf16().count()),
         text,
     }
 }
 
-/// Only project the exact built-in result. Context edits and hook replacements take precedence.
+/// The prefix of `text` spanning exactly `length` UTF-16 code units (JavaScript `slice(0, n)`).
+fn utf16_prefix(text: &str, length: usize) -> Option<&str> {
+    let mut units = 0usize;
+    for (index, character) in text.char_indices() {
+        if units == length {
+            return Some(&text[..index]);
+        }
+        if units > length {
+            return None;
+        }
+        units += character.len_utf16();
+    }
+    (units == length).then_some(text)
+}
+
+/// The suffix of `text` after `start` UTF-16 code units (JavaScript `slice(n)`).
+fn utf16_suffix(text: &str, start: usize) -> String {
+    let mut units = 0usize;
+    for (index, character) in text.char_indices() {
+        if units >= start {
+            return text[index..].to_owned();
+        }
+        units += character.len_utf16();
+    }
+    String::new()
+}
+
+/// Only project the exact built-in result. Context edits and hook replacements take precedence;
+/// a hook suffix appended verbatim after the built-in result is preserved after the receipt.
 pub fn project_todo_result(mut message: Value) -> Value {
-    if let Some(text) = value_receipt_text(&message).map(str::to_owned) {
-        message["content"][0]["text"] = Value::String(text);
+    let Some(replacement) = value_receipt_replacement(&message) else {
+        return message;
+    };
+    if let Some(first) = message
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        first.insert("text".to_owned(), Value::String(replacement));
     }
     message
 }
@@ -38,33 +77,36 @@ pub fn project_typed_todo_result(result: &mut ToolResultMessage) {
     if result.tool_name != "todo" || result.is_error {
         return;
     }
-    let ([ContentBlock::Text(block)], Some(details)) =
-        (result.content.as_mut_slice(), result.details.as_ref())
-    else {
+    let Some(first) = result.content.first_mut() else {
         return;
     };
-    if let Some(text) = receipt_text(&block.text, details) {
-        block.text = text.to_owned();
+    let ContentBlock::Text(block) = first else {
+        return;
+    };
+    let Some(details) = result.details.as_ref() else {
+        return;
+    };
+    if let Some(text) = receipt_replacement(&block.text, details) {
+        block.text = text;
     }
 }
 
-fn value_receipt_text(message: &Value) -> Option<&str> {
+fn value_receipt_replacement(message: &Value) -> Option<String> {
     if message.get("toolName").and_then(Value::as_str) != Some("todo")
         || message.get("isError").and_then(Value::as_bool) == Some(true)
     {
         return None;
     }
-    let [block] = message.get("content")?.as_array()?.as_slice() else {
-        return None;
-    };
+    let content = message.get("content")?.as_array()?;
+    let block = content.first()?;
     if block.get("type").and_then(Value::as_str) != Some("text") {
         return None;
     }
-    receipt_text(block.get("text")?.as_str()?, message.get("details")?)
+    receipt_replacement(block.get("text")?.as_str()?, message.get("details")?)
 }
 
-/// The receipt in `details` that stands in for `text`, when a mutation wrote both.
-fn receipt_text<'a>(text: &str, details: &'a Value) -> Option<&'a str> {
+/// The first content block's replacement text when `details` carries a receipt for `text`.
+fn receipt_replacement(text: &str, details: &Value) -> Option<String> {
     if matches!(
         details.get("op").and_then(Value::as_str),
         None | Some("" | "view")
@@ -72,11 +114,28 @@ fn receipt_text<'a>(text: &str, details: &'a Value) -> Option<&'a str> {
         return None;
     }
     let receipt = details.get("todoReceipt")?;
-    let receipt_text = receipt.get("text")?.as_str()?;
-    if receipt.get("sourceHash").and_then(Value::as_str) != Some(digest(text).as_str()) {
+    if !receipt.is_object() {
         return None;
     }
-    Some(receipt_text)
+    let receipt_text = receipt.get("text")?.as_str()?;
+    let source_hash = receipt.get("sourceHash")?.as_str()?;
+    if source_hash == digest(text) {
+        return Some(receipt_text.to_owned());
+    }
+    if let Some(source_length) = receipt.get("sourceLength").and_then(Value::as_u64) {
+        let source_length = usize::try_from(source_length).ok()?;
+        let block_length = text.encode_utf16().count();
+        if block_length > source_length
+            && let Some(prefix) = utf16_prefix(text, source_length)
+            && source_hash == digest(prefix)
+        {
+            return Some(format!(
+                "{receipt_text}{}",
+                utf16_suffix(text, source_length)
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -84,18 +143,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn projects_only_an_intact_successful_mutation_result() {
-        let receipt = todo_receipt("full list", "receipt".to_owned());
-        let message = json!({
+    fn message_with_receipt(text: &str, content: Value) -> Value {
+        let receipt = todo_receipt(text, "receipt".to_owned());
+        json!({
             "role": "toolResult",
             "toolCallId": "call-1",
             "toolName": "todo",
-            "content": [{"type": "text", "text": "full list"}],
+            "content": content,
             "details": {"op": "done", "phases": [], "storage": "session", "todoReceipt": receipt},
             "isError": false,
             "timestamp": 1,
-        });
+        })
+    }
+
+    #[test]
+    fn projects_only_an_intact_successful_mutation_result() {
+        let message =
+            message_with_receipt("full list", json!([{"type": "text", "text": "full list"}]));
         let projected = project_todo_result(message.clone());
         assert_eq!(projected["content"][0]["text"], "receipt");
         assert_eq!(projected["details"], message["details"]);
@@ -108,13 +172,70 @@ mod tests {
         viewed["details"]["op"] = json!("view");
         let mut other_tool = message.clone();
         other_tool["toolName"] = json!("read");
-        let mut two_blocks = message.clone();
-        two_blocks["content"] = json!([
-            {"type": "text", "text": "full list"},
-            {"type": "text", "text": "more"}
-        ]);
-        for unchanged in [edited, failed, viewed, other_tool, two_blocks] {
+        let mut empty = message.clone();
+        empty["content"] = json!([]);
+        for unchanged in [edited, failed, viewed, other_tool, empty] {
             assert_eq!(project_todo_result(unchanged.clone()), unchanged);
         }
+    }
+
+    #[test]
+    fn preserves_appended_content_blocks() {
+        let original = json!([
+            {"type": "text", "text": "full list"},
+            {"type": "text", "text": "<system-reminder>\nkeep block\n</system-reminder>"}
+        ]);
+        let message = message_with_receipt("full list", original.clone());
+        let projected = project_todo_result(message);
+        assert_eq!(projected["content"][0]["text"], "receipt");
+        assert_eq!(
+            projected["content"][1],
+            json!({"type": "text", "text": "<system-reminder>\nkeep block\n</system-reminder>"})
+        );
+        assert_eq!(projected["content"].as_array().unwrap().len(), 2);
+
+        let mut typed: ToolResultMessage =
+            serde_json::from_value(message_with_receipt("full list", original)).unwrap();
+        project_typed_todo_result(&mut typed);
+        assert_eq!(typed.content.len(), 2);
+        let ContentBlock::Text(first) = &typed.content[0] else {
+            panic!("first block is text");
+        };
+        assert_eq!(first.text, "receipt");
+        let ContentBlock::Text(second) = &typed.content[1] else {
+            panic!("second block is text");
+        };
+        assert_eq!(
+            second.text,
+            "<system-reminder>\nkeep block\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn preserves_a_hook_suffix_appended_to_the_result_text() {
+        let source = "full list";
+        let appended = format!("{source}\n<system-reminder>\nkeep\n</system-reminder>");
+        let message = message_with_receipt(source, json!([{"type": "text", "text": appended}]));
+        let projected = project_todo_result(message.clone());
+        assert_eq!(
+            projected["content"][0]["text"],
+            "receipt\n<system-reminder>\nkeep\n</system-reminder>"
+        );
+
+        let mut typed: ToolResultMessage = serde_json::from_value(message).unwrap();
+        project_typed_todo_result(&mut typed);
+        let ContentBlock::Text(first) = &typed.content[0] else {
+            panic!("first block is text");
+        };
+        assert_eq!(
+            first.text,
+            "receipt\n<system-reminder>\nkeep\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn receipt_source_length_counts_javascript_code_units() {
+        let receipt = todo_receipt("a\u{1f600}b", "receipt".to_owned());
+        assert_eq!(receipt.source_length, Some(4));
     }
 }
