@@ -3508,15 +3508,21 @@ fn claude_5_6_catalog_rows_keep_the_adaptive_thinking_contract() {
             .as_ref()
             .map(|compat| compat.anthropic_messages());
         assert_eq!(
-            compat.and_then(|compat| compat.supports_strict_tools),
+            compat
+                .as_ref()
+                .and_then(|compat| compat.supports_strict_tools),
             Some(true)
         );
         assert_eq!(
-            compat.and_then(|compat| compat.force_adaptive_thinking),
+            compat
+                .as_ref()
+                .and_then(|compat| compat.force_adaptive_thinking),
             Some(true)
         );
         assert_eq!(
-            compat.and_then(|compat| compat.supports_disabled_thinking),
+            compat
+                .as_ref()
+                .and_then(|compat| compat.supports_disabled_thinking),
             Some(false)
         );
     }
