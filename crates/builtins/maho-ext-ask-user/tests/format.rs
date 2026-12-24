@@ -175,7 +175,7 @@ fn gate_questions() -> Vec<Question> {
         question("q2", "Deploy", "Deploy it now?"),
     ]
 }
-fn answered(id: &str, label: &str) -> QuestionAnswer {
+fn answered(label: &str) -> QuestionAnswer {
     QuestionAnswer {
         selected: vec![label.into()],
         text: None,
@@ -201,7 +201,7 @@ fn response(
 fn partial_answered() -> QuestionResponse {
     response(
         QuestionStatus::Answered,
-        BTreeMap::from([("q2".to_owned(), answered("q2", "Yes"))]),
+        BTreeMap::from([("q2".to_owned(), answered("Yes"))]),
         None,
         &["q1"],
         None,
@@ -210,7 +210,7 @@ fn partial_answered() -> QuestionResponse {
 fn partial_comment() -> QuestionResponse {
     response(
         QuestionStatus::CommentSubmitted,
-        BTreeMap::from([("q2".to_owned(), answered("q2", "Yes"))]),
+        BTreeMap::from([("q2".to_owned(), answered("Yes"))]),
         Some("go ahead with the second one"),
         &["q1"],
         None,
@@ -260,8 +260,8 @@ fn a_fully_answered_required_call_is_unchanged() {
     let response = response(
         QuestionStatus::Answered,
         BTreeMap::from([
-            ("q1".to_owned(), answered("q1", "Yes")),
-            ("q2".to_owned(), answered("q2", "No")),
+            ("q1".to_owned(), answered("Yes")),
+            ("q2".to_owned(), answered("No")),
         ]),
         None,
         &[],

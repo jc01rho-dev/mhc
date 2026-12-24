@@ -372,10 +372,7 @@ mod tests {
             io::Error::from_raw_os_error(20)
         )));
         assert!(!closed_with("/root/link", |_| Ok(())));
-        assert!(!closed_with("/root/link", |_| Err(io::Error::new(
-            io::ErrorKind::Other,
-            "EIO"
-        ))));
+        assert!(!closed_with("/root/link", |_| Err(io::Error::other("EIO"))));
     }
 
     #[cfg(unix)]
