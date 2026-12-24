@@ -316,10 +316,10 @@ fn small_helpers() {
 /// Runs [`rename_over_with`] from `new` to `target` while `codes` are returned first. Gives the
 /// result, the waits and what `target` holds afterwards.
 fn rename_with_codes(windows: bool, codes: &[i32]) -> (io::Result<()>, Vec<Duration>, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create rename fixture");
     let (from, target) = (dir.path().join("new"), dir.path().join("target"));
-    std::fs::write(&from, "new").unwrap();
-    std::fs::write(&target, "old").unwrap();
+    std::fs::write(&from, "new").expect("write the new file");
+    std::fs::write(&target, "old").expect("write the old target");
     let mut codes = codes.iter();
     let mut waits = Vec::new();
     let result = rename_over_with(
@@ -333,7 +333,11 @@ fn rename_with_codes(windows: bool, codes: &[i32]) -> (io::Result<()>, Vec<Durat
         },
         |wait| waits.push(wait),
     );
-    (result, waits, std::fs::read_to_string(&target).unwrap())
+    (
+        result,
+        waits,
+        std::fs::read_to_string(&target).expect("read the target"),
+    )
 }
 
 #[test]
