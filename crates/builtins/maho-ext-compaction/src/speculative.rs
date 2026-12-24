@@ -483,7 +483,6 @@ async fn run_extension_compaction_with_body(
     );
     let mut overflow_attempts = 0;
     let mut reasoning_retry_spent = false;
-    let mut append_only_validation_retry_spent = false;
     loop {
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
             return Ok(None);
@@ -602,7 +601,8 @@ async fn run_extension_compaction_with_body(
                 response.stop_reason
             )));
         }
-        if append_only && !append_only_validation_retry_spent {
+        // One corrected answer at most: whatever the retry returns is what the log takes.
+        if append_only {
             let source_text = serialize_conversation(&maho_core::messages::convert_to_llm(
                 source_messages.clone(),
             ));
@@ -618,7 +618,6 @@ async fn run_extension_compaction_with_body(
                 .unwrap_or_default();
             let parsed = parse_chunk_answer(&text, &source_text, previous_seq, &known_ids);
             if parsed.slots.is_none() {
-                append_only_validation_retry_spent = true;
                 let remaining = total_ms - started.elapsed().as_secs_f64() * 1000.;
                 if remaining <= 0. {
                     return Err(SummaryGenerationError::TotalBudget);

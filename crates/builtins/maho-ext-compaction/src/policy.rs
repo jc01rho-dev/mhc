@@ -183,9 +183,7 @@ pub fn should_trigger_append_only(input: &AppendOnlyTriggerInput) -> Option<Appe
     if input.manual {
         return Some(AppendOnlyTrigger::Manual);
     }
-    let Some(tokens) = input.tokens else {
-        return None;
-    };
+    let tokens = input.tokens?;
     if input.context_window <= 0.0 || input.active_turn {
         return None;
     }
