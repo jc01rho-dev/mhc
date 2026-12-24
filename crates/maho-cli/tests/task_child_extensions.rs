@@ -19,7 +19,8 @@ use maho_core::agent_session::AgentSession;
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
 use maho_core::session_manager::SessionManager;
 use maho_core::settings_manager::SettingsManager;
-use senpi_task::runners::in_process::child_handle::ChildSession;
+use senpi_task::runners::RunnerOutcome;
+use senpi_task::runners::in_process::child_handle::{ChildSession, InProcessChildHandle};
 use senpi_task::runners::in_process::child_options::{
     ChildResourceLoader, ChildSessionOptions, build_child_session_options,
 };
@@ -46,6 +47,13 @@ impl Machine {
         let root = tempfile::tempdir().expect("root");
         std::fs::create_dir_all(root.path().join("work")).expect("work");
         std::fs::create_dir_all(root.path().join("agent")).expect("agent");
+        // An eval cell still running after one second detaches instead of holding its turn for the default minute.
+        std::fs::create_dir_all(root.path().join("work/.omo")).expect("project settings");
+        std::fs::write(
+            root.path().join("work/.omo/codemode.json"),
+            r#"{"languages":{"js":true},"cellTimeoutSeconds":1,"foregroundWindowSeconds":1}"#,
+        )
+        .expect("codemode settings");
         let provider = faux_provider(Default::default()).expect("faux provider");
         let mut runtime = maho_core::model_runtime::ModelRuntime::create_sync(
             maho_core::model_runtime::CreateModelRuntimeOptions {
@@ -128,7 +136,7 @@ impl Machine {
     async fn parent(&self, settings: serde_json::Value) -> Arc<AgentSession> {
         let settings = SettingsManager::in_memory(
             settings.as_object().expect("settings object").clone(),
-            false,
+            true,
         );
         let extensions = task_child_factories(Arc::new(OnceLock::new()), &settings, None, false);
         let created = create_agent_session(CreateAgentSessionOptions {
@@ -200,23 +208,27 @@ fn tool<'a>(context: &'a Context, name: &str) -> &'a Tool {
         .unwrap_or_else(|| panic!("{name} missing from {:?}", tool_names(context)))
 }
 
+/// Runs blocking child work on its own thread, so a hang fails the test instead of the runtime's teardown.
+async fn on_thread<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, finished) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    match tokio::time::timeout(BOUND, finished).await {
+        Ok(result) => result.unwrap_or_else(|_| panic!("{what} panicked")),
+        Err(_) => panic!("{what} did not finish in time"),
+    }
+}
+
 async fn prompt(child: &Arc<dyn ChildSession>, text: &'static str) {
     let child = Arc::clone(child);
-    tokio::time::timeout(
-        BOUND,
-        tokio::task::spawn_blocking(move || child.prompt(text)),
-    )
-    .await
-    .expect("bounded child turn")
-    .expect("child worker")
-    .expect("child prompt");
+    on_thread("child turn", move || child.prompt(text))
+        .await
+        .expect("child prompt");
 }
 
 async fn dispose(child: Arc<dyn ChildSession>) {
-    tokio::time::timeout(BOUND, tokio::task::spawn_blocking(move || child.dispose()))
-        .await
-        .expect("bounded child teardown")
-        .expect("child teardown worker");
+    on_thread("child teardown", move || child.dispose()).await;
 }
 
 fn factory_ids(settings: serde_json::Value, bash_sandboxed: bool) -> Vec<String> {
@@ -362,6 +374,11 @@ async fn task_child_settings_copy_the_caller_but_never_its_fallback_policy() {
     assert_eq!(retry["modelFallback"], false);
     assert_eq!(retry["fallbackChains"], serde_json::json!({}));
     assert_eq!(retry["maxRetries"], 7);
+    // A child whose run ends with its context half full sends no request after its answer (omo#17785).
+    assert_eq!(
+        settings.get_value("compaction").expect("compaction")["idleCompactionEnabled"],
+        false
+    );
 }
 
 /// The facts and Kibitzer children build their sessions from `native_child_settings` and `minimal_resources`
@@ -380,4 +397,105 @@ async fn sessions_built_outside_the_task_child_factory_stay_extension_free() {
     let created = create_agent_session(options).await.expect("session");
     assert!(!created.session.extension_runner_bound().await);
     created.session.dispose().await;
+}
+
+/// A child starts work with `first_call`, ends its turn with a progress note, and answers `woken: true` once a
+/// request carries the text the work printed. The work reads the fifo `go`, which the test writes only after the
+/// child's turn has ended.
+#[cfg(unix)]
+async fn outcome_after_the_work_finishes(
+    tool: &str,
+    first_call: impl Fn(&str) -> serde_json::Value,
+) -> RunnerOutcome {
+    let name = tool.to_owned();
+    let arguments = Arc::new(OnceLock::<serde_json::Value>::new());
+    let first_arguments = Arc::clone(&arguments);
+    let machine = Machine::new(Arc::new(move |index, context| match index {
+        0 => call(
+            &name,
+            first_arguments.get().expect("first call arguments").clone(),
+        ),
+        1 => say("I started it and will report when it finishes"),
+        _ => {
+            let messages = serde_json::to_string(&context.messages).expect("messages");
+            say(&format!(
+                "woken: {}",
+                messages.contains("released-by-the-test")
+            ))
+        }
+    }));
+    let fifo = std::path::Path::new(&machine.cwd()).join("go");
+    arguments
+        .set(first_call(&fifo.to_string_lossy()))
+        .expect("first call arguments set once");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let parent = machine.parent(serde_json::json!({})).await;
+    let child = machine.child(machine.options(Some(vec![tool])), Some(&parent));
+    let (ended, mut turn_ended) = tokio::sync::mpsc::unbounded_channel();
+    let unsubscribe = child.subscribe(Arc::new(move |event| {
+        if event["type"] == "agent_end" {
+            let _ = ended.send(());
+        }
+    }));
+    let handle = InProcessChildHandle::start("st_wake", child, "start the work");
+    tokio::time::timeout(BOUND, turn_ended.recv())
+        .await
+        .expect("bounded first turn")
+        .expect("first turn end");
+    // Opening the fifo waits for the work to open its end, so nothing is lost if it is still starting.
+    on_thread("release", move || {
+        std::fs::write(&fifo, "released-by-the-test\n")
+    })
+    .await
+    .expect("release the work");
+    let waiting = Arc::clone(&handle);
+    let outcome = on_thread("child outcome", move || waiting.wait_for_idle()).await;
+    unsubscribe();
+    on_thread("child teardown", move || handle.dispose_handle()).await;
+    parent.dispose().await;
+    outcome
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_background_command_wakes_the_child_and_its_answer_is_the_outcome() {
+    let outcome = outcome_after_the_work_finishes(
+        "bash",
+        |fifo| serde_json::json!({"command":format!("cat {fifo}"),"run_in_background":true}),
+    )
+    .await;
+    assert_eq!(outcome, RunnerOutcome::completed("woken: true"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_line_wakes_the_child_and_its_answer_is_the_outcome() {
+    let outcome = outcome_after_the_work_finishes(
+        "monitor",
+        |fifo| serde_json::json!({"description":"the release","command":format!("cat {fifo}")}),
+    )
+    .await;
+    assert_eq!(outcome, RunnerOutcome::completed("woken: true"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_detached_eval_cell_wakes_the_child_and_its_answer_is_the_outcome() {
+    let outcome = outcome_after_the_work_finishes("eval", |fifo| {
+        serde_json::json!({
+            "language": "js",
+            "summary": "Wait for the release",
+            "code": format!(
+                "const {{ promisify }} = await import('node:util'); const {{ execFile }} = await import('node:child_process'); (await promisify(execFile)('cat', ['{fifo}'])).stdout"
+            ),
+            "on_timeout": "detach"
+        })
+    })
+    .await;
+    assert_eq!(outcome, RunnerOutcome::completed("woken: true"));
 }

@@ -740,6 +740,13 @@ impl ChildSession for NativeChild {
             if state.disposed {
                 return;
             }
+            // Parking disposes the session and everything its extensions run. A child that still runs a turn or
+            // owns background work keeps it, as upstream's resident child does.
+            if state.session.as_ref().is_some_and(|session| {
+                !session.is_idle() || pending_work_of(&session.wake_source_details()).is_some()
+            }) {
+                return;
+            }
             state.last_assistant_text = None;
             (state.session.take(), state.subscription.take())
         };
@@ -1041,6 +1048,9 @@ fn create_native_child_session(
         .map(super::task_runners::inherited_permission_flags)
         .unwrap_or_default();
     let starting = Arc::clone(&session);
+    // Bound as "print", so the child opens like the one-shot run it is: no forced first to-do call, no watchers.
+    // From its first run on it is "rpc", because in "print" a finished monitor or eval cell wakes no session
+    // (omo#17785).
     block_on_sync(executor.clone(), async move {
         // Process children start with `--no-ask-user`: only the parent asks the user.
         starting
@@ -1055,6 +1065,7 @@ fn create_native_child_session(
                 ..Default::default()
             })
             .await;
+        starting.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
         Ok(())
     })?;
     Ok(session)

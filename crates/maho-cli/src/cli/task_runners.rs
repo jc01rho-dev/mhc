@@ -457,6 +457,12 @@ pub fn task_child_settings(
     }
     let mut settings = SettingsManager::from_storage(Box::new(storage), project_trusted);
     settings.apply_overrides(&child_retry_overrides(retry));
+    // From its first run on the child is "rpc", where a run that ends with its context half full also prepares a
+    // summary: one more paid request, which a finished child does not need (omo#17785).
+    settings.apply_overrides(&serde_json::Map::from_iter([(
+        "compaction".to_owned(),
+        serde_json::json!({"idleCompactionEnabled": false}),
+    )]));
     settings
 }
 

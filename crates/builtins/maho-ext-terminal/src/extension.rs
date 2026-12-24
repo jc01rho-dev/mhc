@@ -1412,8 +1412,7 @@ impl TerminalExtension {
         let lifecycle_monitors = monitors.clone();
         let lifecycle_configuration = configuration.clone();
         let start_sender = sender.clone();
-        api.on(
-            EventKind::SessionStart,
+        let start_monitor_notifier: maho_ext_api::types::ExtensionHandler =
             Arc::new(move |_, ctx| {
                 let notifier = lifecycle_notifier.clone();
                 let monitors = lifecycle_monitors.clone();
@@ -1521,6 +1520,28 @@ impl TerminalExtension {
                         Some(delivery);
                     Ok(EventResult::None)
                 })
+            });
+        api.on(EventKind::SessionStart, start_monitor_notifier.clone());
+        // Upstream reads `ctx.mode` when a line arrives. An in-process task child starts as "print", where no
+        // monitor wakes the session, and is "rpc" from its first run on (omo#17785): its notifier starts there.
+        let run_notifier = notifier.clone();
+        api.on(
+            EventKind::AgentStart,
+            Arc::new(move |event, ctx| {
+                let started = run_notifier
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if started
+                    || matches!(
+                        ctx.mode,
+                        maho_ext_api::types::ExtensionMode::Print
+                            | maho_ext_api::types::ExtensionMode::Json
+                    )
+                {
+                    return Box::pin(async { Ok(EventResult::None) });
+                }
+                start_monitor_notifier(event, ctx)
             }),
         );
         let delivery_monitors = monitors.clone();
