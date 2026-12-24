@@ -257,8 +257,8 @@ mod tests {
 
     #[test]
     fn recovers_once_and_strips_only_the_pending_forced_choice() {
-        let model = model("gpt-5");
         let other = model("gpt-5-mini");
+        let model = model("gpt-5");
         let message = failure_message(Some("The stream was interrupted"));
         let mut recovery = ForcedToolChoiceRecovery::default();
         assert_eq!(
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn recovery_excludes_local_tool_call_usage_and_auth_failures() {
         let model = model("gpt-5");
-        let mut recovery = ForcedToolChoiceRecovery::default();
+        let recovery = ForcedToolChoiceRecovery::default();
         let mut local = failure_message(None);
         local.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
         assert_eq!(
