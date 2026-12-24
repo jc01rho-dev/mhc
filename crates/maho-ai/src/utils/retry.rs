@@ -1951,4 +1951,13 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn schema_enforcement_failed_is_classified_retryable() {
+        assert!(is_retryable_error_message("schema_enforcement_failed"));
+        assert_eq!(
+            classify_error_message("provider returned error: schema_enforcement_failed"),
+            ErrorMessageClass::Retryable
+        );
+    }
 }
