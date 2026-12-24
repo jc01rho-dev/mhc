@@ -15,10 +15,11 @@ use super::bm25::{
     recall_expansion_weights, recall_terms, tokenize_recall_text,
 };
 use super::corpus_derived::CorpusDerived;
+use super::excerpt::build_excerpt;
 use super::haystack::normalized_haystack;
 use super::provider::RecallDocument;
 use super::strategy::{RecallStrategy, choose_recall_strategy_with, has_cjk, haystack_cjk_share};
-use crate::search::query::{ParsedQuery, match_score_normalized, normalize_text, parse_query};
+use crate::search::query::{ParsedQuery, match_score_normalized, parse_query};
 
 /// One scored recall candidate; `score` is ascending (lower is better).
 #[derive(Debug, Clone, PartialEq)]
@@ -28,9 +29,6 @@ pub struct RecallCandidate {
     pub excerpt: String,
     pub score: f64,
 }
-
-/// Excerpt window length. Internal, deliberately not a config knob.
-const EXCERPT_CHARS: usize = 200;
 
 /// Reciprocal rank fusion constant (Cormack et al.); 60 is the customary value.
 const RRF_K: f64 = 60.0;
@@ -568,63 +566,6 @@ fn collect_query_terms(parsed_queries: &[ParsedQuery]) -> Vec<String> {
         }
     }
     terms
-}
-
-/// Excerpt centered on the first query-term match, or the body head when no term matches.
-fn build_excerpt(body: &str, term_lists: &[&[String]]) -> String {
-    let normalized = collapse_whitespace(body);
-    if normalized.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = normalized.chars().collect();
-    let lowered: Vec<char> = normalized.to_lowercase().chars().collect();
-
-    let mut match_index: Option<usize> = None;
-    let mut match_length = 0usize;
-    for list in term_lists {
-        if match_index.is_some() {
-            break;
-        }
-        for term in *list {
-            let needle = normalize_text(term);
-            if needle.is_empty() {
-                continue;
-            }
-            let needle_chars: Vec<char> = needle.chars().collect();
-            if let Some(index) = find_chars(&lowered, &needle_chars)
-                && match_index.is_none_or(|current| index < current)
-            {
-                match_index = Some(index);
-                match_length = needle_chars.len();
-            }
-        }
-    }
-
-    let Some(match_index) = match_index else {
-        return chars.iter().take(EXCERPT_CHARS).collect();
-    };
-
-    let half = EXCERPT_CHARS.saturating_sub(match_length) / 2;
-    let start = match_index.saturating_sub(half);
-    let end = (start + EXCERPT_CHARS).min(chars.len());
-    let clamped_start = end.saturating_sub(EXCERPT_CHARS);
-    chars[clamped_start..end]
-        .iter()
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn find_chars(haystack: &[char], needle: &[char]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    (0..=haystack.len() - needle.len())
-        .find(|&start| &haystack[start..start + needle.len()] == needle)
-}
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ pub mod bm25_store;
 pub mod bm25_terms_transfer;
 mod corpus_derived;
 pub mod english_stem;
+mod excerpt;
 pub mod gate;
 pub mod haystack;
 pub mod ledger;
