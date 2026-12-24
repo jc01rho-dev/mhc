@@ -1,4 +1,5 @@
 use crate::{
+    journal_wiring::BranchConversation,
     status_live::MemoryFooterUi,
     wiring_reflection_live::MemoryReflectionLiveWiring,
     wiring_runtime::MemoryRuntimeWiring,
@@ -248,29 +249,33 @@ fn register_settled_handler(
             let now = now.clone();
             let warn = warn.clone();
             Box::pin(async move {
-                let entries = context
-                    .session_manager
-                    .get_branch()
-                    .into_iter()
-                    .map(|entry| entry.data)
-                    .collect::<Vec<_>>();
                 let provenance = context.session_manager.fork_provenance();
                 let mut ui = NativeFooter::new(context.ui.clone());
                 let observer = maho_ext_api::current_settle_observer();
                 let signal = observer
                     .as_ref()
                     .map(maho_ext_api::SettleObserver::tool_signal);
+                let journals = {
+                    let mut locked = wiring.lock().await;
+                    if let Some(prov) = provenance {
+                        locked.record_provenance(context.session_manager.session_id(), prov);
+                    }
+                    locked.journals_session(context.session_manager.session_id())
+                };
+                // Read outside the wiring lock. A session bound in between journaled its branch in that bind.
+                let conversation = if journals {
+                    BranchConversation::read(context.session_manager.as_ref())
+                } else {
+                    BranchConversation::unread(context.session_manager.as_ref())
+                };
                 let mut locked = wiring.lock().await;
-                if let Some(prov) = provenance {
-                    locked.record_provenance(context.session_manager.session_id(), prov);
-                }
-                if let Some(observer) = observer.as_ref().filter(|_| !entries.is_empty()) {
+                if let Some(observer) = observer.as_ref().filter(|_| !conversation.is_empty()) {
                     observer.phase("onSettled.journal.reconcileSession")?;
                 }
                 locked
                     .on_settled_observed(
                         context.session_manager.session_id(),
-                        &entries,
+                        conversation,
                         &api,
                         now() as i64,
                         Some(&mut ui),
@@ -415,12 +420,12 @@ impl MemoryWiring {
                     let warn = journal_warn.clone();
                     let initial = initial.clone();
                     Box::pin(async move {
-                        let entries = context
-                            .session_manager
-                            .get_branch()
-                            .into_iter()
-                            .map(|entry| entry.data)
-                            .collect::<Vec<_>>();
+                        // A memory-write-denied bind journals nothing.
+                        let conversation = if identity.memory_write_denied {
+                            BranchConversation::default()
+                        } else {
+                            BranchConversation::read(context.session_manager.as_ref())
+                        };
                         let mut wiring = wiring.lock().await;
                         let mut ui = NativeFooter::new(context.ui.clone());
                         wiring
@@ -453,7 +458,7 @@ impl MemoryWiring {
                                 MemoryAfterBindInput {
                                     session_id: session,
                                     identity,
-                                    entries: &entries,
+                                    conversation,
                                     now_ms: now() as i64,
                                 },
                                 Some(&mut ui),
@@ -688,10 +693,10 @@ impl MemoryWiring {
         // by a turn end (#12355). A holder that dies after it is only recoverable from a later turn,
         // which is what `recover_stale_holder_after_turn` does.
         self.start_session_reconcile(input.session_id, reconcile);
-        if !input.entries.is_empty() {
+        if !input.conversation.is_empty() {
             self.runtime
                 .journal_wiring_for(&input.identity)
-                .reconcile_session(Some(input.session_id), input.entries, warn)
+                .reconcile_session(Some(input.session_id), input.conversation, warn)
                 .map_err(|error| error.to_string())?;
         }
         self.runtime
@@ -1029,7 +1034,13 @@ impl MemoryWiring {
         ui: Option<&mut dyn MemoryFooterUi>,
         warn: impl FnOnce(&str, &memory_core::journal::store::JournalError),
     ) -> Result<(), String> {
-        self.on_settled_observed(session, entries, api, now, ui, None, warn)
+        self.on_settled_observed(session, entries.into(), api, now, ui, None, warn)
+    }
+    /// Whether a settle of `session` journals its messages.
+    fn journals_session(&self, session: &str) -> bool {
+        self.runtime
+            .resolve_context(session)
+            .is_some_and(|identity| !identity.memory_write_denied)
     }
     /// Settle-time wiring under a settle observer's signal: journal reconcile, facts enqueue,
     /// stale-holder recovery and the status sync stop once it aborts, and each later step is skipped
@@ -1038,7 +1049,7 @@ impl MemoryWiring {
     pub fn on_settled_observed(
         &mut self,
         session: &str,
-        entries: &[serde_json::Value],
+        conversation: BranchConversation,
         api: &maho_ext_api::ExtensionApi,
         now: i64,
         ui: Option<&mut dyn MemoryFooterUi>,
@@ -1062,10 +1073,10 @@ impl MemoryWiring {
         // or is aborted must not skip it (#15915, upstream `finally` checkAfterSettle parity).
         let settle_result = (|| -> Result<(), String> {
             self.recover_stale_holder_after_turn_observed(session, &identity, signal)?;
-            if !entries.is_empty() && !identity.memory_write_denied {
+            if !conversation.is_empty() && !identity.memory_write_denied {
                 self.runtime
                     .journal_wiring_for(&identity)
-                    .reconcile_session_with_signal(Some(session), entries, signal, warn)
+                    .reconcile_session_with_signal(Some(session), conversation, signal, warn)
                     .map_err(|error| error.to_string())?;
                 throw_if_aborted(signal)?;
                 if !still_bound(self) {
@@ -1535,7 +1546,7 @@ mod tests {
                 MemoryAfterBindInput {
                     session_id: "session",
                     identity,
-                    entries: &entries,
+                    conversation: (&entries).into(),
                     now_ms: 0,
                 },
                 None,
@@ -1721,7 +1732,7 @@ mod tests {
         // When
         let result = wiring.on_settled_observed(
             "session",
-            &settle_entries(),
+            (&settle_entries()).into(),
             &api,
             0,
             None,
@@ -1754,7 +1765,7 @@ mod tests {
         // When
         let result = wiring.on_settled_observed(
             "session",
-            &settle_entries(),
+            (&settle_entries()).into(),
             &api,
             0,
             None,
@@ -1917,6 +1928,79 @@ mod tests {
         assert!(transcripts.exists());
         assert_eq!(observer.hook_label(), "onSettled.journal.reconcileSession");
     }
+    /// A session whose messages may be counted but not read.
+    struct UnreadBranch;
+    impl maho_ext_api::ToolSessionManager for UnreadBranch {
+        fn session_id(&self) -> &str {
+            "session"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for UnreadBranch {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            panic!("read the history")
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            panic!("read the branch")
+        }
+        fn get_branch_tail(
+            &self,
+            _: usize,
+            _: &mut dyn FnMut(&serde_json::Value) -> bool,
+        ) -> (usize, Vec<maho_ext_api::SessionEntry>) {
+            (2, Vec::new())
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    #[tokio::test]
+    async fn a_session_that_journals_nothing_settles_without_reading_its_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        let denied = crate::context::MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            crate::binding::create_memory_binding("agent", "repo", 0.0),
+        )
+        .with_memory_write_denied(true);
+        for identity in [None, Some(denied)] {
+            let mut wiring = create_memory_wiring(MemoryWiringOptions {
+                runtime: Default::default(),
+                skills_usage: Default::default(),
+            });
+            if let Some(identity) = identity {
+                wiring.runtime.contexts.insert("session".into(), identity);
+            }
+            let mut api = new_test_api();
+            register_settled_handler(
+                &mut api,
+                std::sync::Arc::new(tokio::sync::Mutex::new(wiring)),
+                std::sync::Arc::new(new_test_api()),
+                std::sync::Arc::new(|| 0.0),
+                std::sync::Arc::new(|message: &str| panic!("{message}")),
+            );
+            let mut context = crate::commands::test_support::extension_context(Default::default());
+            context.session_manager = std::sync::Arc::new(UnreadBranch);
+            let handler =
+                api.registered.handlers[&maho_ext_api::EventKind::AgentSettled][0].clone();
+            // The observer still learns the phase of a settle whose branch has entries.
+            let controller = maho_ai::utils::abort::AbortController::new();
+            let observer = maho_ext_api::SettleObserver::new(controller.signal(), "onSettled");
+            maho_ext_api::with_settle_observer(observer.clone(), async {
+                handler(&mut maho_ext_api::ExtensionEvent::AgentSettled, &context).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(observer.hook_label(), "onSettled.journal.reconcileSession");
+            assert!(!paths.transcripts.join("session").exists());
+        }
+    }
     #[tokio::test]
     async fn settled_handler_under_an_aborted_observer_journals_nothing() {
         let controller = maho_ai::utils::abort::AbortController::new();
@@ -1982,7 +2066,7 @@ mod tests {
                 MemoryAfterBindInput {
                     session_id: "session",
                     identity,
-                    entries: &[],
+                    conversation: BranchConversation::default(),
                     now_ms: 0,
                 },
                 None,

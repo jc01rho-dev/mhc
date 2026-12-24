@@ -39,42 +39,56 @@ fn is_hidden_memory_message(body: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|kind| EXCLUDED_CUSTOM_TYPES.contains(&kind))
 }
-pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
-    let mut results = BTreeMap::new();
-    for entry in entries {
-        if let Some((_, "toolResult", body)) = message(entry)
-            && let Some(id) = body.get("toolCallId").and_then(Value::as_str)
-        {
-            results.insert(
-                id,
-                (
-                    text_blocks(body.get("content")).join("\n"),
-                    body.get("isError") != Some(&Value::Bool(true)),
-                ),
-            );
-        }
-    }
-    let mut projections = Vec::new();
-    for entry in entries {
+/// Projects messages handed over newest first, so a reader needs only one of them at a time.
+#[derive(Default)]
+struct ProjectionBuilder {
+    /// Text and success of each tool call's newest result.
+    results: BTreeMap<String, (String, bool)>,
+    newest_first: Vec<TranscriptProjection>,
+}
+impl ProjectionBuilder {
+    fn push(&mut self, entry: &Value) {
         let Some((id, role, body)) = message(entry) else {
-            continue;
+            return;
         };
-        if is_hidden_memory_message(body) {
-            continue;
-        }
         let content = body.get("content");
+        if role == "toolResult" {
+            if let Some(call_id) = body.get("toolCallId").and_then(Value::as_str) {
+                self.results.entry(call_id.to_owned()).or_insert_with(|| {
+                    (
+                        text_blocks(content).join("\n"),
+                        body.get("isError") != Some(&Value::Bool(true)),
+                    )
+                });
+            }
+            return;
+        }
+        if is_hidden_memory_message(body) {
+            return;
+        }
         if role == "user" {
-            projections.push(TranscriptProjection::User {
+            self.newest_first.push(TranscriptProjection::User {
                 message_id: id.into(),
                 text: content
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| text_blocks(content).join("\n")),
             });
-            continue;
+            return;
         }
         if role != "assistant" {
-            continue;
+            return;
+        }
+        // The error row follows its message, so newest first it comes before it.
+        if let Some(error) = body
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .filter(|error| !error.trim().is_empty())
+        {
+            self.newest_first.push(TranscriptProjection::Error {
+                message_id: id.into(),
+                text: error.into(),
+            });
         }
         let texts = content
             .and_then(Value::as_str)
@@ -96,7 +110,6 @@ pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
                     let Some(call_id) = block.get("id").and_then(Value::as_str) else {
                         continue;
                     };
-                    let result = results.get(call_id);
                     tools.push(ProjectedToolCall {
                         call_id: call_id.into(),
                         name: block.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -106,31 +119,104 @@ pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| value.to_string())
                         }),
-                        result_text: result.map(|(text, _)| text.clone()),
-                        result_ok: result.map(|(_, ok)| *ok),
+                        result_text: None,
+                        result_ok: None,
                     });
                 }
                 _ => {}
             }
         }
-        projections.push(TranscriptProjection::Assistant {
+        self.newest_first.push(TranscriptProjection::Assistant {
             message_id: id.into(),
             text_blocks: texts,
             reasoning_blocks: reasoning,
             tool_calls: tools,
         });
-        if let Some(error) = body
-            .get("errorMessage")
-            .and_then(Value::as_str)
-            .filter(|error| !error.trim().is_empty())
-        {
-            projections.push(TranscriptProjection::Error {
-                message_id: id.into(),
-                text: error.into(),
-            });
+    }
+
+    /// The projections oldest first, each tool call joined with its newest result on the branch,
+    /// wherever that result stands.
+    fn finish(self) -> Vec<TranscriptProjection> {
+        let Self {
+            results,
+            newest_first: mut projections,
+        } = self;
+        projections.reverse();
+        for projection in &mut projections {
+            let TranscriptProjection::Assistant { tool_calls, .. } = projection else {
+                continue;
+            };
+            for call in tool_calls {
+                if let Some((text, ok)) = results.get(&call.call_id) {
+                    call.result_text = Some(text.clone());
+                    call.result_ok = Some(*ok);
+                }
+            }
+        }
+        projections
+    }
+}
+pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
+    let mut builder = ProjectionBuilder::default();
+    for entry in entries.iter().rev() {
+        builder.push(entry);
+    }
+    builder.finish()
+}
+/// What a journal reconcile reads of a session's branch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchConversation {
+    has_entries: bool,
+    projections: Vec<TranscriptProjection>,
+}
+impl BranchConversation {
+    /// The conversation of the session's branch.
+    // PERF-DIVERGENCE(omo journal-wiring.ts): upstream reads the live branch objects; the port copied
+    // every branch entry (tool details, images and bookkeeping included) on each settle. This
+    // materializes one user, assistant or tool-result message at a time and keeps only its text.
+    pub fn read(session: &dyn maho_ext_api::SessionManager) -> Self {
+        let has_entries = std::cell::Cell::new(false);
+        let mut builder = ProjectionBuilder::default();
+        session.for_each_branch_entry_rev_where(
+            &|data| {
+                has_entries.set(true);
+                data.get("type").and_then(Value::as_str) == Some("message")
+                    && matches!(
+                        data.pointer("/message/role").and_then(Value::as_str),
+                        Some("user" | "assistant" | "toolResult")
+                    )
+            },
+            &mut |entry| {
+                builder.push(&entry.data);
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        Self {
+            has_entries: has_entries.get(),
+            projections: builder.finish(),
         }
     }
-    projections
+    /// Only whether the branch has entries, for a session whose messages are not journaled.
+    pub fn unread(session: &dyn maho_ext_api::SessionManager) -> Self {
+        Self {
+            has_entries: session.get_branch_tail(0, &mut |_| true).0 > 0,
+            projections: Vec::new(),
+        }
+    }
+    /// Whether the branch has no entry at all, not even one that is no message.
+    pub fn is_empty(&self) -> bool {
+        !self.has_entries
+    }
+}
+impl<T: AsRef<[Value]> + ?Sized> From<&T> for BranchConversation {
+    /// A whole branch.
+    fn from(entries: &T) -> Self {
+        let entries = entries.as_ref();
+        Self {
+            has_entries: !entries.is_empty(),
+            projections: project_session_entries(entries),
+        }
+    }
 }
 pub struct MemoryJournalWiring {
     residency: JournalResidency,
@@ -163,7 +249,7 @@ impl MemoryJournalWiring {
     pub fn reconcile_session_with_signal(
         &mut self,
         session_id: Option<&str>,
-        entries: &[Value],
+        conversation: impl Into<BranchConversation>,
         signal: Option<&maho_ext_api::AbortSignal>,
         warn: impl FnOnce(&str, &JournalError),
     ) -> Result<AppendResult, JournalError> {
@@ -172,7 +258,7 @@ impl MemoryJournalWiring {
         let cancel = signal.map(|signal| move || signal.is_aborted());
         match self.reconcile_session_with_cancel(
             session_id,
-            entries,
+            &conversation.into(),
             cancel.as_ref().map(|cancel| cancel as &dyn Fn() -> bool),
             warn,
         ) {
@@ -186,15 +272,15 @@ impl MemoryJournalWiring {
     pub fn reconcile_session(
         &mut self,
         session_id: Option<&str>,
-        entries: &[Value],
+        conversation: impl Into<BranchConversation>,
         warn: impl FnOnce(&str, &JournalError),
     ) -> Result<AppendResult, JournalError> {
-        self.reconcile_session_with_cancel(session_id, entries, None, warn)
+        self.reconcile_session_with_cancel(session_id, &conversation.into(), None, warn)
     }
     fn reconcile_session_with_cancel(
         &mut self,
         session_id: Option<&str>,
-        entries: &[Value],
+        conversation: &BranchConversation,
         cancel: Option<&dyn Fn() -> bool>,
         warn: impl FnOnce(&str, &JournalError),
     ) -> Result<AppendResult, JournalError> {
@@ -209,7 +295,7 @@ impl MemoryJournalWiring {
         };
         match self
             .journal_for(id)
-            .reconcile_with_cancel(&project_session_entries(entries), cancel)
+            .reconcile_with_cancel(&conversation.projections, cancel)
         {
             Err(error)
                 if matches!(&error, JournalError::LockTimeout(_))
@@ -238,18 +324,13 @@ impl MemoryJournalWiring {
             api.on(
                 event,
                 std::sync::Arc::new(move |_, context| {
-                    let entries = context
-                        .session_manager
-                        .get_branch()
-                        .into_iter()
-                        .map(|entry| entry.data)
-                        .collect::<Vec<_>>();
+                    let conversation = BranchConversation::read(context.session_manager.as_ref());
                     let result = wiring
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .reconcile_session(
                             Some(context.session_manager.session_id()),
-                            &entries,
+                            conversation,
                             |id, error| warn(id, error),
                         );
                     Box::pin(async move {
@@ -456,6 +537,98 @@ mod tests {
         );
         assert_eq!(tool_calls[0].result_text.as_deref(), Some("file body"));
         assert_eq!(tool_calls[0].result_ok, Some(false));
+    }
+    /// A host that hands out one branch entry at a time and counts them; a whole copy fails.
+    struct OneAtATime(Vec<Value>, std::sync::atomic::AtomicUsize);
+    impl maho_ext_api::ToolSessionManager for OneAtATime {
+        fn session_id(&self) -> &str {
+            "session"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for OneAtATime {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            panic!("copied the whole history")
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            panic!("copied the whole branch")
+        }
+        fn for_each_branch_entry_rev_where(
+            &self,
+            keep: &maho_ext_api::SessionEntryFilter<'_>,
+            visit: &mut dyn FnMut(maho_ext_api::SessionEntry) -> std::ops::ControlFlow<()>,
+        ) {
+            for data in self.0.iter().rev().filter(|data| keep(data)) {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let entry = maho_ext_api::SessionEntry {
+                    id: data["id"].as_str().unwrap_or_default().to_owned(),
+                    parent_id: None,
+                    timestamp: String::new(),
+                    kind: data["type"].as_str().unwrap_or_default().to_owned(),
+                    data: data.clone(),
+                };
+                if visit(entry).is_break() {
+                    return;
+                }
+            }
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    #[test]
+    fn a_branch_read_one_message_at_a_time_projects_the_whole_branch() {
+        let mut values = entries();
+        values.extend([
+            serde_json::json!({"type":"custom","id":"c1","customType":"note","data":{"text":"x"}}),
+            serde_json::json!({"type":"message","id":"h1","message":{"role":"custom","customType":"other","content":"x"}}),
+            // The call id is used again: every call with it is joined with the newest result.
+            serde_json::json!({"type":"message","id":"tr2","message":{"role":"toolResult","toolCallId":"call1","content":[{"type":"text","text":"newer"}]}}),
+            serde_json::json!({"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"toolCall","id":"call1","name":"read"}],"errorMessage":"aborted"}}),
+        ]);
+        let session = OneAtATime(values, Default::default());
+        let read = BranchConversation::read(&session);
+        assert_eq!(read, BranchConversation::from(&session.0));
+        // The user message, both assistant messages and both results; no bookkeeping entry.
+        assert_eq!(session.1.load(std::sync::atomic::Ordering::Relaxed), 5);
+        let rows: Vec<&str> = read
+            .projections
+            .iter()
+            .map(|projection| match projection {
+                TranscriptProjection::User { message_id, .. }
+                | TranscriptProjection::Assistant { message_id, .. }
+                | TranscriptProjection::Error { message_id, .. } => message_id.as_str(),
+            })
+            .collect();
+        assert_eq!(rows, ["u1", "a1", "a2", "a2"]);
+        for index in [1, 2] {
+            let TranscriptProjection::Assistant { tool_calls, .. } = &read.projections[index]
+            else {
+                panic!("assistant")
+            };
+            assert_eq!(tool_calls[0].result_text.as_deref(), Some("newer"));
+            assert_eq!(tool_calls[0].result_ok, Some(true));
+        }
+        assert!(matches!(
+            &read.projections[3],
+            TranscriptProjection::Error { text, .. } if text == "aborted"
+        ));
+    }
+    #[test]
+    fn a_branch_without_messages_is_not_an_empty_branch() {
+        let bookkeeping = OneAtATime(
+            vec![serde_json::json!({"type":"custom","id":"c1","customType":"note"})],
+            Default::default(),
+        );
+        let read = BranchConversation::read(&bookkeeping);
+        assert!(!read.is_empty());
+        assert!(read.projections.is_empty());
+        assert!(BranchConversation::read(&OneAtATime(Vec::new(), Default::default())).is_empty());
     }
     #[test]
     fn real_journal_restart_reconciles_once() {

@@ -8171,6 +8171,13 @@ impl SessionManager for ForwardProbe {
         self.hit("get_latest_branch_entry_of_kind");
         None
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        _: &SessionEntryFilter<'_>,
+        _: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        self.hit("for_each_branch_entry_rev_where");
+    }
     fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
         self.hit("visit_branch_unmaterialized");
     }
@@ -8253,6 +8260,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             .get_latest_branch_entry_of_kind("compaction")
             .is_none()
     );
+    session.for_each_branch_entry_rev_where(&|_| true, &mut |_| std::ops::ControlFlow::Break(()));
     session.visit_branch_unmaterialized(&mut |_| {});
     assert!(
         session
@@ -8282,6 +8290,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "get_usage_totals",
             "get_branch_tail",
             "get_latest_branch_entry_of_kind",
+            "for_each_branch_entry_rev_where",
             "visit_branch_unmaterialized",
             "get_context_agent_messages",
             "get_leaf_id",

@@ -2671,6 +2671,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(maho_ext_api::SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        if let Some(inner) = self.session.upgrade() {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.for_each_current_branch_entry_rev(keep, &mut |entry| {
+                    visit(session_entry_from_value(entry))
+                });
+            });
+        }
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
         let inner = self.session.upgrade()?;
         AgentSession { inner }

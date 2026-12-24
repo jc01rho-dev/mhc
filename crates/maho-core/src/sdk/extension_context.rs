@@ -136,6 +136,17 @@ impl SessionManager for SessionView {
             })
         })
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        if let Some(session) = (self.session)() {
+            session.with_session_manager(|manager| {
+                manager.for_each_current_branch_entry_rev(keep, &mut |value| visit(entry(value)));
+            });
+        }
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         (self.session)()?
             .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))

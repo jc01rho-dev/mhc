@@ -4137,6 +4137,14 @@ impl SessionManager {
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
     pub fn visit_history_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        self.visit_history_fields(None, visit);
+    }
+
+    /// `visit_history_unmaterialized` for a visitor that reads only short scalar fields (`type`,
+    /// `customType`, `message.role`, ...) and the message fields named in `fields`: any other object
+    /// or array may still be a packed token, so old entries are not parsed again for it. `None`
+    /// restores every field.
+    pub fn visit_history_fields(&self, fields: Option<&[&str]>, visit: &mut dyn FnMut(&Value)) {
         if self.mirror_trimmed
             && let Some(session_file) = &self.session_file
         {
@@ -4150,7 +4158,13 @@ impl SessionManager {
         }
         for entry in &self.file_entries {
             if entry_type(entry) != "session" {
-                visit(&crate::session_resident_store::unpacked_entry(entry));
+                let entry = match fields {
+                    Some(fields) => {
+                        crate::session_resident_store::with_unpacked_fields(entry, fields)
+                    }
+                    None => crate::session_resident_store::unpacked_entry(entry),
+                };
+                visit(&entry);
             }
         }
     }
@@ -4159,7 +4173,7 @@ impl SessionManager {
     /// entries (`type` and `customType` are short fields), so the history is not copied.
     pub fn has_custom_entry(&self, custom_type: &str) -> bool {
         let mut found = false;
-        self.visit_history_unmaterialized(&mut |entry| {
+        self.visit_history_fields(Some(&[]), &mut |entry| {
             found = found
                 || (entry_type(entry) == "custom"
                     && entry.get("customType").and_then(Value::as_str) == Some(custom_type));
@@ -4560,6 +4574,32 @@ impl SessionManager {
         }
         tail.reverse();
         tail
+    }
+
+    /// The entries of `current_branch()` that `keep` accepts, newest first, each materialized only
+    /// for its own visit, until `visit` breaks. `keep` sees the resident form, as in
+    /// `for_each_entry`.
+    pub fn for_each_current_branch_entry_rev(
+        &self,
+        keep: &dyn Fn(&Value) -> bool,
+        visit: &mut dyn FnMut(Value) -> ControlFlow<()>,
+    ) {
+        let Some(leaf) = self.leaf_id.as_deref() else {
+            return;
+        };
+        if self.entry_order(leaf).is_none() {
+            for entry in self.current_branch().into_iter().rev() {
+                if keep(&entry) && visit(entry).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
+        for entry in self.resident_path_refs(Some(leaf)).into_iter().rev() {
+            if keep(entry) && visit(self.materialize_entry(entry)).is_break() {
+                return;
+            }
+        }
     }
 
     pub fn label(&self, id: &str) -> Option<&str> {
@@ -9007,6 +9047,18 @@ mod tests {
         reopened
             .visit_branch_unmaterialized(&mut |entry| in_branch += usize::from(has_call(entry)));
         assert_eq!((in_history, in_branch), (1, 1));
+        // A visitor that names its fields gets those, and leaves the rest packed.
+        let mut calls = Vec::new();
+        reopened.visit_history_fields(Some(&["usage"]), &mut |entry| {
+            if entry["id"] == history[1]["id"] {
+                calls.push(entry["message"].clone());
+            }
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["usage"], history[1]["message"]["usage"]);
+        assert_eq!(calls[0]["model"], "m");
+        assert!(calls[0]["content"].is_string());
+        assert!(reopened.has_custom_entry("note"));
         assert_eq!(
             reopened.current_branch_tail_where(&has_call, &mut |_| true),
             vec![history[1].clone()]
@@ -9023,6 +9075,43 @@ mod tests {
         reopened.build_index();
         assert_eq!(reopened.usage_totals().input, 3);
         assert_eq!(reopened.entries(), *history);
+    }
+
+    #[test]
+    fn a_reversed_branch_visit_reads_the_kept_entries_until_it_breaks() {
+        let fixture = untrimmable_compacted_session();
+        let reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        assert!(!packed_roles(&reopened).is_empty());
+        let is_message = |entry: &Value| entry_type(entry) == "message";
+        let mut expected: Vec<Value> = reopened
+            .current_branch()
+            .into_iter()
+            .filter(is_message)
+            .collect();
+        expected.reverse();
+        let mut visited = Vec::new();
+        reopened.for_each_current_branch_entry_rev(&is_message, &mut |entry| {
+            visited.push(entry);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(visited, expected);
+
+        let looked_at = std::cell::Cell::new(0);
+        let mut first = None;
+        reopened.for_each_current_branch_entry_rev(
+            &|entry| {
+                looked_at.set(looked_at.get() + 1);
+                is_message(entry)
+            },
+            &mut |entry| {
+                first = Some(entry);
+                ControlFlow::Break(())
+            },
+        );
+        assert_eq!(first.as_ref(), Some(&expected[0]));
+        assert_eq!(looked_at.get(), 2, "the compaction, then the newest reply");
+        assert!(!reopened.has_materialized_view());
     }
 
     #[test]

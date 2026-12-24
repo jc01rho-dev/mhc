@@ -1719,6 +1719,21 @@ pub trait SessionManager: ToolSessionManager {
         let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
         tail.into_iter().filter(|entry| keep(&entry.data)).collect()
     }
+    /// Visits the entries of `get_branch()` that `keep` accepts, newest first, until `visit` breaks.
+    /// Hosts materialize each entry only for its own visit, so a reader that takes a few texts from
+    /// each message never holds a copy of the branch. `keep` runs on every entry up to the break, on
+    /// its resident form, and follows the rules of `for_each_entry_where`.
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        for entry in self.get_branch().into_iter().rev() {
+            if keep(&entry.data) && visit(entry).is_break() {
+                return;
+            }
+        }
+    }
     /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
     /// materialize only that entry instead of copying the whole branch.
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {

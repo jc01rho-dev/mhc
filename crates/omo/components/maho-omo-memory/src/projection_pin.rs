@@ -11,6 +11,7 @@
 //! a pin taken under an older generation repins to HEAD, so a pinned copy never keeps content the
 //! owner had removed. An unreadable generation repins on every turn (fail closed).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -443,6 +444,60 @@ impl ProjectionPins for NativeProjectionPins {
     }
 }
 
+/// The branch as `advance`/`peek` read it, and its true length.
+pub struct PinBranch {
+    /// The newest compaction and this session's newest pin record, in branch order.
+    pub entries: Vec<SessionEntry>,
+    pub len: usize,
+}
+
+/// Reads [`PinBranch`] from the session, newest first.
+// PERF-DIVERGENCE(omo projection-pin.ts): upstream reads the live branch objects; the port copied the
+// whole branch on every prompt for these two entries. Every other entry is only counted.
+pub fn read_pin_branch(session: &dyn maho_ext_api::SessionManager, session_id: &str) -> PinBranch {
+    let len = Cell::new(0_usize);
+    let (has_compaction, has_pin) = (Cell::new(false), Cell::new(false));
+    // Newest first, each with how many entries were seen up to it.
+    let mut found: Vec<(usize, SessionEntry)> = Vec::new();
+    session.for_each_branch_entry_rev_where(
+        &|data| {
+            len.set(len.get() + 1);
+            match data.get("type").and_then(Value::as_str) {
+                Some("compaction") => !has_compaction.get(),
+                Some("custom") => {
+                    !has_pin.get()
+                        && data.get("customType").and_then(Value::as_str)
+                            == Some(PROJECTION_PIN_ENTRY_TYPE)
+                }
+                _ => false,
+            }
+        },
+        &mut |entry| {
+            if entry.kind == "compaction" {
+                has_compaction.set(true);
+                found.push((len.get(), entry));
+            } else if read_pin_record(std::slice::from_ref(&entry), session_id).is_some() {
+                has_pin.set(true);
+                found.push((len.get(), entry));
+            }
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    let len = len.get();
+    let entries = found
+        .into_iter()
+        .rev()
+        .map(|(seen, mut entry)| {
+            // `latest_compaction_id` names a compaction without an id by its place on the branch.
+            if entry.kind == "compaction" && entry.data.get("id").is_none_or(|id| !id.is_string()) {
+                entry.data["id"] = Value::from(format!("index:{}", len - seen));
+            }
+            entry
+        })
+        .collect();
+    PinBranch { entries, len }
+}
+
 /// The newest record this session wrote; a fork's copied records name the parent session and are
 /// skipped.
 fn read_pin_record(branch: &[SessionEntry], session_id: &str) -> Option<ProjectionPinRecord> {
@@ -674,6 +729,98 @@ mod tests {
                 "customType": PROJECTION_PIN_ENTRY_TYPE,
                 "data": serde_json::to_value(record).expect("record json"),
             }),
+        }
+    }
+
+    struct Branch(Vec<SessionEntry>);
+    impl maho_ext_api::ToolSessionManager for Branch {
+        fn session_id(&self) -> &str {
+            SESSION
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for Branch {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            self.0.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_pin_branch_answers_like_the_whole_branch() {
+        let record = |session_id: &str, revision: &str| ProjectionPinRecord {
+            version: 1,
+            session_id: session_id.to_string(),
+            revision: Some(revision.to_string()),
+            noticed_through: None,
+            compaction_id: None,
+            pinned_at_ms: 1.0,
+            expiry_noticed_through_ms: None,
+            suppression_generation: None,
+        };
+        let entry = |kind: &str, data: Value| SessionEntry {
+            id: String::new(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: kind.to_string(),
+            data,
+        };
+        let message = || {
+            entry(
+                "message",
+                serde_json::json!({"type": "message", "id": "m", "message": {"role": "user", "content": "x"}}),
+            )
+        };
+        let unnamed = || entry("compaction", serde_json::json!({"type": "compaction"}));
+        let broken = || {
+            entry(
+                "custom",
+                serde_json::json!({"type": "custom", "customType": PROJECTION_PIN_ENTRY_TYPE, "data": {}}),
+            )
+        };
+        let (old, new) = (record(SESSION, "old"), record(SESSION, "new"));
+        let parent = record("parent-session", "parent");
+        for branch in [
+            vec![],
+            vec![message()],
+            vec![
+                pin_entry(&old),
+                message(),
+                pin_entry(&new),
+                pin_entry(&parent),
+                broken(),
+                message(),
+            ],
+            vec![compaction_entry(), pin_entry(&old), message()],
+            vec![
+                pin_entry(&old),
+                compaction_entry(),
+                message(),
+                unnamed(),
+                message(),
+            ],
+        ] {
+            let read = read_pin_branch(&Branch(branch.clone()), SESSION);
+            assert_eq!(read.len, branch.len());
+            assert!(read.entries.len() <= 2);
+            assert_eq!(
+                latest_compaction_id(&read.entries),
+                latest_compaction_id(&branch)
+            );
+            assert_eq!(
+                read_pin_record(&read.entries, SESSION),
+                read_pin_record(&branch, SESSION)
+            );
         }
     }
 
