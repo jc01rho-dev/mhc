@@ -155,6 +155,10 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     `$MAHO_COMPUTER_PYTHON`, default `python3`; needs Python 3.12/3.13 with `pip install cua`;
     `status`, `sandbox_start|stop|list`, cloud sandboxes read `CUA_API_KEY`). Without `cua` the
     desktop actions fail with the daemon's "cua Python package is not installed" error.
+    Host desktop actions are refused until the user runs `/computer on`, and after `/computer stop`
+    until `/computer resume`; sandbox actions are not affected. There is no global stop chord here.
+    The `desktop` backend asks for the `computer` permission (`read` or `exec`). The daemon folder
+    is owner-only (0700), and a symbolic link in its place is refused.
   - Not ported: oh-my-pi's JavaScript-execution browser runtime, relay/Tern/cmux browsers, stealth
     patches and Chrome for Testing download; omowright's network capture, frames, HAR and tracing.
     The default (`omo`) build does not mount these tools (its browser bridge and computer-use
