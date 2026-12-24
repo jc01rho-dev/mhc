@@ -9,6 +9,8 @@ const EVENT_RECHECK_DELAY_MS: u64 = 25;
 const EVENT_RECHECK_LIMIT: u32 = 4;
 const BACKSTOP_INTERVAL_MS: u64 = 1_000;
 
+type Changes = tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SentinelWaitResult {
     Present,
@@ -23,12 +25,7 @@ pub enum SentinelWaitResult {
 /// in this very directory, so waking on those events made each read start the next one and the
 /// reflection thread spun at 100% CPU for the whole run. Node's `fs.watch`, which the original used,
 /// never reports them.
-fn watch_changes(
-    directory: &Path,
-) -> (
-    Option<notify::RecommendedWatcher>,
-    tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
-) {
+fn watch_changes(directory: &Path) -> (Option<notify::RecommendedWatcher>, Changes) {
     let (events, received) = tokio::sync::mpsc::unbounded_channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.as_ref().is_ok_and(|event| event.kind.is_access()) {
@@ -53,9 +50,10 @@ fn watch_changes(
 /// without one and an admitted run arms the deadline its supervisor published. A changed deadline
 /// replaces the armed timer instead of adding a second one. Idle waits only pay the one-second
 /// backstop; a watch event checks at once and rechecks up to four times at 25 ms because an atomic
-/// rename can report the temporary source before the destination is visible.
-async fn wait_for_run_state(
-    directory: &Path,
+/// rename can report the temporary source before the destination is visible. `watch` supplies the
+/// watcher and its change channel, so a test can publish events in step with a paused clock.
+async fn wait_for_run_state<W>(
+    watch: impl FnOnce() -> (Option<W>, Changes),
     ready: impl Fn() -> bool,
     mut deadline_at: impl FnMut() -> Option<f64>,
     now: impl Fn() -> f64,
@@ -74,7 +72,7 @@ async fn wait_for_run_state(
         }
     };
     tokio::pin!(abort);
-    let (mut watcher, mut received) = watch_changes(directory);
+    let (mut watcher, mut received) = watch();
     let mut backstop = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(BACKSTOP_INTERVAL_MS),
         Duration::from_millis(BACKSTOP_INTERVAL_MS),
@@ -119,13 +117,10 @@ async fn wait_for_run_state(
             _ = &mut armed_sleep => return SentinelWaitResult::Timeout,
             event = received.recv(), if watcher.is_some() => match event {
                 Some(Ok(_)) => {
-                    event_rechecks = 0;
-                    if recheck_due.is_none() {
-                        event_rechecks = 1;
-                        recheck_due = Some(
-                            tokio::time::Instant::now() + Duration::from_millis(EVENT_RECHECK_DELAY_MS),
-                        );
-                    }
+                    event_rechecks = 1;
+                    recheck_due = Some(
+                        tokio::time::Instant::now() + Duration::from_millis(EVENT_RECHECK_DELAY_MS),
+                    );
                 }
                 _ => {
                     watcher = None;
@@ -152,7 +147,7 @@ pub async fn wait_for_run_sentinel(
     signal: Option<&AbortSignal>,
 ) -> SentinelWaitResult {
     wait_for_run_state(
-        path.parent().unwrap_or(Path::new(".")),
+        || watch_changes(path.parent().unwrap_or(Path::new("."))),
         || path.exists(),
         || Some(deadline_at),
         now,
@@ -170,7 +165,7 @@ pub async fn wait_for_run_completion(
     signal: Option<&AbortSignal>,
 ) -> SentinelWaitResult {
     wait_for_run_state(
-        outcome.parent().unwrap_or(Path::new(".")),
+        || watch_changes(outcome.parent().unwrap_or(Path::new("."))),
         || outcome.exists() && !launch.exists() && matching(),
         deadline,
         now,
@@ -366,16 +361,80 @@ mod tests {
         tokio::pin!(wait);
         tokio::select! {
             result = &mut wait => panic!("the queued wait settled early: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
         signal.abort();
         assert_eq!(wait.await, SentinelWaitResult::Timeout);
         assert_eq!(ledger_reads.get(), 1);
+        // About 60 backstop checks, plus slack for a watcher (FSEvents) that reports the writes made
+        // before the wait late. A 25 ms poll would check 2400 times.
         assert!(
-            deadline_calls.get() <= 12,
+            deadline_calls.get() <= 100,
             "the idle wait checked {} times",
             deadline_calls.get()
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn watch_events_recheck_up_to_the_limit_then_leave_the_backstop() {
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let unrelated = || Ok(notify::Event::new(notify::EventKind::Any));
+        let checks = std::cell::Cell::new(0u32);
+        let wait = wait_for_run_state(
+            || (Some(()), received),
+            || false,
+            || {
+                checks.set(checks.get() + 1);
+                None
+            },
+            || 0.0,
+            None,
+        );
+        tokio::pin!(wait);
+        events.send(unrelated()).unwrap();
+        tokio::select! {
+            result = &mut wait => panic!("the queued wait settled early: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        // Arrives while a recheck is armed, so the bounded window restarts from this event.
+        events.send(unrelated()).unwrap();
+        tokio::select! {
+            result = &mut wait => panic!("the queued wait settled early: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        // The first check, one per event, then the bounded rechecks.
+        assert_eq!(checks.get(), 3 + EVENT_RECHECK_LIMIT);
+        tokio::select! {
+            result = &mut wait => panic!("the queued wait settled early: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        assert_eq!(checks.get(), 4 + EVENT_RECHECK_LIMIT);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_state_published_just_after_an_event_is_seen_by_the_first_recheck() {
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let published = std::cell::Cell::new(false);
+        let wait = wait_for_run_state(
+            || (Some(()), received),
+            || published.get(),
+            || None,
+            || 0.0,
+            None,
+        );
+        tokio::pin!(wait);
+        events
+            .send(Ok(notify::Event::new(notify::EventKind::Any)))
+            .unwrap();
+        tokio::select! {
+            result = &mut wait => panic!("the wait settled before the publication: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        published.set(true);
+        tokio::select! {
+            result = &mut wait => assert_eq!(result, SentinelWaitResult::Present),
+            _ = tokio::time::sleep(Duration::from_millis(EVENT_RECHECK_DELAY_MS)) => {
+                panic!("no recheck observed the publication after the event")
+            }
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn a_wait_without_a_watcher_checks_only_on_the_backstop() {
