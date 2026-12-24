@@ -15282,6 +15282,10 @@ impl InteractiveMode {
                         } else {
                             maho_ext_api::StreamingBehavior::FollowUp
                         }),
+                        // The dismissal is an engine answer frame too (senpi#3888 review): same marker as the builtin's frames.
+                        details: Some(maho_ext_ask_user::format::ask_user_answer_details(
+                            &request_id,
+                        )),
                         ..Default::default()
                     };
                     let _ = session.prompt(&frame, options).await;

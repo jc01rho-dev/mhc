@@ -4529,7 +4529,8 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
                     custom_type: "extension-user-message".to_owned(),
                     content,
                     display: true,
-                    details: None,
+                    // A held ask-user answer keeps its origin marker (senpi#3888 review).
+                    details: options.details,
                 },
                 maho_ext_api::SendMessageOptions {
                     trigger_turn: true,
@@ -9458,6 +9459,9 @@ impl AgentSession {
             if !options.media.is_empty() {
                 input["media"] = serde_json::to_value(&options.media).map_err(|e| e.to_string())?;
             }
+            if let Some(details) = &options.details {
+                input["details"] = details.clone();
+            }
             if options.expand_prompt_templates.unwrap_or(true) {
                 input["prepare"] = json!(true);
             }
@@ -11137,6 +11141,9 @@ impl AgentSession {
             }
             if !prepared_media.is_empty() {
                 held["media"] = serde_json::to_value(prepared_media).map_err(|e| e.to_string())?;
+            }
+            if let Some(details) = &options.details {
+                held["details"] = details.clone();
             }
             self.hold_input(held)?;
             self.state()

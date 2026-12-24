@@ -24,6 +24,12 @@ pub fn status_name(status: QuestionStatus) -> &'static str {
         QuestionStatus::Unavailable => "unavailable",
     }
 }
+/// The marker on every engine-sent ask-user answer frame (senpi#3888): it tells the stored message and the RPC entry
+/// apart from identical text a person typed. One definition for every sender, the builtin and `/answer skip`.
+pub fn ask_user_answer_details(request_id: &str) -> serde_json::Value {
+    json!({ "origin": "ask-user-answer", "requestId": request_id })
+}
+
 pub fn format_result_details(
     variant: AskUserVariant,
     response: &QuestionResponse,

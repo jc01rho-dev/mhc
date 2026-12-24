@@ -3757,6 +3757,107 @@ async fn delivered_held_input_keeps_its_own_details() {
     assert_eq!(value["details"]["heldInputId"], "held-answer");
 }
 
+/// senpi#3888 review (c73a100549): an answer the engine sends while a Stop holds the session is kept as a wake and
+/// reaches the turn Resume starts with its origin marker.
+#[tokio::test]
+async fn an_answer_held_by_a_stop_reaches_the_resumed_turn_with_its_origin() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("continued", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut model_rt = session.model_runtime().clone();
+    model_rt.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::SessionHold,
+        Some("session_hold:1"),
+        None,
+    );
+    let origin = json!({"origin": "ask-user-answer", "requestId": "req-held"});
+    maho_ext_api::ExtensionActions::send_user_message_with_origin(
+        &SessionExtensionActions(Arc::downgrade(&session.inner)),
+        maho_ext_api::UserMessageContent::Text("[Answer to question req-held]".into()),
+        maho_ext_api::SendUserMessageOptions {
+            deliver_as: Some(StreamingBehavior::FollowUp),
+            details: Some(origin.clone()),
+            ..Default::default()
+        },
+        maho_ext_api::InputOrigin::Extension,
+    )
+    .expect("held answer");
+    assert_eq!(session.paused_notice_count(), 1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.resume_session())
+        .await
+        .expect("bounded resume")
+        .expect("resume");
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+
+    let delivered = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom_message"])
+            .into_iter()
+            .find(|entry| entry["customType"] == "extension-user-message")
+    });
+    assert_eq!(delivered.expect("delivered answer")["details"], origin);
+    session.dispose().await;
+}
+
+/// senpi#3888 review: a person's answer (`/answer skip`) kept as held input keeps its marker up to the delivered turn.
+#[tokio::test]
+async fn a_persons_answer_kept_as_held_input_keeps_its_origin() {
+    let session = test_session();
+    session
+        .pause_for_run(
+            "parent",
+            1,
+            crate::run_holds::RunRef {
+                kind: "task".into(),
+                id: "child".into(),
+            },
+        )
+        .await
+        .expect("inherit");
+    session
+        .prompt(
+            "[Answer to question req-held]",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Person),
+                details: Some(json!({"origin": "ask-user-answer", "requestId": "req-held"})),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("held");
+    let (messages, _) = session.take_held_input_messages().await.expect("prepare");
+    let value = session_message_to_value(&messages[0]).expect("value");
+    assert_eq!(value["details"]["origin"], "ask-user-answer");
+    assert_eq!(value["details"]["requestId"], "req-held");
+}
+
 #[tokio::test]
 async fn delivered_held_input_without_details_keeps_only_the_tracker_id() {
     let session = test_session();
