@@ -129,7 +129,6 @@ pub fn omo_state_dirs(agent_dir: &Path) -> Vec<PathBuf> {
 pub struct ReflectionSandboxInput<'a> {
     pub policy: SandboxPolicy,
     pub worktree_dir: &'a Path,
-    pub git_common_dir: &'a Path,
     pub payload_paths: &'a [PathBuf],
     pub runtime_writes: &'a [PathBuf],
     pub foreign_roots: &'a [PathBuf],
@@ -146,14 +145,17 @@ pub fn build_sandbox_transform(
     input: &ReflectionSandboxInput<'_>,
     which: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SandboxTransform, SandboxError> {
+    // The child has no shell and the parent commits its edits, so nothing of the parent memory
+    // repository or its git directory is writable: an edit by absolute path there would land outside the
+    // run and leave the parent dirty. `child_write_confinement` narrows writes further and holds where no
+    // OS sandbox runs.
     let writable = [
-        vec![input.worktree_dir.into(), input.git_common_dir.into()],
+        vec![input.worktree_dir.into()],
         input.runtime_writes.to_vec(),
     ]
     .concat();
     let mut protected = input.protected_dirs.to_vec();
     protected.extend(memory_root_of(input.worktree_dir).map(Path::to_path_buf));
-    protected.extend(memory_root_of(input.git_common_dir).map(Path::to_path_buf));
     protected.extend(
         input
             .env
@@ -403,7 +405,6 @@ mod tests {
             &ReflectionSandboxInput {
                 policy: SandboxPolicy::Required,
                 worktree_dir: &worktree,
-                git_common_dir: &repo,
                 payload_paths: &[],
                 runtime_writes: &[root.path().join(".omo")],
                 foreign_roots: &[],
@@ -432,7 +433,7 @@ mod tests {
         assert!(store < last_run, "{:?}", args.args);
     }
     #[test]
-    fn reflection_wraps_both_repo_and_common_directory() {
+    fn reflection_binds_the_worktree_and_never_the_parent_git_directory() {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("work");
         let git = root.path().join("git");
@@ -447,7 +448,6 @@ mod tests {
             &ReflectionSandboxInput {
                 policy: SandboxPolicy::Required,
                 worktree_dir: &work,
-                git_common_dir: &git,
                 payload_paths: &[],
                 runtime_writes: &[],
                 foreign_roots: &[],
@@ -472,9 +472,9 @@ mod tests {
                 .iter()
                 .filter(|arg| arg.as_str() == "--bind")
                 .count(),
-            2
+            1
         );
-        assert!(args.args.contains(&git.to_string_lossy().into_owned()));
+        assert!(!args.args.contains(&git.to_string_lossy().into_owned()));
     }
     #[test]
     fn facts_linux_required_refuses_without_bwrap_and_auto_warns() {
@@ -642,7 +642,6 @@ mod tests {
             &ReflectionSandboxInput {
                 policy: SandboxPolicy::Required,
                 worktree_dir: &worktree,
-                git_common_dir: &repo,
                 payload_paths: &[],
                 runtime_writes: &[root_path.join(".omo")],
                 foreign_roots: &[],
