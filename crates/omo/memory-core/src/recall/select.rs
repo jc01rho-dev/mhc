@@ -18,8 +18,11 @@ use super::corpus_derived::CorpusDerived;
 use super::excerpt::build_excerpt;
 use super::haystack::normalized_haystack;
 use super::provider::RecallDocument;
-use super::strategy::{RecallStrategy, choose_recall_strategy_with, has_cjk, haystack_cjk_share};
-use crate::search::query::{ParsedQuery, match_score_normalized, parse_query};
+use super::strategy::{
+    RecallStrategy, choose_recall_strategy_with, cjk_share, count_cjk_letters, has_cjk,
+};
+use super::text_segment::{SegmentEntry, TextSegment};
+use crate::search::query::{ParsedQuery, match_score_normalized, normalize_text, parse_query};
 
 /// One scored recall candidate; `score` is ascending (lower is better).
 #[derive(Debug, Clone, PartialEq)]
@@ -87,27 +90,31 @@ pub fn select_recall_candidates(
     };
     let strategy = options.strategy.unwrap_or_else(|| {
         choose_recall_strategy_with(documents.len(), queries, || {
-            haystack_cjk_share(haystacks_of(&haystacks, documents))
+            let mut counts = Vec::with_capacity(documents.len());
+            visit_haystacks(
+                documents,
+                &haystacks,
+                |_| true,
+                |_, haystack| counts.push(count_cjk_letters(haystack)),
+            );
+            cjk_share(counts.into_iter())
         })
     });
+    let matches = if strategy == RecallStrategy::Bm25 {
+        Vec::new()
+    } else {
+        substring_matches(documents, &haystacks, &parsed_queries, options)
+    };
     let unwidened = rank_by_strategy(
         documents,
-        &haystacks,
         queries,
         &parsed_queries,
+        &matches,
         options,
         strategy,
     );
     let ranked = if adds_terms(queries, options.expansions.as_ref()) {
-        widen_candidates(
-            documents,
-            &haystacks,
-            queries,
-            &parsed_queries,
-            options,
-            strategy,
-            unwidened,
-        )
+        widen_candidates(documents, queries, &matches, options, strategy, unwidened)
     } else {
         unwidened
     };
@@ -120,7 +127,7 @@ pub fn select_recall_candidates(
         .map(|candidate| {
             let document = &documents[candidate.position];
             let excerpt = match candidate.excerpt {
-                ExcerptSource::Substring => build_excerpt(&document.body, &[&query_terms]),
+                ExcerptSource::Substring => build_excerpt(&document.body.read(), &[&query_terms]),
                 ExcerptSource::Bm25 { widened } => {
                     let terms = if widened {
                         widened_terms.get_or_init(|| {
@@ -129,7 +136,7 @@ pub fn select_recall_candidates(
                     } else {
                         plain_terms.get_or_init(|| bm25_excerpt_terms(queries, None))
                     };
-                    let nfkc_body: String = document.body.nfkc().collect();
+                    let nfkc_body: String = document.body.read().nfkc().collect();
                     build_excerpt(&nfkc_body, &[&terms[0], &terms[1], &terms[2], &terms[3]])
                 }
             };
@@ -145,14 +152,103 @@ pub fn select_recall_candidates(
 
 struct Haystacks {
     derived: Option<Arc<CorpusDerived>>,
-    local: OnceCell<Vec<String>>,
+    local: OnceCell<Vec<Option<String>>>,
 }
 
-fn haystacks_of<'a>(haystacks: &'a Haystacks, documents: &[RecallDocument]) -> &'a [String] {
-    let build = || documents.iter().map(normalized_haystack).collect();
+fn haystacks_of<'a>(
+    haystacks: &'a Haystacks,
+    documents: &[RecallDocument],
+) -> &'a [Option<String>] {
+    let build = || {
+        documents
+            .iter()
+            .map(|document| (!document.body.is_on_disk()).then(|| normalized_haystack(document)))
+            .collect()
+    };
     match &haystacks.derived {
         Some(derived) => derived.haystacks.get_or_init(build),
         None => haystacks.local.get_or_init(build),
+    }
+}
+
+/// The stored notes of one segment that a pass visits.
+struct StoredGroup {
+    segment: Arc<TextSegment>,
+    items: Vec<(usize, Arc<SegmentEntry>)>,
+}
+
+/// Calls `visit` with the position and normalized text of every included document: from the heap
+/// memo, or read from the text store a segment at a time. Visiting order is not document order.
+fn visit_haystacks(
+    documents: &[RecallDocument],
+    haystacks: &Haystacks,
+    include: impl Fn(&RecallDocument) -> bool,
+    mut visit: impl FnMut(usize, &str),
+) {
+    let held = haystacks_of(haystacks, documents);
+    let mut groups: Vec<StoredGroup> = Vec::new();
+    for (position, (document, haystack)) in documents.iter().zip(held).enumerate() {
+        if !include(document) {
+            continue;
+        }
+        if let Some(haystack) = haystack {
+            visit(position, haystack);
+            continue;
+        }
+        let Some(stored) = document.body.stored() else {
+            continue;
+        };
+        let item = (position, Arc::clone(&stored.entry));
+        match groups
+            .iter_mut()
+            .find(|group| Arc::ptr_eq(&group.segment, &stored.segment))
+        {
+            Some(group) => group.items.push(item),
+            None => groups.push(StoredGroup {
+                segment: Arc::clone(&stored.segment),
+                items: vec![item],
+            }),
+        }
+    }
+    for mut group in groups {
+        let mut visited = 0;
+        let read = group
+            .segment
+            .scan(&mut group.items, &mut |position, haystack| {
+                visited += 1;
+                visit(position, haystack);
+            });
+        if let Err(error) = read {
+            visit_from_git(documents, &group.items[visited..], &error, &mut visit);
+        }
+    }
+}
+
+/// Answers for the notes a damaged or removed segment could not, reading their blobs at once.
+fn visit_from_git(
+    documents: &[RecallDocument],
+    items: &[(usize, Arc<SegmentEntry>)],
+    error: &std::io::Error,
+    visit: &mut impl FnMut(usize, &str),
+) {
+    let Some(origin) = items
+        .first()
+        .and_then(|(position, _)| documents[*position].body.stored())
+        .map(|stored| Arc::clone(&stored.origin))
+    else {
+        return;
+    };
+    (origin.on_error)(error);
+    let oids: Vec<String> = items.iter().map(|(_, entry)| entry.oid.clone()).collect();
+    let bodies = origin.bodies_from_git(&oids);
+    for (position, entry) in items {
+        if let Some(body) = bodies.get(&entry.oid) {
+            let description = &documents[*position].description;
+            visit(
+                *position,
+                &normalize_text(&format!("{description}\n{body}")),
+            );
+        }
     }
 }
 
@@ -194,12 +290,43 @@ fn adds_terms(queries: &[String], expansions: Option<&RecallQueryExpansions>) ->
     !recall_expansion_weights(expansions, &query_terms).is_empty()
 }
 
+/// The score of each query for one note at least one query matches.
+struct SubstringMatch {
+    position: usize,
+    scores: Vec<Option<f64>>,
+}
+
+/// One pass that scores every query over every note that is not excluded.
+fn substring_matches(
+    documents: &[RecallDocument],
+    haystacks: &Haystacks,
+    parsed_queries: &[ParsedQuery],
+    options: &SelectRecallOptions,
+) -> Vec<SubstringMatch> {
+    let mut matches = Vec::new();
+    visit_haystacks(
+        documents,
+        haystacks,
+        |document| !is_excluded(&document.path, options),
+        |position, haystack| {
+            let scores: Vec<Option<f64>> = parsed_queries
+                .iter()
+                .map(|parsed| match_score_normalized(haystack, parsed))
+                .collect();
+            if scores.iter().any(Option::is_some) {
+                matches.push(SubstringMatch { position, scores });
+            }
+        },
+    );
+    matches
+}
+
 /// Every candidate of the search as written, best first; callers apply the cap.
 fn rank_by_strategy(
     documents: &[RecallDocument],
-    haystacks: &Haystacks,
     queries: &[String],
     parsed_queries: &[ParsedQuery],
+    matches: &[SubstringMatch],
     options: &SelectRecallOptions,
     strategy: RecallStrategy,
 ) -> Vec<RankedCandidate> {
@@ -209,23 +336,20 @@ fn rank_by_strategy(
             documents,
             fuse_candidates(
                 documents,
-                &rank_substring_candidates(documents, haystacks, parsed_queries, options),
+                &rank_substring_candidates(documents, matches),
                 &rank_bm25(documents, queries, options, None).candidates,
             ),
-            phrase_leader_path(documents, haystacks, parsed_queries, options).as_deref(),
+            phrase_leader_path(documents, parsed_queries, matches).as_deref(),
         ),
-        RecallStrategy::Substring => {
-            rank_substring_candidates(documents, haystacks, parsed_queries, options)
-        }
+        RecallStrategy::Substring => rank_substring_candidates(documents, matches),
     }
 }
 
 /// A widened search: notes holding every query word first, then the widened bm25 order.
 fn widen_candidates(
     documents: &[RecallDocument],
-    haystacks: &Haystacks,
     queries: &[String],
-    parsed_queries: &[ParsedQuery],
+    matches: &[SubstringMatch],
     options: &SelectRecallOptions,
     strategy: RecallStrategy,
     unwidened: Vec<RankedCandidate>,
@@ -233,7 +357,7 @@ fn widen_candidates(
     let widened = rank_bm25(documents, queries, options, options.expansions.as_ref());
     let mut holds_every_word: BTreeSet<String> = widened.full_matches.iter().cloned().collect();
     if strategy != RecallStrategy::Bm25 {
-        for candidate in rank_substring_candidates(documents, haystacks, parsed_queries, options) {
+        for candidate in rank_substring_candidates(documents, matches) {
             holds_every_word.insert(path_of(documents, &candidate).to_string());
         }
     }
@@ -270,36 +394,22 @@ fn is_excluded(path: &str, options: &SelectRecallOptions) -> bool {
             .is_some_and(|excluded| excluded.contains(path))
 }
 
-/// Every substring match after exclusions, best first; callers apply the cap.
+/// Every substring match, best first; the matches hold no excluded note, and callers apply the cap.
 fn rank_substring_candidates(
     documents: &[RecallDocument],
-    haystacks: &Haystacks,
-    parsed_queries: &[ParsedQuery],
-    options: &SelectRecallOptions,
+    matches: &[SubstringMatch],
 ) -> Vec<RankedCandidate> {
-    let haystacks = haystacks_of(haystacks, documents);
-    let mut scored: Vec<RankedCandidate> = Vec::new();
-    for (position, (document, haystack)) in documents.iter().zip(haystacks).enumerate() {
-        if is_excluded(&document.path, options) {
-            continue;
-        }
-        let mut best: Option<f64> = None;
-        for parsed in parsed_queries {
-            if let Some(score) = match_score_normalized(haystack, parsed)
-                && best.is_none_or(|current| score < current)
-            {
-                best = Some(score);
-            }
-        }
-        let Some(best) = best else {
-            continue;
-        };
-        scored.push(RankedCandidate {
-            position,
-            score: best,
-            excerpt: ExcerptSource::Substring,
-        });
-    }
+    let mut scored: Vec<RankedCandidate> = matches
+        .iter()
+        .filter_map(|found| {
+            let best = found.scores.iter().flatten().copied().reduce(f64::min)?;
+            Some(RankedCandidate {
+                position: found.position,
+                score: best,
+                excerpt: ExcerptSource::Substring,
+            })
+        })
+        .collect();
     scored.sort_by(|left, right| {
         left.score
             .partial_cmp(&right.score)
@@ -487,38 +597,23 @@ fn is_non_cjk_multi_word(parsed: &ParsedQuery) -> bool {
 /// The note today's substring ranker puts first among non-CJK multi-word query matches.
 fn phrase_leader_path(
     documents: &[RecallDocument],
-    haystacks: &Haystacks,
     parsed_queries: &[ParsedQuery],
-    options: &SelectRecallOptions,
+    matches: &[SubstringMatch],
 ) -> Option<String> {
-    let multi_word: Vec<&ParsedQuery> = parsed_queries
-        .iter()
-        .filter(|parsed| is_non_cjk_multi_word(parsed))
-        .collect();
-    if multi_word.is_empty() {
-        return None;
-    }
-    let haystacks = haystacks_of(haystacks, documents);
-    let mut leader: Option<(String, f64)> = None;
-    for (document, haystack) in documents.iter().zip(haystacks) {
-        if is_excluded(&document.path, options) {
-            continue;
-        }
-        for parsed in &multi_word {
-            let Some(score) = match_score_normalized(haystack, parsed) else {
+    let is_multi_word: Vec<bool> = parsed_queries.iter().map(is_non_cjk_multi_word).collect();
+    let mut leader: Option<(&str, f64)> = None;
+    for found in matches {
+        let path = documents[found.position].path.as_str();
+        for (score, multi_word) in found.scores.iter().zip(&is_multi_word) {
+            let (Some(score), true) = (*score, *multi_word) else {
                 continue;
             };
-            match &leader {
-                None => leader = Some((document.path.clone(), score)),
-                Some((path, best)) => {
-                    if score < *best || (score == *best && document.path < *path) {
-                        leader = Some((document.path.clone(), score));
-                    }
-                }
+            if leader.is_none_or(|(held, best)| score < best || (score == best && path < held)) {
+                leader = Some((path, score));
             }
         }
     }
-    leader.map(|(path, _)| path)
+    leader.map(|(path, _)| path.to_string())
 }
 
 /// Substring floor for the hybrid: the phrase leader keeps the first place it holds today.

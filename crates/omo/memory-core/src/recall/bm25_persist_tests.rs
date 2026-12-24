@@ -14,7 +14,7 @@ fn corpus(tag: &str) -> Arc<RecallCorpus> {
     let document = |name: &str, body: &str| RecallDocument {
         path: format!("{name}.md"),
         description: format!("persist {tag} {name}"),
-        body: body.to_string(),
+        body: body.into(),
     };
     Arc::new(RecallCorpus {
         revision: Some(tag.to_string()),
