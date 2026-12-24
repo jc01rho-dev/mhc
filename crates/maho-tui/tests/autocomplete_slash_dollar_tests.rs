@@ -1250,10 +1250,11 @@ fn recursive_at_walk_skips_full_walk_when_shallow_walk_uses_the_time_limit() {
         pid = pid_file.display()
     );
     let fd = fake_fd(root.path(), &call_log, "", &shallow);
-    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
-
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
         let result = provider.get_suggestions(&["@alp".to_string()], 0, 4, false);
         let _ = sender.send(
             result
@@ -1300,10 +1301,11 @@ fn recursive_at_walk_stops_a_deep_walk_at_its_time_limit_and_offers_what_it_foun
         pid = pid_file.display()
     );
     let fd = fake_fd(root.path(), &call_log, &walk, "printf 'near/alpha.ts\\n'");
-    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
-
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
         let mut values = provider
             .get_suggestions(&["@alp".to_string()], 0, 4, false)
             .map(|suggestions| {

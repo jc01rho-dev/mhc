@@ -568,6 +568,8 @@ pub async fn run(
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
+    // Shared with the stop path below, which stamps the last deferred frame with the same clock.
+    let clock = std::time::Instant::now();
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -585,7 +587,6 @@ pub async fn run(
         maho_interactive::theme::highlight::warm_syntax_set();
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images, initial.initial_content); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
-        let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let mut installed_native_renderers = Vec::new();
