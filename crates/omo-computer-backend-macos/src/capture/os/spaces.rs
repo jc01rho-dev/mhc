@@ -1,12 +1,12 @@
 //! The SkyLight Space reads (hosted probe rows `copy-spaces` and `display-spaces`). They are
 //! read-only: nothing here moves a window or changes a Space.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{c_void, CStr};
 use std::ptr;
 
-use super::Os;
 use super::cf::{self, CfRef, Owned};
 use super::symbols;
+use super::Os;
 use crate::capture::placement::{ManagedDisplay, SpaceFault, SpaceReader};
 
 /// Every kind of Space: the current one, the others, and full-screen ones.
@@ -131,12 +131,12 @@ fn typed(value: CfRef, id: usize) -> Option<CfRef> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{CStr, c_void};
+    use std::ffi::{c_void, CStr};
     use std::ptr;
 
     use super::{
-        CFArrayCreate, CFNumberCreate, CfRef, MainConnection, Owned, SpaceFault, cf, display,
-        elements, kCFTypeArrayCallBacks, space_id, space_record, symbol, window_array,
+        cf, display, elements, kCFTypeArrayCallBacks, space_id, space_record, symbol, window_array,
+        CFArrayCreate, CFNumberCreate, CfRef, MainConnection, Owned, SpaceFault,
     };
 
     #[link(name = "CoreFoundation", kind = "framework")]

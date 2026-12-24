@@ -51,7 +51,7 @@ pub fn annotate_window(window: &mut WindowInfo, reader: &mut impl PlacementReade
 
 #[cfg(test)]
 mod tests {
-    use super::{PlacementReadError, PlacementReader, annotate_window, placement};
+    use super::{annotate_window, placement, PlacementReadError, PlacementReader};
     use omo_computer_core::listing::{Placement, Rect, WindowIdentity, WindowInfo};
     use omo_computer_core::untrusted::UntrustedText;
 
@@ -179,7 +179,7 @@ impl WindowsPlacementReader {
     pub fn new() -> windows::core::Result<Self> {
         use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
         };
         use windows::Win32::UI::Shell::VirtualDesktopManager;
         // SAFETY: a thread-local system call; a success is balanced by `ComApartment`'s drop.
@@ -238,10 +238,10 @@ impl PlacementReader for WindowsPlacementReader {
 
 #[cfg(all(test, windows))]
 mod windows_handle_tests {
-    use super::{PlacementReadError, PlacementReader, WindowsPlacementReader, validated_hwnd};
+    use super::{validated_hwnd, PlacementReadError, PlacementReader, WindowsPlacementReader};
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     };
 
     #[test]
