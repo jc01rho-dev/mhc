@@ -149,7 +149,7 @@ mod tests {
     fn the_recent_conversation_answers_like_the_whole_branch() {
         let say = |role: &str, content: Value| json!({"type":"message","message":{"role":role,"content":content}});
         let call = || say("assistant", json!([{"type":"toolCall","id":"current"}]));
-        let branch = vec![
+        let branch = [
             say("assistant", json!("Old?")),
             say("user", json!("no")),
             say("assistant", json!("Delete X?")),
