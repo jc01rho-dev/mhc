@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use maho_omo_gateway::thread::constants::WAKE_LEASE_MS;
 use maho_omo_gateway::thread::intake_admission::IntakeAdmission;
@@ -12,7 +13,7 @@ use maho_omo_gateway::thread::session_wait_types::{
 };
 use maho_omo_gateway::thread::store::SqliteGatewayStore;
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
-use maho_omo_gateway::thread::types::RefusalReason;
+use maho_omo_gateway::thread::types::{ClaimOutcome, ClaimRequest, EffectiveLane, RefusalReason};
 use maho_omo_gateway::thread::wake::carrier::{
     AdmitIntake, Carrier, CarrierEvaluation, CarrierEvent, CarrierEventListener, CarrierOptions,
     CarrierWakeOutcome, CwdSwitch, MemoryFloor, MemoryProbe, RegistrationPending, Schedule, Switch,
@@ -27,6 +28,9 @@ use crate::wake_support::{
     background, finished, host_stamped, inert_schedule, parked_approval, record_unload_effect,
     stalled, stopped, streaming, write_session_file,
 };
+
+/// The longest a test waits for another thread's signal before it fails instead of hanging.
+const SIGNAL_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Default, Clone)]
 struct Knobs {
@@ -1178,10 +1182,12 @@ fn given_the_foreground_session_is_registering_when_foreground_and_neighbor_wake
             *lock.lock().expect("started") = true;
             cv.notify_all();
             let (lock, cv) = &*release_wait;
-            let mut released = lock.lock().expect("released");
-            while !*released {
-                released = cv.wait(released).expect("released wait");
-            }
+            let (_released, waited) = cv
+                .wait_timeout_while(lock.lock().expect("released"), SIGNAL_LIMIT, |released| {
+                    !*released
+                })
+                .expect("released wait");
+            assert!(!waited.timed_out(), "the registration was never released");
         })),
         ..Knobs::default()
     });
@@ -1191,10 +1197,13 @@ fn given_the_foreground_session_is_registering_when_foreground_and_neighbor_wake
     let foreground = std::thread::spawn(move || wake(&carrier, "foreground"));
     {
         let (lock, cv) = &*started;
-        let mut began = lock.lock().expect("started");
-        while !*began {
-            began = cv.wait(began).expect("started wait");
-        }
+        let (_began, waited) = cv
+            .wait_timeout_while(lock.lock().expect("started"), SIGNAL_LIMIT, |began| !*began)
+            .expect("started wait");
+        assert!(
+            !waited.timed_out(),
+            "the foreground wake never waited for its registration"
+        );
     }
     assert!(is_open(&wake(&s.carrier, "neighbor")));
     assert_eq!(s.fake.frames("open_session").len(), 1);
@@ -1219,4 +1228,54 @@ fn given_the_foreground_session_is_registering_when_foreground_and_neighbor_wake
     assert_eq!(opened.len(), 2);
     assert!(opened[0].contains("neighbor"));
     assert!(opened[1].contains("foreground"));
+}
+
+/// The registration's own order (`register_control_endpoint_with_turn`): it records the incarnation, then its first
+/// drain pass claims the queued row, and only then does the pending registration end. The carrier does not read the
+/// endpoint; the claimed row is what leaves it nothing to open for.
+#[test]
+fn given_the_foreground_registration_takes_its_queued_row_when_the_wait_ends_then_no_second_attachment_is_opened()
+ {
+    let registering = Arc::new(AtomicBool::new(true));
+    let pending_flag = registering.clone();
+    let registered_store: Arc<std::sync::OnceLock<Arc<SqliteGatewayStore>>> = Arc::default();
+    let store_slot = registered_store.clone();
+    let s = setup(Knobs {
+        registration_pending: Some(Arc::new(move |_durable_id: &str| {
+            pending_flag.load(Ordering::SeqCst)
+        })),
+        wait_for_registration: Some(Arc::new(move |durable_id: &str| {
+            let store = store_slot.get().expect("store");
+            store
+                .register_incarnation(
+                    durable_id,
+                    "foreground-incarnation",
+                    Some("foreground.sock"),
+                    Some("rpc_host"),
+                )
+                .expect("incarnation");
+            let claimed = store
+                .claim(&ClaimRequest {
+                    now: store.now(),
+                    delivery_id: format!("to-{durable_id}"),
+                    incarnation: Some("foreground-incarnation".into()),
+                    self_identity: store.identity().expect("identity"),
+                    lane: EffectiveLane::FollowUp,
+                })
+                .expect("claim");
+            assert!(
+                matches!(claimed, ClaimOutcome::Claimed { .. }),
+                "{claimed:?}"
+            );
+            registering.store(false, Ordering::SeqCst);
+        })),
+        ..Knobs::default()
+    });
+    assert!(registered_store.set(s.h.store.clone()).is_ok());
+    s.h.path("foreground");
+    assert_eq!(
+        wake(&s.carrier, "foreground"),
+        CarrierWakeOutcome::NothingQueued
+    );
+    assert!(s.fake.frames("open_session").is_empty());
 }

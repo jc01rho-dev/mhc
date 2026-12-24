@@ -182,6 +182,18 @@ mod tests {
     }
 
     #[test]
+    fn the_wired_options_read_this_processes_registrations() {
+        let dir = std::env::temp_dir().join("wake-wiring-registration");
+        let options = wired_wake_options(&dir, Default::default());
+        let pending = options.registration_pending.expect("the pending seam");
+        assert!(options.wait_for_registration.is_some());
+        let guard = process_registrations().begin("wake-wiring-registering");
+        assert!(pending("wake-wiring-registering"));
+        drop(guard);
+        assert!(!pending("wake-wiring-registering"));
+    }
+
+    #[test]
     fn the_operator_daemons_own_socket_is_the_thread_socket() {
         let dir = std::env::temp_dir().join("wake-wiring-daemon");
         let socket = carrier_socket(&dir);

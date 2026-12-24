@@ -41,9 +41,15 @@ impl Registrations {
 
     /// Returns when no registration of `durable_id` is left, or after `limit`.
     pub fn wait(&self, durable_id: &str, limit: Duration) {
+        self.wait_checking(durable_id, limit, || {});
+    }
+
+    /// `checking` runs under the lock before each park, so a test knows when its waiter is about to park.
+    fn wait_checking(&self, durable_id: &str, limit: Duration, mut checking: impl FnMut()) {
         drop(
             self.ended
                 .wait_timeout_while(self.running(), limit, |running| {
+                    checking();
                     running.contains_key(durable_id)
                 }),
         );
@@ -93,14 +99,25 @@ mod tests {
     fn a_wait_ends_with_the_registration() {
         let registrations = Arc::new(Registrations::default());
         let guard = registrations.begin("s1");
+        let (checked, about_to_park) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(10);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| {
-                registrations.wait("s1", Duration::from_secs(60));
-                registrations.is_pending("s1")
+                let started = std::time::Instant::now();
+                registrations.wait_checking("s1", limit, || {
+                    let _ = checked.send(());
+                });
+                started.elapsed()
             });
+            about_to_park
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the waiter reads the registration");
+            // The check holds the lock until the waiter parks, so this drop can only wake a parked waiter.
             drop(guard);
-            assert!(!waiting.join().expect("waiter"));
+            let waited = waiting.join().expect("waiter");
+            assert!(waited < limit, "the end did not wake the wait: {waited:?}");
         });
+        assert!(!registrations.is_pending("s1"));
     }
 
     #[test]
