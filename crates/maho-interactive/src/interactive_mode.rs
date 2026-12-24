@@ -16741,11 +16741,9 @@ pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
         args.split_whitespace().next()?
     };
     if path == "~" {
-        std::env::var("HOME").ok()
+        Some(maho_core::config::home_dir())
     } else if let Some(relative) = path.strip_prefix("~/") {
-        std::env::var("HOME")
-            .ok()
-            .map(|home| format!("{home}/{relative}"))
+        Some(format!("{}/{relative}", maho_core::config::home_dir()))
     } else {
         Some(path.into())
     }
