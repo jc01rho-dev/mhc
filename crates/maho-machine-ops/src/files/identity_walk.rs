@@ -326,7 +326,13 @@ pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
     for dir in identity_directories() {
         let resolved = match canonicalize_filesystem_path(&dir).await {
             Ok(path) => path,
-            Err(error) if error.code == OpErrorCode::PermissionDenied => continue,
+            // Unresolvable for this user: it stays protected under the name it is written with.
+            Err(error) if error.code == OpErrorCode::PermissionDenied => {
+                if shared_home().as_ref() != Some(&dir) {
+                    originals.push(dir);
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
         if shared.as_ref() == Some(&resolved) {

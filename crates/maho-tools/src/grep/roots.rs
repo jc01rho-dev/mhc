@@ -51,4 +51,21 @@ impl IdentityGuard {
             Err(error) => Err(error),
         }
     }
+
+    /// The canonical spelling of `path` when it is hidden; `None` for a visible or missing entry.
+    pub async fn refused_path(&self, path: &Path) -> Result<Option<PathBuf>, crate::ToolError> {
+        let Ok(canonical) = tokio::fs::canonicalize(path).await else {
+            return Ok(None);
+        };
+        let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
+            return Ok(None);
+        };
+        match self.hides(&canonical, &metadata) {
+            Ok(true) => Ok(Some(canonical)),
+            Ok(false) => Ok(None),
+            Err(error) => Err(crate::ToolError::Message(format!(
+                "identity guard failed: {error}"
+            ))),
+        }
+    }
 }

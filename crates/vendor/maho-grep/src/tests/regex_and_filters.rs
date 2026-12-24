@@ -1,5 +1,5 @@
 use super::corpus::Corpus;
-use crate::{search, CancelToken, GrepError, GrepMode};
+use crate::{CancelToken, GrepError, GrepMode, search};
 
 #[test]
 fn gitignore_hidden_type_glob_parity() {
@@ -15,12 +15,14 @@ fn gitignore_hidden_type_glob_parity() {
         c.put(".gitignore", "ignored/\n");
         c.put(".ignore", "scratch/\n");
         if git {
-            assert!(std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&c.0)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(&c.0)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         c.put(".git/private.ts", "needle\n");
         #[cfg(unix)]
@@ -42,10 +44,11 @@ fn gitignore_hidden_type_glob_parity() {
         o.glob = Some(vec!["!src/z.ts".into(), "*.ts".into(), "src/z.ts".into()]);
         let r = c.search(&o);
         assert_eq!(r.counts.files, 5, "negations win even over later positive globs");
-        assert!(r
-            .file_counts
-            .iter()
-            .all(|f| f.path != "src/z.ts" && !f.path.starts_with(".git/")));
+        assert!(
+            r.file_counts
+                .iter()
+                .all(|f| f.path != "src/z.ts" && !f.path.starts_with(".git/"))
+        );
         o.gitignore = Some(true);
         o.paths = vec![c.path("ignored/i.ts")];
         assert_eq!(c.search(&o).counts.files, 1, "explicit files bypass ignores");

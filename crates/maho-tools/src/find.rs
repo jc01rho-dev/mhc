@@ -8,25 +8,6 @@ use std::{
 };
 
 const NO_FILES: &str = "No files found matching pattern";
-
-async fn hidden_identity_path(
-    guard: &IdentityGuard,
-    path: &Path,
-) -> Result<Option<PathBuf>, ToolError> {
-    let Ok(canonical) = tokio::fs::canonicalize(path).await else {
-        return Ok(None);
-    };
-    let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
-        return Ok(None);
-    };
-    match guard.hides(&canonical, &metadata) {
-        Ok(true) => Ok(Some(canonical)),
-        Ok(false) => Ok(None),
-        Err(error) => Err(ToolError::Message(format!(
-            "identity guard failed: {error}"
-        ))),
-    }
-}
 pub trait FindOperations: Send + Sync {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool>;
     fn glob<'a>(
@@ -113,7 +94,7 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
             let identity = IdentityGuard::load()
                 .await
                 .map_err(|error| ToolError::Message(error.to_string()))?;
-            if let Some(refused) = hidden_identity_path(&identity, &root).await? {
+            if let Some(refused) = identity.refused_path(&root).await? {
                 return Err(ToolError::Message(format!(
                     "IDENTITY_FILE_REFUSED {}",
                     refused.display()
@@ -222,7 +203,7 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 };
                 // SAFETY-DIVERGENCE(packages/tools/src/tools/find.ts): a hard link, alias or identity file met by the
                 // search is left out instead of failing the whole search. Named as the root it is refused above.
-                if hidden_identity_path(&identity, &candidate).await?.is_some() {
+                if identity.refused_path(&candidate).await?.is_some() {
                     continue;
                 }
                 visible.push(result);

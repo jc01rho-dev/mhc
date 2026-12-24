@@ -1,4 +1,4 @@
-use crate::{search_guarded, CancelToken, GrepError, GrepOptions};
+use crate::{CancelToken, GrepError, GrepOptions, search_guarded};
 use std::fs;
 
 #[test]
@@ -13,10 +13,12 @@ fn prunes_excluded_directories_and_refuses_searching_them_directly() {
     fs::write(protected.join("not-for-discovery"), "needle\n").expect("hidden file");
     fs::write(visible_dir.join("visible"), "needle\n").expect("visible file");
 
-    let excluded = vec![fs::canonicalize(&protected)
-        .expect("canonical protected")
-        .to_string_lossy()
-        .into_owned()];
+    let excluded = vec![
+        fs::canonicalize(&protected)
+            .expect("canonical protected")
+            .to_string_lossy()
+            .into_owned(),
+    ];
     let cwd = tree.to_string_lossy().into_owned();
     let options = GrepOptions {
         pattern: "needle".into(),
