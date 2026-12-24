@@ -49,7 +49,7 @@ fn has_ga_1m_context(model_id: &str) -> bool {
     static CLAUDE_5: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^claude-(?:fable|mythos|sonnet)-5$").expect("valid regex"));
     static CLAUDE_OPUS_5: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:anthropic/|(?:(?:us|eu|global|jp|au)\.)?anthropic\.)?claude-opus-5(?:-fast|(?:-|\.)5)?(?:-[0-9]{8})?(?:@default)?$")
+        Regex::new(r"^(?:anthropic/|(?:(?:us|eu|global|jp|au)\.)?anthropic\.)?claude-opus-5(?:-fast|(?:-|\.)[56])?(?:-[0-9]{8})?(?:@default)?$")
             .expect("valid regex")
     });
     static CLAUDE_FABLE_52: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,6 +121,7 @@ mod tests {
             "claude-opus-5-fast",
             "claude-opus-5-5",
             "claude-opus-5.5",
+            "claude-opus-5-6",
             "anthropic/claude-opus-5",
             "anthropic/claude-opus-5-fast",
             "anthropic/claude-opus-5.5",
@@ -174,11 +175,7 @@ mod tests {
 
     #[test]
     fn unsupported_opus_ids_keep_default_context() {
-        for model in [
-            "claude-opus-5-6",
-            "claude-opus-5-fastest",
-            "claude-opus-5-5-202610",
-        ] {
+        for model in ["claude-opus-5-fastest", "claude-opus-5-5-202610"] {
             assert_eq!(
                 resolve_actual_context_limit_with_env(
                     "anthropic",

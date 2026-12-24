@@ -125,6 +125,11 @@ const OBSESSIVE_CAUTION: &str = "NOT RECOMMENDED FOR WRITING OR EVERYDAY WORK.";
 const DAILY_NORMAL_MODELS: &[BuiltinRung] = &[
     BuiltinRung {
         providers: CLAUDE_PROVIDERS,
+        model: "claude-opus-5-6",
+        variant: Some("medium"),
+    },
+    BuiltinRung {
+        providers: CLAUDE_PROVIDERS,
         model: "claude-opus-5-5",
         variant: Some("medium"),
     },
@@ -140,6 +145,16 @@ const DAILY_NORMAL_MODELS: &[BuiltinRung] = &[
     },
 ];
 const DAILY_HEAVY_MODELS: &[BuiltinRung] = &[
+    BuiltinRung {
+        providers: CLAUDE_PROVIDERS,
+        model: "claude-opus-5-6",
+        variant: Some("xhigh"),
+    },
+    BuiltinRung {
+        providers: CLAUDE_PROVIDERS,
+        model: "claude-opus-5-5",
+        variant: Some("xhigh"),
+    },
     BuiltinRung {
         providers: CLAUDE_PROVIDERS,
         model: "claude-fable-5-2",

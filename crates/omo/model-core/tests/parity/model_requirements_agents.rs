@@ -34,10 +34,18 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
     let sisyphus = &AGENT_MODEL_REQUIREMENTS["sisyphus"];
     let chain = &sisyphus.fallback_chain;
 
-    assert_eq!(chain.len(), 6);
+    assert_eq!(chain.len(), 7);
     assert_eq!(sisyphus.requires_any_model, Some(true));
     assert_eq!(
         chain[0],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-6",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[1],
         entry(
             &["anthropic", "github-copilot", "opencode"],
             "claude-opus-5-5",
@@ -45,7 +53,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[1],
+        chain[2],
         entry(
             &[
                 "opencode-go",
@@ -58,7 +66,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[2],
+        chain[3],
         entry(
             &[
                 "opencode",
@@ -72,7 +80,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[3],
+        chain[4],
         entry(
             &[
                 "openai",
@@ -84,10 +92,10 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
             Some("medium")
         )
     );
-    assert_eq!(chain[4].providers[0], "zai-coding-plan");
-    assert_eq!(chain[4].model, "glm-5.2");
-    assert_eq!(chain[5].providers[0], "opencode");
-    assert_eq!(chain[5].model, "big-pickle");
+    assert_eq!(chain[5].providers[0], "zai-coding-plan");
+    assert_eq!(chain[5].model, "glm-5.2");
+    assert_eq!(chain[6].providers[0], "opencode");
+    assert_eq!(chain[6].model, "big-pickle");
 }
 
 fn assert_fast_agent_chain(agent: &str) {
@@ -168,7 +176,7 @@ fn prometheus_uses_fable_5_2_xhigh_then_fable_5_1_xhigh_then_opus_5_5_max_before
  {
     let chain = chain("prometheus");
 
-    assert_eq!(chain.len(), 5);
+    assert_eq!(chain.len(), 6);
     assert_eq!(
         chain[0],
         entry(
@@ -189,19 +197,27 @@ fn prometheus_uses_fable_5_2_xhigh_then_fable_5_1_xhigh_then_opus_5_5_max_before
         chain[2],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[3],
         entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[4],
+        entry(
             &["opencode-go", "kimi-for-coding", "moonshotai"],
             "kimi-k3.1-pro",
             Some("max")
         )
     );
-    assert_eq!(chain[4], entry(&["opencode"], "kimi-k3", Some("max")));
+    assert_eq!(chain[5], entry(&["opencode"], "kimi-k3", Some("max")));
 }
 
 #[test]
@@ -209,7 +225,7 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
  {
     let chain = chain("metis");
 
-    assert_eq!(chain.len(), 5);
+    assert_eq!(chain.len(), 6);
     assert_eq!(
         chain[0],
         entry(
@@ -230,19 +246,27 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
         chain[2],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[3],
         entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[4],
+        entry(
             &["opencode-go", "kimi-for-coding", "moonshotai"],
             "kimi-k3.1-pro",
             Some("max")
         )
     );
-    assert_eq!(chain[4], entry(&["opencode"], "kimi-k3", Some("max")));
+    assert_eq!(chain[5], entry(&["opencode"], "kimi-k3", Some("max")));
 }
 
 #[test]
