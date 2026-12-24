@@ -190,20 +190,18 @@ fn call(name: &str, arguments: serde_json::Value) -> AssistantMessage {
     )
 }
 
-fn tool_names(context: &Context) -> BTreeSet<String> {
-    context
-        .tools
-        .iter()
-        .flatten()
-        .map(|tool| tool.name.clone())
-        .collect()
+/// The tools a request offers. The agent declares them in its system messages, not in `Context::tools`.
+fn tools(context: &Context) -> Vec<Tool> {
+    maho_ai::types::transcript::get_current_tools(&context.messages)
 }
 
-fn tool<'a>(context: &'a Context, name: &str) -> &'a Tool {
-    context
-        .tools
-        .iter()
-        .flatten()
+fn tool_names(context: &Context) -> BTreeSet<String> {
+    tools(context).into_iter().map(|tool| tool.name).collect()
+}
+
+fn tool(context: &Context, name: &str) -> Tool {
+    tools(context)
+        .into_iter()
         .find(|tool| tool.name == name)
         .unwrap_or_else(|| panic!("{name} missing from {:?}", tool_names(context)))
 }
