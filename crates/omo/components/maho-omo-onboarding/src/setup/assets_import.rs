@@ -32,8 +32,15 @@ pub struct McpTarget {
 }
 
 fn read_mcp_target(path: &Path) -> McpTarget {
-    let Ok(bytes) = std::fs::read_to_string(path) else {
-        return McpTarget::default();
+    let bytes = match maho_support::read_text(path) {
+        Ok(bytes) => bytes,
+        // Only a missing file is an empty one; anything else must not be replaced.
+        Err(error) => {
+            return McpTarget {
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+                ..McpTarget::default()
+            };
+        }
     };
     match serde_json::from_str::<Value>(&bytes) {
         // A non-object `mcpServers` is a file the engine already rejects; it is left alone.
