@@ -4,7 +4,7 @@
 //! The helper owns the files; this side only reads whether the store is active, from the same
 //! password-database home the helper uses.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::client::HelperReply;
 
@@ -17,6 +17,8 @@ pub enum DedicatedStoreState {
     Absent,
     Inactive,
     Active,
+    /// The folder or its marker cannot be checked (#17315): it is OmO's keychain, refused by name.
+    Unreadable,
 }
 
 /// The user's home directory, as upstream's `userInfo().homedir` answers it.
@@ -36,21 +38,45 @@ pub fn dedicated_store_root(home: &str) -> PathBuf {
     path
 }
 
-fn exists(path: &Path) -> bool {
-    path.symlink_metadata().is_ok()
-}
-
+/// Only "not found" permits the login keychain: the folder is absent or the `active` marker is
+/// missing. Any other error on either path leaves ownership uncertain (#17315).
 #[must_use]
 pub fn dedicated_store_state(home: &str) -> DedicatedStoreState {
     let root = dedicated_store_root(home);
-    if !exists(&root) {
-        return DedicatedStoreState::Absent;
+    let missing = |error: std::io::Error, state| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            state
+        } else {
+            DedicatedStoreState::Unreadable
+        }
+    };
+    if let Err(error) = root.symlink_metadata() {
+        return missing(error, DedicatedStoreState::Absent);
     }
-    if exists(&root.join("active")) {
-        DedicatedStoreState::Active
-    } else {
-        DedicatedStoreState::Inactive
+    match root.join("active").symlink_metadata() {
+        Ok(_) => DedicatedStoreState::Active,
+        Err(error) => missing(error, DedicatedStoreState::Inactive),
     }
+}
+
+fn folder_refusal(home: &str, reason: &str) -> String {
+    format!(
+        "OmO's own keychain at {} {reason}. omo never repairs it or falls back to the login keychain. Check ownership and restore owner-only permissions (chmod 700 on the folder, 600 on files).",
+        dedicated_store_root(home).display()
+    )
+}
+
+/// What an unreadable store says on every account surface: the folder, the fix, and that nothing
+/// falls back.
+#[must_use]
+pub fn dedicated_store_unreadable(home: &str) -> String {
+    format!(
+        "{} Retry. If still damaged, run omo account store disable --discard and sign in again.",
+        folder_refusal(
+            home,
+            "cannot be read; sign-in status is unknown and nothing was changed"
+        )
+    )
 }
 
 fn refusal_message(reason: &str) -> Option<&'static str> {
@@ -88,12 +114,7 @@ pub fn dedicated_store_refusal(reply: &HelperReply, home: &str) -> Option<String
     }
     let reason = reply.reason.as_deref().unwrap_or("unknown");
     Some(refusal_message(reason).map_or_else(
-        || {
-            format!(
-                "OmO's own keychain at {} was refused ({reason}). Check that the folder and its files belong to you and are private (0700 folder, 0600 files); omo never repairs them or falls back to the login keychain.",
-                dedicated_store_root(home).display()
-            )
-        },
+        || folder_refusal(home, &format!("was refused ({reason})")),
         str::to_string,
     ))
 }

@@ -10,6 +10,7 @@ use super::darwin_read::{
     ACL_DENIAL_MESSAGE, DarwinReadDeps, HelperReadError, ReadFailure, read_through_helper,
 };
 use super::darwin_store::{DarwinSection, DarwinStoreDeps};
+use super::dedicated_store::{DedicatedStoreState, dedicated_store_unreadable};
 use super::location::store_candidates;
 use super::owner_marker::{MarkerVerdict, probe_owner_marker};
 use super::process_state::{keychain_process_state, process_approval_cache};
@@ -203,8 +204,8 @@ pub struct KeychainHelperOptions {
     pub cache: Option<super::approval_cache::ApprovalCache>,
     pub hand_off: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub no_dialog: bool,
-    /// Whether OmO's own keychain is active (#13116); defaults to the marker under this user's home.
-    pub dedicated_store: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Where OmO's own keychain stands (#13116); defaults to the folder and marker under this user's home.
+    pub dedicated_store: Option<Arc<dyn Fn() -> DedicatedStoreState + Send + Sync>>,
 }
 
 /// The secrets every non-helper path of this store uses; a test hands in a fake. Each call may fail
@@ -414,6 +415,13 @@ impl Secrets for DedicatedSecrets {
     fn delete(&self, _service: &str, _name: &str) -> Result<bool, KeychainError> {
         Err(KeychainError::Dedicated(NO_LOGIN_KEYCHAIN.to_string()))
     }
+}
+
+/// An active store this user cannot read is refused before any helper call, never read as signed
+/// out (#17315).
+#[must_use]
+pub fn dedicated_store_unreadable_error(home: &str) -> KeychainError {
+    KeychainError::Dedicated(dedicated_store_unreadable(home))
 }
 
 /// The sentence a dedicated store answers when its own identity is asked for a value.
