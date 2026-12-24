@@ -4,9 +4,10 @@
 //! fixed timeout at launch: a queued supervisor has no deadline at all, and an admitted one carries
 //! the deadline the supervisor rebased by the queue duration. The read runs inside timer and watcher
 //! callbacks, where a failure would be a panic in the user's session, so a failed read (a torn or
-//! missing file) keeps the last deadline it read and the next read retries. An unchanged ledger
-//! (same device, inode, size and timestamps) is not read or parsed again, so an idle waiter pays one
-//! stat per check instead of a full read and decode.
+//! missing file) keeps the last deadline it read and the next read retries. An unchanged ledger is
+//! not read or parsed again, so an idle waiter pays one stat per check instead of a full read and
+//! decode. "Unchanged" means the same device, inode, size, mtime and ctime on Unix. Other targets
+//! have only size and the modified and created times (see `metadata_stamp`).
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,10 @@ fn metadata_stamp(metadata: &std::fs::Metadata) -> String {
     )
 }
 
+// Stable `std` exposes no file identity here, so this stamp is weaker than the Unix one: a rewrite
+// of the same length within one timestamp tick keeps the stamp, and `created` can survive an atomic
+// replace (NTFS name tunneling). The reader then returns the cached deadline until a later write
+// changes the stamp.
 #[cfg(not(unix))]
 fn metadata_stamp(metadata: &std::fs::Metadata) -> String {
     let nanos = |time: std::io::Result<std::time::SystemTime>| {
