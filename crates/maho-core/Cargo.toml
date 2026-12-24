@@ -15,6 +15,7 @@ maho-tool-child = { path = "../maho-tool-child" }
 maho-ext-host = { path = "../maho-ext-host" }
 maho-machine-ops = { path = "../maho-machine-ops" }
 maho-tools = { path = "../maho-tools" }
+maho-support = { path = "../maho-support" }
 maho-ultrawork = { path = "../maho-ultrawork" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }

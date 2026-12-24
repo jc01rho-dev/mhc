@@ -1078,7 +1078,7 @@ impl Extension for Task {
                         Some(maho_ext_api::FlagValue::String(value)) => maho_ext_permission_system::cli::parse_permission_preset_flag(&value),
                         _ => None,
                     };
-                    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+                    let home = maho_core::config::home_dir();
                     // senpi#8324: the project file is read whatever was decided, so a declined project's narrowing reaches children too.
                     let manager = maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(), &ctx.agent_dir.to_string_lossy(), &home, true);
                     maho_ext_permission_system::settings::explicit_non_default_preset(&manager, cli, ctx.is_project_trusted())

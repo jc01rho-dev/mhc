@@ -244,6 +244,7 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
     // resolve the brand before scrubbing it, mark the agent, and enter offline mode.
     let _ = maho_core::brand::brand_profile();
     let startup_env = maho_core::config::current_env();
+    maho_core::config::require_home_dir(&startup_env)?;
     // senpi cli.ts/cli-main.ts `internal-bootstrap`: a supervised POSIX host consumes its 32-byte key
     // from the inherited descriptor before any thread or descendant can inherit it, and
     // `startup_process_env` below scrubs `SENPI_RPC_INTERNAL_KEY_FD` from the process environment.
@@ -358,10 +359,9 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         return Ok(0);
     }
     if argv.first().is_some_and(|arg| arg == "import-omo") {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or("HOME or USERPROFILE must be set")?;
-        let mut from = PathBuf::from(&home).join(".omo/agent");
+        let home = maho_core::config::home_dir_in(&maho_core::config::current_env())
+            .ok_or("Cannot find your home directory: set HOME or USERPROFILE")?;
+        let mut from = home.join(".omo/agent");
         let mut from_given = false;
         let to = PathBuf::from(maho_core::config::get_agent_dir());
         let mut force = false;
