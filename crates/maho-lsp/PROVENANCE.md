@@ -32,7 +32,3 @@
 - Clean-room delta (method **C**): builtin default initialization options and their merge with
   configured entries (`servers::builtin_initialization`, `config::merged_servers`) implement
   `docs/cleanroom/specs/lsp.md` "Delta (omo v5.1.52)" D1-D3 from that spec alone.
-- Startup lock in `src/daemon.rs` (`<socket>.lock`, issue #584): written for this crate on the
-  standard library's advisory file lock. The same change ports the SUL `lsp-daemon` `lock.ts`
-  into `crates/omo/lsp-daemon`, so its author read that file; no code or protocol from it is used
-  here.

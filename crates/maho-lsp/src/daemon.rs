@@ -621,27 +621,6 @@ fn reap(registry: &Registry, options: &DaemonOptions) -> bool {
     quiet && now.duration_since(last) > options.daemon_idle
 }
 
-/// Takes the startup lock of `socket` (`<socket>.lock`), waiting for another starter to finish.
-/// The kernel releases it when the holder exits, so a dead owner never blocks. The file is left in
-/// place: unlinking it would let two starters lock different inodes.
-async fn lock_startup(socket: &Path) -> std::io::Result<std::fs::File> {
-    let mut path = socket.as_os_str().to_owned();
-    path.push(".lock");
-    tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        file.lock()?;
-        Ok(file)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
 /// Binds `socket` (replacing a stale socket file, refusing when a daemon already answers) and
 /// serves links until idle. Calls `on_ready` once listening.
 pub async fn serve(
@@ -654,7 +633,6 @@ pub async fn serve(
         use std::os::unix::fs::PermissionsExt;
         let _restricted = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    let startup = lock_startup(socket).await?;
     if socket.exists() {
         if ping(socket).await {
             return Err(std::io::Error::new(
@@ -665,7 +643,6 @@ pub async fn serve(
         std::fs::remove_file(socket)?;
     }
     let listener = UnixListener::bind(socket)?;
-    drop(startup);
     on_ready();
     let registry = Arc::new(Registry::default());
     registry.touch();
@@ -751,45 +728,5 @@ mod tests {
             socket_from_args(&["--socket=/y.sock".into()]),
             PathBuf::from("/y.sock")
         );
-    }
-
-    #[tokio::test]
-    async fn concurrent_starters_replace_a_stale_socket_exactly_once() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let socket = root.path().join("lsp.sock");
-        // A dead daemon leaves its socket file and its (unlocked) startup lock behind.
-        drop(std::os::unix::net::UnixListener::bind(&socket).expect("stale socket"));
-        std::fs::write(root.path().join("lsp.sock.lock"), "").expect("leftover lock");
-        let (ready, mut readiness) = mpsc::unbounded_channel();
-        let start = || {
-            let (socket, ready) = (socket.clone(), ready.clone());
-            tokio::spawn(async move {
-                serve(&socket, DaemonOptions::default(), move || {
-                    let _sent = ready.send(());
-                })
-                .await
-            })
-        };
-        let (mut first, mut second) = (start(), start());
-
-        let loser = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                result = &mut first => result,
-                result = &mut second => result,
-            }
-        })
-        .await
-        .expect("one starter must give up")
-        .expect("join");
-
-        assert_eq!(
-            loser.expect_err("second bind").kind(),
-            std::io::ErrorKind::AddrInUse
-        );
-        readiness.try_recv().expect("the winner is listening");
-        assert!(readiness.try_recv().is_err(), "only one starter binds");
-        assert!(ping(&socket).await);
-        first.abort();
-        second.abort();
     }
 }
