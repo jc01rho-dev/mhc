@@ -358,6 +358,29 @@ const OWNED_HEADERS: &[&str] = &[
     LEGACY_SHORT_HEADER,
     LEGACY_MAHO_HEADER,
 ];
+/// omo 623101e702: the launcher can outlive the checkout, so it applies `--omo-home` and resolves
+/// the agent directory itself (upstream `local-launcher.ts`).
+const LAUNCHER_HOME_SELECTION: &str = r#"import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+const flag='--omo-home';
+for(let index=2;index<process.argv.length&&process.argv[index]!=='--';){
+  const arg=process.argv[index];
+  const inline=arg.startsWith(flag+'=');
+  if(arg!==flag&&!inline){index++;continue;}
+  const value=inline?arg.slice(flag.length+1):process.argv[index+1];
+  if(!value?.trim()||(!inline&&value.startsWith('-'))){
+    console.error('omo: --omo-home needs a directory: --omo-home <dir> or --omo-home=<dir>');
+    process.exit(2);
+  }
+  process.env.OMO_HOME=resolve(value);
+  process.argv.splice(index,inline?1:2);
+}
+const pin=['OMO_CODING_AGENT_DIR','SENPI_CODING_AGENT_DIR','PI_CODING_AGENT_DIR'].map(name=>process.env[name]?.trim()).find(Boolean);
+const home=process.env.HOME||process.env.USERPROFILE||homedir();
+const omoHome=process.env.OMO_HOME?.trim();
+const agentDir=pin?resolve(pin):join(omoHome?resolve(omoHome):join(home,'.omo'),'agent');
+"#;
 const LAUNCHER_CMD_SHIM: &str = "@echo off\r\nnode \"%~dp0omo\" %*\r\n";
 const MAX_SHIM_BYTES: u64 = 64 * 1024;
 
@@ -524,8 +547,9 @@ fn install_launcher(options: &InstallOptions, platform: &str) -> Result<Option<P
         }
     });
     let mut script = String::from(LAUNCHER_HEADER);
+    script.push_str(LAUNCHER_HOME_SELECTION);
     script.push_str(&format!(
-        "import {{ spawn }} from 'node:child_process';\nimport {{ join }} from 'node:path';\nconst env={{...process.env,SENPI_BRAND:JSON.stringify({}),OMO_NATIVE:'1',OMO_CODING_AGENT_DIR:process.env.OMO_CODING_AGENT_DIR??process.env.SENPI_CODING_AGENT_DIR??process.env.PI_CODING_AGENT_DIR??join(process.env.HOME,'.omo','agent'),SENPI_CODING_AGENT_DIR:process.env.OMO_CODING_AGENT_DIR??process.env.SENPI_CODING_AGENT_DIR??process.env.PI_CODING_AGENT_DIR??join(process.env.HOME,'.omo','agent')}};\nenv.OMO_BIN=process.argv[1];\nconst child=spawn(process.execPath,[{},'--extension',{},...process.argv.slice(2)],{{env,stdio:'inherit'}});\nchild.on('close',(code,signal)=>{{if(signal)process.kill(process.pid,signal);else process.exitCode=code??1;}});\n",
+        "const env={{...process.env,SENPI_BRAND:JSON.stringify({}),OMO_NATIVE:'1',OMO_CODING_AGENT_DIR:agentDir,SENPI_CODING_AGENT_DIR:agentDir}};\nenv.OMO_BIN=process.argv[1];\nconst child=spawn(process.execPath,[{},'--extension',{},...process.argv.slice(2)],{{env,stdio:'inherit'}});\nchild.on('close',(code,signal)=>{{if(signal)process.kill(process.pid,signal);else process.exitCode=code??1;}});\n",
         serde_json::to_string(&brand).map_err(|e| e.to_string())?,
         serde_json::to_string(&options.cli_path).map_err(|e| e.to_string())?,
         serde_json::to_string(&options.plugin_path).map_err(|e| e.to_string())?
@@ -701,6 +725,61 @@ mod tests {
         let end = script[start..].find("),OMO_NATIVE").expect("end of brand") + start;
         let brand: Value = serde_json::from_str(&script[start..end]).expect("brand json");
         assert_eq!(brand["extensions"], serde_json::json!([plugin]));
+    }
+
+    #[test]
+    fn launcher_honors_the_selected_omo_home() {
+        let root = tempfile::tempdir().expect("temp");
+        let probe = root.path().join("probe.cjs");
+        fs::write(
+            &probe,
+            "console.log(JSON.stringify({dir:process.env.OMO_CODING_AGENT_DIR,args:process.argv.slice(4)}))",
+        )
+        .expect("probe");
+        let options = InstallOptions {
+            home_dir: root.path().join("home"),
+            agent_dir: root.path().join("agent"),
+            repo_root: root.path().into(),
+            plugin_path: root.path().join("plugin"),
+            cli_path: probe,
+            validate_artifacts: false,
+        };
+        let launcher = install_launcher(&options, "linux")
+            .expect("launcher")
+            .expect("path");
+        // Run as a module whatever the local Node does with extensionless files.
+        let module = root.path().join("launcher.mjs");
+        fs::copy(launcher, &module).expect("copy");
+        let cwd = fs::canonicalize(root.path()).expect("cwd");
+        let run = |args: &[&str], pin: &str| {
+            std::process::Command::new("node")
+                .arg(&module)
+                .args(args)
+                .current_dir(&cwd)
+                .env("HOME", &cwd)
+                .env("OMO_HOME", "from-env")
+                .env("OMO_CODING_AGENT_DIR", pin)
+                .env_remove("SENPI_CODING_AGENT_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .output()
+                .expect("node")
+        };
+        let seen = |args: &[&str], pin: &str| -> Value {
+            serde_json::from_slice(&run(args, pin).stdout).expect("probe json")
+        };
+
+        let flagged = seen(&["--omo-home", "picked", "a", "--", "--omo-home"], " ");
+        assert_eq!(flagged["dir"], serde_json::json!(cwd.join("picked/agent")));
+        assert_eq!(flagged["args"], serde_json::json!(["a", "--", "--omo-home"]));
+        assert_eq!(
+            seen(&[], "")["dir"],
+            serde_json::json!(cwd.join("from-env/agent"))
+        );
+        assert_eq!(
+            seen(&["--omo-home=picked"], "pinned")["dir"],
+            serde_json::json!(cwd.join("pinned"))
+        );
+        assert_eq!(run(&["--omo-home"], "").status.code(), Some(2));
     }
 
     #[test]
