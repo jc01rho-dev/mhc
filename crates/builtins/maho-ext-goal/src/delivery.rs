@@ -110,6 +110,25 @@ impl GoalDelivery {
             )
             .waiting_out_limit
     }
+    /// `#armLimitWait`'s park: a limit that outlasted its re-checks leaves the goal active but waiting for input.
+    ///
+    /// ADAPTATION(goal/monitor-continuation.ts): upstream also wakes the wait on a sign-in or an account block
+    /// reset; mhc has no such wake here, so the notice names input only.
+    fn announce_limit_wait_parked(&self, ctx: &ExtensionContext, goal_id: &str) {
+        let wakes = crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT;
+        self.api.events.emit(
+            crate::monitor_continuation::GOAL_LIMIT_WAIT_PARKED_EVENT,
+            &serde_json::json!({"goalId": goal_id, "wakes": wakes}),
+        );
+        if ctx.has_ui {
+            ctx.ui.notify(
+                &format!(
+                    "Goal paused: the provider kept refusing for a usage limit through {wakes} re-checks. It resumes on your next message."
+                ),
+                maho_ext_api::NotificationType::Warning,
+            );
+        }
+    }
     async fn queue(
         &self,
         ctx: &ExtensionContext,
@@ -963,7 +982,7 @@ impl GoalDelivery {
                     .note_continuation_started();
                 self.queue_released_wake(ctx, &goal).await?;
             }
-            ExtensionEvent::AgentSettled => {
+            ExtensionEvent::AgentSettled { fallback_exhausted } => {
                 // senpi `reportPendingEnd`: a settled end with a decided continuation reports here (senpi#3900).
                 self.report_pending_turn_end(ctx).await?;
                 // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
@@ -974,12 +993,15 @@ impl GoalDelivery {
                 settled_due = due;
                 // A provider failure backs off into an armed `providerRetry` timer instead of
                 // sealing the turn; `reconcile` below arms it and its delivery queues the recovery.
-                let recovery = self
-                    .runtime
-                    .monitor
-                    .lock()
-                    .map_err(failure)?
-                    .after_agent_settled((self.now)());
+                // A run whose fallback ladder ran out parks on its reset the same way (senpi#3709).
+                let (recovery, parked) = {
+                    let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+                    let recovery = monitor.after_agent_settled((self.now)(), *fallback_exhausted);
+                    (recovery, monitor.take_limit_wait_parked())
+                };
+                if let Some(goal_id) = parked {
+                    self.announce_limit_wait_parked(ctx, &goal_id);
+                }
                 if let Some((path, recovery)) = recovery {
                     self.queue(ctx, &recovery.goal, path).await?;
                 }
@@ -2003,7 +2025,13 @@ mod tests {
             .await
             .unwrap();
         owner
-            .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
+            .event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+                Some(&goal),
+            )
             .await
             .unwrap();
         assert_eq!(capture.messages.lock().unwrap().len(), 1);
@@ -2167,7 +2195,13 @@ mod tests {
             assert!(reports.lock().unwrap().is_empty(), "nothing reported yet");
             // The host decided the continuation; the settled end reports it.
             owner
-                .event(&ExtensionEvent::AgentSettled, &context, None)
+                .event(
+                    &ExtensionEvent::AgentSettled {
+                        fallback_exhausted: None,
+                    },
+                    &context,
+                    None,
+                )
                 .await
                 .unwrap();
             assert!(owner.pending_report.lock().unwrap().is_none());
@@ -2318,7 +2352,13 @@ mod tests {
             assert!(!monitor.awaiting_monitor_wake_reply);
         }
         owner
-            .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
+            .event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+                Some(&goal),
+            )
             .await
             .unwrap();
         assert!(
@@ -3888,7 +3928,13 @@ mod tests {
                     .due_at_ms;
                 self.clock.set(due_at_ms);
                 self.owner
-                    .event(&ExtensionEvent::AgentSettled, &self.context, None)
+                    .event(
+                        &ExtensionEvent::AgentSettled {
+                            fallback_exhausted: None,
+                        },
+                        &self.context,
+                        None,
+                    )
                     .await
                     .unwrap();
             }
@@ -3944,7 +3990,13 @@ mod tests {
             for _ in 0..8 {
                 harness
                     .owner
-                    .event(&ExtensionEvent::AgentSettled, &harness.context, None)
+                    .event(
+                        &ExtensionEvent::AgentSettled {
+                            fallback_exhausted: None,
+                        },
+                        &harness.context,
+                        None,
+                    )
                     .await
                     .unwrap();
             }
@@ -4104,7 +4156,13 @@ mod tests {
             harness.clock.set(monitor_due_ms);
             harness
                 .owner
-                .event(&ExtensionEvent::AgentSettled, &harness.context, None)
+                .event(
+                    &ExtensionEvent::AgentSettled {
+                        fallback_exhausted: None,
+                    },
+                    &harness.context,
+                    None,
+                )
                 .await
                 .unwrap();
 

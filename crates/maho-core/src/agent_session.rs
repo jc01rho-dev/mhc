@@ -15740,6 +15740,10 @@ impl AgentSession {
                 && !quota_exhausted
                 && !maho_ai::utils::retry::is_provider_timeout_error(&message)
                 && RATE_LIMIT_PATTERN.is_match(&error);
+            // senpi `is429Class`: a rate-limit-shaped failure marks the run limited (senpi#3709).
+            if rate_limited {
+                self.state().run_limit.failure = true;
+            }
             let tier_routed = rate_limited
                 && profile.fallback.rate_limited
                     == maho_ai::utils::retry_profile::types::FallbackRateLimited::Tiered;
@@ -24786,8 +24790,8 @@ impl AgentSession {
                 });
             }
         }
-        // core-c (main): take the run's fallback-exhausted report.
-        let _ = self
+        // senpi `_takeRunFallbackExhaustion()`: consumed once per settle, whether or not a handler reads it.
+        let fallback_exhausted = self
             .state()
             .run_limit
             .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
@@ -24842,8 +24846,10 @@ impl AgentSession {
         let handler_session = self.clone();
         let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
             if let Some(mut runner) = runner
-                && let Err(error) =
-                    Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
+                && let Err(error) = Box::pin(
+                    runner.emit(maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted }),
+                )
+                .await
             {
                 handler_session.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
@@ -27274,7 +27280,13 @@ impl AgentSession {
             AgentSessionEvent::RetryFallbackExhausted { .. }
                 | AgentSessionEvent::RetryFallbackUnavailable { .. }
         ) {
-            self.state().run_fallback_exhausted = true;
+            let mut state = self.state();
+            state.run_fallback_exhausted = true;
+            state.run_limit.fallback_exhausted = true;
+            // senpi#8758: a usage limit no chain governs is exhausted on a limit by definition.
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                state.run_limit.failure = true;
+            }
         }
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.
         let listeners = Arc::clone(&lock(&self.event_listeners));

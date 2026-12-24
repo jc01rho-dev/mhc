@@ -4052,6 +4052,13 @@ pub enum AutoRetryWaitKind {
     Retry,
 }
 
+/// senpi `AgentSettledEvent.fallbackExhausted` (senpi#3709): a run settled after its fallback ladder ran out on a
+/// limit. `resume_at` (epoch ms) is the soonest future reset the run named, or the latest past reset when every
+/// collected reset had passed; `None` when no reset was collected. Outage-only exhaustion is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackExhausted {
+    pub resume_at: Option<i64>,
+}
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -4155,7 +4162,11 @@ pub enum ExtensionEvent {
         will_retry: Option<bool>,
         abort_source: Option<AbortSource>,
     },
-    AgentSettled,
+    /// `fallbackExhausted` is present when every fallback rung of the run failed and at least one failure
+    /// was limit-shaped (senpi#3709).
+    AgentSettled {
+        fallback_exhausted: Option<FallbackExhausted>,
+    },
     /// The run waits before it tries the provider again (senpi#8791): how long, which attempt, and whether the
     /// provider named a rate or usage limit (`rate_limit`) or another failure (`retry`). Never the provider's words.
     AutoRetryStart {
@@ -4309,7 +4320,7 @@ impl ExtensionEvent {
             Self::BeforeAgentStart(_) => EventKind::BeforeAgentStart,
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
-            Self::AgentSettled => EventKind::AgentSettled,
+            Self::AgentSettled { .. } => EventKind::AgentSettled,
             Self::AutoRetryStart { .. } => EventKind::AutoRetryStart,
             Self::AutoRetryEnd { .. } => EventKind::AutoRetryEnd,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,

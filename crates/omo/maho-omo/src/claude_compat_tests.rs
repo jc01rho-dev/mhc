@@ -536,7 +536,9 @@ impl Harness {
             .and_then(|handlers| handlers.first())
             .cloned()
             .expect("AgentSettled handler registered");
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         handler(&mut event, context)
             .await
             .expect("AgentSettled handler succeeds");

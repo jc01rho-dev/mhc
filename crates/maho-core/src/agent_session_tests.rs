@@ -34590,3 +34590,72 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
         crate::retry_fallback::run_limit::RunLimit::default()
     );
 }
+
+// senpi#3709/#8758: a run that ran out of ways forward on a limit hands `agent_settled` handlers the soonest reset
+// once; an exhaustion that is only an outage keeps ordinary provider recovery.
+#[tokio::test]
+async fn a_limit_spent_run_settles_with_fallback_exhausted_once() {
+    let session = test_session();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settled-recorder>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted } = event {
+                lock(&captured).push(*fallback_exhausted);
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let reset_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+    {
+        let mut state = session.state();
+        state.run_limit.failure = true;
+        state.run_limit.resets.push(reset_at);
+    }
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "429 usage limit reached".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    // Nothing limit-shaped failed in the next run, and the first report was consumed.
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "HTTP 503".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    // A usage limit no chain governs is limit-shaped by itself, with no reset collected.
+    session.emit(AgentSessionEvent::RetryFallbackUnavailable {
+        model: "faux/faux-1".to_owned(),
+        error: "usage limit reached".to_owned(),
+        reset_at: None,
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    assert_eq!(
+        *lock(&seen),
+        [
+            Some(maho_ext_api::FallbackExhausted {
+                resume_at: Some(reset_at)
+            }),
+            None,
+            Some(maho_ext_api::FallbackExhausted { resume_at: None }),
+        ]
+    );
+    session.dispose().await;
+}
