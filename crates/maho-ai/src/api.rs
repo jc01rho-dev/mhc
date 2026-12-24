@@ -80,6 +80,7 @@ mod producer_capture_native_tests;
 mod producer_capture_tests;
 pub mod responses_completion_grace;
 pub mod simple_options;
+pub mod strict_tool_rejections;
 pub mod subscription_sharing_items;
 pub mod transform_messages;
 pub mod typesafe_system_one_lazy;

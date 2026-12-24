@@ -516,7 +516,8 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("alibaba-token-plan", "qwen3.7-max"),
     ("amazon-bedrock", "us.anthropic.claude-opus-4-6-v1"),
     ("ant-ling", "Ring-2.6-1T"),
-    ("anthropic", "claude-opus-4-8"),
+    ("anthropic-subscription", "claude-opus-5-6"),
+    ("anthropic", "claude-opus-5-6"),
     ("bai", "gpt-5.6-sol"),
     ("openai", "gpt-6-sol"),
     ("azure-openai-responses", "gpt-5.4"),
@@ -1009,6 +1010,31 @@ mod tests {
                 .expect("default")
                 .provider,
             "kimi-coding"
+        );
+    }
+
+    /// senpi test/model-resolver.test.ts "anthropic defaults track current models" (senpi v2026.12.24-2).
+    #[test]
+    fn anthropic_defaults_to_opus_56_and_prefers_the_subscription_lane() {
+        let default = |provider: &str| {
+            DEFAULT_MODEL_PER_PROVIDER
+                .iter()
+                .find(|(p, _)| *p == provider)
+                .map(|(_, id)| *id)
+        };
+        assert_eq!(default("anthropic"), Some("claude-opus-5-6"));
+        assert_eq!(default("anthropic-subscription"), Some("claude-opus-5-6"));
+        assert_eq!(
+            preferred_available(
+                &[
+                    model("anthropic", "claude-opus-5-6"),
+                    model("anthropic-subscription", "claude-opus-5-6"),
+                ],
+                |_| false,
+            )
+            .expect("default")
+            .provider,
+            "anthropic-subscription"
         );
     }
 
