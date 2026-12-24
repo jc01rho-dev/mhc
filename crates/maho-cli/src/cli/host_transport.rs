@@ -370,6 +370,9 @@ async fn ask_with_identity(
     {
         return Err(maho_rpc::socket_auth::auth_required_error(socket).to_string());
     }
+    if reply["success"] != true {
+        return Ok(None);
+    }
     let instance_id = (info["success"] == true)
         .then(|| info["data"]["instanceId"].as_str())
         .flatten()

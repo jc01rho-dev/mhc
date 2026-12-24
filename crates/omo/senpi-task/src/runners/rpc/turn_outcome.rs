@@ -25,6 +25,31 @@ pub struct TurnLimitReset {
     clock: String,
 }
 
+/// Holds the clock of the current turn between its `turn_end` and its `agent_end`.
+#[derive(Debug, Default)]
+pub struct TurnLimitTracker(Option<TurnLimitReset>);
+
+impl TurnLimitTracker {
+    pub fn observe(&mut self, event: &Value) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("agent_start" | "turn_start" | "agent_idle") => self.0 = None,
+            Some("turn_end") => self.0 = event.get("message").and_then(turn_limit_reset),
+            _ => {}
+        }
+    }
+
+    pub fn take(&mut self) -> Option<TurnLimitReset> {
+        self.0.take()
+    }
+}
+
+static RESET_CLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)\bresets? +(?:at +)?((?:0?[1-9]|1[0-2])(?::[0-5]\d)? ?[ap]m|(?:[01]?\d|2[0-3]):[0-5]\d)(?: *[.;,")}]| *$)"#,
+    )
+    .expect("static reset clock")
+});
+
 /// Senpi can narrow a gateway limit to one model at agent_end. Its safe explanation then omits the
 /// provider's clock (omo#17374). Keep only a clock from turn_end, never the diagnostic around it.
 pub fn turn_limit_reset(message: &Value) -> Option<TurnLimitReset> {
@@ -39,11 +64,7 @@ pub fn turn_limit_reset(message: &Value) -> Option<TurnLimitReset> {
     let timestamp = message.get("timestamp")?.as_f64()?;
     let error_message = message.get("errorMessage")?.as_str()?;
     usage_limit_scope(error_message)?;
-    let pattern = regex::Regex::new(
-        r#"(?i)\bresets? +(?:at +)?((?:0?[1-9]|1[0-2])(?::[0-5]\d)? ?[ap]m|(?:[01]?\d|2[0-3]):[0-5]\d)(?: *[.;,")}]| *$)"#,
-    )
-    .expect("static reset clock");
-    let clock = pattern.captures(error_message)?.get(1)?.as_str();
+    let clock = RESET_CLOCK.captures(error_message)?.get(1)?.as_str();
     Some(TurnLimitReset {
         provider: provider.to_string(),
         model: model.to_string(),

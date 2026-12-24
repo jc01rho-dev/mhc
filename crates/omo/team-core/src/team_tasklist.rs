@@ -334,6 +334,25 @@ pub fn update_task_status(
     member_name: &str,
     config: &TeamModeConfig,
 ) -> Result<Task> {
+    update_task_status_with(
+        team_run_id,
+        task_id,
+        new_status,
+        member_name,
+        config,
+        || Ok(()),
+    )
+}
+
+/// `before_lock` runs between the first read and the claim lock, where another writer can win.
+fn update_task_status_with(
+    team_run_id: &str,
+    task_id: &str,
+    new_status: TaskStatus,
+    member_name: &str,
+    config: &TeamModeConfig,
+    before_lock: impl FnOnce() -> Result<()>,
+) -> Result<Task> {
     let task = get_task(team_run_id, task_id, config)?;
     if task.status == TaskStatus::Pending && new_status == TaskStatus::InProgress {
         claim_task(team_run_id, task_id, member_name, config)?;
@@ -344,6 +363,7 @@ pub fn update_task_status(
     let task_path = get_task_file_path(&base_dir, team_run_id, task_id)?;
     let claim_lock_path = get_task_claim_lock_path(&base_dir, team_run_id, task_id)?;
     create_private_dir_all(&get_task_claims_dir(&base_dir, team_run_id)?)?;
+    before_lock()?;
 
     with_lock(
         &claim_lock_path,
@@ -374,4 +394,49 @@ pub fn update_task_status(
         },
         Some(&LockOptions::owner(member_name)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// omo 2c132c3aee: a status update judges the record as it is under the claim lock, so a write
+    /// made from a pre-lock read can never undo a deletion that won meanwhile.
+    #[test]
+    fn a_status_update_never_undoes_a_deletion_that_won_before_the_lock() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = TeamModeConfig::with_base_dir(root.path().display().to_string());
+        let run = "8d3c1c52-6f0f-4a57-9a34-0d9ff7a1b8e1";
+        let task = create_task(
+            run,
+            TaskInput {
+                status: TaskStatus::Claimed,
+                owner: Some("member-a".to_owned()),
+                claimed_at: Some(now_ms()),
+                ..TaskInput::default()
+            },
+            &config,
+        )
+        .expect("create");
+        let error = update_task_status_with(
+            run,
+            &task.id,
+            TaskStatus::InProgress,
+            "member-a",
+            &config,
+            || {
+                update_task_status(run, &task.id, TaskStatus::Deleted, "member-a", &config)
+                    .map(drop)
+            },
+        )
+        .expect_err("stale write");
+        assert_eq!(
+            error.to_string(),
+            "no reverse transitions from deleted to in_progress"
+        );
+        assert_eq!(
+            get_task(run, &task.id, &config).expect("get").status,
+            TaskStatus::Deleted
+        );
+    }
 }

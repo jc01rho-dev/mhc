@@ -2,7 +2,8 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 use crate::runners::rpc::turn_outcome::{
-    agent_end_outcome, exit_turn_outcome, extract_assistant_text, turn_limit_reset,
+    TurnLimitTracker, agent_end_outcome, exit_turn_outcome, extract_assistant_text,
+    turn_limit_reset,
 };
 use crate::runners::types::{ChildExitFacts, ChildExitOutcome};
 use crate::runners::{RunnerFailureKind, RunnerOutcome};
@@ -159,6 +160,49 @@ fn a_model_limit_keeps_the_reset_clock_its_turn_end_carried() {
             "gateway/opus hit its usage limit (resets 3pm)"
         )
     );
+}
+
+#[test]
+fn a_reset_clock_belongs_to_the_same_turn_of_the_same_model() {
+    let reset = turn_limit_reset(&limited_message("Opus weekly limit reached, resets 3pm."))
+        .expect("reset clock");
+    let explanation = "gateway/opus hit its usage limit";
+    for (key, value) in [
+        ("provider", json!("other")),
+        ("model", json!("sonnet")),
+        ("timestamp", json!(8)),
+        (
+            "errorCause",
+            json!({"type": "usage_limit", "scope": "account"}),
+        ),
+    ] {
+        let mut message = limited_message(explanation);
+        message[key] = value;
+        let event = json!({"type": "agent_end", "messages": [message]});
+        assert_eq!(
+            agent_end_outcome(&event, None, None, Some(&reset)),
+            RunnerOutcome::error(RunnerFailureKind::ChildTurnFailed, explanation),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn a_limit_clock_lasts_from_its_turn_end_to_the_next_start() {
+    let turn_end = json!({
+        "type": "turn_end",
+        "message": limited_message("Opus weekly limit reached, resets 3pm.")
+    });
+    let mut tracker = TurnLimitTracker::default();
+    tracker.observe(&turn_end);
+    tracker.observe(&json!({"type": "message_end"}));
+    assert!(tracker.take().is_some());
+    assert!(tracker.take().is_none());
+    for next in ["agent_start", "turn_start", "agent_idle", "turn_end"] {
+        tracker.observe(&turn_end);
+        tracker.observe(&json!({"type": next}));
+        assert!(tracker.take().is_none(), "{next}");
+    }
 }
 
 #[test]

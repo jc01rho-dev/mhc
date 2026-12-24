@@ -69,7 +69,14 @@ fn confirm_with_delay(
             Ok(Some(sessions)) => Some(sessions),
             Ok(None) => {
                 if !attempt_ended {
-                    close_error = closed.recv().unwrap_or_else(|_| lost()).err();
+                    close_error = loop {
+                        match closed.recv_timeout(MAX_LISTING_DELAY) {
+                            Ok(result) => break result.err(),
+                            Err(RecvTimeoutError::Disconnected) => break lost().err(),
+                            Err(RecvTimeoutError::Timeout) if connected() => {}
+                            Err(RecvTimeoutError::Timeout) => return Err(detached()),
+                        }
+                    };
                 }
                 if !connected() {
                     return Err(detached());
@@ -306,22 +313,26 @@ mod tests {
         assert_eq!(*host.listings.lock().expect("listings"), 2);
     }
 
+    type Listing = Result<Option<Vec<String>>, HostError>;
+
     /// `close_session` stays unanswered until the test releases it.
     struct HeldClose {
         release: Mutex<mpsc::Sender<()>>,
         held: Mutex<mpsc::Receiver<()>>,
         answered: Mutex<bool>,
-        release_on_listing: bool,
+        /// What a listing answers while the close is unanswered, releasing the close; without it the
+        /// session is already gone.
+        unanswered: Option<fn() -> Listing>,
     }
 
     impl HeldClose {
-        fn new(release_on_listing: bool) -> Arc<Self> {
+        fn new(unanswered: Option<fn() -> Listing>) -> Arc<Self> {
             let (release, held) = mpsc::channel();
             Arc::new(Self {
                 release: Mutex::new(release),
                 held: Mutex::new(held),
                 answered: Mutex::new(false),
-                release_on_listing,
+                unanswered,
             })
         }
     }
@@ -345,21 +356,20 @@ mod tests {
             })
         }
         fn list_sessions(&self) -> Result<Option<Vec<String>>, HostError> {
-            if !self.release_on_listing {
+            let Some(unanswered) = self.unanswered else {
                 return Ok(Some(Vec::new()));
-            }
-            // Still listed while the close is unanswered: that must not refuse the confirmation.
+            };
             if *self.answered.lock().expect("answered") {
                 return Ok(Some(Vec::new()));
             }
             let _ = self.release.lock().expect("release").send(());
-            Ok(Some(vec!["route".to_string()]))
+            unanswered()
         }
     }
 
     #[test]
     fn a_listing_without_the_session_settles_while_the_close_is_unanswered() {
-        let host = HeldClose::new(false);
+        let host = HeldClose::new(None);
         let client: Arc<dyn HostRpcClient> = host.clone();
 
         confirm_host_session_absent(&client, "route", &|| true).expect("absent");
@@ -374,8 +384,30 @@ mod tests {
 
     #[test]
     fn a_session_listed_before_the_close_answered_does_not_refuse() {
-        let client: Arc<dyn HostRpcClient> = HeldClose::new(true);
+        let client: Arc<dyn HostRpcClient> =
+            HeldClose::new(Some(|| Ok(Some(vec!["route".to_string()]))));
 
         confirm_host_session_absent(&client, "route", &|| true).expect("confirmed after answer");
+    }
+
+    #[test]
+    fn a_failed_listing_before_the_close_answered_does_not_refuse() {
+        let client: Arc<dyn HostRpcClient> = HeldClose::new(Some(|| {
+            Err(HostError {
+                message: "listing failed".into(),
+            })
+        }));
+
+        confirm_host_session_absent(&client, "route", &|| true).expect("confirmed after answer");
+    }
+
+    #[test]
+    fn a_host_without_a_listing_is_refused_once_the_close_answered_or_the_connection_is_lost() {
+        let host = HeldClose::new(Some(|| Ok(None)));
+        let client: Arc<dyn HostRpcClient> = host.clone();
+        let refused = confirm_host_session_absent(&client, "route", &|| true)
+            .expect_err("nothing proves the absence");
+        assert!(crate::runners::rpc_host::session_wire::is_host_session_unresponsive(&refused));
+        assert!(*host.answered.lock().expect("answered"));
     }
 }

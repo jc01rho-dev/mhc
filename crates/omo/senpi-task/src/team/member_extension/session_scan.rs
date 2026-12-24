@@ -105,17 +105,27 @@ impl SessionAckScan {
                 }
                 Err(error) => return Err(error),
             };
-            let state = self.files.entry(name).or_default();
+            let state = self.files.entry(name.clone()).or_default();
+            if ino == state.ino && len == state.offset {
+                continue;
+            }
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if is_missing_path(&error) => {
+                    self.files.remove(&name);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // The file can be replaced between the stat and the open: judge the one that is read.
+            let opened = file.metadata()?;
+            let (len, ino) = (opened.len(), file_inode(&opened));
             if ino != state.ino || len < state.offset {
                 *state = FileAckScan {
                     ino,
                     ..FileAckScan::default()
                 };
             }
-            if len == state.offset {
-                continue;
-            }
-            let mut file = fs::File::open(&path)?;
             file.seek(SeekFrom::Start(state.offset))?;
             let read = file
                 .take(len - state.offset)
