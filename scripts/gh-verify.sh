@@ -92,7 +92,8 @@ if [[ $status -ne 0 ]]; then
   while IFS=$'\t' read -r job name; do
     echo "-- $name"
     curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$slug/actions/jobs/$job/logs" \
-      | sed -E 's/^[^ ]+Z //; s/\x1b\[[0-9;]*m//g' | sed '/^##\[error\]Process completed/q' | tail -n 60 || true
+      | sed -E 's/^[^ ]+Z //; s/\x1b\[[0-9;]*m//g; /^ +(Compiling|Checking|Downloaded) /d' \
+      | sed '/^##\[error\]Process completed/q' | tail -n 80 || true
   done < <(gh run view -R "$slug" "$run_id" --json jobs \
     -q '.jobs[] | select(any(.steps[]; .conclusion == "failure")) | "\(.databaseId)\t\(.name)"')
 fi
