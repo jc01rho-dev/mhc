@@ -56,6 +56,8 @@ struct FakeHandle {
     liveness: Shared<Option<crate::state::host_liveness::HostLivenessStatus>>,
     /// Refuse every input with `HostSessionUnresponsiveError` (nothing sent).
     unresponsive: Shared<bool>,
+    /// Refuse every input with `SessionHeldElsewhereError` (the path is held by another owner).
+    held_elsewhere: Shared<bool>,
     /// Refuse a follow-up with a plain host error: the child answered, and said no.
     refuse_follow_up: Shared<bool>,
     /// Mid-drain the child stops answering: entries after the first successful delivery fail.
@@ -115,6 +117,11 @@ impl ManagedChildHandle for FakeHandle {
                 crate::runners::rpc_host::session_wire::host_session_detached_error("steer"),
             );
         }
+        if *lock(&self.held_elsewhere) {
+            return Err(
+                crate::runners::rpc_host::session_wire::session_held_elsewhere_error("steer"),
+            );
+        }
         lock(&self.order).push(format!("steer:{text}"));
         lock(&self.steer_calls).push(text.to_string());
         Ok(())
@@ -128,6 +135,11 @@ impl ManagedChildHandle for FakeHandle {
             return Err(HostError {
                 message: "the child refused the revival prompt".to_string(),
             });
+        }
+        if *lock(&self.held_elsewhere) {
+            return Err(
+                crate::runners::rpc_host::session_wire::session_held_elsewhere_error("followUp"),
+            );
         }
         if *lock(&self.unresponsive) {
             return Err(crate::runners::rpc_host::session_wire::host_session_unresponsive_error());
@@ -1059,6 +1071,139 @@ fn a_steer_refused_by_a_detached_session_is_queued_and_the_handle_dropped() {
         vec![(record.task_id.clone(), DestroyCause::RecoveryDetach)]
     );
     assert!(h.destroy_calls().is_empty());
+}
+
+#[test]
+fn a_steer_refused_by_a_held_elsewhere_session_is_queued_as_host_draining_and_handle_dropped() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.held_elsewhere) = true;
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = send(&h, steer_input(&record.task_id, "keep going"));
+
+    assert!(
+        matches!(
+            outcome,
+            SendOutcome::Queued {
+                queue_position: 1,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let parked = h.load(&record.task_id);
+    assert_eq!(pending_len(&parked), 1);
+    assert_eq!(
+        parked.residency_state,
+        crate::state::ResidencyState::RpcDetached
+    );
+    assert_eq!(
+        parked.suspension_reason,
+        Some(crate::state::SuspensionReason::HostDraining)
+    );
+    assert_eq!(
+        *lock(&h.destruction.fenced),
+        vec![(record.task_id.clone(), DestroyCause::RecoveryDetach)]
+    );
+    assert!(fake.steers().is_empty());
+}
+
+#[test]
+fn a_drain_refused_by_a_held_elsewhere_session_parks_and_keeps_the_queue() {
+    let h = harness();
+    let record = h.seed_record();
+    send(&h, steer_input(&record.task_id, "first"));
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.held_elsewhere) = true;
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("notify");
+
+    assert_eq!(pending_len(&h.load(&record.task_id)), 1);
+    let parked = h.load(&record.task_id);
+    assert_eq!(
+        parked.residency_state,
+        crate::state::ResidencyState::RpcDetached
+    );
+    assert_eq!(
+        parked.suspension_reason,
+        Some(crate::state::SuspensionReason::HostDraining)
+    );
+    assert_eq!(
+        *lock(&h.destruction.fenced),
+        vec![(record.task_id.clone(), DestroyCause::RecoveryDetach)]
+    );
+    assert!(fake.steers().is_empty());
+
+    *lock(&fake.held_elsewhere) = false;
+    h.engine.notify_started(&record.task_id).expect("drain");
+    assert_eq!(fake.steers(), vec!["first"]);
+    assert_eq!(pending_len(&h.load(&record.task_id)), 0);
+}
+
+#[test]
+fn a_run_send_refused_after_the_epoch_moved_is_queued_once_only_within_its_run() {
+    for revived in [false, true] {
+        let h = harness();
+        let record = h.seed_record();
+        h.to_running(&record);
+        let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+        *lock(&fake.unresponsive) = true;
+        let (store, task_id) = (h.store.clone(), record.task_id.clone());
+        *lock(&fake.on_follow_up) = Some(Arc::new(move || {
+            store
+                .mutate(&task_id, |fresh| {
+                    let mut next = fresh.clone();
+                    next.notification.run_epoch = 1;
+                    if revived {
+                        next.run_start_epoch = 1;
+                    }
+                    next
+                })
+                .expect("the epoch advances");
+        }));
+        h.set_live(&record.task_id, fake.clone());
+
+        let outcome = send(
+            &h,
+            SendInput {
+                deliver_as: Some(DeliverAs::FollowUp),
+                expected_run_epoch: Some(0),
+                ..SendInput::new(&record.task_id, "first")
+            },
+        );
+        *lock(&fake.on_follow_up) = None;
+        *lock(&fake.unresponsive) = false;
+        h.engine.notify_started(&record.task_id).expect("drain");
+        h.engine
+            .notify_started(&record.task_id)
+            .expect("drain again");
+
+        if revived {
+            assert!(
+                matches!(outcome, SendOutcome::Stale { run_epoch: 1, .. }),
+                "{outcome:?}"
+            );
+            assert!(fake.follow_ups().is_empty());
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    SendOutcome::Queued {
+                        queue_position: 1,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(fake.follow_ups(), vec!["first"]);
+        }
+        assert_eq!(pending_len(&h.load(&record.task_id)), 0);
+    }
 }
 
 #[test]

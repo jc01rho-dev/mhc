@@ -18,6 +18,17 @@ fn failure(error: impl std::fmt::Display) -> HostError {
         message: error.to_string(),
     }
 }
+#[cfg(unix)]
+fn host_command_error(error: maho_rpc::rpc_client::RpcClientError) -> HostError {
+    let message = error.to_string();
+    if senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere_code(
+        error.error_code(),
+    ) || senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere_message(&message)
+    {
+        return senpi_task::runners::rpc_host::session_wire::session_held_elsewhere_error(&message);
+    }
+    failure(message)
+}
 #[derive(Default)]
 pub struct TurnData {
     #[cfg(unix)]
@@ -83,11 +94,20 @@ impl LiveClient {
         + Send
         + 'static,
     ) -> Result<T, HostError> {
+        self.call_with(future, failure)
+    }
+    fn call_with<T: Send + 'static>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, maho_rpc::rpc_client::RpcClientError>>
+        + Send
+        + 'static,
+        map_error: impl FnOnce(maho_rpc::rpc_client::RpcClientError) -> HostError + Send + 'static,
+    ) -> Result<T, HostError> {
         let runtime = self.runtime.clone();
         std::thread::spawn(move || runtime.block_on(future))
             .join()
             .map_err(|_| failure("host client thread panicked"))?
-            .map_err(failure)
+            .map_err(map_error)
     }
     pub fn outcome(&self) -> RunnerOutcome {
         let mut state = self.turn.0.lock().expect("host turn state lock poisoned");
@@ -170,46 +190,52 @@ impl HostRpcClient for LiveClient {
                 .outcome = None;
         }
         let client = self.client.clone();
-        self.call(async move {
-            match command["type"].as_str().unwrap_or_default() {
-                "prompt" => client
-                    .prompt(command["message"].as_str().unwrap_or_default(), json!({}))
-                    .await
-                    .map(|_| ()),
-                "steer" => {
-                    client
-                        .steer(
-                            command["message"].as_str().unwrap_or_default(),
-                            None,
-                            None,
-                            None,
-                        )
+        self.call_with(
+            async move {
+                match command["type"].as_str().unwrap_or_default() {
+                    "prompt" => client
+                        .prompt(command["message"].as_str().unwrap_or_default(), json!({}))
                         .await
-                }
-                "followUp" => {
-                    client
-                        .follow_up(command["message"].as_str().unwrap_or_default(), None, None)
-                        .await
-                }
-                "abort" => client.abort().await,
-                "set_session_context" => {
-                    let patch = serde_json::from_value(command["patch"].clone()).map_err(|e| {
-                        maho_rpc::rpc_client::RpcClientError::Transport(std::io::Error::other(e))
-                    })?;
-                    client.set_session_context(patch).await.map(|_| ())
-                }
-                "set_scoped_models" => {
-                    match command.get("models").filter(|models| models.is_array()) {
-                        Some(models) => client.set_scoped_models(models.clone()).await,
-                        None => Err(std::io::Error::other(
-                            "set_scoped_models needs a models array",
-                        )
-                        .into()),
+                        .map(|_| ()),
+                    "steer" => {
+                        client
+                            .steer(
+                                command["message"].as_str().unwrap_or_default(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
                     }
+                    "followUp" => {
+                        client
+                            .follow_up(command["message"].as_str().unwrap_or_default(), None, None)
+                            .await
+                    }
+                    "abort" => client.abort().await,
+                    "set_session_context" => {
+                        let patch =
+                            serde_json::from_value(command["patch"].clone()).map_err(|e| {
+                                maho_rpc::rpc_client::RpcClientError::Transport(
+                                    std::io::Error::other(e),
+                                )
+                            })?;
+                        client.set_session_context(patch).await.map(|_| ())
+                    }
+                    "set_scoped_models" => {
+                        match command.get("models").filter(|models| models.is_array()) {
+                            Some(models) => client.set_scoped_models(models.clone()).await,
+                            None => Err(std::io::Error::other(
+                                "set_scoped_models needs a models array",
+                            )
+                            .into()),
+                        }
+                    }
+                    _ => Err(std::io::Error::other("unsupported hosted command").into()),
                 }
-                _ => Err(std::io::Error::other("unsupported hosted command").into()),
-            }
-        })
+            },
+            host_command_error,
+        )
     }
     fn get_state(&self) -> Result<Value, HostError> {
         let client = self.client.clone();
