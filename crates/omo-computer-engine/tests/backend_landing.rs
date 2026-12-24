@@ -3,6 +3,7 @@
 //! The fake scenario's own windows mark `placement: "unknown"`, so a background click only waits
 //! for cursor landing when the real platform enumerator reports `Placement::Current`.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use omo_computer_backend_fake::{
@@ -25,9 +26,9 @@ use omo_computer_core::params::{ClickParams, Point};
 use omo_computer_core::paths::Roots;
 use omo_computer_core::report::Platform;
 use omo_computer_core::results::DisplayInfo;
-use omo_computer_session::presence::reports::CursorPlacement;
 use omo_computer_session::Session;
-use serde_json::{json, Value};
+use omo_computer_session::presence::reports::CursorPlacement;
+use serde_json::{Value, json};
 
 const SCENARIO: &str = r#"{
   "displays": [
@@ -231,6 +232,10 @@ impl CaptureOs for StubMacOs {
     fn helper(&mut self) -> Result<&mut dyn CaptureHelper, CaptureFault> {
         Err(CaptureFault::HelperGone)
     }
+
+    fn helper_pids(&mut self) -> Result<BTreeSet<u32>, Refusal> {
+        Ok(BTreeSet::new())
+    }
 }
 
 #[test]
@@ -269,14 +274,18 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
     };
 
     let mut check_os = make_os();
-    let listed = macos_enumerate::list(&mut check_os, 9999, &WindowFilter::default())
-        .expect("macOS listing");
+    let listed = macos_enumerate::list(
+        &mut check_os,
+        &BTreeSet::from([9999]),
+        &WindowFilter::default(),
+    )
+    .expect("macOS listing");
     assert_eq!(listed.windows[0].placement, Placement::Current);
     assert_eq!(listed.windows[1].placement, Placement::Unknown);
 
     let mut visible = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
-        macos_enumerate::list(&mut os, 9999, filter)
+        macos_enumerate::list(&mut os, &BTreeSet::from([9999]), filter)
     });
     visible
         .session
@@ -320,7 +329,7 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
 
     let mut hidden = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
-        macos_enumerate::list(&mut os, 9999, filter)
+        macos_enumerate::list(&mut os, &BTreeSet::from([9999]), filter)
     });
     hidden
         .session
@@ -351,7 +360,7 @@ fn x11_window_listing_drives_landing_wait_for_current_desktop_and_skips_other_de
     use omo_computer_backend_x11::capture::server::{
         ClientWindow, Monitor, PixelRect, WindowPlacement,
     };
-    use omo_computer_backend_x11::{list_windows, MonitorReading, ProcessFacts, ScaleSource};
+    use omo_computer_backend_x11::{MonitorReading, ProcessFacts, ScaleSource, list_windows};
 
     let readings = vec![MonitorReading {
         monitor: Monitor {
