@@ -143,8 +143,15 @@ pub fn apply_facts_recovery_with_input(
     author: &GitCommitAuthor,
     mut input: Option<super::agreement_recovery::AgreementRecoveryInput<'_>>,
 ) -> Result<FactsRecoveryResult, FactsRecoveryError> {
-    let Some(observed) = capture_owned_facts_state(repo, recovery)? else {
-        return Ok(FactsRecoveryResult::ParentDirty { detail: None });
+    let observed = match capture_owned_facts_state(repo, recovery) {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return Ok(FactsRecoveryResult::ParentDirty { detail: None }),
+        Err(GitError::StrandedWorktreeSwap(stranded)) => {
+            return Ok(FactsRecoveryResult::ParentDirty {
+                detail: Some(stranded.to_string()),
+            });
+        }
+        Err(error) => return Err(error.into()),
     };
     let Some(boundary) = capture_owned_facts_state(repo, recovery)? else {
         return Ok(FactsRecoveryResult::ParentDirty { detail: None });
