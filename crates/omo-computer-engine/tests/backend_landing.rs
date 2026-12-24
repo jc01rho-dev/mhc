@@ -26,9 +26,9 @@ use omo_computer_core::params::{ClickParams, Point};
 use omo_computer_core::paths::Roots;
 use omo_computer_core::report::Platform;
 use omo_computer_core::results::DisplayInfo;
-use omo_computer_session::Session;
 use omo_computer_session::presence::reports::CursorPlacement;
-use serde_json::{Value, json};
+use omo_computer_session::Session;
+use serde_json::{json, Value};
 
 const SCENARIO: &str = r#"{
   "displays": [
@@ -360,7 +360,7 @@ fn x11_window_listing_drives_landing_wait_for_current_desktop_and_skips_other_de
     use omo_computer_backend_x11::capture::server::{
         ClientWindow, Monitor, PixelRect, WindowPlacement,
     };
-    use omo_computer_backend_x11::{MonitorReading, ProcessFacts, ScaleSource, list_windows};
+    use omo_computer_backend_x11::{list_windows, MonitorReading, ProcessFacts, ScaleSource};
 
     let readings = vec![MonitorReading {
         monitor: Monitor {
