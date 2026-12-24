@@ -24,6 +24,7 @@ fn every_downloadable_asset_has_a_recorded_checksum() {
             }
         }
     }
+    assert_eq!(asset_sha256("fd-v10.5.1-x86_64-apple-darwin.tar.gz"), None);
 }
 #[tokio::test]
 async fn archive_installs_nested_binary_and_removes_owned_artifacts() {

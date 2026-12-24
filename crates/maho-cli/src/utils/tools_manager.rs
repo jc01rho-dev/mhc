@@ -364,6 +364,17 @@ async fn download_tool(
     let asset = asset_name(tool, platform, architecture)
         .ok_or_else(|| format!("Unsupported platform: {platform}/{architecture}"))?;
     let expected = asset_sha256(&asset).ok_or_else(|| format!("No checksum for {asset}"))?;
+    download_asset(fetch, tool, bin, platform, &asset, expected).await
+}
+/// Installs `asset` when its archive hashes to `expected`.
+async fn download_asset(
+    fetch: &dyn ToolFetch,
+    tool: Tool,
+    bin: &Path,
+    platform: &str,
+    asset: &str,
+    expected: &str,
+) -> Result<String, ToolFetchError> {
     std::fs::create_dir_all(bin).map_err(|error| error.to_string())?;
     let prefix = if matches!(tool, Tool::Fd) { "v" } else { "" };
     let url = format!(
@@ -371,7 +382,7 @@ async fn download_tool(
         tool.repo(),
         tool.version()
     );
-    let mut response = fetch
+    let response = fetch
         .fetch(ToolFetchRequest {
             url: url.clone(),
             timeout_ms: 120000,
@@ -385,23 +396,18 @@ async fn download_tool(
         .prefix("download_tmp_")
         .tempdir_in(bin)
         .map_err(|error| error.to_string())?;
-    let archive = download.path().join(&asset);
+    let archive = download.path().join(asset);
     let mut file = tokio::fs::File::create(&archive)
         .await
         .map_err(|error| error.to_string())?;
-    let mut hasher = Sha256::new();
-    use futures::StreamExt;
+    let written = write_hashed(&mut file, response.body).await;
+    // A write may still be running after a failed read. Windows cannot remove an open file, so the
+    // archive is closed before its directory goes.
     use tokio::io::AsyncWriteExt;
-    while let Some(chunk) = response.body.next().await {
-        let chunk = chunk?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    file.shutdown().await.map_err(|error| error.to_string())?;
+    let closed = file.shutdown().await.map_err(|error| error.to_string());
     drop(file);
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = written?;
+    closed?;
     if actual != expected {
         return Err(
             format!("Checksum mismatch for {asset}: expected {expected}, got {actual}").into(),
@@ -412,7 +418,24 @@ async fn download_tool(
         tool.binary(),
         if platform == "win32" { ".exe" } else { "" }
     );
-    Ok(install_archive(&archive, bin, &binary, &asset, platform).await?)
+    Ok(install_archive(&archive, bin, &binary, asset, platform).await?)
+}
+/// Writes `body` to `file` and answers its SHA-256 in hex.
+async fn write_hashed(
+    file: &mut tokio::fs::File,
+    mut body: ToolFetchBody,
+) -> Result<String, ToolFetchError> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 /// senpi's status message for a failed download: the error and its cause chain, depth-capped at 5.
 fn error_chain(error: &ToolFetchError) -> String {
@@ -529,6 +552,128 @@ pub async fn ensure_tool_with(
                 message: format!("Failed to download {name}: {}", error_chain(&error)),
             });
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::sync::Mutex;
+
+    /// Serves the same chunks for every request and records the URLs.
+    struct Served {
+        chunks: Vec<Result<Vec<u8>, String>>,
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl Served {
+        fn new(chunks: Vec<Result<Vec<u8>, String>>) -> Self {
+            Self {
+                chunks,
+                urls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().expect("urls").clone()
+        }
+    }
+
+    impl ToolFetch for Served {
+        fn fetch(
+            &self,
+            request: ToolFetchRequest,
+        ) -> futures::future::BoxFuture<'_, Result<ToolFetchResponse, ToolFetchError>> {
+            self.urls.lock().expect("urls").push(request.url);
+            let chunks: Vec<Result<Vec<u8>, ToolFetchError>> = self
+                .chunks
+                .iter()
+                .map(|chunk| chunk.clone().map_err(ToolFetchError::from))
+                .collect();
+            Box::pin(async move {
+                Ok(ToolFetchResponse {
+                    status: 200,
+                    body: futures::stream::iter(chunks).boxed(),
+                })
+            })
+        }
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("bin directory")
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_archive_with_the_expected_checksum_is_installed_and_the_download_removed() {
+        let source = tempfile::tempdir().expect("source");
+        std::fs::write(source.path().join("fd"), b"binary").expect("binary");
+        let archive = source.path().join("fd.tar.gz");
+        let packed = std::process::Command::new("tar")
+            .arg("czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(source.path())
+            .arg("fd")
+            .status()
+            .expect("tar");
+        assert!(packed.success());
+        let bytes = std::fs::read(&archive).expect("archive");
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let served = Served::new(bytes.chunks(16).map(|chunk| Ok(chunk.to_vec())).collect());
+        assert!(served.chunks.len() > 1);
+
+        let bin = tempfile::tempdir().expect("bin");
+        let asset = asset_name(Tool::Fd, "linux", "x64").expect("asset");
+        let installed = download_asset(&served, Tool::Fd, bin.path(), "linux", &asset, &expected)
+            .await
+            .expect("installed");
+        assert_eq!(std::fs::read(installed).expect("installed"), b"binary");
+        assert_eq!(entries(bin.path()), ["fd"]);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_breaks_off_leaves_nothing_behind() {
+        let served = Served::new(vec![Ok(b"half".to_vec()), Err("reset".to_owned())]);
+        let bin = tempfile::tempdir().expect("bin");
+        let error = download_tool(&served, Tool::Fd, bin.path(), "linux", "x64")
+            .await
+            .expect_err("the body broke off");
+        assert_eq!(error.to_string(), "reset");
+        assert!(entries(bin.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_request_goes_to_the_pinned_release() {
+        for (tool, platform, url) in [
+            (
+                Tool::Fd,
+                "darwin",
+                "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-apple-darwin.tar.gz",
+            ),
+            (
+                Tool::Rg,
+                "linux",
+                "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+            ),
+        ] {
+            let served = Served::new(vec![Ok(b"tampered".to_vec())]);
+            let bin = tempfile::tempdir().expect("bin");
+            let error = download_tool(&served, tool, bin.path(), platform, "x64")
+                .await
+                .expect_err("the checksum differs");
+            assert!(
+                error.to_string().starts_with("Checksum mismatch"),
+                "{error}"
+            );
+            assert_eq!(served.urls(), [url]);
         }
     }
 }
