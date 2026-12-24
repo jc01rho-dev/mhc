@@ -23,13 +23,21 @@ use std::{
     time::Duration,
 };
 
+type MessageCallback = Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
+
 struct DeferredKernel {
     admitted: tokio::sync::mpsc::UnboundedSender<String>,
+    on_message: Mutex<Option<MessageCallback>>,
     pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     interrupts: Mutex<Vec<String>>,
 }
 
 impl DeferredKernel {
+    /// Sends the status frame a host tool call brackets itself with.
+    fn status(&self, op: &str) {
+        let on_message = self.on_message.lock().expect("message callback").clone();
+        on_message.expect("a running cell")(&json!({"type":"status","event":{"op":op}}));
+    }
     fn interrupts(&self) -> Vec<String> {
         self.interrupts.lock().expect("interrupts").clone()
     }
@@ -52,6 +60,7 @@ impl EvalKernel for DeferredKernel {
                 .lock()
                 .map_err(|error| error.to_string())?
                 .insert(input.cell_id.clone(), sender);
+            *self.on_message.lock().map_err(|error| error.to_string())? = input.on_message;
             if let Some(started) = input.on_started {
                 started();
             }
@@ -153,6 +162,7 @@ fn fixture(mode: &str) -> Fixture {
     let (sender, admitted) = tokio::sync::mpsc::unbounded_channel();
     let kernel = Arc::new(DeferredKernel {
         admitted: sender,
+        on_message: Mutex::new(None),
         pending: Mutex::new(HashMap::new()),
         interrupts: Mutex::new(Vec::new()),
     });
@@ -228,7 +238,7 @@ async fn settle_scheduler() {
 // senpi#9412: `on_timeout: "error", timeout: 3000` held an interactive turn for 39 minutes.
 #[tokio::test(start_paused = true)]
 async fn interactive_error_call_detaches_at_the_foreground_window() {
-    let f = fixture("tui");
+    let mut f = fixture("tui");
     let running = tokio::spawn(run_eval_cell(
         f.options.clone(),
         invocation(
@@ -287,9 +297,53 @@ async fn interactive_error_call_detaches_at_the_foreground_window() {
         .expect("dispose");
 }
 
+/// A finished host call re-arms the idle timer; the hold keeps the window instead of the shorter idle budget.
+#[tokio::test(start_paused = true)]
+async fn a_host_call_does_not_shorten_an_interactive_error_hold() {
+    use maho_codemode::bridge::reserved::{TIMEOUT_PAUSE_OP, TIMEOUT_RESUME_OP};
+    let mut f = fixture("tui");
+    let running = tokio::spawn(run_eval_cell(
+        f.options.clone(),
+        invocation(
+            "fw-host-call",
+            "tui",
+            Some(TimeoutBehavior::Error),
+            Some(3000.0),
+            None,
+        ),
+    ));
+    assert_eq!(f.admitted.recv().await.expect("admitted"), "fw-host-call");
+
+    tokio::time::advance(Duration::from_millis(3_000)).await;
+    f.kernel.status(TIMEOUT_PAUSE_OP);
+    settle_scheduler().await;
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+    f.kernel.status(TIMEOUT_RESUME_OP);
+    settle_scheduler().await;
+    // The 5s idle budget counted from the resume would end at 9s.
+    tokio::time::advance(Duration::from_millis(5_500)).await;
+    settle_scheduler().await;
+    assert!(!running.is_finished(), "the window has not elapsed");
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_scheduler().await;
+    let result = tokio::time::timeout(Duration::from_secs(2), running)
+        .await
+        .expect("the foreground window ends the hold")
+        .expect("join")
+        .expect("the detached call answers");
+    assert!(
+        text_of(&result).contains("detached and is running in the js kernel"),
+        "{}",
+        text_of(&result)
+    );
+    EvalDetachedCellManager::dispose(&f.cells)
+        .await
+        .expect("dispose");
+}
+
 #[tokio::test(start_paused = true)]
 async fn steering_detaches_an_interactive_error_call_at_once() {
-    let f = fixture("tui");
+    let mut f = fixture("tui");
     let steering = maho_ext_api::AbortSignal::default();
     let running = tokio::spawn(run_eval_cell(
         f.options.clone(),
@@ -335,7 +389,7 @@ async fn steering_detaches_an_interactive_error_call_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn print_run_holds_its_turn_past_the_foreground_window() {
-    let f = fixture("print");
+    let mut f = fixture("print");
     let running = tokio::spawn(run_eval_cell(
         f.options.clone(),
         invocation("print-hold", "print", None, None, None),
@@ -371,7 +425,7 @@ async fn print_run_holds_its_turn_past_the_foreground_window() {
 
 #[tokio::test(start_paused = true)]
 async fn print_detach_override_uses_the_idle_budget() {
-    let f = fixture("print");
+    let mut f = fixture("print");
     let running = tokio::spawn(run_eval_cell(
         f.options.clone(),
         invocation(

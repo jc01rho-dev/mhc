@@ -294,12 +294,18 @@ async fn hooked_session_with_provider_header(
                     api: Some(api),
                     base_url: Some("https://example.invalid/v1".into()),
                     headers: remove_provider_header.then(|| {
-                        std::collections::BTreeMap::from([(
-                            "x-provider".to_owned(),
-                            maho_core::config_reference_resolver::ConfigValue::String(
-                                "configured".into(),
+                        std::collections::BTreeMap::from(
+                            [("x-provider", "configured"), ("x-keep", "stay")].map(
+                                |(name, value)| {
+                                    (
+                                        name.to_owned(),
+                                        maho_core::config_reference_resolver::ConfigValue::String(
+                                            value.into(),
+                                        ),
+                                    )
+                                },
                             ),
-                        )])
+                        )
                     }),
                     models: Some(vec![maho_core::model_config_schema::ModelsJsonModel {
                         id: "second".into(),
@@ -321,7 +327,10 @@ async fn hooked_session_with_provider_header(
             },
         )
         .expect("configured provider");
-    let model = runtime.get_model(&provider, "second").expect("model");
+    let mut model = runtime.get_model(&provider, "second").expect("model");
+    if remove_provider_header {
+        model.headers = Some([("x-model".to_owned(), "own".to_owned())].into());
+    }
     let captured = Arc::new(Mutex::new(None));
     let observed = captured.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -375,7 +384,11 @@ async fn hooked_session_with_provider_header(
                             panic!("headers event");
                         };
                         if remove_provider_header {
-                            headers.remove("x-provider");
+                            assert_eq!(
+                                headers.remove("x-provider"),
+                                Some(Some("configured".into())),
+                                "the handler sees the provider's header"
+                            );
                         }
                         headers.insert("x-prepared".into(), Some("1".into()));
                         Ok(maho_ext_api::EventResult::None)
@@ -503,6 +516,13 @@ async fn completion_does_not_restore_a_header_the_session_transform_removed() {
         None,
         "a removed header must not return from the provider config: {headers:?}"
     );
+    for (name, value) in [("x-keep", "stay"), ("x-model", "own")] {
+        assert_eq!(
+            headers.get(name).and_then(|value| value.as_deref()),
+            Some(value),
+            "a header the handler left alone stays: {headers:?}"
+        );
+    }
     harness.session.dispose().await;
 }
 

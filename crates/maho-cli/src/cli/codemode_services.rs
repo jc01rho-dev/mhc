@@ -95,24 +95,43 @@ pub async fn complete(
     } else {
         None
     };
+    // The headers a handler sees: what the runtime will assemble from this model and its auth.
+    let mut given_headers: maho_ai::types::ProviderHeaders = request_model
+        .headers
+        .iter()
+        .flatten()
+        .map(|(name, value)| (name.clone(), Some(value.clone())))
+        .collect();
+    for (name, value) in auth.auth.headers.iter().flatten() {
+        given_headers.retain(|given, _| !given.eq_ignore_ascii_case(name));
+        given_headers.insert(name.clone(), value.clone());
+    }
     let transformed_headers = match preparation.as_ref() {
         Some(preparation) => Some(
-            (preparation.transform_headers)(auth.auth.headers.clone().unwrap_or_default())
+            (preparation.transform_headers)(given_headers.clone())
                 .await
                 .map_err(|error| CompletionError(error.message))?,
         ),
         None => None,
     };
     // The runtime merges the provider's own headers back in, so one a handler removed would return
-    // (senpi#9535): hand the transformed map to the runtime as its final header stage.
+    // (senpi#9535): its final header stage applies the handler's result again. A header the handler never saw
+    // stays as the runtime assembled it.
     let mut transforms = maho_ai::models::ModelsRequestTransforms::default();
-    if let Some(final_headers) = transformed_headers.as_ref() {
-        let final_headers = final_headers.clone();
-        transforms.transform_headers = Some(std::sync::Arc::new(move |_| {
-            let final_headers = final_headers.clone();
-            Box::pin(async move { final_headers })
-                as maho_ai::types::BoxFuture<'static, maho_ai::types::ProviderHeaders>
-        }));
+    if let Some(final_headers) = transformed_headers.clone() {
+        transforms.transform_headers = Some(std::sync::Arc::new(
+            move |mut assembled: maho_ai::types::ProviderHeaders| {
+                assembled.retain(|name, _| {
+                    !given_headers
+                        .keys()
+                        .chain(final_headers.keys())
+                        .any(|decided| decided.eq_ignore_ascii_case(name))
+                });
+                assembled.extend(final_headers.clone());
+                Box::pin(async move { assembled })
+                    as maho_ai::types::BoxFuture<'static, maho_ai::types::ProviderHeaders>
+            },
+        ));
     }
     let headers = transformed_headers.or(auth.auth.headers);
     let payload_transform = preparation.map(|preparation| preparation.transform_payload);
