@@ -3619,6 +3619,7 @@ dependencies = [
  "futures",
  "icu_collator",
  "indexmap",
+ "libc",
  "libproc",
  "maho-agent",
  "maho-agent-home",

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Guard the two crates that restate the workspace lint set instead of inheriting it.
+"""Guard the three crates that restate the workspace lint set instead of inheriting it.
 
 Cargo refuses a manifest that both inherits workspace lints and overrides one of them, so
-maho-tools and maho-tool-child spell the workspace lint tables out with only unsafe_code relaxed
-to deny (their cfg(target_os = "macos") / Win32 probes call FFI under a module-scoped allow).
-This check fails when the workspace lint set gains, loses or renames a lint, or when either
-crate's restatement no longer matches it apart from the unsafe_code level.
+maho-cli, maho-tools and maho-tool-child spell the workspace lint tables out with only unsafe_code
+relaxed to deny (their cfg(target_os = "macos") / Win32 code calls FFI under a local allow).
+This check fails when the workspace lint set gains, loses or renames a lint, or when one of those
+crates' restatement no longer matches it apart from the unsafe_code level.
 
 Usage: python3 scripts/check-workspace-lints.py
 Exit 0 = in sync, 1 = drift, 2 = tooling error.
@@ -20,7 +20,11 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Crates whose [lints] tables restate the workspace set with unsafe_code relaxed to "deny".
-RESTATING = ["crates/maho-tools/Cargo.toml", "crates/maho-tool-child/Cargo.toml"]
+RESTATING = [
+    "crates/maho-cli/Cargo.toml",
+    "crates/maho-tools/Cargo.toml",
+    "crates/maho-tool-child/Cargo.toml",
+]
 
 
 def lint_tables(text: str, header: str) -> dict[str, dict[str, str]]:
