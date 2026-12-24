@@ -1379,3 +1379,114 @@ mod settlement_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod project_trust_tests {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+
+    /// The parent session's registry snapshot: the one model the pinned category names.
+    struct ParentRegistry(maho_ext_api::Model);
+
+    impl maho_ext_api::ModelRegistry for ParentRegistry {
+        fn get_all(&self) -> Vec<maho_ext_api::Model> {
+            vec![self.0.clone()]
+        }
+        fn get_available(&self) -> Vec<maho_ext_api::Model> {
+            vec![self.0.clone()]
+        }
+        fn find(&self, provider: &str, id: &str) -> Option<maho_ext_api::Model> {
+            (self.0.provider == provider && self.0.id == id).then(|| self.0.clone())
+        }
+        fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
+            true
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// The trust of the child session the spawner really builds while the parent's port answers `decision`.
+    async fn spawned_child_is_trusted(decision: Option<bool>) -> bool {
+        let root = tempfile::tempdir().expect("temp dir");
+        let agent_dir = root.path().join("agent");
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-1".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("faux provider");
+        let mut model_runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                providers: Some(Vec::new()),
+                models_path: Some(agent_dir.join("models.json")),
+                auth_path: Some(agent_dir.join("auth.json")),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        model_runtime.register_native_provider(provider.provider.clone());
+        let model_registry = maho_core::model_registry::ModelRegistry::new(model_runtime.clone());
+        model_registry
+            .auth_storage
+            .set(
+                "faux",
+                Some(serde_json::json!({"type": "api_key", "key": "test-key"})),
+            )
+            .expect("auth");
+        let model = model_registry.find("faux", "faux-1").expect("faux model");
+        let parent: Arc<dyn maho_ext_api::ModelRegistry> = Arc::new(ParentRegistry(model));
+        let registry_for: SessionModelRegistry = Arc::new(move |_: &str| Some(parent.clone()));
+        let recall = root.path().join("recall");
+        let recall_dir_for: SessionRecallDir = Arc::new(move |_: &str| Some(recall.clone()));
+        let project_trusted_for: SessionProjectTrusted = Arc::new(move |_: &str| decision);
+        let spawner = CliKibitzerChildSpawner::new(
+            tokio::runtime::Handle::current(),
+            maho_core::sdk::HostRuntimeFactory {
+                model_runtime,
+                model_registry,
+                extension_factories: Vec::new(),
+            },
+            (
+                root.path().to_string_lossy().into_owned(),
+                agent_dir.to_string_lossy().into_owned(),
+            ),
+            Arc::new(|| Ok(serde_json::json!({"categories":{"quick":{"model":"faux/faux-1"}}}))),
+            None,
+            (registry_for, recall_dir_for, project_trusted_for),
+            Arc::new(|_: &KibitzerChildSpawnInput| KibitzerChildResources::default()),
+        );
+        spawner
+            .spawn(KibitzerChildSpawnInput {
+                session_id: "parent".into(),
+                generation: 1,
+                tools: Vec::new(),
+                max_items: 1,
+            })
+            .await
+            .expect("the child spawns");
+        spawner
+            .resident("parent")
+            .expect("resident child")
+            .session
+            .is_project_trusted()
+    }
+
+    #[tokio::test]
+    async fn the_child_inherits_the_parents_trust_and_an_unknown_decision_is_untrusted() {
+        for (decision, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+            assert_eq!(
+                spawned_child_is_trusted(decision).await,
+                expected,
+                "parent decision {decision:?}"
+            );
+        }
+    }
+}

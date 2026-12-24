@@ -560,11 +560,14 @@ impl MemoryRuntime {
     /// `ExtensionContext` the member tools read. `None` means no hook context has been captured
     /// for this session yet.
     pub fn session_project_trusted_for(&self, session_id: &str) -> Option<bool> {
-        self.contexts
+        // Clone under the lock and call outside it: the host's callback may take locks of its own.
+        let is_project_trusted = self
+            .contexts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session_id)
-            .map(|context| (context.is_project_trusted_fn)())
+            .map(|context| Arc::clone(&context.is_project_trusted_fn));
+        is_project_trusted.map(|is_project_trusted| is_project_trusted())
     }
 
     /// Config-driven people gate for `/palace`, mirroring upstream `resolvePalacePeople`
