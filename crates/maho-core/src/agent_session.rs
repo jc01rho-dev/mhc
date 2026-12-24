@@ -1958,7 +1958,7 @@ pub struct AgentSessionInner {
     /// senpi `_requestShapeRecovery`: one same-model recovery per request-shape failing streak.
     request_shape_recovery: Mutex<crate::retry_fallback::request_shape::RequestShapeRecovery>,
     /// senpi `_engineTurnHold`: the durable hold ledger. Lock order: hold, then `engine_turn_input`.
-    engine_turn_hold: Arc<Mutex<crate::engine_turn_hold::EngineTurnHold>>,
+    engine_turn_hold: Arc<crate::engine_turn_hold::HoldCell>,
     /// senpi `_policyRefusals`: consecutive policy refusals on one model (senpi#8003); two for different inputs
     /// mean the history is refused.
     policy_refusals: Mutex<crate::policy_refusal_streak::PolicyRefusalStreak>,
@@ -3187,7 +3187,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         self.session().map_or_else(
             |_| serde_json::json!({"pauseSeq": 0, "holds": []}),
             |session| {
-                let hold = lock(&session.engine_turn_hold);
+                let hold = session.engine_turn_hold.lock();
                 let holds = hold
                     .holds()
                     .into_iter()
@@ -3205,7 +3205,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     }
     fn engine_turns_held(&self) -> bool {
         self.session()
-            .is_ok_and(|session| lock(&session.engine_turn_hold).holds_source("goal"))
+            .is_ok_and(|session| session.engine_turn_hold.lock().holds_source("goal"))
     }
     fn offload(
         &self,
@@ -3239,7 +3239,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     }
     fn note_held_wake(&self, source: &str) {
         if let Ok(session) = self.session() {
-            lock(&session.engine_turn_hold).note(source, None);
+            session.engine_turn_hold.lock().note(source, None);
         }
     }
     fn question_input(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
@@ -3251,7 +3251,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             let session = AgentSession { inner };
             session.human_input_admitted(HumanInputKind::Answer);
             if !session.draining_here.load(Ordering::SeqCst) {
-                let mut hold = lock(&session.engine_turn_hold);
+                let mut hold = session.engine_turn_hold.lock();
                 lock(&session.engine_turn_input).begin(&mut hold);
             }
             session.engine_resume_window.store(false, Ordering::SeqCst);
@@ -5859,6 +5859,8 @@ impl AgentSession {
                     .and_then(std::sync::Weak::upgrade)
                     .map(|inner| AgentSession { inner })
             };
+            let effects = crate::engine_turn_hold::HoldEffects::default();
+            let append_effects = effects.clone();
             let append_cell = Arc::clone(&session_cell);
             let append: crate::engine_turn_hold::HoldAppend = Arc::new(move |kind, data| {
                 let session = upgrade(&append_cell).ok_or_else(|| "session disposed".to_owned())?;
@@ -5870,18 +5872,23 @@ impl AgentSession {
                     Ok(entry)
                 })?;
                 if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                    session.emit_entry_appended(id);
+                    let id = id.to_owned();
+                    append_effects.push(move || session.emit_entry_appended(&id));
                 }
                 Ok(())
             });
+            let notify_effects = effects.clone();
             let notify_cell = Arc::clone(&session_cell);
             let notify: crate::engine_turn_hold::HoldNotify = Arc::new(move |message| {
                 if let Some(session) = upgrade(&notify_cell) {
-                    session.notify_ui(message, maho_ext_api::NotificationType::Info);
+                    let message = message.to_owned();
+                    notify_effects.push(move || {
+                        session.notify_ui(&message, maho_ext_api::NotificationType::Info);
+                    });
                 }
             });
             let emit_cell = Arc::clone(&session_cell);
-            let emit: crate::engine_turn_hold::HoldEmit = Arc::new(move |event| {
+            let deliver = Arc::new(move |event: crate::engine_turn_hold::SessionHoldEvent| {
                 let Some(session) = upgrade(&emit_cell) else {
                     return;
                 };
@@ -5946,13 +5953,21 @@ impl AgentSession {
                 };
                 session.emit(session_event);
             });
-            Arc::new(Mutex::new(crate::engine_turn_hold::EngineTurnHold::new(
-                &engine_hold_entries,
-                engine_unattended,
-                append,
-                notify,
-                emit,
-            )))
+            let emit_effects = effects.clone();
+            let emit: crate::engine_turn_hold::HoldEmit = Arc::new(move |event| {
+                let deliver = Arc::clone(&deliver);
+                emit_effects.push(move || deliver(event));
+            });
+            Arc::new(crate::engine_turn_hold::HoldCell::new(
+                crate::engine_turn_hold::EngineTurnHold::new(
+                    &engine_hold_entries,
+                    engine_unattended,
+                    append,
+                    notify,
+                    emit,
+                ),
+                effects,
+            ))
         };
         let state = AgentSessionState {
             scoped_models: config.scoped_models,
@@ -7573,7 +7588,7 @@ impl AgentSession {
             self.is_streaming(),
             &held_by,
             accept,
-            &|| lock(hold).peer_delivery_ids(),
+            &|| hold.lock().peer_delivery_ids(),
             self.peer_delivery_cap(),
             |message, lane| {
                 let mut message = message;
@@ -8419,7 +8434,7 @@ impl AgentSession {
         pause_seq: u64,
         run_ref: crate::run_holds::RunRef,
     ) -> Result<crate::run_holds::InheritResult, String> {
-        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+        let result = crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock())
             .inherit(parent, pause_seq, run_ref)?;
         if matches!(result, crate::run_holds::InheritResult::Inherited { .. }) {
             self.abort().await;
@@ -8435,7 +8450,7 @@ impl AgentSession {
         pause_seq: u64,
         run_ref: &crate::run_holds::RunRef,
     ) -> Result<crate::run_holds::CancelInheritedResult, String> {
-        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+        let result = crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock())
             .cancel_inherited(parent, pause_seq, run_ref)?;
         if matches!(result, crate::run_holds::CancelInheritedResult::Released) {
             self.refresh_lifecycle();
@@ -8449,7 +8464,7 @@ impl AgentSession {
         pause_seq: u64,
         child_seq_cutoff: u64,
     ) -> Result<crate::run_holds::ReleaseInheritedResult, String> {
-        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+        let result = crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock())
             .release_inherited(parent, pause_seq, child_seq_cutoff)?;
         self.refresh_lifecycle();
         Ok(result)
@@ -8461,7 +8476,7 @@ impl AgentSession {
         pause_seq: u64,
         child_seq_cutoff: u64,
     ) -> Result<crate::run_holds::ReleaseInheritedResult, String> {
-        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+        let result = crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock())
             .release_inherited(parent, pause_seq, child_seq_cutoff)?;
         if matches!(
             result,
@@ -8652,13 +8667,13 @@ impl AgentSession {
         serde_json::to_value(self.security_notice_state()).expect("security state serializes")
     }
     pub fn stop_for_run(&self) {
-        crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold)).stamp();
+        crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock()).stamp();
     }
     /// Whether the user's Stop or a parent's run hold is live: automatic connection input is then kept as a notice.
     /// A history the model refuses holds automatic turns only, so it counts here too (senpi#8003); it never holds a
     /// person's input, Stop or a model switch.
     pub fn automatic_input_hold_live(&self) -> bool {
-        lock(&self.engine_turn_hold).holds().iter().any(|record| {
+        self.engine_turn_hold.lock().holds().iter().any(|record| {
             (record.kind == crate::engine_turn_hold::HoldKind::SessionHold
                 && record.key != crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
                 || record.kind == crate::engine_turn_hold::HoldKind::InheritedHold
@@ -8674,7 +8689,8 @@ impl AgentSession {
         if let Some(blocked) = lock(&self.policy_refusals).blocked() {
             return Some(blocked);
         }
-        lock(&self.engine_turn_hold)
+        self.engine_turn_hold
+            .lock()
             .holds()
             .iter()
             .find(|record| record.kind == crate::engine_turn_hold::HoldKind::BlockedByHistory)
@@ -8707,7 +8723,7 @@ impl AgentSession {
         if let Some(blocked) = blocked
             && let Ok(data) = serde_json::to_value(blocked)
         {
-            lock(&self.engine_turn_hold).add_hold(
+            self.engine_turn_hold.lock().add_hold(
                 crate::engine_turn_hold::HoldKind::BlockedByHistory,
                 Some(crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY),
                 Some(data),
@@ -8718,7 +8734,7 @@ impl AgentSession {
     /// An answered turn or a model switch ends the streak and lifts its hold (senpi#8003).
     fn clear_blocked_by_history(&self) {
         lock(&self.policy_refusals).reset();
-        let _ = lock(&self.engine_turn_hold).release(
+        let _ = self.engine_turn_hold.lock().release(
             &[crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY.to_owned()],
             crate::engine_turn_hold::HoldReleaseCause::Input,
         );
@@ -8728,7 +8744,7 @@ impl AgentSession {
         if !self.automatic_input_hold_live() {
             return false;
         }
-        let mut hold = lock(&self.engine_turn_hold);
+        let mut hold = self.engine_turn_hold.lock();
         hold.note(&format!("rpc-input:{}",uuid::Uuid::new_v4()),Some(serde_json::json!({"role":"custom","customType":"rpc-automatic-input","content":text,"display":true,"timestamp":maho_ai::utils::diagnostics::now_ms()})));
         true
     }
@@ -8772,7 +8788,7 @@ impl AgentSession {
         }
         if request["expectedSeq"]
             .as_u64()
-            .is_some_and(|expected| !lock(&self.engine_turn_hold).is_current_pause_seq(expected))
+            .is_some_and(|expected| !self.engine_turn_hold.lock().is_current_pause_seq(expected))
         {
             let mut answer = idle;
             answer["reason"] = "stale".into();
@@ -8817,7 +8833,7 @@ impl AgentSession {
             }));
         }
         let inherited =
-            crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold)).inherited_owner();
+            crate::run_holds::RunHolds::new(&mut self.engine_turn_hold.lock()).inherited_owner();
         if let Some(owner) = inherited.as_ref()
             && self
                 .holds()
@@ -8830,7 +8846,7 @@ impl AgentSession {
             return Ok(answer);
         }
         if request["mode"] == "release" || inherited.is_some() {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             hold.attend();
             let keys = hold
                 .holds()
@@ -8866,13 +8882,13 @@ impl AgentSession {
             if let Some(reason) = *lock(&refusal) {
                 let mut answer = idle.clone();
                 answer["reason"] = reason.into();
-                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                answer["pauseSeq"] = self.engine_turn_hold.lock().current_pause_seq().into();
                 return Ok(answer);
             }
             if guarded && let Some(reason) = self.guarded_resume_refusal(request, seq) {
                 let mut answer = idle.clone();
                 answer["reason"] = reason.into();
-                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                answer["pauseSeq"] = self.engine_turn_hold.lock().current_pause_seq().into();
                 return Ok(answer);
             }
         }
@@ -8896,7 +8912,7 @@ impl AgentSession {
         }
         // Upstream compares with the request's seq, or with the seq this request saw when it began.
         let expected = request["expectedSeq"].as_u64().unwrap_or(pause_seq);
-        if !lock(&self.engine_turn_hold).is_current_pause_seq(expected) {
+        if !self.engine_turn_hold.lock().is_current_pause_seq(expected) {
             return Some("stale");
         }
         // A held slash command runs before the turn and its effects cannot be rolled back.
@@ -9036,7 +9052,10 @@ impl AgentSession {
         let admit: ReleasedWakeAdmit = Box::new(move || {
             // The final admission asks the peer-resume guard again (upstream `guard?.() ?? true) && admit()`).
             guard.as_ref().is_none_or(|guard| guard())
-                && lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
+                && claimer
+                    .engine_turn_hold
+                    .lock()
+                    .consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
             .trigger_custom_message_turn_with(custom, None, generation, Some(admit))
@@ -9046,7 +9065,7 @@ impl AgentSession {
         }
         self.wait_for_idle().await;
         if generation != self.user_abort_generation.load(Ordering::SeqCst) {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             hold.invalidate();
             hold.reject_input();
             return Ok(false);
@@ -9340,7 +9359,7 @@ impl AgentSession {
         self.state().standing_recovery = None;
         options
             .observed_pause_seq
-            .get_or_insert_with(|| lock(&self.engine_turn_hold).current_pause_seq());
+            .get_or_insert_with(|| self.engine_turn_hold.lock().current_pause_seq());
         options.hold_after_preparation = options
             .input_origin
             .unwrap_or_else(|| input_origin_of(options.source))
@@ -9462,7 +9481,7 @@ impl AgentSession {
                 input["prepare"] = json!(true);
             }
             self.hold_input(input)?;
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             let keys = hold
                 .holds()
                 .into_iter()
@@ -9649,7 +9668,7 @@ impl AgentSession {
     fn admit_engine_turn_input(&self, queued: bool) {
         let mut to_enqueue = Vec::new();
         {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             lock(&self.engine_turn_input)
                 .admit(&mut hold, queued, |message| to_enqueue.push(message));
         }
@@ -9668,7 +9687,7 @@ impl AgentSession {
         }
         self.engine_resume_window.store(false, Ordering::SeqCst);
         if !self.draining_here.load(Ordering::SeqCst) {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             lock(&self.engine_turn_input).begin(&mut hold);
         }
     }
@@ -9676,7 +9695,9 @@ impl AgentSession {
     /// Whether a draining generation holds this session in this process (senpi#8533).
     pub fn drain_held(&self) -> bool {
         self.draining_here.load(Ordering::SeqCst)
-            && lock(&self.engine_turn_hold)
+            && self
+                .engine_turn_hold
+                .lock()
                 .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
                 .is_some()
     }
@@ -9710,7 +9731,7 @@ impl AgentSession {
             return;
         }
         let released = {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             hold.get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
                 .is_some()
                 && hold
@@ -9757,7 +9778,7 @@ impl AgentSession {
             return;
         }
         let sources = {
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             lock(&self.engine_turn_input).take_settlement(&mut hold)
         };
         if let Some(sources) = sources
@@ -9822,7 +9843,7 @@ impl AgentSession {
 
     /// Whether engine turns are held back (the session is paused).
     pub fn paused(&self) -> bool {
-        lock(&self.engine_turn_hold).is_held()
+        self.engine_turn_hold.lock().is_held()
     }
 
     pub fn wake_source_counts(&self) -> crate::session_activity::ActiveCounts {
@@ -9872,22 +9893,23 @@ impl AgentSession {
         self.run_background_jobs.stop_all().await
     }
     pub fn paused_notice_count(&self) -> usize {
-        lock(&self.engine_turn_hold).notice_count()
+        self.engine_turn_hold.lock().notice_count()
     }
 
     pub fn pause_seq(&self) -> u64 {
-        lock(&self.engine_turn_hold).current_pause_seq()
+        self.engine_turn_hold.lock().current_pause_seq()
     }
 
     pub fn run_paused(&self) -> bool {
-        lock(&self.engine_turn_hold)
+        self.engine_turn_hold
+            .lock()
             .holds()
             .iter()
             .any(|hold| hold.kind == crate::engine_turn_hold::HoldKind::RunFence)
     }
 
     pub fn holds(&self) -> Vec<crate::engine_turn_hold::SessionHold> {
-        lock(&self.engine_turn_hold).holds()
+        self.engine_turn_hold.lock().holds()
     }
     pub async fn prompt_size_prefix_request(
         &self,
@@ -10134,7 +10156,7 @@ impl AgentSession {
 
     pub fn hold_automatic_turns(&self) {
         self.draining_here.store(true, Ordering::SeqCst);
-        lock(&self.engine_turn_hold).add_hold(
+        self.engine_turn_hold.lock().add_hold(
             crate::engine_turn_hold::HoldKind::Unattended,
             Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
             None,
@@ -10148,7 +10170,9 @@ impl AgentSession {
         if self.is_streaming() || !self.requires_human_continuation() {
             return;
         }
-        if lock(&self.engine_turn_hold)
+        if self
+            .engine_turn_hold
+            .lock()
             .get_hold(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
             .is_none()
         {
@@ -10161,7 +10185,7 @@ impl AgentSession {
         // The drain hold says the superseded generation changed over on purpose, so a run a person started continues
         // on the successor too (senpi#8500). One lock covers reading it and adding the hold it decides.
         let continued = self.continued_start.load(Ordering::SeqCst);
-        let mut holds = lock(&self.engine_turn_hold);
+        let mut holds = self.engine_turn_hold.lock();
         let planned = holds
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_some();
@@ -10187,7 +10211,7 @@ impl AgentSession {
         };
         match release {
             crate::host_restart_continuation::RestartRelease::Release { keys } => {
-                let _ = lock(&self.engine_turn_hold).release(
+                let _ = self.engine_turn_hold.lock().release(
                     &keys,
                     crate::engine_turn_hold::HoldReleaseCause::ResumeSession,
                 );
@@ -10294,7 +10318,7 @@ impl AgentSession {
         .await
     }
     pub fn with_run_holds<T>(&self, f: impl FnOnce(&mut crate::run_holds::RunHolds<'_>) -> T) -> T {
-        let mut ledger = lock(&self.engine_turn_hold);
+        let mut ledger = self.engine_turn_hold.lock();
         f(&mut crate::run_holds::RunHolds::new(&mut ledger))
     }
 
@@ -11114,7 +11138,7 @@ impl AgentSession {
             || options.observed_pause_seq.is_some_and(|observed| {
                 self.holds().iter().any(|h| {
                     h.kind != crate::engine_turn_hold::HoldKind::Unattended
-                        && lock(&self.engine_turn_hold).current_pause_seq() > observed
+                        && self.engine_turn_hold.lock().current_pause_seq() > observed
                 })
             })
             || (options
@@ -11630,7 +11654,7 @@ impl AgentSession {
         let origin = input_origin_of(options.source);
         if origin == InputOrigin::Person
             && !options.from_prompt
-            && lock(&self.engine_turn_hold).held()
+            && self.engine_turn_hold.lock().held()
         {
             // A held session releases through prompt(), which admits the input and its held wakes together.
             Box::pin(self.prompt(
@@ -11974,7 +11998,7 @@ impl AgentSession {
             return Err("invalid run reference kind".into());
         }
         let key = format!("run:{kind}:{id}");
-        lock(&self.engine_turn_hold).add_hold(
+        self.engine_turn_hold.lock().add_hold(
             crate::engine_turn_hold::HoldKind::RunFence,
             Some(&key),
             Some(run_ref),
@@ -12060,7 +12084,7 @@ impl AgentSession {
     /// Whether an automatic hold other than the Stop's own `session_hold/stop` is live. A person's RPC Stop also
     /// stamps its direct-stop hold `session_hold:<seq>` (`stop_for_run`) before it stops; that one is the Stop's own too.
     fn automatic_input_hold_live_after_stop(&self) -> bool {
-        lock(&self.engine_turn_hold).holds().iter().any(|record| {
+        self.engine_turn_hold.lock().holds().iter().any(|record| {
             (record.kind == crate::engine_turn_hold::HoldKind::SessionHold
                 && record.key != crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY
                 && record.key != "stop"
@@ -12212,7 +12236,7 @@ impl AgentSession {
     }
 
     pub async fn stop(&self) {
-        lock(&self.engine_turn_hold).add_hold(
+        self.engine_turn_hold.lock().add_hold(
             crate::engine_turn_hold::HoldKind::SessionHold,
             Some("stop"),
             None,
@@ -23611,7 +23635,7 @@ impl AgentSession {
         if self.is_streaming()
             || self.requires_human_continuation()
             || self.agent_run_active.load(Ordering::SeqCst)
-            || lock(&self.engine_turn_hold).held()
+            || self.engine_turn_hold.lock().held()
         {
             return false;
         }
@@ -23632,7 +23656,7 @@ impl AgentSession {
                 };
                 crate::input_origin::custom_turn_origin(&custom.custom_type)
                     == crate::input_origin::InputOrigin::Engine
-                    && !lock(&self.engine_turn_hold).holds_source(
+                    && !self.engine_turn_hold.lock().holds_source(
                         &crate::engine_turn_hold::engine_wake_source(&custom.custom_type),
                     )
             })
@@ -25468,7 +25492,7 @@ impl AgentSession {
         // Opening a session is not explicit Resume. Install the same hold used by Stop before session_start producers
         // run, so automatic work waits in notice custody.
         self.hold_interrupted_open();
-        lock(&self.engine_turn_hold).start();
+        self.engine_turn_hold.lock().start();
         let event = {
             let state = self.state();
             maho_ext_api::SessionStartEvent {
@@ -25557,7 +25581,9 @@ impl AgentSession {
                 Ok(()) | Err(_) => {}
             }
         }
-        let reopened_drained = lock(&self.engine_turn_hold)
+        let reopened_drained = self
+            .engine_turn_hold
+            .lock()
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_some();
         let continue_restart: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
@@ -26335,18 +26361,21 @@ impl AgentSession {
                     run_ref: item.run_ref.clone(),
                 })
                 .collect::<Vec<_>>();
-            let receipts = lock(&self.engine_turn_hold).note_items(&held_items, |data| {
-                self.with_session_manager_mut(|manager| {
-                    let entry = manager.append_custom("session-notice", Some(data));
-                    if let Some(error) = manager.last_persistence_error() {
-                        return Err(error.to_owned());
-                    }
-                    entry["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or("notice entry has no id".into())
-                })
-            })?;
+            let receipts = self
+                .engine_turn_hold
+                .lock()
+                .note_items(&held_items, |data| {
+                    self.with_session_manager_mut(|manager| {
+                        let entry = manager.append_custom("session-notice", Some(data));
+                        if let Some(error) = manager.last_persistence_error() {
+                            return Err(error.to_owned());
+                        }
+                        entry["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or("notice entry has no id".into())
+                    })
+                })?;
             return Ok(receipts
                 .into_iter()
                 .map(|r| crate::extensions::types::SendMessageReceipt {
@@ -26432,7 +26461,7 @@ impl AgentSession {
             let source = crate::engine_turn_hold::engine_wake_source(&message.custom_type);
             let peer_delivery = message.custom_type
                 == crate::host_restart_continuation::SESSION_CONTROL_DELIVERY_TYPE;
-            let mut hold = lock(&self.engine_turn_hold);
+            let mut hold = self.engine_turn_hold.lock();
             let peer_holds = if peer_delivery
                 && !self.is_streaming()
                 && !self.is_compacting()
@@ -27656,7 +27685,7 @@ impl AgentSession {
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
         self.state().disposed = true;
         self.lifecycle_disposed.store(true, Ordering::SeqCst);
-        lock(&self.engine_turn_hold).invalidate();
+        self.engine_turn_hold.lock().invalidate();
         if let Some(tracker) = self.deadline_tracker.get() {
             tracker.disarm();
         }

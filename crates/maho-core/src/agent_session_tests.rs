@@ -27862,7 +27862,7 @@ async fn peer_delivery_continues_unattended_session_and_answers_held_under_stop_
             ..Default::default()
         })
         .await;
-    lock(&stopped.engine_turn_hold).add_hold(
+    stopped.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::SessionHold,
         Some("session_hold:1"),
         None,
@@ -31129,25 +31129,57 @@ async fn a_notice_is_written_without_a_turn_when_its_run_ends_without_a_tool_bou
     session.dispose().await;
 }
 
+/// The RPC host answers a pause and a resume with a snapshot that reads the holds.
+#[tokio::test]
+async fn a_listener_told_of_a_pause_or_resume_can_read_the_holds() {
+    let session = test_session();
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let reader = Arc::downgrade(&session.inner);
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            maho_ext_api::AgentSessionEvent::SessionPaused { .. }
+                | maho_ext_api::AgentSessionEvent::SessionResumed { .. }
+        ) && let Some(inner) = reader.upgrade()
+        {
+            let _ = seen_tx.send(AgentSession { inner }.holds().len());
+        }
+    }));
+    // On a thread of its own, so a deadlock fails the test instead of hanging it.
+    let held = session.clone();
+    std::thread::spawn(move || {
+        held.hold_automatic_turns();
+        let keys: Vec<String> = held.holds().into_iter().map(|hold| hold.key).collect();
+        let released = held
+            .engine_turn_hold
+            .lock()
+            .release(&keys, crate::engine_turn_hold::HoldReleaseCause::Input);
+        released.expect("released");
+    });
+    let wait = std::time::Duration::from_secs(10);
+    assert_eq!(seen.recv_timeout(wait), Ok(1), "the pause is announced");
+    assert_eq!(seen.recv_timeout(wait), Ok(0), "the resume is announced");
+}
+
 // senpi#4670: a replacement disposes the old session while its command still unwinds; settling that command's
 // input must not restore the released hold through the retired session.
 #[tokio::test]
 async fn a_disposed_session_never_restores_a_released_hold_at_input_settlement() {
     let session = test_session();
-    lock(&session.engine_turn_hold).add_hold(
+    session.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::SessionHold,
         Some("session_hold:1"),
         Some(serde_json::json!({"localSeq": 1})),
     );
     session.begin_person_input();
     assert!(lock(&session.engine_turn_input).has_pending());
-    assert!(!lock(&session.engine_turn_hold).held());
+    assert!(!session.engine_turn_hold.lock().held());
 
     session.dispose().await;
     session.settle_input_release().await;
 
     assert!(
-        !lock(&session.engine_turn_hold).held(),
+        !session.engine_turn_hold.lock().held(),
         "the retired session restored the released hold"
     );
 }
@@ -31155,7 +31187,7 @@ async fn a_disposed_session_never_restores_a_released_hold_at_input_settlement()
 #[tokio::test]
 async fn a_notice_is_taken_by_a_session_a_persons_stop_holds_starting_nothing() {
     let (session, _provider) = ledger_session(vec![]);
-    lock(&session.engine_turn_hold).add_hold(
+    session.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::SessionHold,
         Some("session_hold:1"),
         Some(serde_json::json!({"localSeq": 1})),
@@ -31537,7 +31569,7 @@ fn hung_before_agent_start(
 async fn a_restored_blocked_by_history_hold_reports_its_data_without_a_streak() {
     let (session, _provider) = ledger_session(vec![]);
     assert_eq!(session.blocked_by_history(), None);
-    lock(&session.engine_turn_hold).add_hold(
+    session.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::BlockedByHistory,
         Some(crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY),
         Some(serde_json::json!({
@@ -31949,7 +31981,7 @@ async fn successor_runs_handed_over_input_once_after_binding_and_restore() {
         )],
         0,
     );
-    lock(&session.engine_turn_hold).add_hold(
+    session.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::Unattended,
         Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
         None,
@@ -31973,7 +32005,9 @@ async fn successor_runs_handed_over_input_once_after_binding_and_restore() {
         "must not run before extension binding finishes"
     );
     assert!(
-        lock(&session.engine_turn_hold)
+        session
+            .engine_turn_hold
+            .lock()
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_some()
     );
@@ -31987,7 +32021,9 @@ async fn successor_runs_handed_over_input_once_after_binding_and_restore() {
     assert!(lock(&session.hand_over).reopened_drained);
     assert!(lock(&session.hand_over).ran);
     assert!(
-        lock(&session.engine_turn_hold)
+        session
+            .engine_turn_hold
+            .lock()
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_none(),
         "handed-over input releases the drain hold"
@@ -32797,7 +32833,7 @@ fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
                 let old = !(session.is_streaming()
                     || session.requires_human_continuation()
                     || session.agent_run_active.load(Ordering::SeqCst)
-                    || lock(&session.engine_turn_hold).held()
+                    || session.engine_turn_hold.lock().held()
                     || crate::engine_paused::engine_pause_since_last_turn(
                         &session.with_session_manager(|manager| manager.current_branch()),
                     ))
