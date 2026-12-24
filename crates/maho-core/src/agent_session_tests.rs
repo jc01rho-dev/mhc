@@ -29952,13 +29952,12 @@ mod model_switch_marker {
         }))
     }
 
+    /// The `(success, attempt, final_error)` of every `AutoRetryEnd`.
+    type RetryEnds = Arc<Mutex<Vec<(bool, u32, Option<String>)>>>;
+
     fn observed_retry_delays(
         session: &AgentSession,
-    ) -> (
-        Arc<Mutex<Vec<u64>>>,
-        Arc<Mutex<Vec<(bool, u32, Option<String>)>>>,
-        AgentSessionSubscription,
-    ) {
+    ) -> (Arc<Mutex<Vec<u64>>>, RetryEnds, AgentSessionSubscription) {
         let starts = Arc::new(Mutex::new(Vec::new()));
         let ends = Arc::new(Mutex::new(Vec::new()));
         let captured_starts = starts.clone();
