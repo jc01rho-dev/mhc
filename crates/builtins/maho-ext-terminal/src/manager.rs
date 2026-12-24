@@ -1188,10 +1188,12 @@ pub(crate) mod tests {
         assert!(matches!(refused, ManagerError::Capacity(1)));
         assert_eq!(manager.size(), 0);
         drop(reservation);
-        let id = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        let options = crate::shared::test_sh_options("read value");
+        let first_id = format!("{}_1", session_id_prefix(&options.command));
+        let id = manager.create("read", options)?;
         assert_eq!(manager.active_size()?, 1);
         manager.teardown()?;
-        assert!(id.starts_with("read_"), "{id}");
+        assert_eq!(id, first_id, "the refused create must not consume an id");
         Ok(())
     }
     /// senpi#9322: one detached-child cleanup failure never skips cleaning up the next child.
