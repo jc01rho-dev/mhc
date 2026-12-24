@@ -203,7 +203,8 @@ impl IdleHoldWatch {
             return;
         };
         let limit = Duration::from_millis(self.limit_ms);
-        let wait = (oldest + limit).saturating_duration_since(Instant::now());
+        // An absolute deadline: a delay would count from the task's first poll and report late.
+        let deadline = oldest + limit;
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -211,7 +212,7 @@ impl IdleHoldWatch {
         state.next_timer_id += 1;
         let weak = Arc::downgrade(self);
         let timer = handle.spawn(async move {
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep_until(deadline).await;
             if let Some(watch) = weak.upgrade() {
                 watch.check(timer_id);
             }
@@ -282,7 +283,7 @@ mod tests {
         ))
     }
 
-    fn yield_until_reports(reports: &Arc<Mutex<Vec<IdleHoldReport>>>, expected: usize) {
+    async fn yield_until_reports(reports: &Arc<Mutex<Vec<IdleHoldReport>>>, expected: usize) {
         for _ in 0..100 {
             if reports
                 .lock()
@@ -292,7 +293,7 @@ mod tests {
             {
                 return;
             }
-            tokio::task::yield_now();
+            tokio::task::yield_now().await;
         }
     }
 
@@ -307,7 +308,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(reports.lock().expect("reports").is_empty());
         tokio::time::advance(Duration::from_millis(1)).await;
-        yield_until_reports(&reports, 1);
+        yield_until_reports(&reports, 1).await;
         assert_eq!(
             *reports.lock().expect("reports"),
             [IdleHoldReport {
@@ -337,7 +338,7 @@ mod tests {
         assert!(reports.lock().expect("reports").is_empty());
         run_active.store(false, Ordering::SeqCst);
         watch.run_settled();
-        yield_until_reports(&reports, 1);
+        yield_until_reports(&reports, 1).await;
         assert_eq!(reports.lock().expect("reports").len(), 1);
     }
 
@@ -389,7 +390,7 @@ mod tests {
         let watch = watch(60_000, run_active, reports.clone());
         let held: Vec<_> = kinds.iter().map(|(kind, _)| watch.begin(*kind)).collect();
         tokio::time::advance(Duration::from_millis(60_000)).await;
-        yield_until_reports(&reports, kinds.len());
+        yield_until_reports(&reports, kinds.len()).await;
         let seen = reports.lock().expect("reports").clone();
         assert_eq!(seen.len(), kinds.len());
         for (kind, name) in kinds {
@@ -411,13 +412,13 @@ mod tests {
         tokio::time::advance(Duration::from_millis(50)).await;
         let second = watch.begin(IdleHoldKind::UserMessage);
         tokio::time::advance(Duration::from_millis(50)).await;
-        yield_until_reports(&reports, 1);
+        yield_until_reports(&reports, 1).await;
         assert_eq!(
             reports.lock().expect("reports")[0].kind,
             IdleHoldKind::Reload
         );
         tokio::time::advance(Duration::from_millis(50)).await;
-        yield_until_reports(&reports, 2);
+        yield_until_reports(&reports, 2).await;
         assert_eq!(
             reports.lock().expect("reports")[1].kind,
             IdleHoldKind::UserMessage
