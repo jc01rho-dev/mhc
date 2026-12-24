@@ -17,7 +17,7 @@ const STRATEGIES: [RecallStrategy; 3] = [
 ];
 
 fn notes() -> String {
-    vec!["A seasonal background note."; 6].join(" ")
+    ["A seasonal background note."; 6].join(" ")
 }
 
 fn doc(path: &str, description: &str, body: &str) -> RecallDocument {
