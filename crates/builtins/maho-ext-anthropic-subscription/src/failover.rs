@@ -402,7 +402,7 @@ pub(crate) fn kind_name(kind: SdkErrorKind) -> &'static str {
         SdkErrorKind::Other => "other",
     }
 }
-pub fn blocked_account(
+fn blocked_account(
     account: &AccountSlot,
     classification: SdkErrorClassification,
     now: f64,
