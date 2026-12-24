@@ -67,15 +67,15 @@ fn estimate_wire_tokens(message: &Value) -> u64 {
         return base;
     };
     for (key, value) in map {
-        extra += cjk_extra_chars(&key);
+        extra += cjk_extra_chars(key);
         if key == "content"
             && let Value::Array(blocks) = value
         {
             for block in blocks {
-                snapshot_value_cjk(&block, true, &mut extra);
+                snapshot_value_cjk(block, true, &mut extra);
             }
         } else {
-            snapshot_value_cjk(&value, false, &mut extra);
+            snapshot_value_cjk(value, false, &mut extra);
         }
     }
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
