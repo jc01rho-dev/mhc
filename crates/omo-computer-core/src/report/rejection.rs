@@ -10,6 +10,7 @@ use super::verb::{Platform, VerbClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportRejection {
+    InvalidEscalation,
     /// An entry's tagged class differs from the class its kind and values derive.
     ClassMismatch {
         kind: EvidenceKind,
@@ -17,9 +18,13 @@ pub enum ReportRejection {
         derived: EvidenceClass,
     },
     /// `intended` on an entry other than `value_readback`.
-    IntendedOutsideValueReadback { kind: EvidenceKind },
+    IntendedOutsideValueReadback {
+        kind: EvidenceKind,
+    },
     /// `event` missing on `ax_notification`, or present on another kind.
-    EventMismatch { kind: EvidenceKind },
+    EventMismatch {
+        kind: EvidenceKind,
+    },
     /// A receipt kind this platform cannot produce.
     ReceiptOffPlatform {
         kind: EvidenceKind,
@@ -31,27 +36,38 @@ pub enum ReportRejection {
     ConfirmedWithoutReceipt,
     /// `confirmed` whose receipts do not include a kind that confirms this verb (any verb
     /// when the verb is not known): an `xi2_raw_confirm` alone confirms nothing.
-    ConfirmedWithoutConfirmingReceipt { verb: Option<VerbClass> },
+    ConfirmedWithoutConfirmingReceipt {
+        verb: Option<VerbClass>,
+    },
     /// `confirmed` whose disposition is not `delivered_verified/unsafe`.
     ConfirmedNotVerified,
     /// A receipt that confirms this verb on a report whose effect is not `confirmed`.
-    ConfirmingReceiptUnderOtherEffect { effect: Effect },
+    ConfirmingReceiptUnderOtherEffect {
+        effect: Effect,
+    },
     /// `observed` with no entry that read the target after the send.
     ObservedWithoutObservation,
     /// `suspected_noop` with an observation entry.
     SuspectedNoopWithObservation,
     /// `observed` or `suspected_noop` whose delivery is not a delivered class.
-    NotDelivered { effect: Effect, delivery: Delivery },
+    NotDelivered {
+        effect: Effect,
+        delivery: Delivery,
+    },
     /// `delivered_verified` with no receipt-class entry.
     VerifiedWithoutReceipt,
     /// A receipt-class entry under `not_delivered`, `delivered_unverified` or `unknown`: the
     /// receipt proves a unit landed, so the delivery is `delivered_verified`, or
     /// `delivery_uncertain` when only some units are proven.
-    ReceiptWithoutVerifiedDelivery { delivery: Delivery },
+    ReceiptWithoutVerifiedDelivery {
+        delivery: Delivery,
+    },
     /// `partial` without `delivered{count, of}`.
     PartialWithoutDelivered,
     /// `refused` whose delivery is not `not_delivered`.
-    RefusedButSent { delivery: Delivery },
+    RefusedButSent {
+        delivery: Delivery,
+    },
     /// `delivered.count` greater than `delivered.of`.
     DeliveredCountExceedsTotal,
 }
