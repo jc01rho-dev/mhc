@@ -30,12 +30,11 @@ fn context_union_preserves_match_rows() {
     );
     assert_eq!(r.counts.matches, Some(2));
     assert!(r.per_file_limit_reached);
-    assert!(
-        r.matches
-            .iter()
-            .filter(|r| r.is_context)
-            .all(|r| r.column.is_none())
-    );
+    assert!(r
+        .matches
+        .iter()
+        .filter(|r| r.is_context)
+        .all(|r| r.column.is_none()));
     // A match that would otherwise be context remains a match, never a duplicate.
     o.max_count_per_file = None;
     o.max_count = Some(2);

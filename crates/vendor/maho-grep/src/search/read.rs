@@ -172,13 +172,11 @@ mod tests {
             display: "candidate".into(),
         };
         std::fs::remove_file(&path).expect("replace candidate");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .expect("mkfifo")
-                .success()
-        );
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo")
+            .success());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let options = GrepOptions {

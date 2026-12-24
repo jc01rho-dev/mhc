@@ -1,4 +1,4 @@
-use crate::{CancelToken, GrepOptions, GrepResult, search};
+use crate::{search, CancelToken, GrepOptions, GrepResult};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

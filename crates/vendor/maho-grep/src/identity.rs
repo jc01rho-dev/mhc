@@ -237,11 +237,9 @@ mod tests {
         let alias_meta = fs::metadata(&alias).expect("alias meta");
         let plain_meta = fs::metadata(&plain).expect("plain meta");
 
-        assert!(
-            identities
-                .hides(&secret, &fs::metadata(&secret).expect("meta"))
-                .expect("hides secret")
-        );
+        assert!(identities
+            .hides(&secret, &fs::metadata(&secret).expect("meta"))
+            .expect("hides secret"));
         assert!(identities.hides(&alias, &alias_meta).expect("hides alias"));
         assert!(!identities.hides(&plain, &plain_meta).expect("plain visible"));
         assert!(same_object(&alias, &alias_meta, &secret).expect("same_object alias"));

@@ -1,8 +1,8 @@
 use super::corpus::Corpus;
 use crate::cancel::Checkpoint;
-use crate::{CancelToken, GrepError, search};
-use std::sync::Arc;
+use crate::{search, CancelToken, GrepError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
