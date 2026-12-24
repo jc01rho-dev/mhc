@@ -1486,7 +1486,7 @@ impl ModelRuntime {
             let extension = self.extensions.read().unwrap_or_else(|p| p.into_inner());
             extension.get(provider_id).map(|e| e.config.clone())
         };
-        let extension_configured = extension_config.as_ref().map(|extension| &extension.config);
+        let extension_configured = extension_config.as_ref();
         let configured_key = crate::provider_api_key_auth::configured_api_key(
             configured.as_ref(),
             extension_configured,

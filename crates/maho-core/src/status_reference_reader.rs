@@ -105,7 +105,7 @@ impl StatusReadGate {
                     let _ = gate.idle.send_replace(true);
                 }
             }
-            let _ = tx.send(outcome);
+            let _ = tx.send(Some(outcome));
         });
         entry
     }

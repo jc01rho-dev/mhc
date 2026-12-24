@@ -262,7 +262,9 @@ fn amount(value: Option<&Value>) -> Option<f64> {
 
 // The plan verdict does not cover separately metered features. Never infer funding from a balance alone.
 fn codex_plan_allowed(data: &Value, rate: Option<&Value>) -> bool {
-    let object = |value: Option<&Value>| value.and_then(Value::as_object);
+    fn object(value: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
+        value.and_then(Value::as_object)
+    }
     let rate = object(rate);
     if rate.and_then(|r| r.get("limit_reached")) == Some(&Value::Bool(false)) {
         return rate.and_then(|r| r.get("allowed")) == Some(&Value::Bool(true));

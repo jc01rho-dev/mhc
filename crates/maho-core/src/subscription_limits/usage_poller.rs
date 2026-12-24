@@ -417,13 +417,14 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
     let (stop, signal) = tokio::sync::watch::channel(false);
     let report = options.report;
     let mut stopped = signal.clone();
+    let polled = Arc::clone(&poller);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
                 _ = stopped.changed() => break,
                 _ = ticker.tick() => {
-                    let poller = Arc::clone(&poller);
+                    let poller = Arc::clone(&polled);
                     let signal = signal.clone();
                     let report = Arc::clone(&report);
                     // A panicking pass is contained in its own task and surfaced like a failed one.
