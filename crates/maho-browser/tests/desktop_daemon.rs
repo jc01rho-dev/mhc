@@ -119,9 +119,32 @@ fn what_others_could_have_put_beside_the_script_is_not_used() {
     let module = folder.join("json.py");
     std::fs::write(&module, "").expect("module");
     open();
-    let error = install_daemon_script(&folder).err().unwrap_or_default();
-    assert!(error.contains("json.py"), "{error}");
+    // The first refusal closes the folder to others; a retry must still refuse it
+    for attempt in [1, 2] {
+        let error = install_daemon_script(&folder).err().unwrap_or_default();
+        assert!(error.contains("json.py"), "attempt {attempt}: {error}");
+    }
     assert!(module.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_script_in_a_private_folder_is_replaced_not_reused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("daemon");
+    let script = install_daemon_script(&folder).expect("installed");
+    let elsewhere = dir.path().join("elsewhere.py");
+    std::fs::rename(&script, &elsewhere).expect("move away");
+    std::os::unix::fs::symlink(&elsewhere, &script).expect("link");
+    let target = std::fs::metadata(&elsewhere).expect("link target");
+
+    assert_eq!(install_daemon_script(&folder), Ok(script.clone()));
+
+    let found = std::fs::symlink_metadata(&script).expect("script");
+    assert!(found.is_file(), "{found:?}");
+    let after = std::fs::metadata(&elsewhere).expect("link target");
+    assert_eq!(after.modified().ok(), target.modified().ok());
+    assert_eq!(after.len(), target.len());
 }
 
 #[test]

@@ -158,7 +158,8 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     Host desktop actions are refused until the user runs `/computer on`, and after `/computer stop`
     until `/computer resume`; sandbox actions are not affected. There is no global stop chord here.
     The `desktop` backend asks for the `computer` permission (`read` or `exec`). The daemon folder
-    is owner-only (0700), and a symbolic link in its place is refused.
+    is owner-only (0700); a symbolic link in its place, or a file in it that the daemon did not put
+    there, is refused.
   - Not ported: oh-my-pi's JavaScript-execution browser runtime, relay/Tern/cmux browsers, stealth
     patches and Chrome for Testing download; omowright's network capture, frames, HAR and tracing.
     The default (`omo`) build does not mount these tools (its browser bridge and computer-use

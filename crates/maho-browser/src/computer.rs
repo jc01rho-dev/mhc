@@ -294,44 +294,62 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         .ok_or_else(|| refused("it is not a folder owned by this user".into()))
 }
 
-/// Sets mode 0700 on a folder of this user. Where others could write to it (an earlier version
-/// created it with the default mode), its scripts are removed to be written again, and anything else
-/// in it is refused, since Python would import it from beside the script.
+/// Sets mode 0700 on a folder of this user and refuses it when it holds anything but the scripts,
+/// since Python would import that from beside them. The contents are judged on every call, so a
+/// refused folder stays refused. Where others could write to it (an earlier version created it with
+/// the default mode), its scripts are removed to be written again.
 #[cfg(unix)]
 fn close_to_others(dir: &Path, found: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // What is not this user's own folder is left as it is, for the caller to refuse.
-    if !found.is_dir()
-        || found.mode() & 0o077 == 0
-        || !maho_ext_api::private_dir::is_owned_by_this_user(found)
-    {
+    if !found.is_dir() || !maho_ext_api::private_dir::is_owned_by_this_user(found) {
         return Ok(());
     }
     let failed = |error: std::io::Error| error.to_string();
-    // Through a handle: a link put in its place meanwhile is not followed.
-    let folder = std::fs::File::open(dir).map_err(failed)?;
-    let opened = folder.metadata().map_err(failed)?;
-    if (opened.dev(), opened.ino()) != (found.dev(), found.ino()) {
-        return Err("it was replaced while it was checked".into());
+    if found.mode() & 0o077 != 0 {
+        // Through a handle: a link put in its place meanwhile is not followed.
+        let folder = std::fs::File::open(dir).map_err(failed)?;
+        let opened = folder.metadata().map_err(failed)?;
+        if (opened.dev(), opened.ino()) != (found.dev(), found.ino()) {
+            return Err("it was replaced while it was checked".into());
+        }
+        folder
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(failed)?;
     }
-    folder
-        .set_permissions(std::fs::Permissions::from_mode(0o700))
-        .map_err(failed)?;
-    if found.mode() & 0o022 == 0 {
-        return Ok(());
-    }
+    let mut foreign = None;
     for entry in std::fs::read_dir(dir).map_err(failed)? {
         let entry = entry.map_err(failed)?;
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(SCRIPT_PREFIX) {
-            return Err(format!(
-                "other accounts could write to it, and it holds {}; remove the folder and try again",
-                name.display()
-            ));
+        if name.to_string_lossy().starts_with(SCRIPT_PREFIX) {
+            if found.mode() & 0o022 != 0 {
+                // All of them go, also past a refusal: a retry no longer sees the folder as open.
+                std::fs::remove_file(entry.path()).map_err(failed)?;
+            }
+        } else if name.to_str() != Some(".DS_Store") {
+            // Finder leaves that one behind, and Python cannot import it.
+            foreign = Some(name);
         }
-        std::fs::remove_file(entry.path()).map_err(failed)?;
     }
-    Ok(())
+    match foreign {
+        Some(name) => Err(format!(
+            "it holds {}, which computer use did not put there; remove the folder and try again",
+            name.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` itself is a plain file of this user. A link or someone else's file could be
+/// changed after its content was compared.
+fn is_own_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| {
+        #[cfg(unix)]
+        let own = maho_ext_api::private_dir::is_owned_by_this_user(&found);
+        #[cfg(not(unix))]
+        let own = true;
+        own && found.is_file()
+    })
 }
 
 /// Writes the vendored daemon to the private folder `dir` (content-addressed, so concurrent
@@ -346,7 +364,9 @@ pub fn install_daemon_script(dir: &Path) -> Result<PathBuf, String> {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
     let path = dir.join(format!("{SCRIPT_PREFIX}{digest:016x}.py"));
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == DESKTOP_DAEMON) {
+    if is_own_file(&path)
+        && std::fs::read_to_string(&path).is_ok_and(|existing| existing == DESKTOP_DAEMON)
+    {
         return Ok(path);
     }
     let staging = dir.join(format!("{}.{}.tmp", path.display(), std::process::id()));
