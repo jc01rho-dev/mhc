@@ -439,6 +439,8 @@ struct CompactionQueueTransfer {
     tasks: tokio::task::JoinSet<()>,
     events: tokio::sync::mpsc::UnboundedSender<maho_ext_api::AgentSessionEvent>,
     failure: Option<String>,
+    /// The session the queued inputs were typed into: the host's when one is attached.
+    session_id: String,
 }
 
 /// The refusal `error` is, when it is one: the session's own catalog message when this process can
@@ -541,7 +543,7 @@ impl crate::compaction_queue_transfer::TransferDependencies for CompactionQueueT
     ) -> Result<PromptDisposition, String> {
         let behavior = message.mode;
         let unknown_command_as_text = message.unknown_command_as_text;
-        let client_message_id = self.new_tui_input_id();
+        let client_message_id = maho_core::pending_input_session::tui_input_id(&self.session_id);
         let delivered = if let Some(host) = self.host.clone() {
             host.prompt(
                 message.text.clone(),
@@ -7479,6 +7481,7 @@ impl InteractiveMode {
             tasks: tokio::task::JoinSet::new(),
             events: self.events_sender.clone(),
             failure: None,
+            session_id: self.host_session_id(),
         };
         self.pending_compaction_flush = Some(Box::pin(async move {
             let mut dependencies = dependencies;
