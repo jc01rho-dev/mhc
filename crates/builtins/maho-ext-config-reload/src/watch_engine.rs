@@ -83,7 +83,8 @@ pub struct ConfigReloadWatchEngine {
 }
 pub struct NativeWatchEngine {
     pub engine: ConfigReloadWatchEngine,
-    subscriptions: BTreeMap<PathBuf, WatchSubscription>,
+    /// Each watched directory with the entries its subscription is limited to.
+    subscriptions: BTreeMap<PathBuf, (Option<Vec<PathBuf>>, WatchSubscription)>,
     receiver: std::sync::mpsc::Receiver<Option<PathBuf>>,
     sender: std::sync::mpsc::Sender<Option<PathBuf>>,
     on_error: WatchErrorListener,
@@ -151,14 +152,26 @@ impl NativeWatchEngine {
             .cloned()
             .collect();
         for path in removed {
-            if let Some(mut subscription) = self.subscriptions.remove(&path) {
+            if let Some((_, mut subscription)) = self.subscriptions.remove(&path) {
                 subscription.close()?;
             }
         }
         let mut added = Vec::new();
         for path in wanted {
-            if self.subscriptions.contains_key(&path) {
-                continue;
+            // senpi#9524: on macOS a target that names its entries is stat-polled on those entries
+            // instead of opening a directory watch that FSEvents makes recursive anyway.
+            let entries = if self.source.polls_entries() {
+                self.engine.named_entries(&path)
+            } else {
+                None
+            };
+            if let Some((current, _)) = self.subscriptions.get(&path) {
+                if *current == entries {
+                    continue;
+                }
+                if let Some((_, mut subscription)) = self.subscriptions.remove(&path) {
+                    subscription.close()?;
+                }
             }
             let sender = self.sender.clone();
             let signal = Arc::clone(&self.signal);
@@ -176,33 +189,11 @@ impl NativeWatchEngine {
                     )
                 })
                 .collect();
-            // senpi#9524: on macOS a root target that names its entries is stat-polled on those
-            // entries instead of opening a directory watch that FSEvents makes recursive anyway.
-            // A target at the same directory without an allow list still needs the whole directory.
-            let mut entries: Option<Vec<PathBuf>> = Some(Vec::new());
-            for target in &self.engine.targets {
-                if target.path != path {
-                    continue;
-                }
-                match &target.allow_list {
-                    Some(allowed) => {
-                        if let Some(entries) = entries.as_mut() {
-                            for entry in allowed {
-                                if !entries.contains(entry) {
-                                    entries.push(entry.clone());
-                                }
-                            }
-                        }
-                    }
-                    None => entries = None,
-                }
-            }
-            let entries = entries.filter(|entries| !entries.is_empty());
             let subscription = self.source.subscribe_with_options(
                 path.clone(),
                 WatchSubscribeOptions {
                     recursive: false,
-                    entries,
+                    entries: entries.clone(),
                 },
                 Arc::new(move |_, filename| {
                     let mut affected = None;
@@ -234,7 +225,8 @@ impl NativeWatchEngine {
                 Arc::clone(&self.on_error),
             )?;
             subscription.ready()?;
-            self.subscriptions.insert(path.clone(), subscription);
+            self.subscriptions
+                .insert(path.clone(), (entries, subscription));
             added.push(path);
         }
         Ok(added)
@@ -313,7 +305,7 @@ impl NativeWatchEngine {
     pub fn close(&mut self) -> Result<(), String> {
         self.engine.close();
         let mut errors = Vec::new();
-        for (_, mut subscription) in std::mem::take(&mut self.subscriptions) {
+        for (_, (_, mut subscription)) in std::mem::take(&mut self.subscriptions) {
             if let Err(error) = subscription.close() {
                 errors.push(error);
             }
@@ -333,7 +325,7 @@ impl NativeWatchEngine {
         self.engine.close();
         let closures: Vec<_> = std::mem::take(&mut self.subscriptions)
             .into_values()
-            .map(|mut subscription| subscription.close_async())
+            .map(|(_, mut subscription)| subscription.close_async())
             .collect();
         let completion = async move {
             let mut errors = Vec::new();
@@ -427,6 +419,24 @@ impl ConfigReloadWatchEngine {
                     .chain(state.scanned_directories.iter().cloned())
             })
             .collect()
+    }
+    /// The direct children that matter in `directory` when every target that watches it names its
+    /// own; `None` when one of them needs the whole directory. Upstream subscribes per target, so
+    /// there a target's own names never limit what another target sees.
+    fn named_entries(&self, directory: &Path) -> Option<Vec<PathBuf>> {
+        let mut entries = Vec::new();
+        for (target, state) in self.targets.iter().zip(&self.states) {
+            if target.path == directory {
+                for entry in target.allow_list.as_ref()? {
+                    if !entries.contains(entry) {
+                        entries.push(entry.clone());
+                    }
+                }
+            } else if state.scanned_directories.contains(directory) {
+                return None;
+            }
+        }
+        (!entries.is_empty()).then_some(entries)
     }
     pub fn evaluate(&mut self) -> Result<RealChange, std::io::Error> {
         self.evaluate_paths(None)

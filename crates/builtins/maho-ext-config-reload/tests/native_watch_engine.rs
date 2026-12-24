@@ -344,3 +344,72 @@ async fn darwin_engine_watches_only_the_discovered_directory_below_a_named_entry
     assert_eq!(*calls.lock().unwrap(), [root.path().join(".omo")]);
     engine.close_async().await.unwrap();
 }
+/// One directory is shared by a target that names an entry in it and by one that needs all of it.
+#[tokio::test]
+async fn darwin_engine_watches_a_whole_directory_any_of_its_targets_needs() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    let target = |kind, path: std::path::PathBuf, allow_list: Option<&str>| WatchTarget {
+        id: "fixture".into(),
+        kind,
+        path,
+        allow_list: allow_list.map(|entry| vec![entry.into()]),
+        filter: None,
+    };
+    for created_later in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join(".omo");
+        if !created_later {
+            std::fs::create_dir(&nested).unwrap();
+        }
+        let (watched, mut watches) = tokio::sync::mpsc::unbounded_channel();
+        let source = FsWatchEventSource::with_platform_factory(
+            "darwin",
+            Arc::new(move |path, _, _| {
+                watched.send(path.to_path_buf()).unwrap();
+                Ok(Box::new(()))
+            }),
+        );
+        let mut engine = NativeWatchEngine::with_source(
+            vec![
+                target(WatchKind::DirRecursive, root.path().into(), Some(".omo")),
+                target(WatchKind::Dir, nested.clone(), Some("settings.json")),
+            ],
+            Arc::new(|error, _| panic!("{error}")),
+            Duration::ZERO,
+            source,
+        )
+        .unwrap();
+        if created_later {
+            assert!(watches.try_recv().is_err(), "only names are polled yet");
+            std::fs::create_dir(&nested).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), engine.next_change_async())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(watches.try_recv().unwrap(), nested);
+        assert!(watches.try_recv().is_err());
+        engine.close_async().await.unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (watched, mut watches) = tokio::sync::mpsc::unbounded_channel();
+    let source = FsWatchEventSource::with_platform_factory(
+        "darwin",
+        Arc::new(move |path, _, _| {
+            watched.send(path.to_path_buf()).unwrap();
+            Ok(Box::new(()))
+        }),
+    );
+    let mut engine = NativeWatchEngine::with_source(
+        vec![
+            target(WatchKind::Dir, root.path().into(), Some(".omo")),
+            target(WatchKind::Dir, root.path().into(), None),
+        ],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        source,
+    )
+    .unwrap();
+    assert_eq!(watches.try_recv().unwrap(), root.path());
+    engine.close_async().await.unwrap();
+}

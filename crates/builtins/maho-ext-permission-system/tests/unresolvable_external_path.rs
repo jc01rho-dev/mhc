@@ -65,6 +65,15 @@ fn decide_bash_with_preset(
     f: &Fixture,
     preset: Option<ActivePermissionPreset>,
 ) -> (Action, Vec<String>) {
+    decide_bash_bound(rules, command, f, preset, false)
+}
+fn decide_bash_bound(
+    rules: Ruleset,
+    command: &str,
+    f: &Fixture,
+    preset: Option<ActivePermissionPreset>,
+    preset_bound: bool,
+) -> (Action, Vec<String>) {
     let request = create_builtin_parser_registry()
         .parse(
             "bash",
@@ -79,6 +88,7 @@ fn decide_bash_with_preset(
     let options = DecisionOptions {
         rule_aliases: request.rule_aliases.clone(),
         original_paths: request.original_paths.clone(),
+        preset_bound,
         ..Default::default()
     };
     let mut action = Action::Allow;
@@ -497,6 +507,41 @@ fn chosen_full_access_answers_the_asks_of_a_stricter_settings_preset() {
             ),
             Action::Ask,
             "{name} with a deny"
+        );
+    }
+}
+
+#[test]
+fn an_auto_bound_call_still_asks_for_an_unreadable_path() {
+    let f = fixture();
+    let Some((closed, _guard)) = closed_folder(&f) else {
+        return;
+    };
+    let manager = settings_manager(json!({"permissionPreset":"workspace"}), json!({}));
+    let loaded = resolve_permission_config(
+        &manager,
+        &Ruleset::new(),
+        "/home/user",
+        Some(PermissionPresetName::FullAccess),
+    )
+    .expect("settings load");
+    let preset = ActivePermissionPreset {
+        name: loaded.preset,
+        layer: loaded.preset_layer,
+    };
+    let command = format!("echo '{}'", closed.join("tool").display());
+    for (preset_bound, expected) in [(false, Action::Allow), (true, Action::Ask)] {
+        assert_eq!(
+            decide_bash_bound(
+                loaded.rules.clone(),
+                &command,
+                &f,
+                Some(preset),
+                preset_bound
+            )
+            .0,
+            expected,
+            "preset_bound={preset_bound}"
         );
     }
 }

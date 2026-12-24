@@ -134,6 +134,13 @@ impl FsWatchEventSource {
             on_error,
         )
     }
+    /// Whether a subscription that names its entries stats them instead of watching the directory.
+    pub(crate) fn polls_entries(&self) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .darwin
+    }
     pub fn subscribe_with_options(
         &self,
         path: PathBuf,
@@ -275,8 +282,10 @@ fn subscribe_in(
     on_error: WatchErrorListener,
 ) -> Result<WatchSubscription, String> {
     let mut registry = owner.lock().map_err(|error| error.to_string())?;
+    // A recursive subscription needs what lies below the entries, and no entries name nothing to stat.
     if registry.darwin
-        && let Some(entries) = entries
+        && !recursive
+        && let Some(entries) = entries.filter(|entries| !entries.is_empty())
     {
         let interval = registry.poll_interval;
         drop(registry);

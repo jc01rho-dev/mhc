@@ -77,6 +77,7 @@ async fn question_fallback_uses_native_select_input_and_unanswered_status() {
             }],
             multi_select: false,
         }],
+        required: false,
     };
     let result = maho_rpc::connection_question_bridge::degrade_question(
         &ui,

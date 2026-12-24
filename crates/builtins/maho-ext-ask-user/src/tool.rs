@@ -669,6 +669,7 @@ mod tests {
             ],
             wait_for_answer,
             timeout_ms: 60_000,
+            required: false,
         }
     }
     fn cancelled(origin: Option<QuestionCancelOrigin>, comment: Option<&str>) -> QuestionResponse {

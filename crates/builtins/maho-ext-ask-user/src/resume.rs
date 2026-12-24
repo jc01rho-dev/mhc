@@ -98,11 +98,13 @@ fn settle_unrestorable(
     dangling: &DanglingQuestion,
     timeout: u64,
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
+    let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
     let lost = maho_ext_api::QuestionRequest {
         request_id: dangling.tool_call_id.clone(),
         questions: vec![],
         wait_for_answer: false,
         timeout_ms: timeout,
+        required,
     };
     let response = maho_ext_api::QuestionResponse {
         status: maho_ext_api::QuestionStatus::OrphanedAfterRestart,
@@ -113,7 +115,6 @@ fn settle_unrestorable(
         cancel_origin: None,
         resolved_by: None,
     };
-    let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
     sender.append_entry(crate::notify::ASK_USER_SETTLEMENT_ENTRY,Some(serde_json::json!({"requestId":lost.request_id,"status":crate::format::status_name(response.status)})))?;
     crate::notify::emit_closed(&sender.events, &lost.request_id, &response);
     if let Some(text) = crate::tool::answer_delivery(&lost, &response, false, required) {
