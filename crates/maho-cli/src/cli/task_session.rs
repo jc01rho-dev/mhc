@@ -610,6 +610,11 @@ impl ChildSession for NativeChild {
     fn is_idle(&self) -> Option<bool> {
         self.live_session().map(|session| session.is_idle())
     }
+    fn wait_until_settled(&self) {
+        if let Some(session) = self.live_session() {
+            self.executor.block_on(session.wait_for_idle());
+        }
+    }
     fn session_id(&self) -> String {
         self.session_id.clone()
     }
@@ -704,6 +709,10 @@ impl ChildSession for NativeChild {
             .clone();
         if let Some(session) = session {
             session.clear_queue(false);
+            // The turn in flight is a stopped child's last one, so its end must not send an open-todo reminder:
+            // "print" sends none. A child revived later is "rpc" again from its next run.
+            session.switch_extension_mode(maho_ext_api::ExtensionMode::Print);
+            session.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
         }
     }
     fn get_last_assistant_text(&self) -> Option<String> {

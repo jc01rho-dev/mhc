@@ -499,3 +499,82 @@ async fn a_finished_detached_eval_cell_wakes_the_child_and_its_answer_is_the_out
     .await;
     assert_eq!(outcome, RunnerOutcome::completed("woken: true"));
 }
+
+fn open_one_task() -> AssistantMessage {
+    call(
+        "todo",
+        serde_json::json!({"op":"init","list":[{"phase":"Work","items":["Fix the parser"]}]}),
+    )
+}
+
+async fn outcome_of(machine: &Machine, prompt: &str) -> RunnerOutcome {
+    let child = machine.child(machine.options(Some(vec!["todo"])), None);
+    let handle = InProcessChildHandle::start("st_todo", child, prompt);
+    let waiting = Arc::clone(&handle);
+    let outcome = on_thread("child outcome", move || waiting.wait_for_idle()).await;
+    on_thread("child teardown", move || handle.dispose_handle()).await;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_todo_continues_the_child_twice_and_its_last_answer_is_the_outcome() {
+    let machine = Machine::new(Arc::new(|index, _| match index {
+        0 => open_one_task(),
+        1 => say("first answer"),
+        2 => say("second answer"),
+        3 => say("third answer"),
+        _ => say("an answer nobody asked for"),
+    }));
+    let outcome = outcome_of(&machine, "fix it").await;
+
+    assert_eq!(outcome, RunnerOutcome::completed("third answer"));
+    let requests = machine.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 4);
+    // The child still opens like a one-shot run: nothing forces a plan before its first answer.
+    let opening = serde_json::to_string(&requests[0].messages).expect("messages");
+    let reminder = serde_json::to_string(maho_ext_todotools::first_turn::FIRST_TURN_REMINDER)
+        .expect("reminder");
+    assert!(!opening.contains(reminder.trim_matches('"')));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_that_closed_its_todo_is_not_continued() {
+    let machine = Machine::new(Arc::new(|index, _| match index {
+        0 => open_one_task(),
+        1 => call(
+            "todo",
+            serde_json::json!({"op":"done","task":"Fix the parser"}),
+        ),
+        2 => say("all done"),
+        _ => say("an answer nobody asked for"),
+    }));
+    let outcome = outcome_of(&machine, "fix it").await;
+
+    assert_eq!(outcome, RunnerOutcome::completed("all done"));
+    assert_eq!(machine.requests.lock().expect("requests").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_child_is_not_continued_past_the_turn_in_flight() {
+    let stopping = Arc::new(OnceLock::<Arc<dyn ChildSession>>::new());
+    let stopped = Arc::clone(&stopping);
+    let machine = Machine::new(Arc::new(move |index, _| match index {
+        0 => open_one_task(),
+        1 => {
+            // What the manager does to a child it cancels without aborting its running turn.
+            stopped.get().expect("child").clear_queued_input();
+            say("the last answer")
+        }
+        _ => say("an answer nobody asked for"),
+    }));
+    let child = machine.child(machine.options(Some(vec!["todo"])), None);
+    assert!(stopping.set(Arc::clone(&child)).is_ok());
+    prompt(&child, "fix it").await;
+
+    assert_eq!(
+        child.get_last_assistant_text().as_deref(),
+        Some("the last answer")
+    );
+    assert_eq!(machine.requests.lock().expect("requests").len(), 2);
+    dispose(child).await;
+}
