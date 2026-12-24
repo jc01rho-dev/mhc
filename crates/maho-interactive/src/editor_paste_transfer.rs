@@ -208,3 +208,12 @@ mod capability_tests {
         assert_eq!(target.text, "draft text");
     }
 }
+
+/// senpi `isWindowsTerminalNativeSession()` over the process environment (senpi#8493).
+pub fn is_windows_terminal_native_paste_session() -> bool {
+    let env = maho_tui::process_env::current();
+    maho_tui::terminal::is_windows_terminal_native_session(
+        &env,
+        maho_tui::native_platform::node_platform(),
+    )
+}

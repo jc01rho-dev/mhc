@@ -187,3 +187,153 @@ fn delivers_a_split_paste_and_following_key_through_a_real_pty() {
     assert!(child.0.wait().expect("wait for PTY child").success());
     reader_thread.join().expect("join PTY reader");
 }
+
+// ---- senpi#9405/#9545: write backpressure and waiting for the last write over a real PTY ----
+
+const BACKPRESSURE_CHILD_ENV: &str = "MAHO_TUI_PTY_BACKPRESSURE_CHILD";
+
+fn run_backpressure_child(mode: &str) {
+    let mut terminal = ProcessTerminal::new(ProcessTerminalOptions::default());
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    eprintln!("BACKPRESSURE_STARTED");
+    let chunk = "x".repeat(64 * 1024);
+    for _ in 0..128 {
+        terminal.write(&chunk);
+        if terminal.is_write_backpressured() {
+            break;
+        }
+    }
+    eprintln!(
+        "BACKPRESSURE_BLOCKED {}",
+        usize::from(terminal.is_write_backpressured())
+    );
+    if mode == "drain" {
+        terminal.write("FINAL_FRAME");
+        terminal.show_cursor();
+    }
+    terminal.stop().expect("stop terminal");
+    eprintln!("BACKPRESSURE_STOPPED");
+    let waited = if mode == "drain" {
+        terminal.wait_for_last_write(5_000)
+    } else {
+        terminal.wait_for_last_write(200)
+    };
+    eprintln!("BACKPRESSURE_WAIT {}", waited);
+}
+
+fn open_pty_pair() -> (File, File) {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        .expect("open PTY master");
+    grantpt(&master).expect("grant PTY slave");
+    unlockpt(&master).expect("unlock PTY slave");
+    let name = ptsname(&master, Vec::new()).expect("get PTY slave path");
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(Path::new(OsStr::from_bytes(name.as_bytes())))
+        .expect("open PTY slave");
+    (File::from(master), slave)
+}
+
+fn spawn_backpressure_child(mode: &str) -> (ChildGuard, File, Receiver<String>) {
+    let (master, slave) = open_pty_pair();
+    let mut child = ChildGuard(
+        Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "terminal_pty::slow_reader_terminal_writes_do_not_block_and_wait_for_last_write_drains_after_stop",
+                "--nocapture",
+            ])
+            .env(BACKPRESSURE_CHILD_ENV, mode)
+            .env("PI_TUI_KEYBOARD_PROTOCOL", "off")
+            .env_remove("TMUX")
+            .stdin(Stdio::from(slave.try_clone().expect("clone PTY stdin")))
+            .stdout(Stdio::from(slave.try_clone().expect("clone PTY stdout")))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn PTY child"),
+    );
+    drop(slave);
+    let stderr = child.0.stderr.take().expect("child stderr");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send("BACKPRESSURE_STDERR_EOF".to_string());
+    });
+    (child, master, receiver)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[test]
+fn slow_reader_terminal_writes_do_not_block_and_wait_for_last_write_drains_after_stop() {
+    if let Some(mode) = std::env::var_os(BACKPRESSURE_CHILD_ENV) {
+        run_backpressure_child(&mode.to_string_lossy());
+        return;
+    }
+    let (mut child, mut master, stderr) = spawn_backpressure_child("drain");
+    await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
+    await_marker(&stderr, "BACKPRESSURE_STOPPED");
+
+    // Start reading only after the terminal filled: the queued frame and stop sequences then drain.
+    let (done_sender, done_receiver) = mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = [0_u8; 16 * 1024];
+        let mut output = Vec::new();
+        loop {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.raw_os_error() == Some(5) => break,
+                Err(_) => break,
+            }
+        }
+        let _ = done_sender.send(output);
+    });
+    await_marker(&stderr, "BACKPRESSURE_WAIT true");
+    assert!(child.0.wait().expect("wait for PTY child").success());
+    let output = done_receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("PTY output after drain");
+    drain.join().expect("join PTY drain");
+    assert!(
+        contains_bytes(&output, b"FINAL_FRAME"),
+        "deferred frame missing from terminal output"
+    );
+    assert!(
+        contains_bytes(&output, b"\x1b[?25h"),
+        "cursor restore missing from terminal output"
+    );
+    assert!(
+        contains_bytes(&output, b"\x1b[?2004l"),
+        "paste restore missing from terminal output"
+    );
+}
+
+#[test]
+fn exit_wait_for_last_write_returns_false_when_nobody_reads_the_terminal() {
+    if std::env::var_os(BACKPRESSURE_CHILD_ENV).is_some() {
+        return;
+    }
+    let (mut child, _master, stderr) = spawn_backpressure_child("noread");
+    await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
+    await_marker(&stderr, "BACKPRESSURE_WAIT false");
+    assert!(child.0.wait().expect("wait for PTY child").success());
+}

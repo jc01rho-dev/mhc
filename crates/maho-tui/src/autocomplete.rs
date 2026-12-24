@@ -10,6 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use regex::RegexBuilder;
 
 use crate::dollar_invocation_autocomplete::{
     find_dollar_skill_mentions, get_dollar_invocation_context, get_dollar_invocation_suggestions,
@@ -19,6 +22,62 @@ use crate::slash_command_autocomplete::get_slash_command_suggestions;
 use crate::utils::is_autocomplete_separator;
 
 const PATH_DELIMITERS: [char; 5] = [' ', '\t', '"', '\'', '='];
+
+const MAX_WALK_RESULTS: usize = 100;
+// A query with few matches never reaches MAX_WALK_RESULTS, so without a limit it reads the whole tree.
+const RECURSIVE_WALK_LIMIT_MS: u64 = 800;
+// fd starts one thread per core; they contend in the kernel and double the CPU cost of a large tree.
+const RECURSIVE_WALK_THREADS: usize = 3;
+// fd does not walk in depth order, so a cut walk can miss a shallow file. This depth is read first.
+const SHALLOW_WALK_DEPTH: usize = 4;
+const WALK_REUSE_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalkEntry {
+    path: String,
+    is_directory: bool,
+}
+
+#[derive(Debug, Default)]
+struct WalkResult {
+    entries: Vec<WalkEntry>,
+    /// Every match is listed: the walk was not aborted, cut by its time limit, or cut by its result
+    /// limit.
+    complete: bool,
+    /// The walk was stopped by its own time limit.
+    timed_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WalkLimits {
+    max_depth: Option<usize>,
+    time_ms: Option<u64>,
+    threads: Option<usize>,
+}
+
+/// Characters that mean the same to fd's regex engine and to JavaScript's.
+fn is_reusable_query(query: &str) -> bool {
+    query
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '-'))
+}
+
+/// The entries fd would list for `query`, out of a complete walk for a prefix of it (file name
+/// match, smart case).
+fn narrow_walk_entries(entries: &[WalkEntry], query: &str) -> Vec<WalkEntry> {
+    let has_upper = query.chars().any(char::is_uppercase);
+    let Ok(pattern) = RegexBuilder::new(query)
+        .case_insensitive(!has_upper)
+        .build()
+    else {
+        return entries.to_vec();
+    };
+    entries
+        .iter()
+        .filter(|entry| pattern.is_match(&basename_posix(&entry.path)))
+        .cloned()
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AutocompleteItem {
@@ -480,19 +539,29 @@ fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
 
 // ---------- fd walk ----------
 
+fn kill_walk_child(signal: &AutocompleteSignal, child_id: u32) {
+    let mut children = signal
+        .state
+        .children
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(child) = children.iter_mut().find(|child| child.id() == child_id) {
+        let _ = child.kill();
+    }
+}
+
 fn walk_directory_with_fd(
     base_dir: &str,
     fd_path: &str,
     query: &str,
-    max_results: usize,
     signal: &AutocompleteSignal,
-    max_depth: Option<usize>,
-) -> Vec<(String, bool)> {
+    limits: WalkLimits,
+) -> WalkResult {
     let mut args: Vec<String> = vec![
         "--base-directory".into(),
         base_dir.into(),
         "--max-results".into(),
-        max_results.to_string(),
+        MAX_WALK_RESULTS.to_string(),
         "--type".into(),
         "f".into(),
         "--type".into(),
@@ -507,9 +576,13 @@ fn walk_directory_with_fd(
         ".git/**".into(),
     ];
 
-    if let Some(depth) = max_depth {
+    if let Some(depth) = limits.max_depth {
         args.push("--max-depth".into());
         args.push(depth.to_string());
+    }
+    if let Some(threads) = limits.threads {
+        args.push("--threads".into());
+        args.push(threads.to_string());
     }
 
     if to_display_path(query).contains('/') {
@@ -521,7 +594,7 @@ fn walk_directory_with_fd(
     }
 
     if signal.is_aborted() {
-        return Vec::new();
+        return WalkResult::default();
     }
     let Ok(mut child) = Command::new(fd_path)
         .args(&args)
@@ -530,7 +603,7 @@ fn walk_directory_with_fd(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return Vec::new();
+        return WalkResult::default();
     };
     let child_stdout = child.stdout.take();
     let child_id = child.id();
@@ -545,12 +618,75 @@ fn walk_directory_with_fd(
         if signal.is_aborted() {
             let _ = child.kill();
             let _ = child.wait();
-            return Vec::new();
+            return WalkResult::default();
         }
         children.push(child);
     }
-    let mut bytes = Vec::new();
-    let read = child_stdout.map(|mut stdout| stdout.read_to_end(&mut bytes));
+
+    let (sender, receiver) = mpsc::channel();
+    let reader = child_stdout.map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = sender.send(result);
+        })
+    });
+
+    let deadline = limits
+        .time_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut timed_out = false;
+    let mut aborted = false;
+    let mut read_result: Option<std::io::Result<Vec<u8>>> = None;
+    if reader.is_some() {
+        loop {
+            if signal.is_aborted() {
+                aborted = true;
+                break;
+            }
+            let wait = match deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+                None => Duration::from_millis(5),
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(result) => {
+                    read_result = Some(result);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    read_result = Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "walk reader ended",
+                    )));
+                    break;
+                }
+            }
+        }
+    }
+    aborted = aborted || signal.is_aborted();
+    let has_reader = reader.is_some();
+    if timed_out || aborted {
+        kill_walk_child(signal, child_id);
+        if has_reader
+            && read_result.is_none()
+            && let Ok(result) = receiver.recv_timeout(Duration::from_secs(5))
+        {
+            read_result = Some(result);
+        }
+    }
+    if let Some(reader) = reader
+        && read_result.is_some()
+    {
+        let _ = reader.join();
+    }
     // Take this walk's child out before waiting so a concurrent `abort` never blocks on the wait.
     let child = {
         let mut children = signal
@@ -564,19 +700,28 @@ fn walk_directory_with_fd(
             .map(|index| children.swap_remove(index))
     };
     let status = child.map(|mut child| child.wait());
-    let succeeded =
-        matches!(read, Some(Ok(_))) && matches!(status, Some(Ok(status)) if status.success());
-    if signal.is_aborted() || !succeeded {
-        return Vec::new();
+    let succeeded = matches!(read_result, Some(Ok(_)))
+        && matches!(status, Some(Ok(status)) if status.success());
+    if aborted || signal.is_aborted() || (!succeeded && !timed_out) {
+        return WalkResult::default();
     }
+    let bytes = match read_result {
+        Some(Ok(bytes)) => bytes,
+        _ => Vec::new(),
+    };
     // PERF-DIVERGENCE(senpi autocomplete.ts): upstream decodes fd stdout into a fresh JS string; we keep the lossy Cow instead of copying it again. The parsed list is identical.
     let stdout = String::from_utf8_lossy(&bytes);
-    if stdout.trim().is_empty() {
-        return Vec::new();
-    }
-
-    let mut results = Vec::new();
-    for line in stdout.trim().split('\n').filter(|line| !line.is_empty()) {
+    // A killed fd can leave a half-written last line; only newline-terminated ones are paths.
+    let complete_output = match stdout.rfind('\n') {
+        Some(index) => &stdout[..index + 1],
+        None => "",
+    };
+    let lines: Vec<&str> = complete_output
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut entries = Vec::new();
+    for line in &lines {
         let display_line = to_display_path(line);
         let has_trailing_separator = display_line.ends_with('/');
         let normalized_path = if has_trailing_separator {
@@ -590,9 +735,16 @@ fn walk_directory_with_fd(
         {
             continue;
         }
-        results.push((display_line, has_trailing_separator));
+        entries.push(WalkEntry {
+            path: display_line,
+            is_directory: has_trailing_separator,
+        });
     }
-    results
+    WalkResult {
+        entries,
+        complete: !timed_out && lines.len() < MAX_WALK_RESULTS,
+        timed_out,
+    }
 }
 
 /// `name.to_lowercase().starts_with(lower_prefix)`, without lowering an ASCII name: ASCII lowers
@@ -608,11 +760,19 @@ fn starts_with_lowercase(name: &str, lower_prefix: &str) -> bool {
     name.to_lowercase().starts_with(lower_prefix)
 }
 
+struct LastCompleteWalk {
+    base_dir: String,
+    query: String,
+    entries: Vec<WalkEntry>,
+    at: Instant,
+}
+
 pub struct CombinedAutocompleteProvider {
     commands: Vec<CommandSpec>,
     known_skills: BTreeSet<String>,
     base_path: String,
     fd_path: Option<String>,
+    last_complete_walk: Arc<Mutex<Option<LastCompleteWalk>>>,
 }
 
 impl CombinedAutocompleteProvider {
@@ -622,6 +782,7 @@ impl CombinedAutocompleteProvider {
             commands,
             base_path: base_path.to_string(),
             fd_path,
+            last_complete_walk: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -873,16 +1034,72 @@ impl CombinedAutocompleteProvider {
         score
     }
 
-    fn get_base_dir_suggestions(
+    /// Matches at any depth, shallow ones first, within one time limit for both walks.
+    /// Typing on after a complete walk narrows its entries instead of walking again.
+    fn get_recursive_entries(
         fd_path: &str,
         base_dir: &str,
         query: &str,
         signal: &AutocompleteSignal,
-    ) -> Vec<(String, bool)> {
-        if signal.is_aborted() {
-            return Vec::new();
+        last_complete_walk: &Mutex<Option<LastCompleteWalk>>,
+    ) -> Vec<WalkEntry> {
+        let reusable = is_reusable_query(query);
+        if reusable {
+            let cache = last_complete_walk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(last) = cache.as_ref()
+                && last.base_dir == base_dir
+                && query.starts_with(&last.query)
+                && last.at.elapsed().as_millis() < u128::from(WALK_REUSE_MS)
+            {
+                return narrow_walk_entries(&last.entries, query);
+            }
         }
-        walk_directory_with_fd(base_dir, fd_path, query, 100, signal, Some(1))
+        let at = Instant::now();
+        let threads = RECURSIVE_WALK_THREADS;
+        let shallow = walk_directory_with_fd(
+            base_dir,
+            fd_path,
+            query,
+            signal,
+            WalkLimits {
+                max_depth: Some(SHALLOW_WALK_DEPTH),
+                time_ms: Some(RECURSIVE_WALK_LIMIT_MS),
+                threads: Some(threads),
+            },
+        );
+        let elapsed = at.elapsed().as_millis();
+        // The timer can fire a moment before this clock reaches the limit.
+        if shallow.timed_out || elapsed >= u128::from(RECURSIVE_WALK_LIMIT_MS) {
+            return shallow.entries;
+        }
+        let time_ms = RECURSIVE_WALK_LIMIT_MS - elapsed as u64;
+        let deep = walk_directory_with_fd(
+            base_dir,
+            fd_path,
+            query,
+            signal,
+            WalkLimits {
+                max_depth: None,
+                time_ms: Some(time_ms),
+                threads: Some(threads),
+            },
+        );
+        if reusable && deep.complete {
+            let mut cache = last_complete_walk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *cache = Some(LastCompleteWalk {
+                base_dir: base_dir.to_string(),
+                query: query.to_string(),
+                entries: deep.entries.clone(),
+                at,
+            });
+        }
+        let mut entries = shallow.entries;
+        entries.extend(deep.entries);
+        entries
     }
 
     /// Associated (not `&self`) so the walk can run on a worker thread with owned inputs.
@@ -892,6 +1109,7 @@ impl CombinedAutocompleteProvider {
         query: &str,
         is_quoted_prefix: bool,
         signal: &AutocompleteSignal,
+        last_complete_walk: &Mutex<Option<LastCompleteWalk>>,
     ) -> Vec<AutocompleteItem> {
         if signal.is_aborted() {
             return Vec::new();
@@ -903,31 +1121,33 @@ impl CombinedAutocompleteProvider {
             None => (base_path.to_string(), query.to_string()),
         };
 
-        // PERF-DIVERGENCE(senpi autocomplete.ts): upstream awaits the depth-1 walk before starting the recursive walk; both fd walks run at once here and are merged in the same order afterwards.
-        let (base_dir_entries, recursive_entries) = std::thread::scope(|scope| {
-            let base_dir_walk = scope
-                .spawn(|| Self::get_base_dir_suggestions(fd_path, &fd_base_dir, &fd_query, signal));
-            let recursive_entries =
-                walk_directory_with_fd(&fd_base_dir, fd_path, &fd_query, 100, signal, None);
-            // A panicking walk unwinds the worker like before, so the editor still resolves it.
-            let base_dir_entries = base_dir_walk
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (base_dir_entries, recursive_entries)
-        });
+        let base_dir_entries = walk_directory_with_fd(
+            &fd_base_dir,
+            fd_path,
+            &fd_query,
+            signal,
+            WalkLimits {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+        )
+        .entries;
+        let recursive_entries = Self::get_recursive_entries(
+            fd_path,
+            &fd_base_dir,
+            &fd_query,
+            signal,
+            last_complete_walk,
+        );
         if signal.is_aborted() {
             return Vec::new();
         }
 
         let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut entries: Vec<(String, bool)> = Vec::new();
-        for entry in base_dir_entries {
-            seen_paths.insert(entry.0.clone());
-            entries.push(entry);
-        }
-        for entry in recursive_entries {
-            if seen_paths.insert(entry.0.clone()) {
-                entries.push(entry);
+        for entry in base_dir_entries.into_iter().chain(recursive_entries) {
+            if seen_paths.insert(entry.path.clone()) {
+                entries.push((entry.path, entry.is_directory));
             }
         }
 
@@ -1012,6 +1232,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
             let parsed = parse_path_prefix(&at_prefix);
             let base_path = self.base_path.clone();
             let signal = signal.clone();
+            let last_complete_walk = Arc::clone(&self.last_complete_walk);
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let items = Self::get_fuzzy_file_suggestions(
@@ -1020,6 +1241,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                     &parsed.raw_prefix,
                     parsed.is_quoted_prefix,
                     &signal,
+                    &last_complete_walk,
                 );
                 let suggestions = (!items.is_empty()).then_some(AutocompleteSuggestions {
                     items,
@@ -1069,6 +1291,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                 &parsed.raw_prefix,
                 parsed.is_quoted_prefix,
                 &AutocompleteSignal::new(),
+                &self.last_complete_walk,
             );
             if suggestions.is_empty() {
                 return None;

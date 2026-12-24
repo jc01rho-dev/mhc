@@ -463,7 +463,10 @@ pub async fn run(
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
             }
-            if screen.base_mut().take_due_render(now) {
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
             }
             // The binding's session_start handlers progress during the input wait and end it.
@@ -839,7 +842,10 @@ pub async fn run(
             screen.set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
             screen.base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
             if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
-            if screen.base_mut().take_due_render(now) {
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
@@ -887,7 +893,12 @@ pub async fn run(
                 frame_ms,
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
-            let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
+            let wait_ms = if terminal.is_write_backpressured() {
+                // Coalesced frame: wake promptly to notice the drain (senpi#9405).
+                wait_ms.min(WRITE_BACKPRESSURE_POLL_MS)
+            } else {
+                screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms))
+            };
             // A widget request raised off the render loop ends the wait like the parked waker:
             // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
             #[cfg(unix)]
@@ -983,6 +994,14 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
+    // senpi#9405: a frame deferred while the terminal was backpressured still goes out before the
+    // stop sequences. Its write only queues behind the pending bytes, so `stop` cannot wedge.
+    if !fullscreen && terminal.is_write_backpressured() && screen.base().render_requested() {
+        let now = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if screen.base_mut().take_deferred_render_for_stop(now) {
+            screen.do_render(&mut terminal);
+        }
+    }
     // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse
     // leases, disable color-scheme notifications, hand terminal modes back, park the cursor below
     // the last frame, show it.
@@ -1008,20 +1027,34 @@ pub async fn run(
         result.and(stopped)?;
         std::process::exit(1);
     }
+    // senpi#9545: the cursor/paste reset sequences must reach the terminal before the process
+    // exits, yet an unread terminal must not hold the exit up.
+    let last_write_ok = terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
-    let resume_command = session.with_session_manager(|manager| {
-        maho_interactive::interactive_mode::format_resume_command(
-            manager,
-            std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        )
-    });
+    // A terminal nobody reads gets no further line (senpi#9545).
+    let resume_command = if last_write_ok {
+        session.with_session_manager(|manager| {
+            maho_interactive::interactive_mode::format_resume_command(
+                manager,
+                std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            )
+        })
+    } else {
+        None
+    };
     if let Some(command) = resume_command {
         maho_core::output_guard::maho_write_stdout(&format!(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
+        terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     }
     result.and(stopped)
 }
+
+/// How long a coalesced frame waits for a backpressured terminal to drain before checking again.
+const WRITE_BACKPRESSURE_POLL_MS: u64 = 10;
+/// How long an exit waits for the terminal to take the last output (senpi's `LAST_WRITE_WAIT_MS`).
+const LAST_WRITE_WAIT_MS: u64 = 1_000;
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
 enum StartupNotice {

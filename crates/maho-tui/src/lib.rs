@@ -23,6 +23,7 @@ pub mod kill_ring; // todo 8
 pub mod kitty_graphics_probe;
 pub mod layout; // todo 7
 pub mod layout_node; // todo 7
+pub mod main_screen_kitty_cache; // senpi main-screen-kitty-cache.ts (senpi#9404)
 pub mod mouse_input; // todo 7
 pub mod mux; // todo 6
 pub mod native_modifiers; // todo 6
