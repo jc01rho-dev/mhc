@@ -4,16 +4,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use maho_tui::components::spacer::Spacer;
-use maho_tui::components::text::Text;
 use maho_tui::tui::{Component, Container};
 
-use super::tip_line::append_tip_line;
+use super::tip_line::{TipVisibility, append_tip_line};
 
 pub fn append_startup_header(
     container: &mut Container,
     header: Rc<RefCell<dyn Component>>,
     tip_line: Option<&str>,
-) -> Option<Rc<RefCell<Text>>> {
+) -> Option<TipVisibility> {
     container.add_child(Rc::new(RefCell::new(Spacer::new(1))));
     container.add_child(header);
 

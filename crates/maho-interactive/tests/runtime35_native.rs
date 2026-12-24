@@ -18,6 +18,46 @@ impl maho_tui::components::editor::EditorTuiHost for EditorHost {
     }
 }
 
+/// Counts the redraw hooks a mode requests through its host, so tests can assert that a committed
+/// theme or an appearance change asks the frame loop for a full repaint.
+#[derive(Default)]
+struct RedrawTrackingHost {
+    renders: std::cell::Cell<u64>,
+    invalidates: std::cell::Cell<u64>,
+    full_redraws: std::cell::Cell<u64>,
+}
+impl RedrawTrackingHost {
+    fn render_requests(&self) -> u64 {
+        self.renders.get()
+    }
+    fn invalidate_requests(&self) -> u64 {
+        self.invalidates.get()
+    }
+    fn full_redraw_requests(&self) -> u64 {
+        self.full_redraws.get()
+    }
+    fn reset(&self) {
+        self.renders.set(0);
+        self.invalidates.set(0);
+        self.full_redraws.set(0);
+    }
+}
+impl maho_tui::components::editor::EditorTuiHost for RedrawTrackingHost {
+    fn request_render(&self) {
+        self.renders.set(self.renders.get() + 1);
+    }
+    fn terminal_rows(&self) -> usize {
+        36
+    }
+    fn invalidate(&self) {
+        self.invalidates.set(self.invalidates.get() + 1);
+    }
+    fn request_full_redraw(&self) {
+        self.renders.set(self.renders.get() + 1);
+        self.full_redraws.set(self.full_redraws.get() + 1);
+    }
+}
+
 fn native_mode() -> (
     maho_interactive::interactive_mode::InteractiveMode,
     tempfile::TempDir,
@@ -125,6 +165,58 @@ fn native_mode_with_session_provider_and_responses(
     tempfile::TempDir,
     std::sync::Arc<maho_core::agent_session::AgentSession>,
 ) {
+    native_mode_with_session_provider_responses_and_host(
+        cwd_override,
+        session_manager,
+        provider_id,
+        model_id,
+        unknown_initial_model,
+        responses,
+        std::rc::Rc::new(EditorHost),
+    )
+}
+
+fn native_mode_with_editor_host(
+    editor_host: std::rc::Rc<dyn maho_tui::components::editor::EditorTuiHost>,
+) -> (
+    maho_interactive::interactive_mode::InteractiveMode,
+    tempfile::TempDir,
+) {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    let (mode, directory, _) = native_mode_with_session_provider_responses_and_host(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+        vec![
+            faux_assistant_message(
+                "hello",
+                FauxAssistantMessageOptions {
+                    timestamp: Some(0),
+                    ..Default::default()
+                },
+            )
+            .into(),
+        ],
+        editor_host,
+    );
+    (mode, directory)
+}
+
+fn native_mode_with_session_provider_responses_and_host(
+    cwd_override: Option<&str>,
+    session_manager: impl FnOnce(&str) -> maho_core::session_manager::SessionManager,
+    provider_id: &str,
+    model_id: &str,
+    unknown_initial_model: bool,
+    responses: Vec<maho_ai::providers::faux::FauxResponseStep>,
+    editor_host: std::rc::Rc<dyn maho_tui::components::editor::EditorTuiHost>,
+) -> (
+    maho_interactive::interactive_mode::InteractiveMode,
+    tempfile::TempDir,
+    std::sync::Arc<maho_core::agent_session::AgentSession>,
+) {
     use maho_ai::providers::faux::{
         FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
     };
@@ -214,7 +306,7 @@ fn native_mode_with_session_provider_and_responses(
             maho_interactive::theme::ColorMode::Truecolor,
         )
         .expect("theme"),
-        std::rc::Rc::new(EditorHost),
+        editor_host,
     );
     (mode, directory, session)
 }
@@ -4903,6 +4995,174 @@ async fn startup_header_mounts_the_welcome_content_with_a_tip_and_follows_the_to
     );
 }
 
+#[test]
+fn show_tips_setting_hides_and_restores_the_mounted_startup_tip() {
+    use maho_interactive::interactive_extension_ui::UiRequest;
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    mode.mount_startup_header_at(0);
+    let visible = mode.render(80).join("\n");
+    assert!(visible.contains("Tip:"), "{visible}");
+    let history = mode.tips_history();
+    assert!(!history.is_empty(), "the startup tip is recorded");
+
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "tips".into(),
+        serde_json::json!(false),
+    ));
+    let hidden = mode.render(80).join("\n");
+    assert!(
+        !hidden.contains("Tip:"),
+        "hiding tips clears the mounted startup tip: {hidden}"
+    );
+    assert_eq!(
+        mode.tips_history(),
+        history,
+        "hiding tips keeps the recorded tip history"
+    );
+
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "tips".into(),
+        serde_json::json!(true),
+    ));
+    let restored = mode.render(80).join("\n");
+    assert!(
+        restored.contains("Tip:"),
+        "shown tips restore the mounted startup tip: {restored}"
+    );
+}
+
+#[test]
+fn show_tips_setting_hides_a_live_working_tip_without_caching_disabled() {
+    use maho_interactive::interactive_extension_ui::UiRequest;
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "tips".into(),
+        serde_json::json!(false),
+    ));
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    let hidden = mode.render(80).join("\n");
+    assert!(
+        !hidden.contains("Tip:"),
+        "disabled tips render no working tip: {hidden}"
+    );
+    assert!(
+        mode.tips_history().is_empty(),
+        "a disabled working tip is not recorded"
+    );
+
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "tips".into(),
+        serde_json::json!(true),
+    ));
+    let shown = mode.render(80).join("\n");
+    assert!(
+        shown.contains("Tip:"),
+        "re-enabled tips resolve for the active turn: {shown}"
+    );
+    assert_eq!(mode.tips_history().len(), 1);
+
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "tips".into(),
+        serde_json::json!(false),
+    ));
+    let hidden_again = mode.render(80).join("\n");
+    assert!(
+        !hidden_again.contains("Tip:"),
+        "hiding mid-turn does not expose the cached tip: {hidden_again}"
+    );
+    assert_eq!(
+        mode.tips_history().len(),
+        1,
+        "hiding mid-turn keeps the recorded tip"
+    );
+}
+
+#[tokio::test]
+async fn settings_menu_toggles_tips_and_persists_without_resetting_history() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    mode.mount_startup_header_at(0);
+    let history = mode.tips_history();
+    assert!(!history.is_empty(), "the startup tip is recorded");
+    let expected_history = serde_json::to_value(&history).expect("history json");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        mode.submit("/settings", Default::default())
+            .await
+            .expect("settings");
+        for width in [40, 80, 120] {
+            mode.render(width);
+        }
+        for ch in "tips".chars() {
+            mode.handle_input_at(&ch.to_string(), 0);
+            mode.render(120);
+        }
+        // Enter cycles Show tips from true to false and sends SettingChanged.
+        mode.handle_input_at("\r", 1);
+        mode.drain_events();
+        mode.render(120);
+    })
+    .await
+    .expect("settings deadline");
+    assert!(
+        !session.with_settings_manager(|settings| settings.get_tips_enabled()),
+        "the settings toggle persists tips=false"
+    );
+    mode.handle_input_at("\x1b", 2);
+    let hidden = mode.render(80).join("\n");
+    assert!(
+        !hidden.contains("Tip:"),
+        "the live startup tip hides after the settings toggle: {hidden}"
+    );
+    assert_eq!(
+        session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
+        Some(expected_history.clone()),
+        "toggling tips leaves tipsHistory untouched"
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        mode.submit("/settings", Default::default())
+            .await
+            .expect("reopen settings");
+        for width in [40, 80, 120] {
+            mode.render(width);
+        }
+        for ch in "tips".chars() {
+            mode.handle_input_at(&ch.to_string(), 0);
+            mode.render(120);
+        }
+        // Enter cycles Show tips from false back to true.
+        mode.handle_input_at("\r", 3);
+        mode.drain_events();
+        mode.render(120);
+    })
+    .await
+    .expect("reopen deadline");
+    assert!(
+        session.with_settings_manager(|settings| settings.get_tips_enabled()),
+        "the second toggle persists tips=true"
+    );
+    mode.handle_input_at("\x1b", 4);
+    let restored = mode.render(80).join("\n");
+    assert!(
+        restored.contains("Tip:"),
+        "the startup tip returns after enabling tips: {restored}"
+    );
+    assert_eq!(
+        session.with_settings_manager(|settings| settings.get_value("tipsHistory")),
+        Some(expected_history),
+        "restoring tips preserves the recorded history"
+    );
+}
+
 #[tokio::test]
 async fn extension_header_replaces_the_built_in_header_and_restores_it() {
     use maho_ext_api::ExtensionUi;
@@ -7061,6 +7321,177 @@ async fn theme_switch_recolors_existing_transcript_and_keeps_the_status_line() {
         rendered.contains("Tool output: expanded"),
         "the status line survives the switch: {rendered}"
     );
+}
+
+#[test]
+fn committed_theme_changes_redraw_all_but_previews_do_not() {
+    use maho_interactive::interactive_extension_ui::{UiRequest, extension_theme};
+    use std::rc::Rc;
+    let host = Rc::new(RedrawTrackingHost::default());
+    let (mut mode, _directory) = native_mode_with_editor_host(host.clone());
+
+    mode.handle_ui_request(UiRequest::ThemePreview("light".into()));
+    assert_eq!(mode.active_theme().name, "light");
+    assert_eq!(
+        host.full_redraw_requests(),
+        0,
+        "preview repaints without clearing the screen"
+    );
+
+    host.reset();
+    mode.handle_ui_request(UiRequest::SettingChanged(
+        "theme".into(),
+        serde_json::json!("dark"),
+    ));
+    assert_eq!(mode.active_theme().name, "dark");
+    assert_eq!(host.full_redraw_requests(), 1);
+    assert_eq!(host.invalidate_requests(), 1);
+    assert!(host.render_requests() >= 1);
+
+    host.reset();
+    mode.handle_ui_request(UiRequest::ThemeName("light".into()));
+    assert_eq!(mode.active_theme().name, "light");
+    assert_eq!(host.full_redraw_requests(), 1);
+    assert_eq!(host.invalidate_requests(), 1);
+
+    host.reset();
+    let light =
+        maho_interactive::theme::Theme::builtin("light", mode.active_theme().get_color_mode())
+            .expect("light theme");
+    mode.handle_ui_request(UiRequest::ThemeInstance(extension_theme(&light)));
+    assert_eq!(host.full_redraw_requests(), 1);
+    assert_eq!(host.invalidate_requests(), 1);
+}
+
+#[test]
+fn terminal_light_dark_switch_repaints_in_full_once_colors_settle() {
+    use std::rc::Rc;
+    let host = Rc::new(RedrawTrackingHost::default());
+    let (mut mode, _directory) = native_mode_with_editor_host(host.clone());
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mut ui = maho_interactive::tui_renderer::create_interactive_tui(
+        maho_interactive::tui_renderer::InteractiveTuiOptions {
+            tui_mode: maho_interactive::tui_renderer::TuiMode::Regular,
+            show_hardware_cursor: false,
+            bottom_shortcut: String::new(),
+        },
+        theme,
+    );
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(120, 36),
+        input: None,
+        stopped: false,
+    };
+    mode.bind_terminal_theme(&mut ui, Some("dark".into()));
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert!(
+        terminal.writes.contains("\x1b[?2031h"),
+        "applying a theme enables color-scheme notifications: {:?}",
+        terminal.writes
+    );
+
+    host.reset();
+    terminal.writes.clear();
+    ui.base_mut().handle_terminal_input("\x1b[?997;2n", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert!(
+        terminal.writes.contains("\x1b]11;?"),
+        "a light/dark report queries terminal colors: {:?}",
+        terminal.writes
+    );
+    assert_eq!(
+        host.full_redraw_requests(),
+        0,
+        "the repaint waits for the color query to settle"
+    );
+
+    ui.base_mut().handle_terminal_input("\x1b[?0c", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(
+        mode.active_theme().name,
+        "dark",
+        "a fixed theme stays selected"
+    );
+    assert_eq!(
+        host.full_redraw_requests(),
+        1,
+        "settled appearance repaints once in full, even with unchanged colors"
+    );
+    assert_eq!(host.invalidate_requests(), 1);
+    assert!(host.render_requests() >= 1);
+}
+
+#[test]
+fn live_light_dark_switch_switches_theme_pair_and_repaints_once_colors_settle() {
+    use std::rc::Rc;
+    let host = Rc::new(RedrawTrackingHost::default());
+    let (mut mode, _directory) = native_mode_with_editor_host(host.clone());
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mut ui = maho_interactive::tui_renderer::create_interactive_tui(
+        maho_interactive::tui_renderer::InteractiveTuiOptions {
+            tui_mode: maho_interactive::tui_renderer::TuiMode::Regular,
+            show_hardware_cursor: false,
+            bottom_shortcut: String::new(),
+        },
+        theme,
+    );
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(120, 36),
+        input: None,
+        stopped: false,
+    };
+    mode.bind_terminal_theme(&mut ui, Some("light/dark".into()));
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    ui.base_mut().handle_terminal_input("\x1b[?997;1n", false);
+    ui.base_mut().handle_terminal_input("\x1b[?0c", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(mode.active_theme().name, "dark");
+    // The startup report's listener notification queues one appearance query; settle it.
+    ui.base_mut().handle_terminal_input("\x1b[?0c", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+
+    host.reset();
+    terminal.writes.clear();
+    ui.base_mut().handle_terminal_input("\x1b[?997;2n", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(
+        mode.active_theme().name,
+        "light",
+        "the theme pair switches to its light variant"
+    );
+    assert!(
+        terminal.writes.contains("\x1b]11;?"),
+        "the switch re-queries terminal colors: {:?}",
+        terminal.writes
+    );
+    assert_eq!(
+        host.full_redraw_requests(),
+        0,
+        "the repaint waits for the color query to settle"
+    );
+
+    ui.base_mut()
+        .handle_terminal_input("\x1b]10;rgb:0000/0000/0000\x07", false);
+    ui.base_mut()
+        .handle_terminal_input("\x1b]11;rgb:ffff/ffff/ffff\x07", false);
+    ui.base_mut().handle_terminal_input("\x1b[?0c", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(
+        host.full_redraw_requests(),
+        1,
+        "settled colors repaint once in full"
+    );
+    assert_eq!(host.invalidate_requests(), 1);
 }
 
 #[test]

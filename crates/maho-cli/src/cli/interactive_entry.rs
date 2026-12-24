@@ -23,6 +23,8 @@ struct EditorHost {
     rows: Cell<usize>,
     render: Cell<bool>,
     full_redraws: Cell<u64>,
+    invalidate: Cell<bool>,
+    full_redraw: Cell<bool>,
 }
 impl EditorTuiHost for EditorHost {
     fn request_render(&self) {
@@ -33,6 +35,13 @@ impl EditorTuiHost for EditorHost {
     }
     fn full_redraws(&self) -> u64 {
         self.full_redraws.get()
+    }
+    fn invalidate(&self) {
+        self.invalidate.set(true);
+    }
+    fn request_full_redraw(&self) {
+        self.render.set(true);
+        self.full_redraw.set(true);
     }
 }
 
@@ -227,6 +236,8 @@ pub async fn run(
         rows: Cell::new(usize::from(terminal.rows())),
         render: Cell::new(true),
         full_redraws: Cell::new(0),
+        invalidate: Cell::new(false),
+        full_redraw: Cell::new(false),
     });
     // senpi main.ts:1192-1195 `autoTrustOnReloadCwd`.
     let session_cwd = session.with_session_manager(|manager| manager.cwd().to_owned());
@@ -787,16 +798,23 @@ pub async fn run(
             let resized = size != last_size;
             last_size = size;
             let host_requested = host.render.replace(false);
+            let host_invalidate = host.invalidate.replace(false);
+            let full_redraw_requested = host.full_redraw.replace(false);
+            if host_invalidate {
+                mode.invalidate();
+                mode.mark_frame_dirty();
+                screen.base_mut().invalidate();
+            }
             let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
             let mut content_changed = false;
-            if had_input || resized || host_requested || mode_requested || backstop {
-                if resized || host_requested || mode_requested || backstop {
+            if had_input || resized || host_requested || full_redraw_requested || mode_requested || backstop {
+                if resized || host_requested || full_redraw_requested || mode_requested || backstop {
                     mode.clear_cached_document_reuse();
                 }
                 last_rebuild_ms = now;
                 let width = usize::from(terminal.columns());
-                let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
+                let cached_dock = if had_input && !resized && !host_requested && !full_redraw_requested && !mode_requested && !backstop {
                     mode.render_dialog_dock_if_cached(width, !fullscreen)
                 } else {
                     None
@@ -838,7 +856,9 @@ pub async fn run(
             // `/settings` persists fullscreenCopyOnSelect; senpi pushes it with setCopyOnSelect.
             screen.set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
             screen.base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
-            if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
+            if full_redraw_requested {
+                screen.base_mut().request_render(true, now);
+            } else if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
             if screen.base_mut().take_due_render(now) {
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
@@ -1700,6 +1720,23 @@ mod tests {
             frame_wait_ms(false, false, false, false, false, long_frame),
             long_frame
         );
+    }
+
+    #[test]
+    fn editor_host_records_invalidate_and_full_redraw_requests() {
+        let host = EditorHost {
+            rows: std::cell::Cell::new(36),
+            render: std::cell::Cell::new(false),
+            full_redraws: std::cell::Cell::new(0),
+            invalidate: std::cell::Cell::new(false),
+            full_redraw: std::cell::Cell::new(false),
+        };
+        host.invalidate();
+        assert!(host.invalidate.get());
+        assert!(!host.render.get());
+        host.request_full_redraw();
+        assert!(host.render.get());
+        assert!(host.full_redraw.get());
     }
 
     #[tokio::test]

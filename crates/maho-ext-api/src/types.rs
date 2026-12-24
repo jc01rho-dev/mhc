@@ -2600,6 +2600,10 @@ pub trait ExtensionTuiHost {
     fn full_redraws(&self) -> u64 {
         0
     }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
+    }
 }
 pub trait ReadonlyFooterDataProvider {
     fn get_git_branch(&self) -> Option<String>;
