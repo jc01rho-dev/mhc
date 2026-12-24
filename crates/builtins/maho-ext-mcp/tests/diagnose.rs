@@ -5,10 +5,14 @@ use maho_ext_mcp::{
     errors::{McpError, McpErrorKind},
     health::with_mcp_session_expiry_retry,
     log::McpLogger,
+    reconnect::McpReconnect,
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 fn config() -> McpServerConfig {
@@ -156,10 +160,10 @@ async fn a_crashing_server_is_rerun_for_diagnostics_once_per_connection() {
     let starts = root.path().join("starts");
     let mut config = config();
     config.protocol = Some(ProtocolSetting::Legacy);
-    // Exits silently once it has read the first request (or at once on the rerun's closed stdin).
+    // Exits silently once it has read the first request; on the rerun's closed stdin it names its start.
     config.args = Some(vec![
         "-e".into(),
-        "require('node:fs').appendFileSync(process.argv[1],'x');const stop=()=>process.exit(1);process.stdin.once('data',stop);process.stdin.once('end',stop);".into(),
+        "const fs=require('node:fs');const starts=process.argv[1];fs.appendFileSync(starts,'x');process.stdin.once('data',()=>process.exit(1));process.stdin.once('end',()=>{console.error('died on start '+fs.readFileSync(starts,'utf8').length);process.exit(1);});".into(),
         starts.display().to_string(),
     ]);
     let connection = ServerConnection::new(
@@ -176,14 +180,36 @@ async fn a_crashing_server_is_rerun_for_diagnostics_once_per_connection() {
             .await
             .unwrap()
             .err()
-            .expect("crashing server fails");
+            .expect("crashing server fails")
+            .message
     };
-    fail().await;
+    let first = fail().await;
     assert_eq!(count(), 2, "the launch and its diagnostic rerun");
-    fail().await;
+    assert!(first.contains("died on start 2"), "{first}");
+    assert_eq!(fail().await, first, "a repeated failure keeps the reason");
     assert_eq!(count(), 3, "a repeated failure reuses the diagnosis");
     connection.forget_diagnosis();
-    fail().await;
+    let current = fail().await;
     assert_eq!(count(), 5, "a forgotten diagnosis reruns");
+    assert!(current.contains("died on start 5"), "{current}");
+    // Allowed once, so the failure of the manual attempt schedules no automatic one.
+    let allowed = AtomicBool::new(true);
+    let renewed = connection.clone();
+    let reconnect = McpReconnect::configure(
+        connection.clone(),
+        Arc::new(move || {
+            let connection = renewed.clone();
+            Box::pin(async move { connection.renew().await.map(|_| ()) })
+        }),
+        Arc::new(move || allowed.swap(false, Ordering::SeqCst)),
+        Arc::new(|| 0.0),
+    );
+    let manual = tokio::time::timeout(Duration::from_secs(10), reconnect.reconnect_now())
+        .await
+        .unwrap()
+        .expect_err("crashing server fails")
+        .message;
+    assert!(manual.contains("died on start 7"), "{manual}");
+    reconnect.dispose();
     connection.dispose().await.unwrap();
 }

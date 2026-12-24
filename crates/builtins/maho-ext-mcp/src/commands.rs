@@ -370,12 +370,19 @@ async fn test_server(
 ) {
     let notify = notifier(ctx, notify);
     let service = host.service.lock().await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
     if !ensure_known(name, &service, &|text| {
         notify(text, NotificationType::Error)
     }) {
         return;
     }
-    match service.test_server(name).await {
+    let result = service.test_server(name).await;
+    if is_session_gone(ctx.session_manager.as_ref()) {
+        return;
+    }
+    match result {
         Ok((elapsed, tools)) => notify(
             &format!("MCP test {name} ok ({elapsed:.0}ms): {tools} tools"),
             NotificationType::Info,
@@ -429,11 +436,11 @@ async fn reconnect_server(
         Ok(()) => ReattachContext::from(ctx).reattach(&mut service).await,
         Err(error) => Err(error),
     };
-    if let Some(after) = &host.after_reconnect {
-        after(service.wire_status_snapshot().await);
-    }
     if is_session_gone(ctx.session_manager.as_ref()) {
         return;
+    }
+    if let Some(after) = &host.after_reconnect {
+        after(service.wire_status_snapshot().await);
     }
     match result {
         Ok(()) => notify(

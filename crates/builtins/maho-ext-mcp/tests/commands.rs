@@ -537,8 +537,8 @@ async fn logout_clears_stored_credentials_and_reports_it() {
     assert!(store.read().unwrap().is_none());
 }
 
-/// A session whose context goes stale once the flag is set, as after a reload or a replacement.
-struct ReplacedSession(std::sync::atomic::AtomicBool);
+/// A session whose context goes stale, as after a reload or a replacement, once it answered this many checks.
+struct ReplacedSession(AtomicUsize);
 impl ToolSessionManager for ReplacedSession {
     fn session_id(&self) -> &str {
         "session"
@@ -566,11 +566,12 @@ impl SessionManager for ReplacedSession {
 }
 impl ExtensionContextActions for ReplacedSession {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
-        if self.0.load(Ordering::SeqCst) {
-            Err(ExtensionFailure::new("stale extension ctx"))
-        } else {
-            Ok(())
-        }
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |checks| {
+                checks.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| ExtensionFailure::new("stale extension ctx"))
     }
     fn get_model(&self) -> Option<Model> {
         None
@@ -679,28 +680,71 @@ impl ExtensionContextActions for ReplacedSession {
         None
     }
 }
-// senpi#9563: a session replaced while `/mcp reconnect` waits gets no stale-context failure or notice.
+// senpi#9563: a session replaced while a `/mcp` command waits gets no stale-context failure or notice.
 #[tokio::test]
-async fn a_reconnect_whose_session_was_replaced_ends_quietly() {
-    let root = tempfile::tempdir().unwrap();
-    let host = host(
-        root.path(),
-        serde_json::json!({"fx": {"command": "/missing/fx", "enabled": false}}),
-    )
-    .await;
-    let ui = Arc::new(RecordingUi::default());
-    let session = Arc::new(ReplacedSession(Default::default()));
-    let mut ctx = context(ui.clone(), root.path(), true);
-    ctx.session_manager = session.clone();
-    let held = host.service.clone().lock_owned().await;
-    let command = run("reconnect fx", &ctx, &host);
-    tokio::pin!(command);
-    assert!(futures::poll!(&mut command).is_pending());
-    session.0.store(true, Ordering::SeqCst);
-    drop(held);
-    tokio::time::timeout(std::time::Duration::from_secs(10), command)
+async fn a_command_whose_session_was_replaced_while_it_waited_ends_quietly() {
+    for command in [
+        "reconnect fx",
+        "test fx",
+        "enable fx",
+        "add other /missing/other",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let host = host(
+            root.path(),
+            serde_json::json!({"fx": {"command": "/missing/fx", "enabled": false}}),
+        )
+        .await;
+        let ui = Arc::new(RecordingUi {
+            confirm: true,
+            ..Default::default()
+        });
+        let session = Arc::new(ReplacedSession(AtomicUsize::new(usize::MAX)));
+        let mut ctx = context(ui.clone(), root.path(), true);
+        ctx.session_manager = session.clone();
+        let servers = host.service.lock().await.server_names();
+        let held = host.service.clone().lock_owned().await;
+        let running = run(command, &ctx, &host);
+        tokio::pin!(running);
+        assert!(futures::poll!(&mut running).is_pending(), "{command}");
+        session.0.store(0, Ordering::SeqCst);
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), running)
+            .await
+            .unwrap();
+        assert!(ui.notes.lock().unwrap().is_empty(), "{command}");
+        let mut service = host.service.lock().await;
+        assert_eq!(service.server_names(), servers, "{command} attached");
+        service.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_session_replaced_during_the_reconnect_gets_no_status_and_no_notice() {
+    // The first check is the one after the lock; the next one follows the reconnect.
+    for (checks, reported) in [(usize::MAX, 1), (1, 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = host(
+            root.path(),
+            serde_json::json!({"fx": {"command": "/missing/fx"}}),
+        )
+        .await;
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let published = snapshots.clone();
+        host.after_reconnect = Some(Arc::new(move |_| {
+            published.fetch_add(1, Ordering::SeqCst);
+        }));
+        let ui = Arc::new(RecordingUi::default());
+        let mut ctx = context(ui.clone(), root.path(), true);
+        ctx.session_manager = Arc::new(ReplacedSession(AtomicUsize::new(checks)));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run("reconnect fx", &ctx, &host),
+        )
         .await
         .unwrap();
-    assert!(ui.notes.lock().unwrap().is_empty());
-    host.service.lock().await.dispose().await.unwrap();
+        assert_eq!(snapshots.load(Ordering::SeqCst), reported);
+        assert_eq!(ui.notes.lock().unwrap().len(), reported);
+        host.service.lock().await.dispose().await.unwrap();
+    }
 }

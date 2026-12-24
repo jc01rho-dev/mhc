@@ -568,6 +568,8 @@ impl ServerConnection {
             self.transition(&mut inner, ServerConnectionState::Connecting, None);
         }
         let connected = connect_mcp_transport(&transport).await;
+        // Read once the attempt has failed: `/mcp test` forgets the diagnosis and then joins this attempt, and has to
+        // get the current reason from it.
         let reruns = self
             .diagnostic_reruns
             .lock()
