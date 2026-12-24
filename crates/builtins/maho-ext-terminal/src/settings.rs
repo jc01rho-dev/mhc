@@ -188,6 +188,9 @@ pub fn load_terminal_settings(
     resolve_terminal_settings(Some(&Value::Object(merged)))
 }
 
+/// Looks a program up by name.
+pub type FindTool = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// How every command the model starts is launched: bash, background bash, monitors, restored monitors and the
 /// tool child all take the shell, the environment scrubbing and the sandbox from here.
 #[derive(Clone)]
@@ -209,7 +212,7 @@ pub struct ShellPolicy {
     /// Set once the user was told that `bashSandbox: "auto"` found no sandbox.
     pub sandbox_warned: Arc<AtomicBool>,
     /// Finds the sandbox tool.
-    pub find_tool: Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
+    pub find_tool: FindTool,
 }
 
 impl Default for ShellPolicy {
