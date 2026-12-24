@@ -21,6 +21,7 @@ pub mod internal_tools;
 pub mod non_interactive;
 pub mod parsers;
 pub mod path_facts;
+pub mod path_identity;
 pub mod preset_registry;
 pub mod prompt;
 pub mod read_permission;
@@ -57,6 +58,16 @@ fn home_dir() -> Result<String, ExtensionFailure> {
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|error| ExtensionFailure::new(error.to_string()))
 }
+/// The kind of shell the terminal tools start for `shell_path`, by the lookup they use themselves.
+fn session_shell_kind(shell_path: Option<&str>) -> parsers::ShellKind {
+    maho_tools::shell::get_shell_config(shell_path)
+        .map_or_else(
+            // The configured shell is missing now but may exist when a command runs.
+            |_| shell_path.map(maho_tools::shell::resolve_shell_kind),
+            |config| config.kind,
+        )
+        .unwrap_or(parsers::ShellKind::Bash)
+}
 fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, Option<SessionPolicy>> {
     state
         .lock()
@@ -81,7 +92,10 @@ fn record_setup_failure(
             events::PermissionEventEmitter { bus },
             None,
         ),
-        registry: parsers::create_builtin_parser_registry_in(&ctx.agent_dir),
+        registry: parsers::create_builtin_parser_registry_in(
+            &ctx.agent_dir,
+            parsers::ShellKind::Bash,
+        ),
         preset_bound: false,
         initial_approved: 0,
         cwd: ctx.cwd.clone(),
@@ -164,6 +178,8 @@ async fn authorize_tool_call(
         &event.input,
         (&ctx.cwd, std::path::Path::new(&home)),
     );
+    let opened = path_identity::opened_files(&requests);
+    let mut prompted = false;
     for parsed in requests {
         // The auto allowlist judges the parsed request itself, so it runs before `parsed` moves into the
         // `Request` below (senpi index.ts passes `approveBlanketAsk` into the same ask).
@@ -223,6 +239,7 @@ async fn authorize_tool_call(
             let ask = service::AskOptions {
                 auto_approve_ask: parsed.auto_approve_ask,
                 rule_aliases: parsed.rule_aliases.clone(),
+                executed: parsed.executed.clone(),
                 preset_bound: policy.preset_bound,
                 approve_blanket_ask,
             };
@@ -235,6 +252,7 @@ async fn authorize_tool_call(
             (future, pending, policy.preset_bound)
         };
         if pending {
+            prompted = true;
             // senpi passes the dispatch abort signal into the prompt; here dropping this future (a
             // dispatch abort or retirement) rejects the pending request instead of leaving it open.
             let mut unanswered = PendingRequest {
@@ -297,8 +315,26 @@ async fn authorize_tool_call(
             }));
         }
     }
+    // SAFETY-DIVERGENCE(permission-system/index.ts): a prompt can stay open for minutes. A link or folder replaced
+    // meanwhile would send the call to a file nobody judged, so the whole call is read again and must open the same.
+    if prompted && !opened.is_empty() {
+        let requests = registry.parse(
+            &event.tool_name,
+            &event.input,
+            (&ctx.cwd, std::path::Path::new(&home)),
+        );
+        if path_identity::opened_files(&requests) != opened {
+            return Ok(Some(ToolCallEventResult {
+                block: Some(true),
+                reason: Some(TARGET_REPLACED.into()),
+                terminate: None,
+            }));
+        }
+    }
     Ok(None)
 }
+/// The refusal of a call whose target was replaced while its prompt was open.
+const TARGET_REPLACED: &str = "A path this call opens changed while permission was being asked: a link or folder on it was replaced, so the approval does not cover the file it leads to now. The call was not run.";
 const REFUSE_APPROVALS_CONTEXT_KEY: &str = "approvals";
 const REFUSE_APPROVALS_CONTEXT_VALUE: &str = "refuse";
 
@@ -412,7 +448,7 @@ impl Extension for PermissionSystem {
                 // senpi#8324: the rules' manager reads the project file whatever was decided, so a declined project can
                 // still narrow; the attached session's own trust decision alone decides whether its preset and rules may widen.
                 let project_trusted=ctx.is_project_trusted();
-                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
+                let mut manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
                 let flag=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag_entries(&value),_=>cli::PermissionFlag::default()};
                 // SAFETY-DIVERGENCE(permission-system/index.ts): upstream applies the well-formed `--permission` entries and drops the rest unseen; mhc reports each dropped entry with its reason, as a warning notice or a diagnostic line.
                 let dropped:Vec<String>=flag.dropped.iter().map(ToString::to_string).collect();
@@ -441,7 +477,10 @@ impl Extension for PermissionSystem {
                 let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
-                let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
+                // The terminal tools take `shellPath` from a project only when it is trusted.
+                manager.set_project_trusted(project_trusted);
+                let shell = session_shell_kind(manager.get_shell_path().as_deref());
+                let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir, shell);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
                 let active_preset=types::ActivePermissionPreset{name:preset_in_force,layer:resolved.preset_layer};
@@ -774,7 +813,8 @@ mod tests {
             pattern: "*".into(),
             action,
         }];
-        let registry = parsers::create_builtin_parser_registry_in(agent_dir);
+        let registry =
+            parsers::create_builtin_parser_registry_in(agent_dir, parsers::ShellKind::Bash);
         let policy = SessionPolicy {
             service: service::PermissionService::with_preset(
                 rules,

@@ -113,6 +113,7 @@ fn dispatch_action(rules: Ruleset) -> Action {
         rule_aliases: None,
         auto_approve_ask: true,
         wider_always: None,
+        executed: None,
     }];
     decide_dispatch_policy(&service, false, &requests, &ctx).action
 }

@@ -17,6 +17,7 @@
 //! filesystem, so [`decide_with_path_facts`] keeps the walks of one decision: a path walked again within that
 //! decision is answered from its first walk, and the next decision walks afresh.
 
+use crate::path_identity::CanonicalPath;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -25,8 +26,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// A filesystem identity: `dev:ino` on unix. On other targets no stable pair exists, so an identity probe
-/// answers `ErrorKind::Unsupported` exactly as the inline probes did.
+/// A filesystem identity: `dev:ino` on unix, the volume serial number and the file index on Windows. Where no
+/// stable pair exists an identity probe answers `ErrorKind::Unsupported`.
 pub type Identity = (u64, u64);
 
 /// Bound on one path probe before the caller fails closed and isolates the wedged worker thread.
@@ -111,6 +112,8 @@ pub enum TargetKind {
 enum Ask {
     /// `canonicalize` plus case-folding check for the resolved path.
     Facts(PathBuf),
+    /// The canonical form of the path a call opens, a missing tail included.
+    Canonical(PathBuf),
     /// `stat` identity (follows a final link).
     Stat(String),
     /// `lstat` identity (does not follow a final link).
@@ -133,6 +136,7 @@ enum Ask {
 #[derive(Debug)]
 enum Answer {
     Facts(PathFacts),
+    Canonical(Result<CanonicalPath, ProbeError>),
     Identity(Result<Identity, ProbeError>),
     Entries(Result<Vec<String>, ProbeError>),
     /// The yes/no answers: `Err` is a probe that could not answer.
@@ -172,34 +176,10 @@ impl PathProbe for SystemProbe {
         std::fs::canonicalize(path)
     }
     fn stat(&self, path: &Path) -> std::io::Result<Identity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::metadata(path)?;
-            Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "no file identity on this platform",
-            ))
-        }
+        maho_core::session_file_identity::path_identity(path, true)
     }
     fn lstat(&self, path: &Path) -> std::io::Result<Identity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::symlink_metadata(path)?;
-            Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "no file identity on this platform",
-            ))
-        }
+        maho_core::session_file_identity::path_identity(path, false)
     }
     fn entries(&self, path: &Path) -> std::io::Result<Vec<String>> {
         std::fs::read_dir(path)?
@@ -230,7 +210,7 @@ impl PathProbe for SystemProbe {
 
 /// Whether the volume holding `path` opens a name under another case: the deepest component whose
 /// case can change is looked up under the swapped case and compared by filesystem identity.
-fn volume_folds_case_with(probe: &dyn PathProbe, path: &Path) -> bool {
+pub(crate) fn volume_folds_case_with(probe: &dyn PathProbe, path: &Path) -> bool {
     if cfg!(windows) {
         return true;
     }
@@ -290,6 +270,9 @@ pub fn facts_with(probe: &dyn PathProbe, path: &Path) -> PathFacts {
 fn answer(probe: &dyn PathProbe, ask: &Ask) -> Answer {
     match ask {
         Ask::Facts(path) => Answer::Facts(facts_with(probe, path)),
+        Ask::Canonical(path) => Answer::Canonical(
+            crate::path_identity::canonical_path_with(probe, path).map_err(ProbeError::from_io),
+        ),
         Ask::Stat(path) => {
             Answer::Identity(probe.stat(Path::new(path)).map_err(ProbeError::from_io))
         }
@@ -454,6 +437,16 @@ pub fn path_facts(path: &Path) -> Option<PathFacts> {
     match global_worker().ask(Ask::Facts(path.to_path_buf())).ok()? {
         Answer::Facts(facts) => Some(facts),
         _ => None,
+    }
+}
+
+/// The canonical form of the absolute path a call opens, walked on the worker thread in one round-trip. Every
+/// error, a worker that did not answer included, leaves the opened file unknown and the caller fails closed.
+pub fn canonical_path(opened: &Path) -> std::io::Result<CanonicalPath> {
+    match global_worker().ask(Ask::Canonical(opened.to_path_buf())) {
+        Ok(Answer::Canonical(result)) => result.map_err(ProbeError::into_io),
+        Ok(_) => Err(worker_unavailable(ErrorKind::Other)),
+        Err(kind) => Err(worker_unavailable(kind)),
     }
 }
 

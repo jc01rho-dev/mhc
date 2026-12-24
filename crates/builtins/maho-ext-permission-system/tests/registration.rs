@@ -87,6 +87,8 @@ impl ModelRegistry for TestModels {
 struct TestUi {
     /// Every notification, in order.
     notices: Mutex<Vec<(String, NotificationType)>>,
+    /// Runs while a permission prompt is open, which is then answered "Allow once"; unset dismisses the prompt.
+    on_select: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 impl TestUi {
     fn notices(&self) -> Vec<(String, NotificationType)> {
@@ -100,7 +102,16 @@ impl ExtensionUi for TestUi {
         _: &'a [String],
         _: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
-        Box::pin(async { None })
+        let answer = self
+            .on_select
+            .lock()
+            .expect("on select")
+            .as_ref()
+            .map(|run| {
+                run();
+                "Allow once".to_owned()
+            });
+        Box::pin(async move { answer })
     }
     fn confirm<'a>(
         &'a self,
@@ -985,6 +996,15 @@ async fn start_with_flags(
     let ui = Arc::new(TestUi::default());
     let session = Arc::new(TestSession(project.display().to_string()));
     let ctx = context_with_ui(ui.clone(), session, project);
+    start_in(ctx, ui, flags).await
+}
+
+/// [`start_with_flags`] in a prepared context.
+async fn start_in(
+    ctx: ExtensionContext,
+    ui: Arc<TestUi>,
+    flags: &[(&str, &str)],
+) -> (ExtensionApi, Arc<TestUi>, ExtensionContext) {
     let runtime = ExtensionRuntime::default();
     let actions = Arc::new(TestSessionActions {
         active: Mutex::new(vec!["bash".into(), "read".into()]),
@@ -992,7 +1012,7 @@ async fn start_with_flags(
     runtime.bind_session_actions(actions);
     let scoped = runtime.registration_scope();
     let mut api = ExtensionApi::new(
-        LoadedExtension::new("permission", project.to_path_buf(), SourceInfo::default()),
+        LoadedExtension::new("permission", ctx.cwd.clone(), SourceInfo::default()),
         ExtensionSessionProfile::default(),
         EventBus::default(),
         scoped.clone(),
@@ -1073,3 +1093,118 @@ async fn session_start_reports_each_dropped_permission_entry_and_keeps_the_valid
 }
 
 // Upstream `an_unknown_permission_preset_is_reported_and_refuses_every_call` is not ported: the fork keeps the handler error (the TUI and print mode bind an error listener) and `an_invalid_permission_preset_flag_fails_closed` covers only the refusal, not the notice.
+
+/// The configured shell decides how a command is read: cmd.exe runs `del` where bash prints it.
+#[tokio::test]
+async fn a_remembered_command_is_asked_again_when_the_shell_is_cmd() {
+    for (shell, approved) in [("bash", true), ("cmd.exe", false), ("pwsh.exe", false)] {
+        let project = tempfile::tempdir().expect("project");
+        let shell_path = project.path().join(shell);
+        std::fs::write(&shell_path, "").expect("shell");
+        let settings_dir = project.path().join(maho_core::config::config_dir_name());
+        std::fs::create_dir_all(&settings_dir).expect("settings dir");
+        std::fs::write(
+            settings_dir.join("settings.json"),
+            json!({ "shellPath": shell_path }).to_string(),
+        )
+        .expect("settings file");
+        let flags = [
+            ("permission-preset", "workspace"),
+            ("permission", "bash=ask,bash:echo *=allow"),
+        ];
+        let (api, _ui, ctx) = start_with_flags(project.path(), &flags).await;
+        let input = json!({ "command": "echo '& del x &'" });
+        let blocked = block_reason(tool_call(&api, &ctx, "bash", input).await);
+        assert_eq!(blocked.is_none(), approved, "{shell}: {blocked:?}");
+    }
+}
+
+/// The hook passes the opened path on, so the rule holds for a spelling it does not name.
+#[tokio::test]
+async fn a_denied_folder_is_refused_in_another_spelling_through_the_tool_call_hook() {
+    let project = tempfile::tempdir().expect("project");
+    let flags = [("permission", "read:secret/*=deny")];
+    let (api, _ui, ctx) = start_with_flags(project.path(), &flags).await;
+    for (path, refused) in [("./secret/key", true), ("./docs/guide", false)] {
+        let result = tool_call(&api, &ctx, "read", json!({ "path": path })).await;
+        assert_eq!(block_reason(result).is_some(), refused, "{path}");
+    }
+}
+
+/// The terminal tools ignore an untrusted project's `shellPath`, so its commands are still read as bash.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untrusted_projects_shell_does_not_change_how_a_command_is_read() {
+    let project = tempfile::tempdir().expect("project");
+    let agent = tempfile::tempdir().expect("agent dir");
+    let shell_path = project.path().join("cmd.exe");
+    std::fs::write(&shell_path, "").expect("shell");
+    let settings_dir = project.path().join(maho_core::config::config_dir_name());
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
+    std::fs::write(
+        settings_dir.join("settings.json"),
+        json!({ "shellPath": shell_path }).to_string(),
+    )
+    .expect("settings file");
+    let ui = Arc::new(TestUi::default());
+    let session = Arc::new(TestSession(project.path().display().to_string()));
+    let mut ctx = context_with_ui(ui.clone(), session, project.path());
+    ctx.agent_dir = agent.path().to_path_buf();
+    ctx.is_project_trusted_fn = Arc::new(|| false);
+    let flags = [
+        ("permission-preset", "workspace"),
+        ("permission", "bash=ask,bash:echo *=allow"),
+    ];
+    let (api, _ui, ctx) = start_in(ctx, ui, &flags).await;
+    let result = tool_call(&api, &ctx, "bash", json!({ "command": "echo hi" })).await;
+    assert_eq!(block_reason(result), None);
+}
+
+/// A link re-pointed while the prompt is open leads the approved call to a file nobody judged.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approval_does_not_cover_a_link_re_pointed_during_the_prompt() {
+    use std::os::unix::fs::symlink;
+    let patch =
+        "*** Begin Patch\n*** Add File: free/x\n+x\n*** Add File: link/x\n+x\n*** End Patch";
+    for (tool, input, moved) in [
+        ("read", json!({ "path": "link/key" }), "link"),
+        (
+            "write",
+            json!({ "path": "link/new", "content": "x" }),
+            "link",
+        ),
+        // `free/x` is allowed without a prompt; the one for `link/x` is open when its folder moves.
+        ("apply_patch", json!({ "input": patch }), "free"),
+    ] {
+        for replaced in [false, true] {
+            let project = tempfile::tempdir().expect("project");
+            let folder = project.path().to_path_buf();
+            for name in ["docs", "third", "other"] {
+                std::fs::create_dir(folder.join(name)).expect("folder");
+                std::fs::write(folder.join(name).join("key"), "x").expect("file");
+            }
+            symlink("docs", folder.join("link")).expect("link");
+            symlink("third", folder.join("free")).expect("free");
+            let ask = "read:link/*=ask,edit:link/*=ask,edit:free/*=allow";
+            let (api, ui, ctx) = start_with_flags(
+                &folder,
+                &[("permission-preset", "workspace"), ("permission", ask)],
+            )
+            .await;
+            let link = folder.join(moved);
+            *ui.on_select.lock().expect("on select") = Some(Box::new(move || {
+                if replaced {
+                    std::fs::remove_file(&link).expect("unlink");
+                    symlink("other", &link).expect("relink");
+                }
+            }));
+            let reason = block_reason(tool_call(&api, &ctx, tool, input.clone()).await);
+            assert_eq!(
+                reason.is_some(),
+                replaced,
+                "{tool} replaced: {replaced}: {reason:?}"
+            );
+        }
+    }
+}
