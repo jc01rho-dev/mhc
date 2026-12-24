@@ -1,4 +1,4 @@
-use crate::signals::{kill_signal, send_signal};
+use crate::signals::{kill_signal, send_signal, StopDoubt};
 use portable_pty::ChildKiller;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,7 @@ pub(crate) fn spawn_timeout(
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
+    stop_doubt: Arc<StopDoubt>,
     pid: Option<u32>,
     process_group: Option<i32>,
     mut killer: Box<dyn ChildKiller + Send + Sync>,
@@ -87,7 +88,7 @@ pub(crate) fn spawn_timeout(
         timed_out.store(true, Ordering::SeqCst);
         cancelled.store(true, Ordering::SeqCst);
         let mut kill_group = || {
-            let _ = send_signal(process_group, kill_signal(), &mut *killer);
+            let _ = send_signal(process_group, kill_signal(), &mut *killer, &stop_doubt);
         };
         if let Some(hook) = on_timeout_kill {
             hook(pid, &mut kill_group);

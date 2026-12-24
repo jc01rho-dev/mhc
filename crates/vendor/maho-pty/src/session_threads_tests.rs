@@ -1,4 +1,5 @@
 use crate::session_threads::spawn_timeout;
+use crate::signals::StopDoubt;
 use portable_pty::ChildKiller;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
@@ -25,6 +26,7 @@ fn released_deadline_terminates_without_signalling() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
+        Arc::new(StopDoubt::default()),
         None,
         None,
         Box::new(Recorder(tx)),
@@ -48,6 +50,7 @@ fn detached_deadline_still_signals_running_child() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
+        Arc::new(StopDoubt::default()),
         None,
         None,
         Box::new(Recorder(tx)),
@@ -67,6 +70,7 @@ fn timeout_hook_receives_pid_and_wraps_group_kill() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
+        Arc::new(StopDoubt::default()),
         Some(4242),
         None,
         Box::new(Recorder(tx)),

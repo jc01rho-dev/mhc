@@ -45,20 +45,26 @@ pub fn terminate_child_tree(pid: u32, signal: &str) -> PtyResult<&'static str> {
     }
 }
 
+/// Ends the child's tree. `Ok(Some(reason))` when programs it started may still be running (senpi#9454).
+#[cfg(unix)]
+fn stop_child_tree(pid: u32, signal: &str) -> PtyResult<Option<String>> {
+    terminate_child_tree(pid, signal).map(|_| None)
+}
+
+/// NATIVE-DIVERGENCE(senpi process-tree.ts): upstream looks the tree up through `cscript.exe` or PowerShell and ends it
+/// with `taskkill.exe`, each found by its full path under its own time limit (senpi#9439, senpi#9474). The native
+/// backend's in-process walk needs none of them and names the step that failed. The waiter thread holds the shell's
+/// handle until the session settles, so the pid cannot name another process here.
 #[cfg(not(unix))]
-pub fn terminate_child_tree(pid: u32, _signal: &str) -> PtyResult<&'static str> {
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    let mut killer = Command::new("taskkill.exe");
-    killer
-        .args(["/pid", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    killer.creation_flags(CREATE_NO_WINDOW);
-    killer.spawn()?;
-    Ok("group")
+fn stop_child_tree(pid: u32, _signal: &str) -> PtyResult<Option<String>> {
+    Ok(maho_pty::terminate_process_tree(pid))
+}
+
+/// The first doubt stays: a later signal is no proof that what an earlier one missed has ended.
+fn note_stop_doubt(slot: &Mutex<Option<String>>, reason: String) {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert(reason);
 }
 
 #[cfg(windows)]
@@ -72,6 +78,8 @@ pub struct PipeFallbackSession {
     finished: Arc<AtomicBool>,
     kill_requested: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
+    /// Why a stop could not account for every program the command started (senpi#9454).
+    stop_doubt: Arc<Mutex<Option<String>>>,
     timeout_cancel: Option<Sender<()>>,
 }
 
@@ -170,10 +178,12 @@ impl PipeFallbackSession {
         }
         let finished = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
+        let stop_doubt: Arc<Mutex<Option<String>>> = Arc::default();
         let timeout_cancel = options.timeout.map(|timeout| {
             let (sender, receiver) = std::sync::mpsc::channel::<()>();
             let finished = Arc::clone(&finished);
             let timed_out = Arc::clone(&timed_out);
+            let stop_doubt = Arc::clone(&stop_doubt);
             std::thread::spawn(move || {
                 if receiver.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout)
                     && !finished.load(Ordering::SeqCst)
@@ -187,10 +197,12 @@ impl PipeFallbackSession {
                             )
                         })
                         .flatten();
-                    if let Err(error) = terminate_child_tree(pid, "SIGTERM") {
-                        maho_ext_api::diagnostic(&format!(
+                    match stop_child_tree(pid, "SIGTERM") {
+                        Ok(None) => {}
+                        Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
+                        Err(error) => maho_ext_api::diagnostic(&format!(
                             "pipe fallback timeout kill failed: {error}"
-                        ));
+                        )),
                     }
                     if let Some(snapshot) = snapshot {
                         // Re-verify start instants after `terminate_child_tree` so a pid reused
@@ -219,6 +231,7 @@ impl PipeFallbackSession {
             finished,
             kill_requested: Arc::new(AtomicBool::new(false)),
             timed_out,
+            stop_doubt,
             timeout_cancel,
         })
     }
@@ -256,7 +269,23 @@ impl PipeFallbackSession {
             return Ok(());
         }
         self.kill_requested.store(true, Ordering::SeqCst);
-        terminate_child_tree(self.pid, signal).map(|_| ())
+        if let Some(reason) = stop_child_tree(self.pid, signal)? {
+            note_stop_doubt(&self.stop_doubt, reason);
+        }
+        Ok(())
+    }
+
+    /// After a stop: why it could not account for every program the command started (senpi#9454).
+    pub fn programs_may_remain(&self) -> Option<String> {
+        self.stop_doubt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn doubt_stop_for_test(&self, reason: &str) {
+        note_stop_doubt(&self.stop_doubt, reason.to_owned());
     }
 
     /// Settles like upstream's `close` event: after the child exits AND its stdio pipes are drained.

@@ -1,6 +1,6 @@
 use crate::session_input::PtyInput;
 use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard, TimeoutKillHook};
-use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
+use crate::signals::{kill_signal, process_group, send_signal, signal_signal, StopDoubt};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
@@ -124,6 +124,7 @@ pub struct PtySession {
     timed_out: Arc<AtomicBool>,
     user_wrote: Arc<AtomicBool>,
     process_group: Option<i32>,
+    stop_doubt: Arc<StopDoubt>,
     exit: Option<PtyExit>,
 }
 
@@ -184,6 +185,7 @@ impl PtySession {
         let finished = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
+        let stop_doubt = Arc::new(StopDoubt::default());
         let input = Arc::new(PtyInput::new(writer));
         let user_wrote = Arc::new(AtomicBool::new(false));
 
@@ -234,6 +236,7 @@ impl PtySession {
                 Arc::clone(&finished),
                 Arc::clone(&cancelled),
                 Arc::clone(&timed_out),
+                Arc::clone(&stop_doubt),
                 pid,
                 process_group,
                 timeout_killer,
@@ -254,6 +257,7 @@ impl PtySession {
             timed_out,
             user_wrote,
             process_group,
+            stop_doubt,
             exit: None,
         })
     }
@@ -292,6 +296,17 @@ impl PtySession {
                 pixel_height: 0,
             })
             .map_err(|error| PtyError::new(error.to_string()))
+    }
+
+    /// After a stop: why it could not account for every program the command started (senpi#9454).
+    pub fn programs_may_remain(&self) -> Option<String> {
+        self.stop_doubt.reason()
+    }
+
+    /// Records a stop's doubt by hand, for the callers' reporting tests.
+    #[doc(hidden)]
+    pub fn doubt_stop_for_test(&self, reason: &str) {
+        self.stop_doubt.record(reason.to_owned());
     }
 
     pub fn signal(&mut self, signal: &str) -> PtyResult<()> {
@@ -396,7 +411,7 @@ impl PtySession {
         if self.finished.load(Ordering::SeqCst) {
             return Err(PtyError::new("pty session is closed"));
         }
-        send_signal(self.process_group, signal, &mut *self.killer)
+        send_signal(self.process_group, signal, &mut *self.killer, &self.stop_doubt)
     }
 }
 

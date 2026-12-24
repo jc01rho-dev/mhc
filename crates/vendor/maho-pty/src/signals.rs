@@ -1,5 +1,24 @@
 use crate::{PtyError, PtyResult};
 use portable_pty::{ChildKiller, MasterPty};
+use std::sync::{Mutex, PoisonError};
+
+/// Why a stop could not account for every program the command started (senpi#9454). The first doubt stays: a
+/// later signal is no proof that what an earlier one missed has ended.
+#[derive(Default)]
+pub(crate) struct StopDoubt(Mutex<Option<String>>);
+
+impl StopDoubt {
+    pub(crate) fn record(&self, reason: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(reason);
+    }
+
+    pub(crate) fn reason(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
 
 #[cfg(unix)]
 pub(crate) fn process_group(master: &dyn MasterPty) -> Option<i32> {
@@ -16,6 +35,7 @@ pub(crate) fn send_signal(
     process_group: Option<i32>,
     signal: i32,
     fallback: &mut dyn ChildKiller,
+    _stop_doubt: &StopDoubt,
 ) -> PtyResult<()> {
     if let Some(process_group) = process_group {
         // SAFETY: libc::kill does not dereference Rust pointers. The process group id and signal
@@ -40,10 +60,14 @@ pub(crate) fn send_signal(
     process_group: Option<i32>,
     _signal: i32,
     fallback: &mut dyn ChildKiller,
+    stop_doubt: &StopDoubt,
 ) -> PtyResult<()> {
-    send_signal_with(process_group, fallback, |pid| {
-        crate::process_tree_windows::terminate_process_tree(pid);
-    })
+    send_signal_with(
+        process_group,
+        fallback,
+        stop_doubt,
+        crate::process_tree_windows::terminate_process_tree,
+    )
 }
 
 /// [`send_signal`] with the tree walk passed in, so a test can observe the order of the two steps.
@@ -51,7 +75,8 @@ pub(crate) fn send_signal(
 fn send_signal_with(
     process_group: Option<i32>,
     fallback: &mut dyn ChildKiller,
-    walk_tree: impl FnOnce(u32),
+    stop_doubt: &StopDoubt,
+    walk_tree: impl FnOnce(u32) -> Option<String>,
 ) -> PtyResult<()> {
     // Terminate the whole tree, not just the direct child: descendants still attached to the
     // pseudoconsole keep its output pipe open, so the reader and the exit wait would block until
@@ -75,7 +100,9 @@ fn send_signal_with(
         Err(err) => Err(PtyError::from(err)),
     };
     if let Some(pid) = process_group.filter(|&pid| pid > 0) {
-        walk_tree(pid as u32);
+        if let Some(reason) = walk_tree(pid as u32) {
+            stop_doubt.record(reason);
+        }
     }
     forced
 }
@@ -85,6 +112,7 @@ pub(crate) fn send_signal(
     _process_group: Option<i32>,
     _signal: i32,
     fallback: &mut dyn ChildKiller,
+    _stop_doubt: &StopDoubt,
 ) -> PtyResult<()> {
     fallback.kill().map_err(PtyError::from)
 }
@@ -191,12 +219,28 @@ mod tests {
         let steps = Steps::default();
         let mut killer = RecordingKiller(steps.clone());
         let walked = steps.clone();
-        send_signal_with(Some(4242), &mut killer, move |pid| {
+        let doubt = StopDoubt::default();
+        send_signal_with(Some(4242), &mut killer, &doubt, move |pid| {
             assert_eq!(pid, 4242);
             walked.push("tree_walk");
+            None
         })
         .expect("the owned child was signalled");
+        assert_eq!(doubt.reason(), None);
         assert_eq!(steps.taken(), ["child_kill", "tree_walk"]);
+    }
+
+    /// senpi#9454: the first walk that could not account for the tree names its reason, and a later walk that
+    /// found nothing does not take it back.
+    #[test]
+    fn a_stop_keeps_the_first_reason_its_walk_gave() {
+        let mut killer = RecordingKiller(Steps::default());
+        let doubt = StopDoubt::default();
+        for walk in [Some("listing failed".to_owned()), None, Some("later".to_owned())] {
+            send_signal_with(Some(4242), &mut killer, &doubt, move |_| walk)
+                .expect("the owned child was signalled");
+        }
+        assert_eq!(doubt.reason().as_deref(), Some("listing failed"));
     }
 
     #[test]
@@ -204,8 +248,11 @@ mod tests {
         let steps = Steps::default();
         let mut killer = RecordingKiller(steps.clone());
         let walked = steps.clone();
-        send_signal_with(Some(-1), &mut killer, move |_| walked.push("tree_walk"))
-            .expect("the owned child was signalled");
+        send_signal_with(Some(-1), &mut killer, &StopDoubt::default(), move |_| {
+            walked.push("tree_walk");
+            None
+        })
+        .expect("the owned child was signalled");
         assert_eq!(steps.taken(), ["child_kill"]);
     }
 }
