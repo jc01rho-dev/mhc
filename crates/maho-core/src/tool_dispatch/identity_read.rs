@@ -1,7 +1,7 @@
 //! Pre-dispatch identity path check for `read` and `grep` tool calls
 //! (senpi `core/tool-dispatch/identity-read.ts`, senpi#7528).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use maho_machine_ops::check_identity_access;
 use maho_support::home_dir;
