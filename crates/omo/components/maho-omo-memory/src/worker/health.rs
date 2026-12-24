@@ -2,7 +2,7 @@ use memory_core::reflection::machine::ReflectionOutcome;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 pub const REFLECTION_HEALTH_STALE_MS: i64 = 7 * 24 * 60 * 60_000;
@@ -126,7 +126,7 @@ struct FileVersion {
 #[derive(Clone)]
 struct CachedRecord {
     version: FileVersion,
-    record: HealthRecord,
+    record: Arc<HealthRecord>,
 }
 
 /// Parsed records per completions directory, by file name. Retention keeps 30 days of them and every answer reads
@@ -152,8 +152,14 @@ fn file_version(path: &Path) -> Option<FileVersion> {
 }
 
 /// Every readable completion record in `completions_dir`, unordered; none when the directory cannot be listed.
-fn cached_records(completions_dir: &Path) -> Vec<HealthRecord> {
+fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
+    let cache = || {
+        RECORDS_BY_DIR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
     let Ok(entries) = std::fs::read_dir(completions_dir) else {
+        cache().remove(completions_dir);
         return Vec::new();
     };
     let paths: Vec<(String, PathBuf)> = entries
@@ -165,13 +171,9 @@ fn cached_records(completions_dir: &Path) -> Vec<HealthRecord> {
         })
         .filter_map(|path| Some((path.file_name()?.to_string_lossy().into_owned(), path)))
         .collect();
-    let known = RECORDS_BY_DIR
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(completions_dir)
-        .cloned()
-        .unwrap_or_default();
+    let known = cache().get(completions_dir).cloned().unwrap_or_default();
     let mut current = BTreeMap::new();
+    let mut read_any = false;
     for (name, path) in paths {
         // The stat is taken before the read: a record replaced in between is kept under the old version and read again.
         let Some(version) = file_version(&path) else {
@@ -181,23 +183,26 @@ fn cached_records(completions_dir: &Path) -> Vec<HealthRecord> {
             current.insert(name, cached.clone());
             continue;
         }
+        read_any = true;
         note_file_read();
         // A record that could not be read is not kept, so a transient read error does not hide it for good.
         if let Some(record) = std::fs::read(&path)
             .ok()
             .and_then(|bytes| read_health_record(&bytes))
         {
+            let record = Arc::new(record);
             current.insert(name, CachedRecord { version, record });
         }
     }
-    let records: Vec<HealthRecord> = current
+    let records: Vec<Arc<HealthRecord>> = current
         .values()
         .map(|cached| cached.record.clone())
         .collect();
-    RECORDS_BY_DIR
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(completions_dir.to_path_buf(), current);
+    if current.is_empty() {
+        cache().remove(completions_dir);
+    } else if read_any || current.len() != known.len() {
+        cache().insert(completions_dir.to_path_buf(), current);
+    }
     records
 }
 
@@ -206,7 +211,7 @@ pub fn last_merged_finished_at(completions_dir: &Path) -> Option<String> {
     cached_records(completions_dir)
         .into_iter()
         .filter(|record| record.outcome == ReflectionOutcome::Merged)
-        .filter_map(|record| Some((timestamp(&record.finished_at)?, record.finished_at)))
+        .filter_map(|record| Some((timestamp(&record.finished_at)?, record.finished_at.clone())))
         .max_by_key(|(time, _)| *time)
         .map(|(_, finished_at)| finished_at)
 }
@@ -243,6 +248,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
     }
     let failures: Vec<&HealthRecord> = records
         .iter()
+        .map(Arc::as_ref)
         .take_while(|record| !is_success(record))
         .filter(|record| record.outcome == ReflectionOutcome::Failed)
         .collect();
@@ -284,6 +290,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
     {
         let all_dropped: Vec<&HealthRecord> = records
             .iter()
+            .map(Arc::as_ref)
             .take_while(|record| is_all_dropped(record))
             .collect();
         health.all_dropped_streak = all_dropped.len();
@@ -494,6 +501,44 @@ mod tests {
         assert_eq!(reads() - before, 1);
         assert_eq!(health.counts.failed, 1);
         assert_eq!(health.counts.merged, 4);
+    }
+    #[test]
+    fn the_newest_merge_is_answered_from_the_same_cache_and_deleted_records_leave_it() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, finished, outcome) in [
+            ("old-merge", "2026-08-12T01:00:00.000Z", "merged"),
+            ("new-merge", "2026-08-12T02:00:00.000Z", "merged"),
+            ("newer-failure", "2026-08-12T03:00:00.000Z", "failed"),
+        ] {
+            write(root.path(), id, finished, outcome, "", false);
+        }
+        read_reflection_health(root.path(), 100, 0);
+        let reads = || FILE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        assert_eq!(
+            last_merged_finished_at(root.path()).as_deref(),
+            Some("2026-08-12T02:00:00.000Z")
+        );
+        std::fs::remove_file(root.path().join("new-merge.json")).unwrap();
+        assert_eq!(
+            last_merged_finished_at(root.path()).as_deref(),
+            Some("2026-08-12T01:00:00.000Z")
+        );
+        assert_eq!(read_reflection_health(root.path(), 100, 0).counts.merged, 1);
+        assert_eq!(reads(), before, "nothing unchanged is read again");
+        let cached = || {
+            RECORDS_BY_DIR
+                .lock()
+                .unwrap()
+                .get(root.path())
+                .map(BTreeMap::len)
+        };
+        assert_eq!(cached(), Some(2));
+        for id in ["old-merge", "newer-failure"] {
+            std::fs::remove_file(root.path().join(format!("{id}.json"))).unwrap();
+        }
+        assert_eq!(last_merged_finished_at(root.path()), None);
+        assert_eq!(cached(), None);
     }
     #[test]
     fn missing_directory_zeroes_health() {
