@@ -99,8 +99,19 @@ pub fn prepare(
     let (requested, resolve_fallback) = backend::resolve(&settings.backend, &source, is_git)?;
     let base = wt.join(segment(&source, id));
     let merged = base.join(MERGED_DIR);
-    // A leftover of an earlier run of the same id goes first.
+    let slots = owner::lock_slots(&wt).map_err(|e| format!("lock {}: {e}", wt.display()))?;
+    // A leftover of an earlier run of the same id goes first, unless another process still uses it.
+    // This process runs one run of a task at a time, so its own leftover is always finished.
     if base.exists() {
+        if owner::has_live_owner(&base)
+            && let Some(other) = owner::read_owner(&base).filter(|o| o.pid != std::process::id())
+        {
+            return Err(format!(
+                "{} is in use by the running process {}",
+                base.display(),
+                other.pid
+            ));
+        }
         if let Some(previous) = owner::read_owner(&base) {
             backend::stop(
                 BackendKind::from_label(&previous.backend).unwrap_or(BackendKind::Copy),
@@ -116,6 +127,7 @@ pub fn prepare(
     let result = (|| {
         owner::write_owner(&base, id, &source, requested.as_str())
             .map_err(|e| format!("write owner marker: {e}"))?;
+        drop(slots);
         let (used, start_fallback) =
             backend::start_with_fallback(requested, &source, &merged, is_git)?;
         if used != requested {
@@ -206,23 +218,46 @@ fn retain(prepared: &Prepared) -> PathBuf {
                 .is_ok()
         }
         BackendKind::Copy => std::fs::rename(&prepared.merged, &new_merged).is_ok(),
-        // A cloned tree (and a btrfs snapshot subvolume) is a plain directory a rename moves; a
-        // mounted overlay, a ZFS clone mountpoint or a ProjFS root stays where it is.
+        // A cloned tree (and a btrfs snapshot subvolume) is a plain directory a rename moves.
         BackendKind::Cow(cow) if cow.clones_tree() || cow == crate::iso::BackendKind::Btrfs => {
             std::fs::rename(&prepared.merged, &new_merged).is_ok()
         }
-        BackendKind::Cow(_) => false,
+        // A mounted overlay, a ZFS clone mountpoint or a ProjFS root cannot be moved: copy what it
+        // shows, then release it.
+        BackendKind::Cow(_) => copy_out(prepared, &target, &new_merged),
     };
     if !moved {
         let _ = std::fs::remove_dir(&target);
         return prepared.merged.clone();
     }
-    let _ = std::fs::rename(
-        prepared.base.join(owner::OWNER_FILE),
-        target.join(owner::OWNER_FILE),
-    );
+    if !target.join(owner::OWNER_FILE).exists() {
+        let _ = std::fs::rename(
+            prepared.base.join(owner::OWNER_FILE),
+            target.join(owner::OWNER_FILE),
+        );
+    }
     let _ = tree::remove_existing(&prepared.base);
     new_merged
+}
+
+/// Copies a view that cannot be moved to `new_merged` and releases the view. The new marker says
+/// `copy`: a later sweep must not treat the plain directory as a mount or a dataset.
+fn copy_out(prepared: &Prepared, target: &Path, new_merged: &Path) -> bool {
+    let copied = tree::copy_path(&prepared.merged, new_merged).and_then(|()| {
+        owner::write_owner(
+            target,
+            &prepared.id,
+            &prepared.source,
+            BackendKind::Copy.as_str(),
+        )
+    });
+    if copied.is_err() {
+        let _ = tree::remove_existing(new_merged);
+        let _ = tree::remove_existing(&target.join(owner::OWNER_FILE));
+        return false;
+    }
+    backend::stop(prepared.kind, &prepared.source, &prepared.merged);
+    true
 }
 
 fn cleanup(prepared: &Prepared) {
@@ -646,72 +681,125 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn replace_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// The write-back of a plain copy. New contents are written beside their targets first and the
+/// originals are moved aside rather than deleted, so a failure at any point can be undone.
+#[derive(Default)]
+struct WriteBack {
+    /// `(new content, target)` not yet in place.
+    staged: Vec<(PathBuf, PathBuf)>,
+    /// `(target, original)` moved aside.
+    originals: Vec<(PathBuf, PathBuf)>,
+    installed: Vec<PathBuf>,
+    /// Directories made for new files, outermost first.
+    made_dirs: Vec<PathBuf>,
+}
 
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    #[cfg(unix)]
-    let builder = {
-        let mut builder = std::fs::DirBuilder::new();
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-    };
-    #[cfg(not(unix))]
-    let builder = std::fs::DirBuilder::new();
-    let mut staging = None;
-    for _ in 0..64 {
-        let candidate = parent.join(format!(
-            ".mhc-isolation-{}-{}",
+impl WriteBack {
+    /// A name in `dir` for a file of a write-back. Tasks can finish into the same directory at
+    /// once, so the names are unique within the process.
+    fn sibling(dir: &Path) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        dir.join(format!(
+            ".mhc-write-back-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        match builder.create(&candidate) {
-            Ok(()) => {
-                staging = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
+        ))
     }
-    let staging = staging.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not create an isolation staging directory",
-        )
-    })?;
-    let staged = staging.join("entry");
-    let result = install_entry(src, &staged).and_then(|()| {
-        // A rename replaces a file or a file symlink by itself. A real directory must stay, and
-        // Windows cannot rename onto a directory symlink, so that one goes once the copy is staged.
-        match std::fs::symlink_metadata(dst) {
-            Ok(metadata) if metadata.is_dir() => return Err(directory_in_the_way()),
-            Ok(_) if is_directory_symlink(dst) => std::fs::remove_dir(dst)?,
-            _ => {}
+
+    fn run(
+        &mut self,
+        prepared: &Prepared,
+        manifest: &Manifest,
+        changes: &[Change],
+    ) -> Result<(), String> {
+        for change in changes {
+            let (Change::Added(rel) | Change::Modified(rel)) = change else {
+                continue;
+            };
+            let target = prepared.source.join(rel);
+            // The nearest directory there is: on the target's filesystem, so a rename works.
+            let dir = target
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.is_dir())
+                .unwrap_or(&prepared.source);
+            let staged = Self::sibling(dir);
+            self.staged.push((staged.clone(), target));
+            install_entry(&prepared.merged.join(rel), &staged)
+                .map_err(|e| format!("write {rel}: {e}"))?;
         }
-        std::fs::rename(&staged, dst)
-    });
-    let cleanup_entry = tree::remove_existing(&staged);
-    let cleanup_dir = std::fs::remove_dir(&staging);
-    let cleanup = match (cleanup_entry, cleanup_dir) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(entry), Err(directory)) => Err(std::io::Error::other(format!(
-            "{entry}; removing directory: {directory}"
-        ))),
-    };
-    match (result, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(std::io::Error::other(format!(
-            "replacement completed, but cleanup of {} failed: {error}",
-            staging.display()
-        ))),
-        (Err(error), Err(cleanup)) => Err(std::io::Error::other(format!(
-            "{error}; could not remove staging directory {}: {cleanup}",
-            staging.display()
-        ))),
+        for change in changes {
+            let (Change::Modified(rel) | Change::Removed(rel)) = change else {
+                continue;
+            };
+            let target = prepared.source.join(rel);
+            let aside = Self::sibling(target.parent().unwrap_or(&prepared.source));
+            std::fs::rename(&target, &aside).map_err(|e| format!("replace {rel}: {e}"))?;
+            self.originals.push((target, aside.clone()));
+            // Nobody can change it any more at its old name; an edit since the conflict check shows.
+            if EntryMeta::of(&aside).as_ref() != manifest.get(rel) {
+                return Err(format!("{rel} changed while the result was written back"));
+            }
+        }
+        while let Some((staged, target)) = self.staged.last().cloned() {
+            self.make_parents(&target)
+                .and_then(|()| match std::fs::symlink_metadata(&target) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::rename(&staged, &target)
+                    }
+                    Err(e) => Err(e),
+                    Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+                })
+                .map_err(|e| format!("write {}: {e}", target.display()))?;
+            self.staged.pop();
+            self.installed.push(target);
+        }
+        Ok(())
+    }
+
+    fn make_parents(&mut self, target: &Path) -> std::io::Result<()> {
+        let mut missing: Vec<&Path> = target
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.is_dir())
+            .collect();
+        while let Some(dir) = missing.pop() {
+            std::fs::create_dir(dir)?;
+            self.made_dirs.push(dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Puts everything back; the first original that could not be restored is reported with the
+    /// name it is kept under.
+    fn undo(&mut self) -> Result<(), String> {
+        for (staged, _) in self.staged.drain(..) {
+            let _ = remove_entry(&staged);
+        }
+        for target in self.installed.drain(..) {
+            let _ = remove_entry(&target);
+        }
+        for dir in self.made_dirs.drain(..).rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let mut failed = None;
+        for (target, aside) in self.originals.drain(..) {
+            if let Err(error) = std::fs::rename(&aside, &target) {
+                failed.get_or_insert(format!(
+                    "{} is kept as {}: {error}",
+                    target.display(),
+                    aside.display()
+                ));
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn discard_originals(self) {
+        for (_, aside) in self.originals {
+            let _ = remove_entry(&aside);
+        }
     }
 }
 
@@ -759,23 +847,14 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
             true,
         ));
     }
-    for change in &changes {
-        match change {
-            Change::Added(rel) => {
-                let target = prepared.source.join(rel);
-                install_entry(&prepared.merged.join(rel), &target)
-                    .map_err(|e| format!("write {rel}: {e}"))?;
-            }
-            Change::Modified(rel) => {
-                replace_entry(&prepared.merged.join(rel), &prepared.source.join(rel))
-                    .map_err(|e| format!("replace {rel}: {e}"))?;
-            }
-            Change::Removed(rel) => {
-                remove_entry(&prepared.source.join(rel))
-                    .map_err(|e| format!("remove {rel}: {e}"))?;
-            }
-        }
+    let mut write_back = WriteBack::default();
+    if let Err(error) = write_back.run(prepared, manifest, &changes) {
+        return Err(match write_back.undo() {
+            Ok(()) => format!("{error}; the workspace was left as it was"),
+            Err(undo) => format!("{error}; restoring the workspace also failed: {undo}"),
+        });
     }
+    write_back.discard_originals();
     Ok((
         format!(
             "applied {} to {} (patch kept at {}).",
@@ -846,110 +925,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn failed_replacement_preserves_the_original_and_removes_staging() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        std::fs::create_dir(&source).expect("source directory");
-        std::fs::write(&destination, "original").expect("destination");
-        assert!(replace_entry(&source, &destination).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&destination).expect("original"),
-            "original"
-        );
-        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
-    }
-
-    #[test]
-    fn failed_rename_preserves_the_existing_directory_and_removes_staging() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        std::fs::write(&source, "replacement").expect("source");
-        std::fs::create_dir(&destination).expect("destination directory");
-        assert!(replace_entry(&source, &destination).is_err());
-        assert!(destination.is_dir());
-        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
-    }
-
-    #[test]
-    fn replacement_installs_a_regular_file() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        std::fs::write(&source, "replacement").expect("source");
-        std::fs::write(&destination, "original").expect("destination");
-        replace_entry(&source, &destination).expect("replace");
-        assert_eq!(
-            std::fs::read_to_string(destination).expect("destination"),
-            "replacement"
-        );
-        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
-    }
-
-    #[test]
-    fn replacement_does_not_follow_the_destination_symlink() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let protected = temp.path().join("protected");
-        let destination = temp.path().join("destination");
-        std::fs::write(&source, "replacement").expect("source");
-        std::fs::write(&protected, "untouched").expect("protected");
-        file_symlink(&protected, &destination).expect("symlink");
-        replace_entry(&source, &destination).expect("replace");
-        assert_eq!(
-            std::fs::read_to_string(destination).expect("destination"),
-            "replacement"
-        );
-        assert_eq!(
-            std::fs::read_to_string(protected).expect("protected"),
-            "untouched"
-        );
-    }
-
     #[cfg(unix)]
-    #[test]
-    fn replacement_preserves_the_source_symlink() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        std::os::unix::fs::symlink("new-target", &source).expect("source link");
-        std::fs::write(&destination, "original").expect("destination");
-        replace_entry(&source, &destination).expect("replace");
-        assert_eq!(
-            std::fs::read_link(destination).expect("link"),
-            PathBuf::from("new-target")
-        );
-    }
-
-    #[test]
-    fn replacement_does_not_follow_a_destination_directory_symlink() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = temp.path().join("source");
-        let real = temp.path().join("real");
-        let destination = temp.path().join("destination");
-        std::fs::write(&source, "replacement").expect("source");
-        std::fs::create_dir(&real).expect("real");
-        std::fs::write(real.join("inner.txt"), "kept").expect("inner");
-        dir_symlink(&real, &destination).expect("symlink");
-        replace_entry(&source, &destination).expect("replace");
-        assert!(
-            std::fs::symlink_metadata(&destination)
-                .expect("destination")
-                .is_file()
-        );
-        assert_eq!(
-            std::fs::read_to_string(&destination).expect("destination"),
-            "replacement"
-        );
-        assert_eq!(
-            std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
-            "kept"
-        );
-        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 3);
-    }
-
     #[test]
     fn remove_entry_refuses_a_directory() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -977,5 +953,213 @@ mod tests {
             std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
             "kept"
         );
+    }
+
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (source, wt) = (dir.path().join("src"), dir.path().join("wt"));
+        std::fs::create_dir(&source).expect("mkdir");
+        std::fs::write(source.join("a.txt"), "a\n").expect("write");
+        std::fs::write(source.join("b.txt"), "b\n").expect("write");
+        (dir, canonical(&source), wt)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slot_in_use_by_another_live_process_is_left_alone() {
+        let (_dir, source, wt) = dirs();
+        let settings = IsolationSettings::default();
+        let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+        let marker = first.base.join(owner::OWNER_FILE);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).expect("marker")).expect("json");
+        // The test's own parent outlives it.
+        let parent = std::os::unix::process::parent_id();
+        value["pid"] = parent.into();
+        value["startToken"] = owner::process_start_token(parent).into();
+        std::fs::write(&marker, value.to_string()).expect("write");
+
+        let error = prepare(&wt, "T", &source, &settings).expect_err("in use");
+        assert!(error.contains(&format!("process {parent}")), "{error}");
+        assert!(first.merged.join("a.txt").exists());
+
+        // The same slot is taken over once its owner is gone.
+        value["startToken"] = "another process had this pid".into();
+        std::fs::write(&marker, value.to_string()).expect("write");
+        let supported = owner::process_start_token(parent).is_some();
+        assert_eq!(prepare(&wt, "T", &source, &settings).is_ok(), supported);
+    }
+
+    #[test]
+    fn a_view_that_cannot_be_moved_is_copied_out_and_no_longer_uses_the_slot() {
+        let (_dir, source, wt) = dirs();
+        let mut prepared =
+            prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        prepared.kind = BackendKind::Cow(crate::iso::BackendKind::Overlayfs);
+        std::fs::write(prepared.merged.join("a.txt"), "result\n").expect("write");
+        let kept = retain(&prepared);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("a.txt")).expect("kept"),
+            "result\n"
+        );
+        assert!(!prepared.base.exists());
+        let marker = owner::read_owner(kept.parent().expect("base")).expect("marker");
+        assert_eq!(marker.backend, "copy");
+    }
+
+    #[test]
+    fn a_failed_write_back_leaves_the_workspace_as_it_was() {
+        let (_dir, source, wt) = dirs();
+        let prepared = prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let Baseline::Plain(manifest) = &prepared.baseline else {
+            panic!("plain baseline");
+        };
+        std::fs::write(prepared.merged.join("a.txt"), "new\n").expect("write");
+        std::fs::create_dir(prepared.merged.join("sub")).expect("mkdir");
+        std::fs::write(prepared.merged.join("sub/made.txt"), "m\n").expect("write");
+        let changes = [
+            Change::Modified("a.txt".into()),
+            Change::Added("sub/made.txt".into()),
+            Change::Removed("b.txt".into()),
+        ];
+        // The parent edits a file after the conflict check.
+        std::fs::write(source.join("b.txt"), "edited meanwhile\n").expect("write");
+
+        let mut write_back = WriteBack::default();
+        let error = write_back
+            .run(&prepared, manifest, &changes)
+            .expect_err("changed");
+        assert!(error.contains("b.txt changed"), "{error}");
+        write_back.undo().expect("undo");
+
+        assert_eq!(names(&source), ["a.txt", "b.txt"]);
+        let read = |name: &str| std::fs::read_to_string(source.join(name)).expect("read");
+        assert_eq!(read("a.txt"), "a\n");
+        assert_eq!(read("b.txt"), "edited meanwhile\n");
+    }
+
+    /// Writes a child's change of `a.txt` back. `original` makes the parent's `a.txt`; `change` gets
+    /// the emptied place of the child's copy and the parent's path.
+    fn replace_a(
+        original: impl FnOnce(&Path),
+        change: impl FnOnce(&Path, &Path),
+    ) -> (tempfile::TempDir, PathBuf, Result<(), String>) {
+        let (dir, source, wt) = dirs();
+        let target = source.join("a.txt");
+        std::fs::remove_file(&target).expect("remove");
+        original(&target);
+        let prepared = prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let Baseline::Plain(manifest) = &prepared.baseline else {
+            panic!("plain baseline");
+        };
+        let copy = prepared.merged.join("a.txt");
+        remove_entry(&copy).expect("remove copy");
+        change(&copy, &target);
+        let mut write_back = WriteBack::default();
+        let result = write_back.run(&prepared, manifest, &[Change::Modified("a.txt".into())]);
+        if result.is_err() {
+            write_back.undo().expect("undo");
+        } else {
+            write_back.discard_originals();
+        }
+        assert_eq!(names(&source), ["a.txt", "b.txt"], "nothing is left behind");
+        (dir, target, result)
+    }
+
+    fn write(text: &str) -> impl Fn(&Path) {
+        move |path| std::fs::write(path, text).expect("write")
+    }
+
+    #[test]
+    fn a_replacement_that_cannot_be_staged_keeps_the_original() {
+        let (_dir, target, result) = replace_a(write("original"), |copy, _| {
+            std::fs::create_dir(copy).expect("directory");
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(target).expect("read"), "original");
+    }
+
+    #[test]
+    fn a_directory_that_took_the_place_of_the_original_is_kept() {
+        let (_dir, target, result) = replace_a(write("original"), |copy, target| {
+            write("replacement")(copy);
+            std::fs::remove_file(target).expect("remove");
+            std::fs::create_dir(target).expect("directory");
+            std::fs::write(target.join("inner.txt"), "kept").expect("inner");
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("inner.txt")).expect("read"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_replacement_does_not_follow_the_symlink_it_replaces() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        let protected = outside.path().join("protected");
+        std::fs::write(&protected, "untouched").expect("protected");
+        let (_dir, target, result) = replace_a(
+            |target| file_symlink(&protected, target).expect("symlink"),
+            |copy, _| write("replacement")(copy),
+        );
+        result.expect("replace");
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .expect("target")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(target).expect("read"),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(protected).expect("protected"),
+            "untouched"
+        );
+    }
+
+    #[test]
+    fn a_replacement_does_not_follow_the_directory_symlink_it_replaces() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("inner.txt"), "kept").expect("inner");
+        let (_dir, target, result) = replace_a(
+            |target| dir_symlink(outside.path(), target).expect("symlink"),
+            |copy, _| write("replacement")(copy),
+        );
+        result.expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(target).expect("read"),
+            "replacement"
+        );
+        assert_eq!(names(outside.path()), ["inner.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_that_is_a_symlink_stays_one() {
+        let (_dir, target, result) = replace_a(write("original"), |copy, _| {
+            std::os::unix::fs::symlink("new-target", copy).expect("symlink");
+        });
+        result.expect("replace");
+        assert_eq!(
+            std::fs::read_link(target).expect("link"),
+            PathBuf::from("new-target")
+        );
+    }
+
+    #[test]
+    fn write_backs_into_one_directory_never_share_a_name() {
+        let dir = Path::new("d");
+        assert_ne!(WriteBack::sibling(dir), WriteBack::sibling(dir));
     }
 }
