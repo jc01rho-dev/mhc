@@ -96,6 +96,7 @@ mod tests {
         for name in [
             PromptPresetName::Gpt5,
             PromptPresetName::Gpt52,
+            PromptPresetName::ClaudeOpus56,
             PromptPresetName::ClaudeOpus55,
             PromptPresetName::Grok45,
         ] {
@@ -120,6 +121,17 @@ mod tests {
             crate::claude_opus_5_5::build_claude_opus55_prompt(options())
         );
         assert_eq!(forced.prompt, crate::gpt_5_2::build_gpt52_prompt(options()));
+        let opus56 = resolve_preset(
+            model("gpt-5.4", "openai", Some("claude-opus-5-6")),
+            PromptPresetName::Auto,
+            options(),
+        )
+        .expect("automatic");
+        assert_eq!(opus56.name, PromptPresetName::ClaudeOpus56);
+        assert_eq!(
+            opus56.prompt,
+            crate::claude_opus_5_6::build_claude_opus56_prompt(options())
+        );
     }
 
     #[test]
