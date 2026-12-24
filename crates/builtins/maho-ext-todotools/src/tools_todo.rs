@@ -1416,10 +1416,14 @@ mod tests {
                 .iter()
                 .filter(|message| message["role"] == "toolResult" && message["toolName"] == "todo")
                 .map(|message| {
-                    message["content"][0]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned()
+                    // getMessageText: every text block of the message, joined by line breaks.
+                    message["content"]
+                        .as_array()
+                        .expect("content blocks")
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 })
                 .collect()
         }
