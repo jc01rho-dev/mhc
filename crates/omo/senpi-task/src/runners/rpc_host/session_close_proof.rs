@@ -50,7 +50,6 @@ fn confirm_with_delay(
         .map_err(|error| HostError {
             message: error.to_string(),
         })?;
-    let lost = || Err(host_session_unresponsive_error());
     let mut close_error = None;
     let mut delay = first_delay;
     loop {
@@ -72,7 +71,9 @@ fn confirm_with_delay(
                     close_error = loop {
                         match closed.recv_timeout(MAX_LISTING_DELAY) {
                             Ok(result) => break result.err(),
-                            Err(RecvTimeoutError::Disconnected) => break lost().err(),
+                            Err(RecvTimeoutError::Disconnected) => {
+                                break Some(host_session_unresponsive_error());
+                            }
                             Err(RecvTimeoutError::Timeout) if connected() => {}
                             Err(RecvTimeoutError::Timeout) => return Err(detached()),
                         }
