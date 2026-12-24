@@ -6760,8 +6760,11 @@ dependencies = [
 name = "maho-support"
 version = "0.0.0"
 dependencies = [
+ "libc",
+ "nix 0.28.0",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
