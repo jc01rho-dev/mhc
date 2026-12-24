@@ -511,7 +511,13 @@ mod windows {
     #[tokio::test]
     async fn mhc_in_mintty_without_conpty_exits_with_advice_and_draws_nothing() {
         let fx = crate::native_update_support::fixture();
-        let cases: [&[&str]; 4] = [&[], &["config"], &["setup"], &["-p", "--resume", "hello"]];
+        let cases: [&[&str]; 5] = [
+            &[],
+            &["config"],
+            &["setup"],
+            &["-p", "--resume", "hello"],
+            &["--attach", "missing-host", "--session", "missing-session"],
+        ];
         for (index, args) in cases.into_iter().enumerate() {
             let (_keyboard, stdin) = mintty_pipe(&format!("{index}-from-master"));
             let (mut screen, stdout) = mintty_pipe(&format!("{index}-to-master"));
