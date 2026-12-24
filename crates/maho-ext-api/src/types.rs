@@ -1619,7 +1619,8 @@ pub trait SessionManager: ToolSessionManager {
     /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
     /// an entry's resident form before materializing it, so rejected entries are never copied. In
     /// that form a large string may be a resident token (the session resident store replaces a
-    /// string of 32 KiB and more with a content-hash token): `keep` must read only short
+    /// string of 32 KiB and more with a content-hash token), and so may be an object or array field of
+    /// an entry before the latest compaction: `keep` must read only short
     /// identifying fields (`type`, `customType`, `message.role`), or also accept every entry that
     /// holds a token when it inspects content.
     fn for_each_entry_where(
