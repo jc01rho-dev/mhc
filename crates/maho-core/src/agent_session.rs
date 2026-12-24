@@ -2946,11 +2946,15 @@ impl SessionExtensionActions {
 
 impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
     fn get_retry_fallback_settings(&self) -> maho_ext_api::RetryFallbackSettings {
-        let raw = self.session().ok().and_then(|session| {
-            session.with_settings_manager(|manager| manager.get_value("retry").cloned())
-        });
-        let settings =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(raw.as_ref());
+        let settings = self
+            .session()
+            .ok()
+            .map(|session| {
+                session.with_settings_manager(|manager| manager.get_retry_fallback_settings())
+            })
+            .unwrap_or_else(|| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(None)
+            });
         maho_ext_api::RetryFallbackSettings {
             model_fallback: settings.model_fallback,
             chains: settings.chains.into_iter().collect(),
@@ -3610,9 +3614,18 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         }
     }
     fn get_image_settings(&self) -> maho_ext_api::ImageSettings {
-        let configured = self.session().ok().and_then(|session| {
-            session.with_settings_manager(|manager| manager.get_value("images").cloned())
-        });
+        let (configured, max_historical_images) = self
+            .session()
+            .ok()
+            .map(|session| {
+                session.with_settings_manager(|manager| {
+                    (
+                        manager.get_value("images").cloned(),
+                        manager.get_max_historical_images(),
+                    )
+                })
+            })
+            .unwrap_or((None, None));
         maho_ext_api::ImageSettings {
             auto_resize: configured
                 .as_ref()
@@ -3624,6 +3637,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .and_then(|value| value.get("blockImages"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            max_historical_images,
         }
     }
     fn session_settings(&self) -> &dyn maho_ext_api::ExtensionSessionSettings {
@@ -5097,14 +5111,15 @@ impl maho_ext_api::SessionManager for SessionContextManager {
 
 impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDeps {
     fn settings(&self) -> crate::retry_fallback::settings::ResolvedRetryFallbackSettings {
-        let settings = self
-            .0
+        self.0
             .upgrade()
-            .map(|inner| AgentSession { inner })
-            .and_then(|session| {
-                session.with_settings_manager(|manager| manager.get_value("retry").cloned())
-            });
-        crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
+            .map(|inner| {
+                AgentSession { inner }
+                    .with_settings_manager(|manager| manager.get_retry_fallback_settings())
+            })
+            .unwrap_or_else(|| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(None)
+            })
     }
     fn models(&self) -> Vec<Model> {
         self.0
@@ -13490,18 +13505,35 @@ impl AgentSession {
                         {
                             return Err("Compaction cancelled".to_owned());
                         }
-                        let auth = self.get_compaction_request_auth(&model).await?;
-                        (
-                            self.run_default_compaction(
-                                &preparation,
-                                auth,
-                                instructions,
-                                signal.clone(),
-                                compact_reason,
+                        let compaction_signal = signal.clone();
+                        let fallback_signal = &compaction_signal;
+                        let preparation = &preparation;
+                        let result = self
+                            .with_fallback_models(
+                                &model,
+                                &compaction_signal,
+                                true,
+                                move |candidate| {
+                                    let signal = (*fallback_signal).clone();
+                                    async move {
+                                        if signal.aborted() {
+                                            return Err("Compaction cancelled".to_owned());
+                                        }
+                                        let auth =
+                                            self.get_compaction_request_auth(&candidate).await?;
+                                        self.run_default_compaction(
+                                            preparation,
+                                            auth,
+                                            instructions,
+                                            signal,
+                                            compact_reason,
+                                        )
+                                        .await
+                                    }
+                                },
                             )
-                            .await?,
-                            false,
-                        )
+                            .await?;
+                        (result, false)
                     }
                 }
             };
@@ -16107,13 +16139,17 @@ impl AgentSession {
     /// Resolved without the controller lock because fallback switches call
     /// `switch_model_with_thinking` while the controller is held.
     fn abort_server_side_fallback_enabled(&self) -> bool {
-        let settings = self.with_settings_manager(|manager| manager.get_value("retry").cloned());
-        if !crate::retry_fallback::settings::resolve_abort_server_side_fallback(settings.as_ref()) {
+        let (abort_enabled, chains) = self.with_settings_manager(|manager| {
+            (
+                crate::retry_fallback::settings::resolve_abort_server_side_fallback(
+                    manager.get_value("retry"),
+                ),
+                manager.get_retry_fallback_settings().chains,
+            )
+        });
+        if !abort_enabled {
             return false;
         }
-        let chains =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
-                .chains;
         let models = self.model_registry.get_all();
         let oauth = |model: &Model| self.model_registry.is_using_oauth(model);
         let eligible = |model: &Model| self.model_registry.is_fallback_eligible(model);
@@ -18732,78 +18768,92 @@ impl AgentSession {
             preparation.messages.to_vec(),
         ));
         let prompt = format!("<conversation>\n{transcript}\n</conversation>\n\n{instructions}");
-        let auth = self.get_summarization_request_auth(&model).await?;
-        let AgentMessage::Llm(message) = make_user_message(&prompt, None, None, None) else {
-            return Err("Invalid branch summary prompt".to_owned());
-        };
-        let callbacks = self.summarization_retry_callbacks("branchSummary", None);
-        let response = self
-            .complete_summary_stream(
-                &auth.model,
-                &maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(utils::SUMMARIZATION_SYSTEM_PROMPT.to_owned()),
-                    messages: vec![message],
-                    tools: None,
-                },
-                Some(maho_ai::types::StreamOptions {
-                    request: maho_ai::types::ProviderRequestOptions {
-                        api_key: auth.api_key,
-                        env: auth.env,
-                        signal: Some(signal),
-                        headers: auth.headers.map(|headers| {
-                            headers
-                                .into_iter()
-                                .map(|(key, value)| (key, Some(value)))
-                                .collect()
+        // senpi#9308: the branch summary walks the session's fallback chain like a turn does.
+        let request_signal = &signal;
+        let prompt_ref = &prompt;
+        let preparation_ref = &preparation;
+        self.with_fallback_models(&model, &signal, false, move |candidate| {
+            let stream_signal = (*request_signal).clone();
+            async move {
+                let auth = self.get_summarization_request_auth(&candidate).await?;
+                let AgentMessage::Llm(message) =
+                    make_user_message(prompt_ref, None, None, None)
+                else {
+                    return Err("Invalid branch summary prompt".to_owned());
+                };
+                let callbacks = self.summarization_retry_callbacks("branchSummary", None);
+                let response = self
+                    .complete_summary_stream(
+                        &auth.model,
+                        &maho_ai::types::Context {
+                            active_tool_names: None,
+                            system_prompt: Some(utils::SUMMARIZATION_SYSTEM_PROMPT.to_owned()),
+                            messages: vec![message],
+                            tools: None,
+                        },
+                        Some(maho_ai::types::StreamOptions {
+                            request: maho_ai::types::ProviderRequestOptions {
+                                api_key: auth.api_key,
+                                env: auth.env,
+                                signal: Some(stream_signal),
+                                headers: auth.headers.map(|headers| {
+                                    headers
+                                        .into_iter()
+                                        .map(|(key, value)| (key, Some(value)))
+                                        .collect()
+                                }),
+                                ..Default::default()
+                            },
+                            extra_body: self
+                                .model_runtime()
+                                .get_compatibility_request_config(&candidate)
+                                .extra_body,
+                            max_tokens: Some(if candidate.max_tokens == 0 {
+                                4096
+                            } else {
+                                candidate.max_tokens.min(4096)
+                            }),
+                            ..Default::default()
                         }),
-                        ..Default::default()
-                    },
-                    extra_body: self
-                        .model_runtime()
-                        .get_compatibility_request_config(&model)
-                        .extra_body,
-                    max_tokens: Some(if model.max_tokens == 0 {
-                        4096
-                    } else {
-                        model.max_tokens.min(4096)
-                    }),
-                    ..Default::default()
-                }),
-                Some(&callbacks),
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.stop_reason == maho_ai::types::StopReason::Aborted {
-            return Ok(serde_json::json!({"aborted":true}));
-        }
-        if let Some(error) = crate::compaction::compaction::get_summarization_failure(
-            &response,
-            "Branch summarization",
-        ) {
-            return Err(error);
-        }
-        if response
-            .content
-            .iter()
-            .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
-        {
-            return Err("Branch summarization attempted to call a tool".to_owned());
-        }
-        let (read_files, modified_files) = utils::compute_file_lists(&preparation.file_ops);
-        let summary = format!(
-            "{}{}{}",
-            branch_summarization::BRANCH_SUMMARY_PREAMBLE,
-            utils::content_text_for_summary(
-                &serde_json::to_value(&response.content).map_err(|error| error.to_string())?,
-                "\n"
-            ),
-            utils::format_file_operations(&read_files, &modified_files)
-        );
-        Ok(
-            serde_json::json!({"summary":summary,"usage":response.usage,"details":{"readFiles":read_files,"modifiedFiles":modified_files}}),
-        )
+                        Some(&callbacks),
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if response.stop_reason == maho_ai::types::StopReason::Aborted {
+                    return Ok(serde_json::json!({"aborted":true}));
+                }
+                if let Some(error) = crate::compaction::compaction::get_summarization_failure(
+                    &response,
+                    "Branch summarization",
+                ) {
+                    return Err(error);
+                }
+                if response
+                    .content
+                    .iter()
+                    .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
+                {
+                    return Err("Branch summarization attempted to call a tool".to_owned());
+                }
+                let (read_files, modified_files) =
+                    utils::compute_file_lists(&preparation_ref.file_ops);
+                let summary = format!(
+                    "{}{}{}",
+                    branch_summarization::BRANCH_SUMMARY_PREAMBLE,
+                    utils::content_text_for_summary(
+                        &serde_json::to_value(&response.content)
+                            .map_err(|error| error.to_string())?,
+                        "\n"
+                    ),
+                    utils::format_file_operations(&read_files, &modified_files)
+                );
+                Ok(
+                    serde_json::json!({"summary":summary,"usage":response.usage,"details":{"readFiles":read_files,"modifiedFiles":modified_files}}),
+                )
+            }
+        })
+        .await
     }
 
     pub fn set_prompt_resources(
@@ -19055,9 +19105,6 @@ impl AgentSession {
         let request_session_id = session_id.clone();
         let generation = tokio::spawn(async move {
             let model = session.model();
-            // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
-            // wrapper — the title request carries no compatibility `extraBody`.
-            let auth = session.get_summarization_request_auth(&model).await?;
             // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
             // Going through it keeps the runtime's consent gate, request transforms, and retry
             // settings instead of calling a provider directly.
@@ -19076,27 +19123,45 @@ impl AgentSession {
                     )
                 },
             );
-            let options = crate::session_title_generator::GenerateSessionTitleOptions {
-                first_prompt,
-                model: auth.model.clone(),
-                auth: crate::session_title_generator::SessionTitleAuth {
-                    api_key: auth.api_key,
-                    headers: auth.headers.map(|headers| {
-                        headers
-                            .into_iter()
-                            .map(|(key, value)| (key, Some(value)))
-                            .collect()
-                    }),
-                    extra_body: None,
-                    env: auth.env,
-                },
-                session_id: request_session_id,
-                base_options: Some(session.session_title_base_options()),
-                retry: Some(session.session_title_retry_policy()),
-                signal: Some(signal),
-                stream_fn,
-            };
-            crate::session_title_generator::generate_session_title(&options).await
+            // senpi#9308: the title walks the session's fallback chain like a turn does.
+            let title_signal = signal;
+            session
+                .with_fallback_models(&model, &title_signal, false, |candidate| {
+                    let signal = title_signal.clone();
+                    let stream_fn = stream_fn.clone();
+                    let first_prompt = first_prompt.clone();
+                    let request_session_id = request_session_id.clone();
+                    let request_session = session.clone();
+                    async move {
+                        // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
+                        // wrapper - the title request carries no compatibility `extraBody`.
+                        let auth = request_session
+                            .get_summarization_request_auth(&candidate)
+                            .await?;
+                        let options = crate::session_title_generator::GenerateSessionTitleOptions {
+                            first_prompt,
+                            model: auth.model.clone(),
+                            auth: crate::session_title_generator::SessionTitleAuth {
+                                api_key: auth.api_key,
+                                headers: auth.headers.map(|headers| {
+                                    headers
+                                        .into_iter()
+                                        .map(|(key, value)| (key, Some(value)))
+                                        .collect()
+                                }),
+                                extra_body: None,
+                                env: auth.env,
+                            },
+                            session_id: request_session_id,
+                            base_options: Some(request_session.session_title_base_options()),
+                            retry: Some(request_session.session_title_retry_policy()),
+                            signal: Some(signal),
+                            stream_fn,
+                        };
+                        crate::session_title_generator::generate_session_title(&options).await
+                    }
+                })
+                .await
         });
         Some(SessionTitleJob {
             controller,
@@ -20476,6 +20541,67 @@ impl AgentSession {
             on_retry_finished: Some(Box::new(move |_, _, _| {
                 finished.emit(AgentSessionEvent::SummarizationRetryFinished)
             })),
+        }
+    }
+
+    /// senpi `_withFallbackModels` (senpi#9308): runs a request outside the session's turns - a compaction, a
+    /// branch summary or a session title - on `model`, then on its fallback models while it fails. An abort,
+    /// an overflow and a failure the session's own reasons exclude never move on. The last model's error is
+    /// the one returned.
+    async fn with_fallback_models<T, F, Fut>(
+        &self,
+        model: &Model,
+        signal: &maho_ai::utils::abort::AbortSignal,
+        health: bool,
+        request: F,
+    ) -> Result<T, String>
+    where
+        F: Fn(Model) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let mut fallbacks = {
+            let mut guard = self.retry_fallback.lock().await;
+            guard.as_mut().map_or_else(Vec::new, |controller| {
+                controller.compaction_fallback_candidates(model, Some(self.thinking_level()), 4)
+            })
+        };
+        let mut candidate = model.clone();
+        loop {
+            match request(candidate.clone()).await {
+                Ok(value) => {
+                    if health
+                        && !signal.aborted()
+                        && (candidate.provider != model.provider || candidate.id != model.id)
+                    {
+                        let mut guard = self.retry_fallback.lock().await;
+                        if let Some(controller) = guard.as_mut() {
+                            controller.note_served(&candidate);
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(error) => {
+                    let Some(next) = fallbacks.first().cloned() else {
+                        return Err(error);
+                    };
+                    if signal.aborted()
+                        || is_compaction_execution_aborted(&error)
+                        || crate::compaction::overflow_retry::is_summarization_overflow_exhausted(
+                            &error,
+                        )
+                    {
+                        return Err(error);
+                    }
+                    if health {
+                        let mut guard = self.retry_fallback.lock().await;
+                        if let Some(controller) = guard.as_mut() {
+                            controller.note_health_failure(&candidate, Some(&error));
+                        }
+                    }
+                    fallbacks.remove(0);
+                    candidate = next;
+                }
+            }
         }
     }
 
@@ -27292,6 +27418,8 @@ impl AgentSession {
         self.structured_lane.subscribe(listener)
     }
 
+    /// senpi#9349: the persisted compaction log counts every message's own estimate instead of trusting the
+    /// last assistant turn's usage, which can be stale or carry a different window than the log describes.
     fn estimate_compaction_log_tokens(&self, source: &str) -> Option<u64> {
         let values: Vec<Value> = if source == "active" {
             self.messages()
@@ -27302,8 +27430,12 @@ impl AgentSession {
             self.with_session_manager(|manager| manager.current_context().messages)
         };
         let filtered = crate::messages::filter_context_excluded_messages(values);
-        let estimate = crate::compaction::estimate_context_tokens(&filtered);
-        Some(estimate.tokens)
+        Some(
+            filtered
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum(),
+        )
     }
 
     /// Mirror stuck-prone lifecycle transitions into logs/session.log (content-free).
@@ -28805,10 +28937,8 @@ impl AgentSession {
         {
             return controller.has_configured_chain();
         }
-        let settings = self.with_settings_manager(|manager| manager.get_value("retry").cloned());
         let chains =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
-                .chains;
+            self.with_settings_manager(|manager| manager.get_retry_fallback_settings().chains);
         crate::retry_fallback::chains::resolve_chain_key(
             &self.model(),
             Some(self.agent.thinking_level()),
@@ -29242,6 +29372,16 @@ impl AgentSession {
         self.wait_for_settled_work().await;
     }
 
+    /// senpi `waitForSessionWork` (senpi#3931): resolves once in-flight session work (compaction,
+    /// admission barriers, continuations) and a pending prompt start settle.
+    pub async fn wait_for_session_work(&self) {
+        self.wait_for_settled_work().await;
+        while self.state().prompt_start_pending {
+            tokio::task::yield_now().await;
+            self.wait_for_settled_work().await;
+        }
+    }
+
     /// The barrier half of `wait_for_idle`, without completing a retained off-runtime abort.
     /// `emit_agent_settled`'s idle task uses it: completing the retained abort there would run
     /// `continue_session` -> `emit_agent_settled` inside its own spawned future, a cycle whose
@@ -29582,7 +29722,9 @@ impl AgentSession {
     /// override ("provider/model") serves healthy sessions; unset, malformed, unknown, spent, or
     /// credential-less overrides keep a usable session model, and a set override that cannot serve logs why.
     /// A spent account instead uses the held target, the override, or another authenticated model whose
-    /// window fits the live context, and otherwise fails with the account usage-limit advice.
+    /// window fits the live context, and otherwise fails with the account usage-limit advice. A session with
+    /// its own retry-fallback profile (senpi#4673) compacts only on its session model or a designated chain
+    /// rung and fails typed when none can serve (senpi#6175).
     fn resolve_compaction_model(&self, session_model: &Model) -> Result<Model, String> {
         // senpi `!override`: an empty `compaction.model` is unset, not a malformed override.
         let override_selector = self.with_settings_manager(|manager| {
@@ -29605,6 +29747,56 @@ impl AgentSession {
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
         let usable = |model: &Model| !spent.is_model_spent(model, now);
+        let retry_fallback_settings =
+            self.with_settings_manager(|manager| manager.get_retry_fallback_settings());
+        let designated_policy = retry_fallback_settings.session_policy;
+        let designated_candidates: Vec<Model> = if designated_policy {
+            match self.retry_fallback.try_lock() {
+                Ok(mut guard) => guard.as_mut().map_or_else(Vec::new, |controller| {
+                    controller.compaction_fallback_candidates(
+                        session_model,
+                        Some(self.thinking_level()),
+                        usize::MAX,
+                    )
+                }),
+                Err(_) => {
+                    let registry = self.model_registry();
+                    let models = registry.get_all();
+                    let oauth = |model: &Model| registry.is_using_oauth(model);
+                    let eligible = |model: &Model| registry.is_fallback_eligible(model);
+                    let configured = |model: &Model| registry.has_configured_auth(model);
+                    let tiers = crate::retry_fallback::expansion::FallbackAuthTiers {
+                        is_using_oauth: &oauth,
+                        has_configured_auth: Some(&configured),
+                        is_fallback_eligible: Some(&eligible),
+                    };
+                    let mut unusable = |model: &Model| spent.is_model_spent(model, now);
+                    crate::retry_fallback::controller::compaction_fallback_candidates_without_controller(
+                        &retry_fallback_settings,
+                        &models,
+                        &tiers,
+                        session_model,
+                        Some(self.thinking_level()),
+                        usize::MAX,
+                        &|provider| {
+                            models.iter().any(|model| {
+                                model.provider == provider && registry.has_configured_auth(model)
+                            })
+                        },
+                        &mut unusable,
+                    )
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let in_designated_chain = |model: &Model| {
+            !designated_policy
+                || (model.provider == session_model.provider && model.id == session_model.id)
+                || designated_candidates.iter().any(|candidate| {
+                    candidate.provider == model.provider && candidate.id == model.id
+                })
+        };
         // Preserve the explicit override and original-model geometry on healthy sessions.
         // A held downswitch uses its target only when the original account cannot serve.
         if usable(session_model) {
@@ -29615,6 +29807,9 @@ impl AgentSession {
                 None if has_provider => Some("unknown_model"),
                 None => Some("malformed"),
                 Some(configured) if !usable(configured) => Some("provider_spent"),
+                Some(configured) if !in_designated_chain(configured) => {
+                    Some("outside_designated_chain")
+                }
                 // Only a published availability pass can say "no credentials": before it (or after a busy
                 // store read) the answer is unknown, the override is kept, and request-time auth decides.
                 Some(configured)
@@ -29651,7 +29846,9 @@ impl AgentSession {
         {
             return Ok(pending);
         }
-        if let Some(configured) = configured.filter(|configured| usable(configured)) {
+        if let Some(configured) =
+            configured.filter(|configured| usable(configured) && in_designated_chain(configured))
+        {
             return Ok(configured);
         }
         let reserve_tokens = self
@@ -29667,11 +29864,19 @@ impl AgentSession {
         let required_context_window =
             estimate_messages_tokens(&crate::messages::filter_context_excluded_messages(live))
                 + reserve_tokens;
-        if let Some(available) = runtime.get_models(None).into_iter().find(|model| {
-            model.context_window >= required_context_window
-                && runtime.has_configured_auth(&model.provider)
-                && usable(model)
-        }) {
+        let available = if designated_policy {
+            designated_candidates
+                .iter()
+                .find(|model| model.context_window >= required_context_window)
+                .cloned()
+        } else {
+            runtime.get_models(None).into_iter().find(|model| {
+                model.context_window >= required_context_window
+                    && runtime.has_configured_auth(&model.provider)
+                    && usable(model)
+            })
+        };
+        if let Some(available) = available {
             return Ok(available);
         }
         // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
@@ -31106,6 +31311,15 @@ fn branch_compacted_without_post_compaction_usage_materialized(manager: &Session
             .any(is_usable_usage_assistant_entry);
     }
     false
+}
+
+/// senpi `isCompactionExecutionAborted`: fork compaction errors are plain strings, so the abort class is the
+/// cancelled marker and the DOM abort reason names their streams surface.
+fn is_compaction_execution_aborted(error: &str) -> bool {
+    matches!(
+        error,
+        "Compaction cancelled" | "The operation was aborted" | "This operation was aborted"
+    )
 }
 
 #[cfg(test)]

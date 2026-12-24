@@ -1,6 +1,6 @@
 use maho_core::compaction::compaction::estimate_tokens;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 pub const MAX_SUMMARIZATION_OVERFLOW_RETRIES: u32 = 3;
 pub const SUMMARIZATION_OVERFLOW_TOTAL_BUDGET_MS: f64 = 240000.0;
 pub const SUMMARIZATION_INPUT_BUDGET_RATIO: f64 = 0.6;
@@ -25,11 +25,68 @@ impl std::fmt::Display for SummarizationOverflowExhaustedError {
     }
 }
 impl std::error::Error for SummarizationOverflowExhaustedError {}
+/// The CJK surcharge of a string, matching `maho_core::compaction::compaction::cjk_extra_chars`.
+fn cjk_extra_chars(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| {
+            matches!(
+                u32::from(*ch),
+                0x1100..=0x11ff
+                    | 0x2e80..=0x9fff
+                    | 0xac00..=0xd7af
+                    | 0xf900..=0xfaff
+                    | 0xff00..=0xffef
+                    | 0x20000..=0x2fa1f
+            )
+        })
+        .map(|ch| ch.len_utf16() * 2)
+        .sum()
+}
+
+/// senpi#9336: the CJK surcharge walks the provider-visible payload structurally instead of serializing it
+/// to JSON, and skips an image block's base64 `data` (it carries no text density).
+fn snapshot_value_cjk(value: &Value, content_block: bool, out: &mut usize) {
+    match value {
+        Value::String(text) => *out += cjk_extra_chars(text),
+        Value::Array(items) => {
+            for item in items {
+                snapshot_value_cjk(item, false, out);
+            }
+        }
+        Value::Object(map) => {
+            let image_block =
+                content_block && map.get("type").and_then(Value::as_str) == Some("image");
+            for (key, property) in map {
+                if image_block && key == "data" && property.is_string() {
+                    continue;
+                }
+                *out += cjk_extra_chars(key);
+                snapshot_value_cjk(property, false, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
     // senpi#9012: only the provider-visible fields are charged, not local UI details metadata.
-    let serialized = maho_core::compaction::compaction::provider_visible_payload_text(message);
-    let extra:usize=serialized.chars().filter(|ch|matches!(u32::from(*ch),0x1100..=0x11ff|0x2e80..=0x9fff|0xac00..=0xd7af|0xf900..=0xfaff|0xff00..=0xffef|0x20000..=0x2fa1f)).map(|ch|ch.len_utf16()*2).sum();
+    let payload = maho_core::compaction::compaction::provider_visible_payload(message);
+    let mut extra = 0usize;
+    if let Value::Object(map) = &payload {
+        for (key, value) in map {
+            extra += cjk_extra_chars(key);
+            if key == "content"
+                && let Value::Array(blocks) = value
+            {
+                for block in blocks {
+                    snapshot_value_cjk(block, true, &mut extra);
+                }
+            } else {
+                snapshot_value_cjk(value, false, &mut extra);
+            }
+        }
+    }
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
 }
 pub fn estimate_total_tokens(messages: &[Value]) -> u64 {
@@ -51,55 +108,130 @@ fn tool_call_ids(message: &Value) -> HashSet<&str> {
         .filter_map(|block| block.get("id").and_then(Value::as_str))
         .collect()
 }
-pub fn prune_old_messages_to_budget(messages: &[Value], target_tokens: u64) -> Vec<Value> {
-    let mut pruned = messages.to_vec();
-    let mut total = estimate_total_tokens(&pruned);
-    while total > target_tokens {
-        let boundary = pruned
-            .iter()
-            .rposition(|message| matches!(role(message), Some("user" | "bashExecution")))
-            .unwrap_or(pruned.len());
-        let candidate = pruned
-            .iter()
-            .take(boundary)
-            .position(|message| {
-                role(message) == Some("toolResult") || !tool_call_ids(message).is_empty()
-            })
-            .or_else(|| {
-                pruned
-                    .iter()
-                    .take(boundary)
-                    .position(|message| role(message) != Some("toolResult"))
-            });
-        let Some(index) = candidate else {
-            break;
-        };
-        let ids: HashSet<String> = tool_call_ids(&pruned[index])
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let mut removed = 0u64;
-        pruned = pruned
-            .into_iter()
-            .enumerate()
-            .filter_map(|(candidate, message)| {
-                let remove = candidate == index
-                    || (role(&message) == Some("toolResult")
-                        && message
-                            .get("toolCallId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| ids.contains(id)));
-                if remove {
-                    removed = removed.saturating_add(estimate_wire_tokens(&message));
-                    None
-                } else {
-                    Some(message)
-                }
-            })
-            .collect();
-        total = total.saturating_sub(removed);
+fn estimate_all_wire_tokens(messages: &[Value]) -> (Vec<u64>, u64) {
+    let mut tokens = Vec::with_capacity(messages.len());
+    let mut total = 0u64;
+    for message in messages {
+        let count = estimate_wire_tokens(message);
+        tokens.push(count);
+        total = total.saturating_add(count);
     }
-    pruned
+    (tokens, total)
+}
+
+fn index_tool_results(messages: &[Value]) -> HashMap<String, Vec<usize>> {
+    let mut results_by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if role(message) != Some("toolResult") {
+            continue;
+        }
+        let Some(id) = message.get("toolCallId").and_then(Value::as_str) else {
+            continue;
+        };
+        results_by_id.entry(id.to_owned()).or_default().push(index);
+    }
+    results_by_id
+}
+
+/// Removes one assistant tool call and every live matching tool result, returning its token cost.
+fn remove_assistant_tool_pair(
+    messages: &[Value],
+    tokens: &[u64],
+    alive: &mut [bool],
+    assistant_index: usize,
+    results_by_id: &HashMap<String, Vec<usize>>,
+) -> u64 {
+    alive[assistant_index] = false;
+    let mut removed = tokens[assistant_index];
+    for id in tool_call_ids(&messages[assistant_index]) {
+        let Some(results) = results_by_id.get(id) else {
+            continue;
+        };
+        for &result_index in results {
+            if !alive[result_index] {
+                continue;
+            }
+            alive[result_index] = false;
+            removed = removed.saturating_add(tokens[result_index]);
+        }
+    }
+    removed
+}
+
+fn collect_alive(messages: &[Value], alive: &[bool], skip: usize) -> Vec<Value> {
+    let mut kept = Vec::with_capacity(messages.len());
+    let mut skipped = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        if !alive[index] {
+            continue;
+        }
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        kept.push(message.clone());
+    }
+    kept
+}
+
+/// senpi#9336: one forward pass removes the same oldest tool groups the restarting scan did, without
+/// recounting the history per removed group.
+pub fn prune_old_messages_to_budget(messages: &[Value], target_tokens: u64) -> Vec<Value> {
+    let (tokens, initial_total) = estimate_all_wire_tokens(messages);
+    if initial_total <= target_tokens {
+        return messages.to_vec();
+    }
+    let mut total = initial_total;
+    let boundary = last_user_like_index(messages);
+    let mut alive = vec![true; messages.len()];
+    let results_by_id = index_tool_results(messages);
+    let mut removed = false;
+    for index in 0..boundary {
+        if total <= target_tokens {
+            break;
+        }
+        if !alive[index] {
+            continue;
+        }
+        let message = &messages[index];
+        if !tool_call_ids(message).is_empty() {
+            total = total.saturating_sub(remove_assistant_tool_pair(
+                messages,
+                &tokens,
+                &mut alive,
+                index,
+                &results_by_id,
+            ));
+            removed = true;
+        } else if role(message) == Some("toolResult") {
+            alive[index] = false;
+            removed = true;
+            total = total.saturating_sub(tokens[index]);
+        }
+    }
+    if total <= target_tokens {
+        return if removed {
+            collect_alive(messages, &alive, 0)
+        } else {
+            messages.to_vec()
+        };
+    }
+    // No old tool groups remain. Removing a plain prefix cannot expose another group.
+    let mut cut = 0usize;
+    for index in 0..boundary {
+        if total <= target_tokens {
+            break;
+        }
+        if !alive[index] {
+            continue;
+        }
+        total = total.saturating_sub(tokens[index]);
+        cut += 1;
+    }
+    if cut == 0 && !removed {
+        return messages.to_vec();
+    }
+    collect_alive(messages, &alive, cut)
 }
 pub fn summarization_history_budget(context_window: u64, prompt_tokens: u64) -> u64 {
     context_window
@@ -203,40 +335,38 @@ fn truncate_request_to_budget(messages: &[Value], target_tokens: u64) -> Option<
 }
 
 fn prune_summarization_input_to_budget(messages: &[Value], target: u64) -> Vec<Value> {
-    let mut pruned = prune_old_messages_to_budget(messages, target);
-    while estimate_total_tokens(&pruned) > target {
-        let boundary = last_user_like_index(&pruned);
-        let index = pruned
-            .iter()
-            .enumerate()
-            .skip(boundary.saturating_add(1))
-            .find(|(_, message)| !tool_call_ids(message).is_empty())
-            .map(|(index, _)| index);
-        let Some(index) = index else {
-            break;
-        };
-        let ids: HashSet<String> = tool_call_ids(&pruned[index])
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        pruned = pruned
-            .into_iter()
-            .enumerate()
-            .filter_map(|(candidate, message)| {
-                if candidate == index
-                    || (role(&message) == Some("toolResult")
-                        && message["toolCallId"]
-                            .as_str()
-                            .is_some_and(|id| ids.contains(id)))
-                {
-                    None
-                } else {
-                    Some(message)
-                }
-            })
-            .collect();
+    let pruned = prune_old_messages_to_budget(messages, target);
+    let (tokens, initial_total) = estimate_all_wire_tokens(&pruned);
+    if initial_total <= target {
+        return pruned;
     }
-    pruned
+    let mut total = initial_total;
+    let boundary = last_user_like_index(&pruned);
+    let mut alive = vec![true; pruned.len()];
+    let results_by_id = index_tool_results(&pruned);
+    let mut removed = false;
+    for index in boundary.saturating_add(1)..pruned.len() {
+        if total <= target {
+            break;
+        }
+        let message = &pruned[index];
+        if tool_call_ids(message).is_empty() {
+            continue;
+        }
+        total = total.saturating_sub(remove_assistant_tool_pair(
+            &pruned,
+            &tokens,
+            &mut alive,
+            index,
+            &results_by_id,
+        ));
+        removed = true;
+    }
+    if removed {
+        collect_alive(&pruned, &alive, 0)
+    } else {
+        pruned
+    }
 }
 
 pub fn bound_summarization_input(

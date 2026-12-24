@@ -4712,6 +4712,7 @@ mod stop_session_tests {
             ImageSettings {
                 auto_resize: false,
                 block_images: false,
+                max_historical_images: None,
             }
         }
         fn session_settings(&self) -> &dyn ExtensionSessionSettings {

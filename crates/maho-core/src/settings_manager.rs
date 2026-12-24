@@ -2121,6 +2121,23 @@ impl SettingsManager {
         )
     }
 
+    /// senpi `getRetryFallbackSettings()`: chains in the session-only override layer
+    /// (`applyRetryFallbackProfile`, `set_retry_fallback`, or an SDK `applyOverrides` call) are the session's
+    /// whole policy (senpi#4673, senpi#6175).
+    pub fn get_retry_fallback_settings(
+        &self,
+    ) -> crate::retry_fallback::settings::ResolvedRetryFallbackSettings {
+        let session_policy = self
+            .overrides
+            .get("retry")
+            .and_then(|retry| retry.get("fallbackChains"))
+            .is_some();
+        crate::retry_fallback::settings::resolve_retry_fallback_settings_with_policy(
+            self.get_value("retry"),
+            session_policy,
+        )
+    }
+
     /// `getRetrySettings`. The `maxRetries` default is derived from the shipped profile so the one
     /// `retry.maxRetries` key means the same budget on every consumer.
     pub fn get_retry_settings(&self) -> maho_ai::utils::retry::RetryPolicy {

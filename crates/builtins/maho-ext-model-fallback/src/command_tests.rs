@@ -283,6 +283,7 @@ impl ExtensionContextActions for Actions {
         ImageSettings {
             auto_resize: true,
             block_images: false,
+            max_historical_images: None,
         }
     }
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {

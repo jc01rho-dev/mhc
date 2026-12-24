@@ -1814,6 +1814,8 @@ pub struct AskUserSettings {
 pub struct ImageSettings {
     pub auto_resize: bool,
     pub block_images: bool,
+    /// senpi#9482: the historical-image limit compaction requests also honour.
+    pub max_historical_images: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedHookSources {

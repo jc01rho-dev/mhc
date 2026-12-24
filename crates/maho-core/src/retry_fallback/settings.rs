@@ -26,6 +26,10 @@ pub struct ResolvedRetryFallbackSettings {
     /// serve the model, hop to the next rung on another provider or model id, skipping the failing model's other
     /// thinking levels (senpi#8557).
     pub model_config_fallback: bool,
+    /// senpi#4673/#6175: true when the chains came from a session-only policy profile
+    /// (`open_session.retryFallback`, `set_retry_fallback`, `apply_overrides`), so they are the session's whole
+    /// policy and the shipped defaults are not merged back under them.
+    pub session_policy: bool,
 }
 
 pub fn default_fallback_chains() -> FallbackChains {
@@ -54,7 +58,20 @@ pub fn default_fallback_chains() -> FallbackChains {
 }
 
 pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetryFallbackSettings {
-    let mut chains = default_fallback_chains();
+    resolve_retry_fallback_settings_with_policy(settings, false)
+}
+
+/// senpi `resolveRetryFallbackSettings(settings, { sessionPolicy })` (senpi#4673, senpi#6175): a session
+/// policy's chains are the whole policy, so the shipped defaults are not merged back under them.
+pub fn resolve_retry_fallback_settings_with_policy(
+    settings: Option<&Value>,
+    session_policy: bool,
+) -> ResolvedRetryFallbackSettings {
+    let mut chains = if session_policy {
+        FallbackChains::new()
+    } else {
+        default_fallback_chains()
+    };
     if let Some(value) = settings.and_then(|v| v.get("fallbackChains"))
         && let Ok(overrides) = serde_json::from_value::<FallbackChains>(value.clone())
     {
@@ -78,6 +95,7 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             .and_then(|s| s.get("modelConfigFallback"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        session_policy,
     }
 }
 
@@ -116,6 +134,18 @@ pub fn resolve_hint_policy_settings(settings: Option<&Value>) -> HintPolicySetti
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_session_policy_keeps_only_its_own_chains() {
+        let settings = json!({"fallbackChains":{"faux/primary":[]}});
+        let resolved = resolve_retry_fallback_settings_with_policy(Some(&settings), true);
+        assert!(resolved.session_policy);
+        assert_eq!(resolved.chains.len(), 1);
+        assert_eq!(resolved.chains["faux/primary"], Vec::<String>::new());
+        // Without the session policy the same value layers over the defaults.
+        let layered = resolve_retry_fallback_settings_with_policy(Some(&settings), false);
+        assert!(!layered.session_policy);
+        assert_eq!(layered.chains.len(), 7);
+    }
     #[test]
     fn malformed_chains_restore_all_defaults() {
         let settings = json!({"fallbackChains":{"custom":["a/b"],"invalid":[1]}});

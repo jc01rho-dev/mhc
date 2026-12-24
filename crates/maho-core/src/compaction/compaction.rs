@@ -61,7 +61,7 @@ fn message_role(message: &Value) -> Option<&str> {
 
 /// senpi `providerVisiblePayload` (senpi#9012): only the fields a provider request carries, so local UI
 /// `details` metadata (toolResult, custom, compaction summary) never pays the CJK surcharge.
-fn provider_visible_payload(message: &Value) -> Value {
+pub fn provider_visible_payload(message: &Value) -> Value {
     let role = message_role(message);
     let fields: &[&str] = match role {
         Some("system") => &["content", "sections", "toolsAdded"],
@@ -1367,6 +1367,22 @@ pub(crate) fn summary_max_tokens(model: &Model, reserve_tokens: i64, fraction: f
 }
 
 /// senpi generateSummaryWithUsage.
+/// The text source of a history summarization request (senpi `prepareTextSource`): the transformed
+/// messages and, when the window requires it, the bounded copy sent in their place.
+struct SummarizationTextSource {
+    source_messages: Vec<Value>,
+    previous_summary: Option<String>,
+    prompt: String,
+    prompt_tokens: u64,
+    messages: Vec<Value>,
+}
+
+/// The text source of a turn prefix summary (senpi `prepareTextSource`).
+struct TurnPrefixTextSource {
+    source: Vec<Value>,
+    messages: Vec<Value>,
+}
+
 pub async fn generate_summary_with_usage(
     current_messages: &[Value],
     reserve_tokens: i64,
@@ -1378,87 +1394,95 @@ pub async fn generate_summary_with_usage(
 ) -> Result<SummaryWithUsage, String> {
     let model = request.model;
     let max_tokens = summary_max_tokens(model, reserve_tokens, 0.8);
-    let mut source_context = source_context;
-    let mut transformed = (
-        current_messages.to_vec(),
-        previous_summary.map(str::to_owned),
-    );
-    if source_context.is_none() {
-        transformed = transform_summary_source(
-            current_messages,
-            previous_summary,
-            request.transform_context.as_ref(),
-            request.signal.as_ref(),
-        )
-        .await?;
-    }
     let with_focus =
         |base: String| match custom_instructions.filter(|instructions| !instructions.is_empty()) {
             Some(instructions) => format!("{base}\n\nAdditional focus: {instructions}"),
             None => base,
         };
-    let mut base_prompt = with_focus(match (&transformed.1, source_context) {
-        (Some(_), Some(_)) => SOURCE_CONTEXT_UPDATE_SUMMARIZATION_PROMPT.to_owned(),
-        (Some(_), None) => update_summarization_prompt(),
-        (None, _) => SUMMARIZATION_PROMPT.to_owned(),
+    let source_context_prompt = with_focus(if previous_summary.is_some() {
+        SOURCE_CONTEXT_UPDATE_SUMMARIZATION_PROMPT.to_owned()
+    } else {
+        SUMMARIZATION_PROMPT.to_owned()
     });
+    let mut source_context = source_context;
     if let Some(source) = source_context
         && !cache_friendly_context_fits(
             model,
-            &build_summarization_context(&base_prompt, Some(source)),
+            &build_summarization_context(&source_context_prompt, Some(source)),
             max_tokens,
         )
     {
         source_context = None;
-        transformed = transform_summary_source(
+    }
+
+    let wrappers =
+        "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
+    // The serialized history is bounded to the window (senpi#4032) and weighed like the history
+    // (senpi#4079): a CJK previous summary or focus is part of what is sent.
+    let prepare_text_source = || async {
+        let (source_messages, previous) = transform_summary_source(
             current_messages,
             previous_summary,
             request.transform_context.as_ref(),
             request.signal.as_ref(),
         )
         .await?;
-        base_prompt = with_focus(if transformed.1.is_some() {
+        let prompt = with_focus(if previous.is_some() {
             update_summarization_prompt()
         } else {
             SUMMARIZATION_PROMPT.to_owned()
         });
-    }
-
-    let bounds_history = source_context.is_none() && model.context_window > 0;
-    let wrappers =
-        "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
-    let prompt_tokens = estimate_serialized_tokens(&format!(
-        "{}{}{}{}",
-        super::utils::SUMMARIZATION_SYSTEM_PROMPT,
-        base_prompt,
-        transformed.1.as_deref().unwrap_or_default(),
-        wrappers
-    ));
-    let mut summarized = transformed.0.clone();
-    let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
-    if bounds_history
-        && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
-            > model.context_window
-    {
-        summarized = bound_summarization_input(&summarized, model.context_window, prompt_tokens);
-    }
+        let prompt_tokens = estimate_serialized_tokens(&format!(
+            "{}{}{}{}",
+            super::utils::SUMMARIZATION_SYSTEM_PROMPT,
+            prompt,
+            previous.as_deref().unwrap_or_default(),
+            wrappers
+        ));
+        let serialized = super::utils::serialize_conversation(&crate::messages::convert_to_llm(
+            source_messages.clone(),
+        ));
+        let fits = estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
+            <= model.context_window;
+        let messages = if model.context_window > 0 && !fits {
+            bound_summarization_input(&source_messages, model.context_window, prompt_tokens)
+        } else {
+            source_messages.clone()
+        };
+        Ok::<SummarizationTextSource, String>(SummarizationTextSource {
+            source_messages,
+            previous_summary: previous,
+            prompt,
+            prompt_tokens,
+            messages,
+        })
+    };
+    let mut text_source = if source_context.is_none() {
+        Some(prepare_text_source().await?)
+    } else {
+        None
+    };
     let started = std::time::Instant::now();
     let mut attempts = 0;
     let response = loop {
         let mut prompt_text = String::new();
-        if source_context.is_none() {
+        if let Some(text) = &text_source {
             // Bounding drops messages from the summary for good: each gap is marked where it is,
             // so the summary records it instead of silently losing it (senpi#4079).
-            let text = serialize_summarization_input(&transformed.0, &summarized);
-            prompt_text = format!("<conversation>\n{text}\n</conversation>\n\n");
-            if let Some(previous) = &transformed.1 {
+            let text_serialized =
+                serialize_summarization_input(&text.source_messages, &text.messages);
+            prompt_text = format!("<conversation>\n{text_serialized}\n</conversation>\n\n");
+            if let Some(previous) = &text.previous_summary {
                 prompt_text.push_str(&format!(
                     "<previous-summary>\n{previous}\n</previous-summary>\n\n"
                 ));
             }
         }
-        prompt_text.push_str(&base_prompt);
+        prompt_text.push_str(
+            text_source
+                .as_ref()
+                .map_or(source_context_prompt.as_str(), |text| text.prompt.as_str()),
+        );
         let cached = source_context.is_some();
         let options = create_summarization_options(
             model,
@@ -1475,18 +1499,26 @@ pub async fn generate_summary_with_usage(
             DeliveryOperation::SummaryHistory,
         )
         .await?;
-        if !bounds_history
-            || !maho_ai::utils::overflow::is_context_overflow(&response, Some(model.context_window))
-        {
+        if !maho_ai::utils::overflow::is_context_overflow(&response, Some(model.context_window)) {
+            break response;
+        }
+        let Some(text) = text_source.take() else {
+            // The native context was refused; the text request is smaller and carries no images
+            // (senpi#9482).
+            source_context = None;
+            text_source = Some(prepare_text_source().await?);
+            continue;
+        };
+        if model.context_window == 0 {
             break response;
         }
         attempts += 1;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        summarized = if allow_overflow_retry(attempts, elapsed_ms) {
+        let shrunk = if allow_overflow_retry(attempts, elapsed_ms) {
             shrink_summarization_input_for_overflow_retry(
-                &summarized,
+                &text.messages,
                 model.context_window,
-                prompt_tokens,
+                text.prompt_tokens,
             )
         } else {
             None
@@ -1498,6 +1530,10 @@ pub async fn generate_summary_with_usage(
             }
             .to_string()
         })?;
+        text_source = Some(SummarizationTextSource {
+            messages: shrunk,
+            ..text
+        });
     };
 
     if let Some(failure) = get_summarization_failure(&response, "Summarization") {
@@ -1649,7 +1685,7 @@ pub async fn generate_turn_prefix_summary(
 ) -> Result<SummaryWithUsage, String> {
     let model = request.model;
     let max_tokens = summary_max_tokens(model, reserve_tokens, 0.5);
-    let source_context = source_context.filter(|source| {
+    let mut source_context = source_context.filter(|source| {
         cache_friendly_context_fits(
             model,
             &build_summarization_context(
@@ -1659,37 +1695,45 @@ pub async fn generate_turn_prefix_summary(
             max_tokens,
         )
     });
-    let bounds_turn = source_context.is_none() && model.context_window > 0;
     let prompt_tokens = estimate_serialized_tokens(&format!(
         "{}# Conversation\n\n\n# Instructions\n{}",
         super::utils::SUMMARIZATION_SYSTEM_PROMPT,
         TURN_PREFIX_SUMMARIZATION_PROMPT
     ));
-    let provider_messages = if source_context.is_none() {
-        match &request.transform_context {
+    let prepare_text_source = || async {
+        let source = match &request.transform_context {
             Some(transform) => transform(messages.to_vec(), request.signal.clone()).await?,
             None => messages.to_vec(),
-        }
-    } else {
-        Vec::new()
+        };
+        let serialized =
+            super::utils::serialize_conversation(&crate::messages::convert_to_llm(source.clone()));
+        let fits = estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
+            <= model.context_window;
+        let bounded = if model.context_window > 0 && !fits {
+            bound_summarization_input(&source, model.context_window, prompt_tokens)
+        } else {
+            source.clone()
+        };
+        Ok::<TurnPrefixTextSource, String>(TurnPrefixTextSource {
+            source,
+            messages: bounded,
+        })
     };
-    let mut summarized = provider_messages.clone();
-    let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
-    if bounds_turn
-        && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
-            > model.context_window
-    {
-        summarized = bound_summarization_input(&summarized, model.context_window, prompt_tokens);
-    }
+    let mut text_source = if source_context.is_none() {
+        Some(prepare_text_source().await?)
+    } else {
+        None
+    };
     let started = std::time::Instant::now();
     let mut attempts = 0;
     let response = loop {
-        let prompt_text = if source_context.is_some() {
-            SOURCE_CONTEXT_TURN_PREFIX_SUMMARIZATION_PROMPT.to_owned()
+        let prompt_text = if let Some(text) = &text_source {
+            let serialized = serialize_summarization_input(&text.source, &text.messages);
+            format!(
+                "# Conversation\n{serialized}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}"
+            )
         } else {
-            let text = serialize_summarization_input(&provider_messages, &summarized);
-            format!("# Conversation\n{text}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}")
+            SOURCE_CONTEXT_TURN_PREFIX_SUMMARIZATION_PROMPT.to_owned()
         };
         let cached = source_context.is_some();
         let options = create_summarization_options(
@@ -1707,16 +1751,24 @@ pub async fn generate_turn_prefix_summary(
             DeliveryOperation::SummaryPrefix,
         )
         .await?;
-        if !bounds_turn
-            || !maho_ai::utils::overflow::is_context_overflow(&response, Some(model.context_window))
-        {
+        if !maho_ai::utils::overflow::is_context_overflow(&response, Some(model.context_window)) {
+            break response;
+        }
+        let Some(text) = text_source.take() else {
+            // The native context was refused; the text request is smaller and carries no images
+            // (senpi#9482).
+            source_context = None;
+            text_source = Some(prepare_text_source().await?);
+            continue;
+        };
+        if model.context_window == 0 {
             break response;
         }
         attempts += 1;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        summarized = if allow_overflow_retry(attempts, elapsed_ms) {
+        let shrunk = if allow_overflow_retry(attempts, elapsed_ms) {
             shrink_summarization_input_for_overflow_retry(
-                &summarized,
+                &text.messages,
                 model.context_window,
                 prompt_tokens,
             )
@@ -1730,6 +1782,10 @@ pub async fn generate_turn_prefix_summary(
             }
             .to_string()
         })?;
+        text_source = Some(TurnPrefixTextSource {
+            messages: shrunk,
+            ..text
+        });
     };
 
     if let Some(failure) = get_summarization_failure(&response, "Turn prefix summarization") {
@@ -2764,6 +2820,115 @@ mod tests {
             assert!(last_prompt(&calls[1].0).len() < last_prompt(&calls[0].0).len());
             assert!(last_prompt(&calls[0].0).contains("<omitted-history messages="));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_source_context_retries_as_text_without_images() {
+        let model = summary_model();
+        let captured: Captured = Mutex::new(Vec::new());
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
+            captured
+                .lock()
+                .expect("captured")
+                .push((context.clone(), options));
+            let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let mut message = assistant_response(
+                if first { "error" } else { "stop" },
+                if first {
+                    Some("maximum context length exceeded")
+                } else {
+                    None
+                },
+            );
+            message.content = vec![ContentBlock::Text(TextContent {
+                text: "digest".into(),
+                ..Default::default()
+            })];
+            let stream = AssistantMessageEventStream::assistant();
+            if first {
+                stream.push(maho_ai::types::AssistantMessageEvent::Error {
+                    reason: maho_ai::types::ErrorReason::Error,
+                    error: message,
+                });
+            } else {
+                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message,
+                });
+            }
+            stream.end(None);
+            stream
+        };
+        let request = SummarizationRequest {
+            model: &model,
+            api_key: None,
+            headers: None,
+            env: None,
+            signal: None,
+            extra_body: None,
+            thinking_level: None,
+            stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
+            transform_context: None,
+            retry: None,
+            callbacks: None,
+            session_id: None,
+            summarization_max_duration_ms: None,
+        };
+        let source_context = Context {
+            active_tool_names: None,
+            system_prompt: Some("system".into()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Blocks(vec![ContentBlock::Image(
+                    maho_ai::types::ImageContent {
+                        data: "AAAA".into(),
+                        mime_type: "image/png".into(),
+                    },
+                )]),
+                timestamp: 0,
+                client_message_id: None,
+                client_turn_id: None,
+                details: None,
+            })],
+            tools: None,
+        };
+        let result = generate_summary_with_usage(
+            &[user("new work")],
+            1000,
+            None,
+            None,
+            Some(&source_context),
+            None,
+            &request,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let calls = captured.lock().expect("captured");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0.system_prompt.as_deref(), Some("system"));
+        let has_image = |context: &Context| {
+            context.messages.iter().any(|message| {
+                matches!(
+                    message,
+                    Message::User(UserMessage {
+                        content: UserContent::Blocks(blocks),
+                        ..
+                    }) if blocks
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Image(_)))
+                )
+            })
+        };
+        assert!(has_image(&calls[0].0));
+        // The native context was refused; the retried text request carries no image and no native
+        // context (senpi#9482).
+        assert_eq!(
+            calls[1].0.system_prompt.as_deref(),
+            Some(super::super::utils::SUMMARIZATION_SYSTEM_PROMPT)
+        );
+        assert!(!has_image(&calls[1].0));
+        assert_eq!(calls[1].0.messages.len(), 1);
+        assert!(last_prompt(&calls[1].0).starts_with("<conversation>"));
     }
 
     #[tokio::test]

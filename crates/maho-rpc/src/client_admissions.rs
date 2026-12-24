@@ -902,6 +902,10 @@ pub(crate) mod test_session {
         pub restore_fails: std::sync::atomic::AtomicBool,
         /// When true, `drain_held` reports a draining generation (senpi#8533).
         pub draining: std::sync::atomic::AtomicBool,
+        /// Scripted `is_compacting` (senpi#3931).
+        pub compacting: std::sync::atomic::AtomicBool,
+        /// Released by a test when its scripted compaction settles.
+        pub compaction_settled: tokio::sync::Notify,
     }
 
     pub type AppendGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -935,6 +939,8 @@ pub(crate) mod test_session {
                 restored_notices: 0.into(),
                 restore_fails: false.into(),
                 draining: false.into(),
+                compacting: false.into(),
+                compaction_settled: tokio::sync::Notify::new(),
             }
         }
         pub fn custom(&self, custom_type: &str) -> Vec<Value> {
@@ -982,6 +988,16 @@ pub(crate) mod test_session {
         }
         fn is_streaming(&self) -> bool {
             self.streaming.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn is_compacting(&self) -> bool {
+            self.compacting.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn wait_for_session_work(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                while self.compacting.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.compaction_settled.notified().await;
+                }
+            })
         }
         fn has_pending_model_switch(&self) -> bool {
             self.pending_switch

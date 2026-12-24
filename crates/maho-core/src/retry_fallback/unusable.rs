@@ -161,6 +161,19 @@ impl<'a> UnusableEntries<'a> {
         }
     }
 
+    /// senpi `noteServed` release half (senpi#3467, senpi#4577): a response the session got from `model`
+    /// succeeded, so the entry, its account hold and the gateway upstream hold serving it are released.
+    pub fn note_served(&mut self, model: &Model) {
+        self.cooldowns.clear(&entry_key(model));
+        self.cooldowns.clear(&account_key(&model.provider));
+        self.account_errors.remove(&model.provider);
+        if let Some(upstream) = model_upstream(&model.id) {
+            let key = upstream_key(&model.provider, upstream);
+            self.cooldowns.clear(&key);
+            self.upstream_errors.remove(&key);
+        }
+    }
+
     /// A deliberate model selection allows the user to probe after reauth/reset.
     pub fn clear(&mut self, model: &Model) {
         self.cooldowns.clear(&entry_key(model));
