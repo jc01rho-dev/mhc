@@ -86,3 +86,99 @@ async fn a_timeout_names_the_sleep_of_the_display_the_request_aimed_at() {
     );
     assert_eq!(screen.asked(), [Some(display)]);
 }
+
+mod canary {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use senpi_desktop_core::ax::AxBackend;
+    use senpi_desktop_core::backend::{Backend, DeliveryMode, PointerEvent};
+    use senpi_desktop_core::error::{CoreResult, DesktopError};
+    use senpi_desktop_core::frame::FrameGeometry;
+    use senpi_desktop_core::keys::KeyName;
+    use senpi_desktop_core::types::{
+        CaptureCaps, DesktopCapabilities, DesktopDisplay, DesktopSessionOptions, DesktopWindow,
+        Target,
+    };
+
+    struct CanaryBackend(Arc<AtomicBool>);
+
+    impl Backend for CanaryBackend {
+        fn capabilities(&mut self) -> DesktopCapabilities {
+            DesktopCapabilities {
+                stop_reason: self
+                    .0
+                    .load(Ordering::SeqCst)
+                    .then(|| "skylight-canary-failed".into()),
+                ..DesktopCapabilities::unavailable()
+            }
+        }
+        fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
+            Ok(Vec::new())
+        }
+        fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
+            Ok(Vec::new())
+        }
+        fn capture(
+            &mut self,
+            _: &Target,
+            _: &CaptureCaps,
+            _: &[String],
+        ) -> CoreResult<(image::RgbaImage, FrameGeometry)> {
+            Err(DesktopError::capture_failed("unused"))
+        }
+        fn pointer(
+            &mut self,
+            _: &Target,
+            _: PointerEvent,
+            _: &FrameGeometry,
+            _: DeliveryMode,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+        fn type_text(&mut self, _: &Target, _: &str, _: DeliveryMode) -> CoreResult<()> {
+            Ok(())
+        }
+        fn key_chord(&mut self, _: &Target, _: &[KeyName], _: DeliveryMode) -> CoreResult<()> {
+            Ok(())
+        }
+        fn raise_window(&mut self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn ax(&mut self) -> Option<&mut dyn AxBackend> {
+            None
+        }
+        fn resume_canary(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct Factory(Arc<AtomicBool>);
+
+    impl crate::selection::BackendFactory for Factory {
+        fn create(&self, _: &DesktopSessionOptions) -> CoreResult<Box<dyn Backend>> {
+            Ok(Box::new(CanaryBackend(Arc::clone(&self.0))))
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_canary_clears_backend_failure_and_refreshes_capabilities() {
+        // Given a session whose backend reports a failed canary.
+        let failed = Arc::new(AtomicBool::new(true));
+        let session = crate::session::Session::start(
+            Factory(Arc::clone(&failed)),
+            crate::timeouts::SessionTimeouts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            session.capabilities().stop_reason.as_deref(),
+            Some("skylight-canary-failed")
+        );
+        // When the canary is re-armed; close is queued behind it.
+        session.resume_canary();
+        session.close().wait().await.unwrap();
+        // Then the backend was re-armed and the cached capabilities refreshed.
+        assert!(!failed.load(Ordering::SeqCst));
+        assert_eq!(session.capabilities().stop_reason, None);
+    }
+}

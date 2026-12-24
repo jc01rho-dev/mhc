@@ -41,6 +41,8 @@ enum Message {
         signal: Arc<senpi_desktop_safety::HoldSignal>,
         mode: crate::pending::RequestMode,
     },
+    /// Re-arms a failed receipt canary and refreshes cached capabilities.
+    ResumeCanary,
     /// Drops the backend, acknowledges, and ends the thread.
     Close { ack: flume::Sender<()> },
 }
@@ -191,6 +193,14 @@ impl Session {
         pending
     }
 
+    /// Re-arms a failed receipt canary on the session thread (best-effort when
+    /// the session is open).
+    pub fn resume_canary(&self) {
+        if let Some(queue) = self.queue.lock().as_ref() {
+            queue.send(Message::ResumeCanary).unwrap_or(());
+        }
+    }
+
     /// Releases the backend after every earlier request, and the
     /// display-awake hold at once. Idempotent: a second close answers `Unit`.
     pub fn close(&self) -> Pending {
@@ -265,6 +275,13 @@ fn next(worker: &mut Worker, requests: &flume::Receiver<Message>) -> Option<Mess
 fn serve(mut worker: Worker, requests: &flume::Receiver<Message>) {
     while let Some(message) = next(&mut worker, requests) {
         let (reply, result) = match message {
+            Message::ResumeCanary => {
+                if let Ok(backend) = worker.backend.as_mut() {
+                    backend.resume_canary();
+                }
+                worker.refresh_capabilities();
+                continue;
+            }
             Message::Close { ack } => {
                 drop(worker);
                 // A close waiter that timed out no longer listens.
