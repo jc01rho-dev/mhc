@@ -13284,6 +13284,7 @@ async fn reload_binds_the_next_generations_providers_after_the_old_generation_sh
     let session = test_session();
     let generation = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen_at_shutdown = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+    let factory_seen = Arc::clone(&seen_at_shutdown);
     let weak = Arc::downgrade(&session.inner);
     let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
         path: "<inline:provider-generation>".into(),
@@ -13306,7 +13307,7 @@ async fn reload_binds_the_next_generations_providers_after_the_old_generation_sh
             )
             .expect("register provider");
             let weak = weak.clone();
-            let seen = seen_at_shutdown.clone();
+            let seen = factory_seen.clone();
             api.on(
                 maho_ext_api::EventKind::SessionShutdown,
                 Arc::new(move |_, _| {
