@@ -57,3 +57,47 @@ impl HostDesktop {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_and_unknown_arguments_answer_without_changing_the_switch() {
+        let switch = HostDesktop::default();
+        // Every state the switch can be in: off, on, on and stopped, off and stopped
+        for (change, reply, guard) in [
+            (
+                None,
+                "Host desktop control is off.",
+                Err(HOST_DESKTOP_OFF.to_owned()),
+            ),
+            (Some("on"), "Host desktop control is on.", Ok(())),
+            (
+                Some("stop"),
+                "Host desktop control is on; input is stopped until /computer resume.",
+                Err(USER_STOPPED.to_owned()),
+            ),
+            (
+                Some("off"),
+                "Host desktop control is off; input is stopped until /computer resume.",
+                Err(USER_STOPPED.to_owned()),
+            ),
+        ] {
+            if let Some(change) = change {
+                switch.command(change);
+            }
+            for args in ["", "status"] {
+                assert_eq!(switch.command(args), reply, "{change:?} then {args:?}");
+                assert_eq!(switch.guard(), guard, "{change:?} then {args:?}");
+            }
+            assert_eq!(
+                switch.command("enable"),
+                format!("Usage: /computer {SUBCOMMANDS}"),
+                "{change:?}"
+            );
+            assert_eq!(switch.guard(), guard, "{change:?} then an unknown argument");
+            assert_eq!(switch.command("status"), reply, "{change:?}");
+        }
+    }
+}
