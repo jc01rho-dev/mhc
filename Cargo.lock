@@ -5285,6 +5285,8 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "maho-ext-api",
+ "maho-support",
+ "maho-tool-child",
  "nix 0.28.0",
  "serde",
  "serde_json",

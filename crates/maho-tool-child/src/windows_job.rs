@@ -115,10 +115,15 @@ impl WindowsJobError {
 }
 
 pub fn extended_limit_information() -> Vec<u8> {
+    limit_information(
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    )
+}
+
+fn limit_information(flags: u32) -> Vec<u8> {
     let mut info = vec![0u8; EXTENDED_LIMIT_INFORMATION_BYTES];
-    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
     info[LIMIT_FLAGS_OFFSET..LIMIT_FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
     info
 }
@@ -161,7 +166,30 @@ impl WindowsJob {
                 ));
             }
         }
-        let info = extended_limit_information();
+        WindowsJob::limited(kernel, handle, extended_limit_information())
+    }
+
+    /// An unnamed job for a whole process tree: every descendant of a member is a member, unlike
+    /// [`Self::create`], whose members' own children leave the job.
+    pub fn create_tree(kernel: Arc<dyn Kernel32Job>) -> Result<WindowsJob, WindowsJobError> {
+        let handle = kernel.create_job_object_w(None);
+        if handle == 0 {
+            return Err(WindowsJobError::new(
+                "CreateJobObjectW",
+                kernel.get_last_error(),
+            ));
+        }
+        let info =
+            limit_information(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        WindowsJob::limited(kernel, handle, info)
+    }
+
+    /// Sets the limits of a just-created job, closing the handle when Windows refuses them.
+    fn limited(
+        kernel: Arc<dyn Kernel32Job>,
+        handle: usize,
+        info: Vec<u8>,
+    ) -> Result<WindowsJob, WindowsJobError> {
         if kernel.set_information_job_object(
             handle,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -630,6 +658,20 @@ mod tests {
             info[LIMIT_FLAGS_OFFSET + 3],
         ]);
         assert_eq!(flags, 0x3800);
+    }
+
+    #[test]
+    fn keeps_every_descendant_in_a_tree_job() {
+        let kernel = Recorded::new();
+        WindowsJob::create_tree(kernel.clone()).unwrap();
+        let info = kernel.limits.lock().unwrap().clone().unwrap();
+        let flags = u32::from_le_bytes([
+            info[LIMIT_FLAGS_OFFSET],
+            info[LIMIT_FLAGS_OFFSET + 1],
+            info[LIMIT_FLAGS_OFFSET + 2],
+            info[LIMIT_FLAGS_OFFSET + 3],
+        ]);
+        assert_eq!(flags, 0x2800);
     }
 
     #[test]
