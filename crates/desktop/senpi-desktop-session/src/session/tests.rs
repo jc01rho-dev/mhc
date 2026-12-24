@@ -101,7 +101,9 @@ mod canary {
         Target,
     };
 
-    struct CanaryBackend(Arc<AtomicBool>);
+    /// Failed while the flag is set. With a gate, re-arming waits until the
+    /// test drops its sender, like a backend stuck in the OS.
+    struct CanaryBackend(Arc<AtomicBool>, Option<flume::Receiver<()>>);
 
     impl Backend for CanaryBackend {
         fn capabilities(&mut self) -> DesktopCapabilities {
@@ -149,15 +151,19 @@ mod canary {
             None
         }
         fn resume_canary(&mut self) {
+            if let Some(gate) = &self.1 {
+                // Returns once the test drops the sender.
+                gate.recv().unwrap_or(());
+            }
             self.0.store(false, Ordering::SeqCst);
         }
     }
 
-    struct Factory(Arc<AtomicBool>);
+    struct Factory(Arc<AtomicBool>, Option<flume::Receiver<()>>);
 
     impl crate::selection::BackendFactory for Factory {
         fn create(&self, _: &DesktopSessionOptions) -> CoreResult<Box<dyn Backend>> {
-            Ok(Box::new(CanaryBackend(Arc::clone(&self.0))))
+            Ok(Box::new(CanaryBackend(Arc::clone(&self.0), self.1.clone())))
         }
     }
 
@@ -166,7 +172,7 @@ mod canary {
         // Given a session whose backend reports a failed canary.
         let failed = Arc::new(AtomicBool::new(true));
         let session = crate::session::Session::start(
-            Factory(Arc::clone(&failed)),
+            Factory(Arc::clone(&failed), None),
             crate::timeouts::SessionTimeouts::default(),
         )
         .unwrap();
@@ -174,11 +180,35 @@ mod canary {
             session.capabilities().stop_reason.as_deref(),
             Some("skylight-canary-failed")
         );
-        // When the canary is re-armed; close is queued behind it.
-        session.resume_canary();
-        session.close().wait().await.unwrap();
-        // Then the backend was re-armed and the cached capabilities refreshed.
+        // When the canary is re-armed.
+        assert!(session.resume_canary());
+        // Then the cached capabilities are already refreshed on return.
         assert!(!failed.load(Ordering::SeqCst));
+        assert_eq!(session.capabilities().stop_reason, None);
+        // And a closed session answers at once that nothing was re-armed.
+        session.close().wait().await.unwrap();
+        assert!(!session.resume_canary());
+    }
+
+    #[tokio::test]
+    async fn resume_canary_gives_up_on_a_stuck_backend_and_applies_later() {
+        // Given a backend that does not come back from re-arming.
+        let failed = Arc::new(AtomicBool::new(true));
+        let (release, gate) = flume::bounded(0);
+        let session = crate::session::Session::start(
+            Factory(Arc::clone(&failed), Some(gate)),
+            crate::timeouts::SessionTimeouts::default(),
+        )
+        .unwrap();
+        // When the close budget runs out, the caller gets an answer.
+        assert!(!session.resume_canary());
+        assert_eq!(
+            session.capabilities().stop_reason.as_deref(),
+            Some("skylight-canary-failed")
+        );
+        // Then the queued re-arm still applies once the backend returns.
+        drop(release);
+        session.close().wait().await.unwrap();
         assert_eq!(session.capabilities().stop_reason, None);
     }
 }

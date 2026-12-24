@@ -177,9 +177,13 @@ impl Engine {
         }
     }
 
-    /// Re-arms a failed receipt canary on the session backend after resume.
+    /// Re-arms a failed receipt canary on the session backend after resume, and
+    /// returns once `capabilities` reflects it. A session thread that cannot
+    /// confirm in time leaves the last known `stopReason` reported.
     pub fn resume_canary(&self) {
-        self.session.resume_canary();
+        if !self.session.resume_canary() {
+            eprintln!("senpi-desktop-engine: the session did not confirm the receipt canary re-arm; capabilities may still report it failed");
+        }
     }
 
     /// The installed fake clock, when `SENPI_DESKTOP_FAKE_CLOCK=1` set one.

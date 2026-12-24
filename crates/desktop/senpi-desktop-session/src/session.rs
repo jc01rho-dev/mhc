@@ -41,8 +41,9 @@ enum Message {
         signal: Arc<senpi_desktop_safety::HoldSignal>,
         mode: crate::pending::RequestMode,
     },
-    /// Re-arms a failed receipt canary and refreshes cached capabilities.
-    ResumeCanary,
+    /// Re-arms a failed receipt canary, refreshes cached capabilities, then
+    /// acknowledges.
+    ResumeCanary { ack: flume::Sender<()> },
     /// Drops the backend, acknowledges, and ends the thread.
     Close { ack: flume::Sender<()> },
 }
@@ -193,12 +194,18 @@ impl Session {
         pending
     }
 
-    /// Re-arms a failed receipt canary on the session thread (best-effort when
-    /// the session is open).
-    pub fn resume_canary(&self) {
-        if let Some(queue) = self.queue.lock().as_ref() {
-            queue.send(Message::ResumeCanary).unwrap_or(());
-        }
+    /// Re-arms a failed receipt canary on the session thread and waits, at most
+    /// the close budget, until the cached capabilities are refreshed. `false`
+    /// when the session is closed, its thread is gone, or the thread is still
+    /// busy; a busy thread re-arms once it gets to the queued request.
+    pub fn resume_canary(&self) -> bool {
+        let (ack, acked) = flume::bounded(1);
+        let queued = self
+            .queue
+            .lock()
+            .as_ref()
+            .is_some_and(|queue| queue.send(Message::ResumeCanary { ack }).is_ok());
+        queued && acked.recv_timeout(self.timeouts.close).is_ok()
     }
 
     /// Releases the backend after every earlier request, and the
@@ -275,11 +282,13 @@ fn next(worker: &mut Worker, requests: &flume::Receiver<Message>) -> Option<Mess
 fn serve(mut worker: Worker, requests: &flume::Receiver<Message>) {
     while let Some(message) = next(&mut worker, requests) {
         let (reply, result) = match message {
-            Message::ResumeCanary => {
+            Message::ResumeCanary { ack } => {
                 if let Ok(backend) = worker.backend.as_mut() {
                     backend.resume_canary();
                 }
                 worker.refresh_capabilities();
+                // A resume waiter that timed out no longer listens.
+                ack.send(()).unwrap_or(());
                 continue;
             }
             Message::Close { ack } => {
