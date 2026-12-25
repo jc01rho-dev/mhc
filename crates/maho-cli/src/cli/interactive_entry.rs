@@ -934,7 +934,7 @@ pub async fn run(
                             } else {
                                 std::task::Poll::Pending
                             }
-                        }) => signalled,
+                        }) => Some(signalled),
                         () = parked_wake.notify.notified() => None,
                         request = recv_widget_request(&mut widget_requests) => {
                             widget_request = Some(request);
