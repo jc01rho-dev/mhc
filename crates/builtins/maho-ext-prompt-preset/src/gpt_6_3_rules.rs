@@ -95,7 +95,7 @@ I read this as [what you take the user to want], so that [what it is for].
         Gpt63Rule {
             id: "todo-fresh",
             section: "Goal and plan",
-            directive: r#"Keep the list true at every moment: the one item marked in progress is the one you are acting on now, an item is closed only when its own result is in hand (one that waits on a running result stays open until then), new work is added the moment you discover it, and what turned out unnecessary is dropped."#.to_owned(),
+            directive: r#"Keep the list true at every moment: the one item marked in progress is the one you are acting on now, an item is closed only when its own result is in hand (one that waits on a running result stays open until then), new work is added the moment you discover it, and what turned out unnecessary is dropped. Batch todo calls with real work in the same response rather than spending a turn on todo alone."#.to_owned(),
             requires_tool: &["todo"],
             surfaces: &[],
         },

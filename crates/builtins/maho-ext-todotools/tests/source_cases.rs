@@ -1,11 +1,24 @@
-use maho_ext_todotools::{markdown::*, normalize::normalize_todo_params, todo_types::*};
+use maho_ext_todotools::{
+    markdown::*,
+    todo_call_resolve::{TodoResolved, resolve_todo_call},
+    todo_types::*,
+};
 use serde_json::{Value, json};
 fn rejected(raw: Value) {
     let saved = raw.clone();
-    let result = normalize_todo_params(&raw, &[]);
-    assert!(result.entry.is_none());
-    assert!(result.error.is_some());
-    assert!(result.corrections.is_empty());
+    let outcome = resolve_todo_call(&raw, &[]);
+    let TodoResolved::Refused { reason, recovery } = outcome else {
+        panic!("expected refused for {raw}");
+    };
+    assert!(!reason.is_empty());
+    assert!(!recovery.is_empty());
+    for call in &recovery {
+        let parsed: Value = serde_json::from_str(call).expect("recovery is JSON");
+        assert!(matches!(
+            resolve_todo_call(&parsed, &[]),
+            TodoResolved::Ran { .. }
+        ));
+    }
     assert_eq!(raw, saved);
 }
 #[test]
@@ -41,10 +54,6 @@ fn blank_rm_phase() {
     rejected(json!({"op":"rm","phase":" \t "}));
 }
 #[test]
-fn incoherent_init_task() {
-    rejected(json!({"op":"init","task":"x"}));
-}
-#[test]
 fn incoherent_start_phase() {
     rejected(json!({"op":"start","phase":"Tasks"}));
 }
@@ -61,14 +70,6 @@ fn incoherent_rm_list() {
     rejected(json!({"op":"rm","list":[{"phase":"A","items":["x"]}]}));
 }
 #[test]
-fn incoherent_append_list() {
-    rejected(json!({"op":"append","list":[{"phase":"A","items":["x"]}]}));
-}
-#[test]
-fn incoherent_append_task() {
-    rejected(json!({"op":"append","task":"x","items":["y"]}));
-}
-#[test]
 fn both_blank_start() {
     rejected(json!({"op":"start","task":"","phase":""}));
 }
@@ -79,6 +80,59 @@ fn both_blank_done() {
 #[test]
 fn both_blank_drop() {
     rejected(json!({"op":"drop","task":"","phase":""}));
+}
+#[test]
+fn init_task_runs_only_with_no_open_task() {
+    let closed = vec![TodoPhase {
+        name: "P1".into(),
+        tasks: vec![TodoItem {
+            content: "Previous".into(),
+            status: TodoStatus::Completed,
+        }],
+    }];
+    let TodoResolved::Ran {
+        op, phases, notes, ..
+    } = resolve_todo_call(&json!({"op":"init","task":"x"}), &closed)
+    else {
+        panic!("task-only init should run when nothing is open");
+    };
+    assert_eq!(op, TodoOperation::Init);
+    assert_eq!(phases[0].tasks[0].content, "x");
+    assert_eq!(phases[0].tasks[0].status, TodoStatus::InProgress);
+    assert!(notes.join("\n").contains("READ AS LIST"));
+    let open = vec![TodoPhase {
+        name: "P1".into(),
+        tasks: vec![TodoItem {
+            content: "Open".into(),
+            status: TodoStatus::Pending,
+        }],
+    }];
+    assert!(matches!(
+        resolve_todo_call(&json!({"op":"init","task":"x"}), &open),
+        TodoResolved::Refused { .. }
+    ));
+}
+#[test]
+fn append_accepts_a_phased_list() {
+    let TodoResolved::Ran { op, phases, .. } = resolve_todo_call(
+        &json!({"op":"append","list":[{"phase":"A","items":["x"]}]}),
+        &[],
+    ) else {
+        panic!("append should accept a phased list");
+    };
+    assert_eq!(op, TodoOperation::Append);
+    assert_eq!(phases[0].name, "A");
+    assert_eq!(phases[0].tasks[0].content, "x");
+}
+#[test]
+fn append_accepts_task_text() {
+    let TodoResolved::Ran { phases, .. } =
+        resolve_todo_call(&json!({"op":"append","task":"x","items":["y"]}), &[])
+    else {
+        panic!("append should accept task/items");
+    };
+    assert_eq!(phases[0].tasks.len(), 1);
+    assert_eq!(phases[0].tasks[0].content, "y");
 }
 
 #[test]
