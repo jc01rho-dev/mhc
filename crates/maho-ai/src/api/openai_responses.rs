@@ -69,6 +69,9 @@ use crate::utils::siwc_errors::{
     SIWC_MISSING_RESPONSES_SCOPE_GUIDANCE, SiwcRecovery, is_siwc_missing_responses_scope,
     siwc_recovery_from_diagnostic,
 };
+use crate::utils::tool_choice_fallback::{
+    ForcedToolChoiceStreamTracking, is_forced_tool_choice, record_forced_tool_choice_stream_error,
+};
 
 pub const OPENAI_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "chatgpt-subscription", "opencode"];
 pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-06";
@@ -161,7 +164,7 @@ pub(crate) fn observe_responses_transport(
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .diagnostic =
-                crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(error);
+                crate::utils::provider_diagnostic_carrier::diagnostic_from_body_read(error);
         }
         chunk
     }))
@@ -2199,7 +2202,17 @@ async fn run_stream(
     sink: AssistantMessageEventStream,
 ) {
     let mut output = create_output(&model);
-    if let Err(error) = drive(&model, &context, &options, &mut output, &sink).await {
+    let mut tracking = ForcedToolChoiceStreamTracking::default();
+    if let Err(error) = drive(
+        &model,
+        &context,
+        &options,
+        &mut output,
+        &sink,
+        &mut tracking,
+    )
+    .await
+    {
         output.stop_reason = if options
             .request
             .signal
@@ -2227,6 +2240,24 @@ async fn run_stream(
             } else {
                 apply_responses_failure(&mut output, &error);
             }
+        }
+        if tracking.provider_stream_error {
+            let error_value = match &error {
+                ResponsesApiError::Http { body, .. }
+                | ResponsesApiError::HttpWithHeaders { body, .. } => {
+                    serde_json::from_str::<Value>(body).ok()
+                }
+                ResponsesApiError::Message(message) => serde_json::from_str::<Value>(message).ok(),
+                ResponsesApiError::Provider(fields) => {
+                    serde_json::from_str::<Value>(&fields.message).ok()
+                }
+                ResponsesApiError::WebSocketClose(_) => None,
+            };
+            record_forced_tool_choice_stream_error(
+                &mut output,
+                tracking.sent_forced_tool_choice,
+                error_value.as_ref(),
+            );
         }
         let error_headers = match &error {
             ResponsesApiError::HttpWithHeaders { headers, .. } => Some(headers),
@@ -2275,6 +2306,7 @@ async fn drive(
     options: &StreamOptions,
     output: &mut AssistantMessage,
     sink: &AssistantMessageEventStream,
+    tracking: &mut ForcedToolChoiceStreamTracking,
 ) -> Result<(), ResponsesApiError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
         context,
@@ -2503,6 +2535,8 @@ async fn drive(
     let request_provenance = attempt_provenance.clone();
     let attempt_sink = sink.clone();
     let accepts_forced = compat.supports_forced_tool_choice;
+    let sent_forced = Arc::new(AtomicBool::new(false));
+    let sent_forced_attempt = sent_forced.clone();
     let attempt = move || {
         let client = attempt_client.clone();
         let url = attempt_url.clone();
@@ -2515,6 +2549,7 @@ async fn drive(
         // The `async move` below runs once per retry attempt, so the sink is re-cloned per call;
         // moving the captured sink into it would make this closure `FnOnce`.
         let attempt_sink = attempt_sink.clone();
+        let sent_forced_attempt = sent_forced_attempt.clone();
         async move {
             loop {
                 *provenance
@@ -2644,6 +2679,10 @@ async fn drive(
                         });
                     }
                 };
+                sent_forced_attempt.store(
+                    is_forced_tool_choice(sent_params.get("tool_choice")),
+                    Ordering::SeqCst,
+                );
                 *params.lock().unwrap_or_else(|poison| poison.into_inner()) = sent_params;
                 return Ok(response);
             }
@@ -2692,6 +2731,7 @@ async fn drive(
         });
     }
 
+    tracking.sent_forced_tool_choice = sent_forced.load(Ordering::SeqCst);
     let service_tier = option_str(options, "serviceTier");
     let observer = observe_responses_events(options, attempt_provenance.clone());
     let stream_options = ResponsesStreamOptions {
@@ -2704,9 +2744,10 @@ async fn drive(
             apply_service_tier_pricing(usage, service_tier, model)
         }),
     };
-    process_responses_stream(body, output, sink, model, &stream_options)
-        .await
-        .map_err(|error| responses_stream_error(error.message, &attempt_provenance))?;
+    if let Err(error) = process_responses_stream(body, output, sink, model, &stream_options).await {
+        tracking.provider_stream_error = error.provider_sent;
+        return Err(responses_stream_error(error.message, &attempt_provenance));
+    }
 
     if signal.as_ref().is_some_and(|signal| signal.aborted()) {
         return Err(ResponsesApiError::Message(String::from(
@@ -3035,6 +3076,7 @@ mod audit_resp2_tests {
         )
         .await
         .expect_err("callback failure");
+        assert!(!error.provider_sent);
         apply_responses_failure(
             &mut output,
             &responses_stream_error(error.message, &provenance),

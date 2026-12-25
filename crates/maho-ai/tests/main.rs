@@ -3,6 +3,8 @@
 
 #[path = "anthropic_replay.rs"]
 pub mod anthropic_replay;
+#[path = "anthropic_retry_after.rs"]
+pub mod anthropic_retry_after;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
 #[path = "chatgpt_subscription_system_prompt_prefix.rs"]
@@ -13,6 +15,8 @@ pub mod core_types;
 pub mod cursor_agent_wire;
 #[path = "devin_agent.rs"]
 pub mod devin_agent;
+#[path = "forced_tool_choice_stream_error.rs"]
+pub mod forced_tool_choice_stream_error;
 #[path = "google_fetch_option.rs"]
 pub mod google_fetch_option;
 #[path = "google_interactions_stream.rs"]

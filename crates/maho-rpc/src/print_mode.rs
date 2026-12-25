@@ -325,6 +325,21 @@ pub fn fallback_diagnostic(event: &maho_ext_api::AgentSessionEvent) -> Option<St
             };
             Some(format!("Model fallback reverted: {from} -> {to}{cause}\n"))
         }
+        // senpi#9495: a wait of a minute or more names the clock time on stderr.
+        AgentSessionEvent::AutoRetryStart {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error_message,
+        } => {
+            let waiting = maho_core::retry_wait::waiting_until_text(
+                *delay_ms,
+                maho_ai::utils::diagnostics::now_ms(),
+            )?;
+            Some(format!(
+                "{waiting}, then retrying ({attempt}/{max_attempts}): {error_message}\n"
+            ))
+        }
         _ => None,
     }
 }
@@ -624,6 +639,23 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn a_long_retry_wait_names_its_clock_time_on_stderr() {
+        use maho_ext_api::AgentSessionEvent;
+        let start = |delay_ms| AgentSessionEvent::AutoRetryStart {
+            attempt: 1,
+            max_attempts: 3,
+            delay_ms,
+            error_message: "overloaded_error".into(),
+        };
+        let diagnostic = fallback_diagnostic(&start(600_000)).expect("clock line");
+        assert!(diagnostic.starts_with("Waiting until "), "{diagnostic}");
+        assert!(
+            diagnostic.ends_with(", then retrying (1/3): overloaded_error\n"),
+            "{diagnostic}"
+        );
+        assert_eq!(fallback_diagnostic(&start(59_999)), None);
     }
     // senpi test/print-mode-fallback-notice.test.ts: the fallback notices go to stderr in both modes.
     #[test]

@@ -17303,6 +17303,48 @@ async fn with_fallback_models_returns_the_last_error_and_respects_abort() {
     assert_eq!(lock(&asked_abort).clone(), ["faux/faux-1"]);
 }
 
+/// senpi `permitsFallback` (senpi#9073): a session's own reasons also decide whether a request outside its turns
+/// changes models, judged by the provider's words behind the summary's label.
+#[tokio::test]
+async fn with_fallback_models_keeps_to_the_session_retry_reasons() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|settings| {
+        crate::agent_session_runtime::apply_retry_fallback_profile(
+            settings,
+            &serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                "retryReasons": ["server_error"],
+            }),
+        );
+    });
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    for (failure, asked) in [
+        ("Summarization failed: 503 down", &["faux-1", "faux-2"][..]),
+        ("503 down", &["faux-1", "faux-2"]),
+        ("Summarization failed: 429 rate_limit_error", &["faux-1"]),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::clone(&seen);
+        session
+            .with_fallback_models::<(), _, _>(&model, &signal, false, |candidate| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    lock(&requests).push(candidate.id.clone());
+                    Err(failure.to_owned())
+                }
+            })
+            .await
+            .expect_err("every model fails");
+        assert_eq!(lock(&seen).clone(), asked, "{failure}");
+    }
+}
+
 /// senpi `_withFallbackModels`: an exhausted overflow and a cancelled execution never move to another model.
 #[tokio::test]
 async fn with_fallback_models_stops_on_an_exhausted_overflow_and_a_cancellation() {
@@ -22524,7 +22566,7 @@ async fn required_threshold_compaction_precedes_retry_start() {
 }
 
 #[tokio::test]
-async fn will_retry_reports_false_once_the_budget_or_delay_ceiling_is_spent_without_fallback() {
+async fn will_retry_keeps_named_waits_up_to_the_fixed_limit_without_fallback() {
     let failed = |error: &str| {
         maho_ai::providers::faux::faux_assistant_message(
             "",
@@ -22542,9 +22584,20 @@ async fn will_retry_reports_false_once_the_budget_or_delay_ceiling_is_spent_with
     );
     let session = retry_session(Vec::new(), 1);
     assert!(session.will_retry(Some(&failed("overloaded_error"))).await);
+    // senpi#9495: a named wait above the default maxAgentDelayMs is served up to the fixed limit.
+    assert!(
+        session
+            .will_retry(Some(&failed("overloaded_error (retry-after-ms: 120000)")))
+            .await
+    );
+    assert!(
+        session
+            .will_retry(Some(&failed("overloaded_error (retry-after-ms: 1800000)")))
+            .await
+    );
     assert!(
         !session
-            .will_retry(Some(&failed("overloaded_error (retry-after-ms: 120000)")))
+            .will_retry(Some(&failed("overloaded_error (retry-after-ms: 1800001)")))
             .await
     );
 }
@@ -22607,19 +22660,73 @@ async fn exhausted_transport_drop_ends_with_user_facing_failure_text() {
 }
 
 #[tokio::test]
-async fn provider_delay_above_max_retry_delay_fails_with_the_configured_maximum() {
+async fn provider_delay_above_the_fixed_wait_limit_fails_with_the_refused_wait_text() {
     let (attempt, final_error) = terminal_retry_error(
         &retry_session(Vec::new(), 2),
-        "overloaded_error (retry-after-ms: 120000)",
+        "overloaded_error (retry-after-ms: 2700000)",
     )
     .await;
-    assert_eq!(
-        (attempt, final_error.as_deref()),
-        (
-            1,
-            Some("Provider requested retry delay 120000ms, exceeding configured maximum 60000ms")
-        )
+    assert_eq!(attempt, 1);
+    let final_error = final_error.expect("final error");
+    assert!(
+        final_error.starts_with("The provider asked to wait 2700s (until "),
+        "{final_error}"
     );
+    assert!(
+        final_error.contains(
+            "before the next request, and no fallback model can take the turn. Wait until then, or choose another model. Provider error: overloaded_error (retry-after-ms: 2700000)"
+        ),
+        "{final_error}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_wait_past_the_calendar_is_refused_without_a_made_up_date() {
+    let (attempt, final_error) = terminal_retry_error(
+        &retry_session(Vec::new(), 2),
+        "overloaded_error (retry-after-ms: 18446744073709551615)",
+    )
+    .await;
+    assert_eq!(attempt, 1);
+    let final_error = final_error.expect("final error");
+    assert!(
+        final_error.starts_with(
+            "The provider asked to wait 18446744073709552s before the next request, and no fallback model can take the turn."
+        ),
+        "{final_error}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_wait_within_the_fixed_limit_is_slept_through_without_fallback() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("overloaded_error (retry-after-ms: 120000)".to_owned()),
+                ..Default::default()
+            },
+        )],
+        2,
+    );
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let captured = starts.clone();
+    let cancelling = session.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::AutoRetryStart { delay_ms, .. } = event {
+            lock(&captured).push(*delay_ms);
+            cancelling.abort_retry();
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    assert_eq!(*lock(&starts), vec![120_000]);
 }
 
 #[tokio::test]
@@ -30922,7 +31029,7 @@ mod model_switch_marker {
         let provider = faux_provider(RegisterFauxProviderOptions {
             tokens_per_second: Some(0.0),
             models: Some(
-                ["faux-1", "faux-2"]
+                ["faux-1", "faux-2", "faux-3"]
                     .map(|id| FauxModelDefinition {
                         id: id.into(),
                         ..Default::default()
@@ -31062,6 +31169,101 @@ mod model_switch_marker {
         .await
         .expect("bounded prompt")
         .expect("prompt");
+    }
+
+    /// senpi#9073: a session's `retryReasons` list restricts which failures may switch models.
+    #[tokio::test]
+    async fn session_retry_reasons_limit_which_failures_switch_models() {
+        let cases: [(&str, bool); 6] = [
+            ("billing error: insufficient_quota", false),
+            ("429 insufficient_quota", false),
+            ("429 rate_limit_error", true),
+            ("503 Service Unavailable", true),
+            ("overloaded_error", true),
+            ("401 Unauthorized", false),
+        ];
+        for (error_message, switches) in cases {
+            let (session, calls, core) =
+                fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+            session.with_settings_manager_mut(|settings| {
+                crate::agent_session_runtime::apply_retry_fallback_profile(
+                    settings,
+                    &json!({
+                        "modelFallback": true,
+                        "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                        "retryReasons": ["rate_limit", "overloaded", "server_error"],
+                    }),
+                );
+            });
+            core.set_responses(vec![
+                FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                    "",
+                    maho_ai::providers::faux::FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::Error),
+                        error_message: Some(error_message.to_owned()),
+                        ..Default::default()
+                    },
+                )),
+                FauxResponseStep::from(answered("fallback answer")),
+            ]);
+            prompt(&session, "hello").await;
+            let models = request_models(&lock(&calls));
+            assert_eq!(
+                models,
+                if switches {
+                    vec!["faux-1".to_owned(), "faux-2".to_owned()]
+                } else {
+                    vec!["faux-1".to_owned()]
+                },
+                "{error_message}"
+            );
+        }
+    }
+
+    /// senpi#9073: the predictor refuses the switches `retryReasons` refuses, so a client is never told to
+    /// wait for a retry that does not start.
+    #[tokio::test]
+    async fn will_retry_does_not_promise_a_switch_the_retry_reasons_refuse() {
+        let failed = |error: &str| {
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(error.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (session, _calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 1})),
+            None,
+            BTreeMap::new(),
+        );
+        session.with_settings_manager_mut(|settings| {
+            crate::agent_session_runtime::apply_retry_fallback_profile(
+                settings,
+                &json!({
+                    "modelFallback": true,
+                    "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                    "retryReasons": ["rate_limit"],
+                }),
+            );
+        });
+        // A hard error, whose only way on is another model.
+        let hard = failed("The provider failed to complete the request.");
+        assert!(!session.will_retry(Some(&hard)).await);
+        // The wait budget is spent and the provider names a wait over the fixed limit.
+        session.state().same_model_attempt_time_ms = 300_000.0;
+        let long_wait = failed("overloaded_error (retry-after-ms: 1800001)");
+        assert!(!session.will_retry(Some(&long_wait)).await);
+        // The retry count is spent.
+        session.state().retry_attempt = 1;
+        assert!(!session.will_retry(Some(&failed("overloaded_error"))).await);
+        assert!(
+            session
+                .will_retry(Some(&failed("429 rate_limit_error")))
+                .await
+        );
     }
 
     /// senpi#8758: a usage limit on a model no chain governs is reported once as an event carrying the
@@ -31581,6 +31783,939 @@ mod model_switch_marker {
         );
         assert!(!carried(&calls, "moved this session to"));
         assert!(transcript_markers(&session).is_empty());
+    }
+
+    fn errored(message: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(message.to_owned()),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// A provider attempt that spends `ms` of the fake monotonic clock before failing.
+    fn fails_after(clock: Arc<Mutex<f64>>, ms: f64, message: &'static str) -> FauxResponseStep {
+        FauxResponseStep::Factory(Arc::new(move |_, _, _, _| {
+            let clock = clock.clone();
+            Box::pin(async move {
+                let mut clock = lock(&clock);
+                *clock += ms;
+                drop(clock);
+                maho_ai::providers::faux::faux_assistant_message(
+                    "",
+                    maho_ai::providers::faux::FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::Error),
+                        error_message: Some(message.to_owned()),
+                        ..Default::default()
+                    },
+                )
+            })
+        }))
+    }
+
+    /// The `(success, attempt, final_error)` of every `AutoRetryEnd`.
+    type RetryEnds = Arc<Mutex<Vec<(bool, u32, Option<String>)>>>;
+
+    fn observed_retry_delays(
+        session: &AgentSession,
+    ) -> (Arc<Mutex<Vec<u64>>>, RetryEnds, AgentSessionSubscription) {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let captured_starts = starts.clone();
+        let captured_ends = ends.clone();
+        let cancelling = session.clone();
+        let subscription = session.subscribe(Arc::new(move |event| match event {
+            AgentSessionEvent::AutoRetryStart { delay_ms, .. } => {
+                lock(&captured_starts).push(*delay_ms);
+                cancelling.abort_retry();
+            }
+            AgentSessionEvent::AutoRetryEnd {
+                success,
+                attempt,
+                final_error,
+            } => {
+                lock(&captured_ends).push((*success, *attempt, final_error.clone()));
+            }
+            _ => {}
+        }));
+        (starts, ends, subscription)
+    }
+
+    /// senpi#9420: two failed attempts that spend the default five-minute wait budget move the turn
+    /// to the configured fallback although the retry count still has room.
+    #[tokio::test]
+    async fn a_spent_same_model_wait_budget_switches_to_fallback() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        prompt(&session, "spend the wait budget").await;
+
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_same_model_wait_budget_keeps_the_retry_count() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5, "maxSameModelWaitMs": 0})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        let mut responses = vec![
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+        ];
+        responses.push(FauxResponseStep::from(answered("fallback answer")));
+        core.set_responses(responses);
+        prompt(&session, "disable the wait budget").await;
+
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec![
+                "faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spent_wait_budget_keeps_the_full_retry_count_without_a_fallback() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5, "fallbackChains": {}})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+        ]);
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let captured = ends.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryEnd {
+                success, attempt, ..
+            } = event
+            {
+                lock(&captured).push((*success, *attempt));
+            }
+        }));
+        prompt(&session, "exhaust retries without a chain").await;
+
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-1"]
+        );
+        assert_eq!(*lock(&ends), vec![(false, 5)]);
+    }
+
+    #[tokio::test]
+    async fn a_spent_wait_budget_keeps_the_full_retry_count_when_the_fallback_is_unavailable() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({
+                "maxRetries": 5,
+                "fallbackChains": {"faux/faux-1": ["faux/missing-model"]}
+            })),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+        ]);
+        prompt(&session, "exhaust retries with a missing fallback").await;
+
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_hop_gets_a_fresh_same_model_wait_budget() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({
+                "maxRetries": 5,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2", "faux/faux-3"]}
+            })),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            fails_after(now.clone(), 200_000.0, "overloaded_error"),
+            FauxResponseStep::from(answered("second rung answer")),
+        ]);
+        prompt(&session, "fall to the next rung").await;
+
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-2", "faux-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wait_budget_resets_for_another_thinking_level_and_a_completed_exchange() {
+        let model = test_model();
+        let session = retry_session(Vec::new(), 0);
+        session.state().retry_attempt = 1;
+        session.state().same_model_attempt_time_ms = 250_000.0;
+        session.state().same_model_attempt_selector =
+            Some(crate::retry_fallback::chains::format_selector(
+                &model,
+                Some(maho_ai::types::ModelThinkingLevel::High),
+            ));
+        session.note_model_request_started(&model, maho_ai::types::ModelThinkingLevel::High);
+        assert_eq!(session.state().same_model_attempt_time_ms, 250_000.0);
+        session.note_model_request_started(&model, maho_ai::types::ModelThinkingLevel::Low);
+        assert_eq!(session.state().same_model_attempt_time_ms, 0.0);
+
+        session.state().retry_attempt = 0;
+        session.state().same_model_attempt_time_ms = 250_000.0;
+        session.note_model_request_started(&model, maho_ai::types::ModelThinkingLevel::Low);
+        assert_eq!(session.state().same_model_attempt_time_ms, 0.0);
+        session.dispose().await;
+    }
+
+    /// An attempt is timed on a clock that starts with the session, not on the wall clock: a clock change
+    /// during a request must neither spend the wait budget nor refund it.
+    #[tokio::test]
+    async fn attempts_are_not_timed_on_the_wall_clock() {
+        let session = retry_session(Vec::new(), 0);
+        session
+            .note_model_request_started(&session.model(), maho_ai::types::ModelThinkingLevel::Off);
+        let started_at = session
+            .state()
+            .same_model_attempt_started_at
+            .expect("attempt start");
+        let hour_ms = 3_600_000.0;
+        assert!(started_at < hour_ms, "{started_at}");
+        assert!(session.fallback_now() > hour_ms);
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn tool_time_is_not_counted_as_same_model_attempt_time() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, _calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        session.state().retry_attempt = 1;
+        session
+            .note_model_request_started(&session.model(), maho_ai::types::ModelThinkingLevel::Off);
+        *lock(&now) = 600_000.0;
+        let tool_use = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        );
+        session.note_model_attempt_ended(&tool_use);
+        assert_eq!(session.state().same_model_attempt_time_ms, 0.0);
+
+        session.state().retry_attempt = 1;
+        session
+            .note_model_request_started(&session.model(), maho_ai::types::ModelThinkingLevel::Off);
+        *lock(&now) = 900_000.0;
+        let failed = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("overloaded_error".to_owned()),
+                ..Default::default()
+            },
+        );
+        session.note_model_attempt_ended(&failed);
+        assert_eq!(session.state().same_model_attempt_time_ms, 300_000.0);
+        session.dispose().await;
+    }
+
+    /// senpi#9495: without a fallback, a named wait above the default maxAgentDelayMs is served for
+    /// its full length when it is under the fixed 30-minute limit.
+    #[tokio::test]
+    async fn a_named_wait_above_the_default_ceiling_is_served_without_fallback() {
+        for message in [
+            "503 overloaded_error (retry-after-ms: 600000)",
+            "HTTP 429: rate_limit_error (retry-after-ms: 600000)",
+        ] {
+            let (session, _calls, core) = fallback_session(
+                retry_settings(json!({
+                    "maxRetries": 3,
+                    "fallbackChains": {}
+                })),
+                None,
+                BTreeMap::new(),
+            );
+            core.set_responses(vec![errored(message)]);
+            let (starts, _ends, _subscription) = observed_retry_delays(&session);
+            prompt(&session, "wait for the named delay").await;
+            assert_eq!(*lock(&starts), vec![600_000], "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_max_agent_delay_clamps_a_named_wait() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({
+                "maxRetries": 3,
+                "maxAgentDelayMs": 5_000,
+                "fallbackChains": {}
+            })),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![errored(
+            "503 overloaded_error (retry-after-ms: 120000)",
+        )]);
+        let (starts, _ends, _subscription) = observed_retry_delays(&session);
+        prompt(&session, "clamp the named delay").await;
+        assert_eq!(*lock(&starts), vec![5_000]);
+    }
+
+    /// The default cap never shortens a wait the server named, so a value that sets no cap must not turn
+    /// the default into one.
+    #[tokio::test]
+    async fn an_unusable_max_agent_delay_does_not_clamp_a_named_wait() {
+        for unusable in [json!(null), json!("5000"), json!(-1)] {
+            let (session, _calls, core) = fallback_session(
+                retry_settings(json!({
+                    "maxRetries": 3,
+                    "maxAgentDelayMs": unusable,
+                    "fallbackChains": {}
+                })),
+                None,
+                BTreeMap::new(),
+            );
+            core.set_responses(vec![errored(
+                "503 overloaded_error (retry-after-ms: 120000)",
+            )]);
+            let (starts, _ends, _subscription) = observed_retry_delays(&session);
+            prompt(&session, "serve the named delay").await;
+            assert_eq!(*lock(&starts), vec![120_000], "{unusable}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_wait_up_to_the_fixed_limit_is_served_without_fallback() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({
+                "maxRetries": 3,
+                "fallbackChains": {}
+            })),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![errored(
+            "HTTP 429: rate_limit_error (retry-after-ms: 360000)",
+        )]);
+        let (starts, _ends, _subscription) = observed_retry_delays(&session);
+        prompt(&session, "wait for a tiered named delay").await;
+        assert_eq!(*lock(&starts), vec![360_000]);
+    }
+
+    #[tokio::test]
+    async fn a_named_wait_above_the_fixed_limit_stops_at_once_and_says_until_when() {
+        for message in [
+            "503 overloaded_error (retry-after-ms: 2700000)",
+            "HTTP 429: rate_limit_error (retry-after-ms: 2700000)",
+        ] {
+            let (session, calls, core) = fallback_session(
+                retry_settings(json!({
+                    "maxRetries": 3,
+                    "fallbackChains": {}
+                })),
+                None,
+                BTreeMap::new(),
+            );
+            core.set_responses(vec![errored(message), errored(message)]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            let _subscription = session.subscribe(Arc::new(move |event| {
+                if let AgentSessionEvent::AutoRetryStart { .. } = event {
+                    lock(&captured).push("start".to_owned());
+                }
+                if let AgentSessionEvent::AutoRetryEnd {
+                    final_error: Some(error),
+                    ..
+                } = event
+                {
+                    lock(&captured).push(error.clone());
+                }
+            }));
+            prompt(&session, "refuse a wait over the fixed limit").await;
+            assert_eq!(request_models(&lock(&calls)), vec!["faux-1"], "{message}");
+            let events = lock(&events);
+            assert_eq!(events.len(), 1, "{message}: {events:?}");
+            assert!(
+                events[0].contains("asked to wait 2700s (until "),
+                "{}",
+                events[0]
+            );
+            assert!(
+                events[0]
+                    .contains("before the next request, and no fallback model can take the turn."),
+                "{}",
+                events[0]
+            );
+            assert!(events[0].contains("Provider error:"), "{}", events[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ten_minute_named_wait_switches_to_a_configured_fallback_at_once() {
+        for message in [
+            "503 overloaded_error (retry-after-ms: 600000)",
+            "HTTP 429: rate_limit_error (retry-after-ms: 600000)",
+        ] {
+            let (session, calls, core) = fallback_session(
+                retry_settings(json!({"maxRetries": 3})),
+                None,
+                BTreeMap::new(),
+            );
+            core.set_responses(vec![
+                errored(message),
+                FauxResponseStep::from(answered("fallback answer")),
+            ]);
+            let starts = Arc::new(Mutex::new(Vec::new()));
+            let captured = starts.clone();
+            let _subscription = session.subscribe(Arc::new(move |event| {
+                if let AgentSessionEvent::AutoRetryStart { delay_ms, .. } = event {
+                    lock(&captured).push(*delay_ms);
+                }
+            }));
+            prompt(&session, "switch to the fallback for a long wait").await;
+            assert_eq!(
+                request_models(&lock(&calls)),
+                vec!["faux-1", "faux-2"],
+                "{message}"
+            );
+            assert_eq!(*lock(&starts), vec![0], "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_named_wait_stays_on_the_main_model_with_a_fallback_configured() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 3})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![errored(
+            "503 overloaded_error (retry-after-ms: 30000)",
+        )]);
+        let applied = Arc::new(Mutex::new(0_usize));
+        let captured = applied.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackApplied { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        let (starts, _ends, _subscription) = observed_retry_delays(&session);
+        prompt(&session, "keep a short wait on the main model").await;
+        assert_eq!(*lock(&starts), vec![30_000]);
+        assert_eq!(*lock(&applied), 0);
+        assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
+    }
+
+    fn forced_stream_error(error: &str) -> maho_ai::types::AssistantMessage {
+        let mut failed = maho_ai::providers::faux::faux_assistant_message(
+            "partial answer",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(error.to_owned()),
+                ..Default::default()
+            },
+        );
+        failed.diagnostics = Some(vec![
+            maho_ai::utils::diagnostics::AssistantMessageDiagnostic {
+                kind:
+                    maho_ai::utils::tool_choice_fallback::FORCED_TOOL_CHOICE_STREAM_ERROR_DIAGNOSTIC
+                        .into(),
+                timestamp: 0,
+                error: None,
+                details: None,
+            },
+        ]);
+        failed
+    }
+
+    fn seed_failed_turn(session: &AgentSession, failed: maho_ai::types::AssistantMessage) {
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                json!({"role":"user","content":[{"type":"text","text":"task"}],"timestamp":0}),
+            );
+            manager.append_message(serde_json::to_value(failed).expect("failed message"));
+        });
+        session.rebuild_session_context().expect("context");
+    }
+
+    /// senpi#9386: a forced `tool_choice` stream failure after partial content retries once
+    /// without the forced choice on the same model.
+    #[tokio::test]
+    async fn a_forced_tool_choice_stream_error_recovers_once_on_the_same_model() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "baseDelayMs": 1})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(answered(
+            "recovered without fallback",
+        ))]);
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let captured = starts.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryStart {
+                attempt, delay_ms, ..
+            } = event
+            {
+                lock(&captured).push((*attempt, *delay_ms));
+            }
+        }));
+        seed_failed_turn(
+            &session,
+            forced_stream_error("The provider failed to complete the request."),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.finish_provider_turn(),
+        )
+        .await
+        .expect("bounded retry")
+        .expect("retry");
+        assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
+        assert_eq!(*lock(&starts), vec![(1, 0)]);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("recovered without fallback")
+        );
+    }
+
+    /// senpi#9386: the unforced retry fails the same way, so the turn neither loops nor remembers
+    /// the model as refusing a forced choice: its hard error walks the chain.
+    #[tokio::test]
+    async fn a_forced_recovery_then_unforced_failure_switches_to_the_fallback() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "baseDelayMs": 1})),
+            None,
+            BTreeMap::new(),
+        );
+        let primary = session.model();
+        core.set_responses(vec![
+            errored("The provider failed to complete the request."),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        seed_failed_turn(
+            &session,
+            forced_stream_error("The provider failed to complete the request."),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.finish_provider_turn(),
+        )
+        .await
+        .expect("bounded retry")
+        .expect("retry");
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-2"],
+            "the unforced failure after the immediate retry must fall back"
+        );
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("fallback answer")
+        );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&primary));
+    }
+
+    /// The `(attempt, delay_ms)` of every `AutoRetryStart`.
+    type RetryStarts = Arc<Mutex<Vec<(u32, u64)>>>;
+
+    fn observed_retry_starts(session: &AgentSession) -> (RetryStarts, AgentSessionSubscription) {
+        let starts = RetryStarts::default();
+        let captured = starts.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryStart {
+                attempt, delay_ms, ..
+            } = event
+            {
+                lock(&captured).push((*attempt, *delay_ms));
+            }
+        }));
+        (starts, subscription)
+    }
+
+    /// senpi `_handleRetryableError` (`sameModelImmediate`): the one-shot recovery is outside
+    /// `maxRetries`, for the predictor as for the handler, and the failure after it is attempt 2.
+    #[tokio::test]
+    async fn a_forced_recovery_runs_whatever_max_retries_allows() {
+        for (max_retries, same_model_requests, attempts) in [
+            (0, 1, &[1, 1][..]),
+            (1, 1, &[1, 1][..]),
+            (2, 2, &[1, 2, 1][..]),
+        ] {
+            let (session, calls, core) = fallback_session(
+                retry_settings(json!({"maxRetries": max_retries})),
+                None,
+                BTreeMap::new(),
+            );
+            let mut responses = vec![FauxResponseStep::from(overloaded()); same_model_requests];
+            responses.push(FauxResponseStep::from(answered("fallback answer")));
+            core.set_responses(responses);
+            let (starts, _subscription) = observed_retry_starts(&session);
+            let failed = forced_stream_error("The provider failed to complete the request.");
+            assert!(session.will_retry(Some(&failed)).await, "{max_retries}");
+            seed_failed_turn(&session, failed);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.finish_provider_turn(),
+            )
+            .await
+            .expect("bounded retry")
+            .expect("retry");
+            let mut expected = vec!["faux-1"; same_model_requests];
+            expected.push("faux-2");
+            assert_eq!(request_models(&lock(&calls)), expected, "{max_retries}");
+            let started: Vec<u32> = lock(&starts).iter().map(|(attempt, _)| *attempt).collect();
+            assert_eq!(started, attempts, "{max_retries}");
+        }
+    }
+
+    /// The recovery refunds none of the attempts earlier failures of the turn spent.
+    #[tokio::test]
+    async fn a_forced_recovery_keeps_the_spent_retry_count() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 3})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        let (starts, _subscription) = observed_retry_starts(&session);
+        prompt(&session, "spend the retry count first").await;
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-2"]
+        );
+        let started: Vec<u32> = lock(&starts).iter().map(|(attempt, _)| *attempt).collect();
+        assert_eq!(started, vec![1, 2, 3, 3, 1]);
+    }
+
+    /// senpi#9420: the forced attempt's own time counts against `maxSameModelWaitMs`.
+    #[tokio::test]
+    async fn a_forced_recovery_keeps_the_spent_same_model_wait_budget() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::Factory(Arc::new(move |_, _, _, _| {
+                *lock(&now) += 300_000.0;
+                Box::pin(async {
+                    forced_stream_error("The provider failed to complete the request.")
+                })
+            })),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        prompt(&session, "spend the wait budget first").await;
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-2"]
+        );
+    }
+
+    /// The model and the `tool_choice` of every request, after the session's payload hook.
+    type SentToolChoices = Arc<Mutex<Vec<(String, Option<serde_json::Value>)>>>;
+
+    /// Makes every request force a tool, as the first-turn `todo` choice does.
+    fn force_tool_choice(session: &AgentSession, core: &Arc<FauxCore>) -> SentToolChoices {
+        let streams = maho_ai::providers::faux::faux_streams(core.clone());
+        let sent = SentToolChoices::default();
+        let captured = sent.clone();
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                let options = options.unwrap_or_default().simple;
+                let payload = json!({"tool_choice": "required"});
+                let forwarded = options
+                    .stream
+                    .request
+                    .on_payload
+                    .as_ref()
+                    .and_then(|hook| hook(&payload, model, None))
+                    .unwrap_or(payload);
+                lock(&captured).push((model.id.clone(), forwarded.get("tool_choice").cloned()));
+                streams.stream_simple(model, context, Some(options))
+            }));
+        sent
+    }
+
+    /// senpi#9386: only the recovery request drops the forced choice, and the model is remembered as
+    /// refusing one once that request answers.
+    #[tokio::test]
+    async fn a_forced_recovery_drops_the_tool_choice_and_remembers_the_answering_model() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let primary = session.model();
+        core.set_responses(vec![
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(answered("recovered without fallback")),
+            FauxResponseStep::from(answered("next turn")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert!(maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&primary));
+        prompt(&session, "and two more").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![
+                ("faux-1".to_owned(), Some(json!("required"))),
+                ("faux-1".to_owned(), None),
+                ("faux-1".to_owned(), Some(json!("required"))),
+            ]
+        );
+    }
+
+    /// senpi#6893: a stream error of the model the person just left says nothing about the pick, so the
+    /// pick is neither asked again without its forced choice nor remembered as refusing one.
+    #[tokio::test]
+    async fn a_model_picked_mid_stream_does_not_inherit_the_forced_choice_recovery() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let picked = core.get_model(Some("faux-3")).expect("model");
+        let picking = session.clone();
+        let target = picked.clone();
+        core.set_responses(vec![
+            FauxResponseStep::Factory(Arc::new(move |_, _, _, _| {
+                let picking = picking.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    picking.set_model(target).await.expect("model switch");
+                    forced_stream_error("The provider failed to complete the request.")
+                })
+            })),
+            FauxResponseStep::from(answered("answered by the pick")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![("faux-1".to_owned(), Some(json!("required")))]
+        );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&picked));
+
+        prompt(&session, "answer with the pick").await;
+        assert!(!session.state().manual_switch_awaiting_request);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("answered by the pick")
+        );
+    }
+
+    fn observed_retry_ends(session: &AgentSession) -> (RetryEnds, AgentSessionSubscription) {
+        let ends = RetryEnds::default();
+        let captured = ends.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryEnd {
+                success,
+                attempt,
+                final_error,
+            } = event
+            {
+                lock(&captured).push((*success, *attempt, final_error.clone()));
+            }
+        }));
+        (ends, subscription)
+    }
+
+    /// senpi#9239: a continuation the agent refuses ends the retry it was scheduled for, releases
+    /// its wait and drops the forced choice recovery whose request never ran.
+    #[tokio::test]
+    async fn a_failed_continuation_admission_ends_the_retry_episode_and_its_wait() {
+        let (session, calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let primary = session.model();
+        let (ends, _ends) = observed_retry_ends(&session);
+        // Once the retry is announced nothing is left to continue from, so the agent refuses it.
+        let refusing = session.clone();
+        let _refusal = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                refusing.agent.set_messages(Vec::new());
+            }
+        }));
+        seed_failed_turn(
+            &session,
+            forced_stream_error("The provider failed to complete the request."),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.finish_provider_turn(),
+        )
+        .await
+        .expect("bounded retry")
+        .expect("retry");
+        assert!(lock(&calls).is_empty());
+        assert_eq!(
+            *lock(&ends),
+            vec![(false, 1, Some("No messages to continue from".to_owned()))]
+        );
+        assert!(session.retry_wait().is_none());
+        assert_eq!(session.retry_attempt(), 0);
+        assert!(!lock(&session.forced_tool_choice_recovery).is_recovering(Some(&primary)));
+    }
+
+    /// senpi#9239: a wait that replaced the refused continuation's own owns the retry's end.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_continuation_leaves_a_newer_wait_running() {
+        let (session, calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "baseDelayMs": 1_000})),
+            None,
+            BTreeMap::new(),
+        );
+        let (ends, _ends) = observed_retry_ends(&session);
+        let (retry_started_tx, mut retry_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _starts = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                let _ = retry_started_tx.send(());
+            }
+        }));
+        seed_failed_turn(&session, overloaded());
+        let (finished, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let replaced = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                // The first wait is running now: replace it, and leave nothing to continue from.
+                session.agent.set_messages(Vec::new());
+                session.emit(AgentSessionEvent::AutoRetryStart {
+                    attempt: 2,
+                    max_attempts: 2,
+                    delay_ms: 30_000,
+                    error_message: "overloaded_error".into(),
+                });
+            };
+            tokio::join!(session.finish_provider_turn(), replaced)
+        })
+        .await
+        .expect("bounded retry");
+        finished.expect("retry");
+        assert!(lock(&calls).is_empty());
+        assert!(lock(&ends).is_empty());
+        assert_eq!(
+            session
+                .retry_wait()
+                .map(|wait| (wait.attempt, wait.delay_ms)),
+            Some((2, 30_000))
+        );
+        assert_eq!(session.retry_attempt(), 1);
+    }
+
+    /// Every request passes the payload hook, so outside a recovery it must not copy the request body.
+    #[tokio::test]
+    async fn the_forced_choice_payload_hook_replaces_only_a_recovering_request() {
+        let (session, _calls, _core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        let hook = session.agent.on_payload().expect("payload hook");
+        let model = session.model();
+        let payload = json!({"tool_choice": "required", "model": "faux-1"});
+        assert_eq!(hook(&payload, &model, None), None);
+        lock(&session.forced_tool_choice_recovery).begin(&model, None);
+        assert_eq!(
+            hook(&payload, &model, None),
+            Some(json!({"model": "faux-1"}))
+        );
+    }
+
+    /// The refusal belongs to the model that failed: a model the turn moves to before the retry is sent
+    /// keeps its own forced choice and is not remembered as refusing one.
+    #[tokio::test]
+    async fn a_model_picked_before_the_recovery_request_keeps_its_forced_choice() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let picked = core.get_model(Some("faux-3")).expect("model");
+        let picking = session.clone();
+        let target = picked.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                picking.agent.set_model(target.clone());
+            }
+        }));
+        core.set_responses(vec![
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(answered("answered by the pick")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![
+                ("faux-1".to_owned(), Some(json!("required"))),
+                ("faux-3".to_owned(), Some(json!("required"))),
+            ]
+        );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&picked));
     }
 }
 

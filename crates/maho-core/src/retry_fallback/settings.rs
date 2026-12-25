@@ -1,4 +1,5 @@
 use super::hint_policy::HintPolicySettings;
+use super::session_reasons::SessionRetryReason;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -26,6 +27,9 @@ pub struct ResolvedRetryFallbackSettings {
     /// serve the model, hop to the next rung on another provider or model id, skipping the failing model's other
     /// thinking levels (senpi#8557).
     pub model_config_fallback: bool,
+    /// senpi `retry.retryReasons` (senpi#9073) of a session policy: when present, only the listed failure reasons may switch models.
+    /// An empty list disallows every switch.
+    pub retry_reasons: Option<Vec<SessionRetryReason>>,
     /// senpi#4673/#6175: true when the chains came from a session-only policy profile
     /// (`open_session.retryFallback`, `set_retry_fallback`, `apply_overrides`), so they are the session's whole
     /// policy and the shipped defaults are not merged back under them.
@@ -97,6 +101,20 @@ pub fn resolve_retry_fallback_settings_with_policy(
             .and_then(|s| s.get("modelConfigFallback"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        // senpi#9073: only a session policy narrows switch reasons; omitted or null leaves the setting unset. An
+        // empty array forbids every switch: one that names no known reason is a typo, not that choice.
+        retry_reasons: settings
+            .filter(|_| session_policy)
+            .and_then(|s| s.get("retryReasons"))
+            .and_then(Value::as_array)
+            .and_then(|reasons| {
+                let known: Vec<_> = reasons
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(SessionRetryReason::parse)
+                    .collect();
+                (reasons.is_empty() || !known.is_empty()).then_some(known)
+            }),
         session_policy,
     }
 }
@@ -262,5 +280,42 @@ mod tests {
         assert!(resolve_abort_server_side_fallback(Some(
             &json!({"abortServerSideFallback":"no"})
         )));
+    }
+    /// senpi#9073: `retryReasons` narrows which reasons a session may switch models for.
+    #[test]
+    fn retry_reasons_parse_known_reasons_and_ignore_an_absent_or_null_value() {
+        let resolve =
+            |settings: Option<&Value>| resolve_retry_fallback_settings_with_policy(settings, true);
+        let listed = resolve(Some(&json!({
+            "retryReasons": ["rate_limit", "overloaded", "server_error"]
+        })));
+        assert_eq!(
+            listed.retry_reasons,
+            Some(vec![
+                SessionRetryReason::RateLimit,
+                SessionRetryReason::Overloaded,
+                SessionRetryReason::ServerError,
+            ])
+        );
+        let empty = resolve(Some(&json!({"retryReasons": []})));
+        assert_eq!(empty.retry_reasons, Some(Vec::new()));
+        let mistyped = resolve(Some(&json!({"retryReasons": ["rate-limit"]})));
+        assert_eq!(mistyped.retry_reasons, None);
+        let partly_mistyped = resolve(Some(&json!({"retryReasons": ["rate-limit", "overloaded"]})));
+        assert_eq!(
+            partly_mistyped.retry_reasons,
+            Some(vec![SessionRetryReason::Overloaded])
+        );
+        assert_eq!(
+            resolve(Some(&json!({"retryReasons": null}))).retry_reasons,
+            None
+        );
+        assert_eq!(resolve(None).retry_reasons, None);
+        // A settings file's list is no session policy.
+        assert_eq!(
+            resolve_retry_fallback_settings(Some(&json!({"retryReasons": ["rate_limit"]})))
+                .retry_reasons,
+            None
+        );
     }
 }

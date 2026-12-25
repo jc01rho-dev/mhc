@@ -1756,6 +1756,10 @@ impl Agent {
         lock(&self.inner.settings).finish_turn = callback;
     }
 
+    pub fn prepare_request(&self) -> Option<crate::types::PrepareRequest> {
+        lock(&self.inner.settings).prepare_request.clone()
+    }
+
     pub fn set_prepare_request(&self, callback: Option<crate::types::PrepareRequest>) {
         lock(&self.inner.settings).prepare_request = callback;
     }

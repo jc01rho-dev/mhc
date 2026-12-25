@@ -63,6 +63,34 @@ fn version_matches_generated_reference() {
     }
 }
 #[test]
+fn retry_indicator_names_the_local_clock_for_a_wait_of_a_minute_or_more() {
+    use maho_core::retry_wait::waiting_until_text;
+    use maho_interactive::components::status_indicator::StatusIndicator;
+    use maho_tui::tui::Component;
+    let wall_now = 1_700_000_000_000;
+    let expected = waiting_until_text(600_000, wall_now).expect("clock text");
+    assert!(expected.starts_with("Waiting until "));
+    let mut s = StatusIndicator::retry(1, 5, 600_000, None, false, "Esc", theme(), 0)
+        .with_retry_wall_now(wall_now);
+    let text = maho_tui::utils::strip_terminal_sequences(&s.render(160).join("\n"));
+    assert!(text.contains(&expected), "{text}");
+    assert!(text.contains("in 600s"), "{text}");
+    s.tick(60_000);
+    let text = maho_tui::utils::strip_terminal_sequences(&s.render(160).join("\n"));
+    assert!(text.contains(&expected), "{text}");
+    assert!(text.contains("in 540s"), "{text}");
+    let mut trouble = StatusIndicator::retry(1, 5, 600_000, None, true, "Esc", theme(), 0)
+        .with_retry_wall_now(wall_now);
+    let bordered = maho_tui::utils::strip_terminal_sequences(&trouble.render_in_border(40));
+    assert!(bordered.contains(&expected), "{bordered}");
+    let mut trouble = trouble.with_retry_reason(Some("overloaded".into()), 0);
+    trouble.tick(60_000);
+    let text = maho_tui::utils::strip_terminal_sequences(&trouble.render(160).join("\n"));
+    assert!(text.contains(&expected), "{text}");
+    let bordered = maho_tui::utils::strip_terminal_sequences(&trouble.render_in_border(40));
+    assert!(bordered.contains(&expected), "{bordered}");
+}
+#[test]
 fn retry_countdown_stops_after_dispose() {
     use maho_interactive::components::status_indicator::StatusIndicator;
     use maho_tui::tui::Component;

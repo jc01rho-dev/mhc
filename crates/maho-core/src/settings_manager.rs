@@ -22,6 +22,9 @@ use crate::settings_overrides::without_override;
 use crate::text::strip_bom;
 
 pub const DEFAULT_STREAM_START_TIMEOUT_MS: u64 = 300_000;
+/// Total provider attempt time one turn may spend on failed attempts of one model at one thinking
+/// level before trying the fallback chain (senpi#9420).
+pub const DEFAULT_MAX_SAME_MODEL_WAIT_MS: f64 = 300_000.0;
 /// Total cap on a provider stream that keeps receiving transport activity (keep-alives) without an
 /// answer, after which the retry watchdog aborts it anyway (senpi#7313).
 pub const DEFAULT_STREAM_KEEP_ALIVE_TIMEOUT_MS: u64 = 900_000;
@@ -2177,6 +2180,26 @@ impl SettingsManager {
             ),
             random: None,
         }
+    }
+
+    /// senpi `isRetryMaxAgentDelayMsConfigured`: whether the user set `retry.maxAgentDelayMs`
+    /// themselves; the default must not shorten a wait the server named (senpi#9495). A null or
+    /// unusable value sets no cap, so the default stays the default.
+    pub fn is_retry_max_agent_delay_ms_configured(&self) -> bool {
+        self.get_value("retry")
+            .and_then(|retry| retry.get("maxAgentDelayMs"))
+            .and_then(Value::as_u64)
+            .is_some()
+    }
+
+    /// senpi `getSameModelRetryBudgetMs` (senpi#9420): `retry.maxSameModelWaitMs`, a finite
+    /// non-negative number, or the 5-minute default. `0` disables the budget.
+    pub fn get_same_model_retry_budget_ms(&self) -> f64 {
+        self.get_value("retry")
+            .and_then(|retry| retry.get("maxSameModelWaitMs"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(DEFAULT_MAX_SAME_MODEL_WAIT_MS)
     }
 
     /// `getProviderRetrySettings`.
@@ -4753,5 +4776,45 @@ mod tests {
             !agent_dir.join("state.json").exists(),
             "config key must not be routed to the state store"
         );
+    }
+    #[test]
+    fn same_model_wait_budget_and_configured_agent_delay_follow_retry_settings() {
+        let empty = SettingsManager::in_memory(Settings::new(), false);
+        assert_eq!(
+            empty.get_same_model_retry_budget_ms(),
+            DEFAULT_MAX_SAME_MODEL_WAIT_MS
+        );
+        assert!(!empty.is_retry_max_agent_delay_ms_configured());
+
+        let disabled =
+            SettingsManager::in_memory(settings(r#"{"retry":{"maxSameModelWaitMs":0}}"#), false);
+        assert_eq!(disabled.get_same_model_retry_budget_ms(), 0.0);
+        assert!(!disabled.is_retry_max_agent_delay_ms_configured());
+
+        let configured = SettingsManager::in_memory(
+            settings(r#"{"retry":{"maxSameModelWaitMs":120000,"maxAgentDelayMs":5000}}"#),
+            false,
+        );
+        assert_eq!(configured.get_same_model_retry_budget_ms(), 120_000.0);
+        assert!(configured.is_retry_max_agent_delay_ms_configured());
+
+        for invalid in [r#"-1"#, r#""60000""#, r#"null"#, r#"true"#] {
+            let manager = SettingsManager::in_memory(
+                settings(&format!(
+                    r#"{{"retry":{{"maxSameModelWaitMs":{invalid},"maxAgentDelayMs":{invalid}}}}}"#
+                )),
+                false,
+            );
+            // senpi checks `!== undefined`, which turns its default into a cap nobody set.
+            assert!(
+                !manager.is_retry_max_agent_delay_ms_configured(),
+                "invalid maxAgentDelayMs {invalid} sets no cap"
+            );
+            assert_eq!(
+                manager.get_same_model_retry_budget_ms(),
+                DEFAULT_MAX_SAME_MODEL_WAIT_MS,
+                "invalid maxSameModelWaitMs {invalid} falls back to the default"
+            );
+        }
     }
 }
