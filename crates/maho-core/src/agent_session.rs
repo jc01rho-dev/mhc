@@ -10653,7 +10653,9 @@ impl AgentSession {
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
             // own turn. A pending prompt start or active wake turn takes the queue itself when it runs, so it is
             // left alone. Input that joined a wake is drained by that wake's end unless the end came first.
-            let undrained = match &wake_claim {
+            // A wake that started while this input was being admitted takes it the same way (senpi#9274).
+            let joined_claim = wake_claim.or_else(|| self.state().active_wake_turn_claim.clone());
+            let undrained = match &joined_claim {
                 Some(claim) => claim.join(),
                 None => !self.work_barrier.has_active_work(),
             };
@@ -10673,7 +10675,7 @@ impl AgentSession {
                     )])),
                 );
                 self.run_kept_queue();
-            } else if undrained && wake_claim.is_some() {
+            } else if undrained && joined_claim.is_some() {
                 self.drain_joined_input();
             }
             return Ok(PromptDisposition::Queued);

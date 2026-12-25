@@ -34877,6 +34877,170 @@ async fn one_wake_keeps_one_claim_from_send_to_admission() {
     session.dispose().await;
 }
 
+/// senpi#9274: input that arrived during a person's turn and queued after an engine wake had started is that wake's to
+/// drain, so it still gets a turn when the wake is refused.
+#[tokio::test]
+async fn a_prompt_queued_after_a_later_wake_started_drains_when_that_wake_is_refused() {
+    let streaming = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let person_response = {
+        let streaming = streaming.clone();
+        let finish = finish.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                let streaming = streaming.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    streaming.notify_one();
+                    finish.notified().await;
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "person turn complete",
+                        Default::default(),
+                    )
+                })
+            },
+        ))
+    };
+    let (session, _provider) = ledger_session(vec![
+        person_response,
+        maho_ai::providers::faux::faux_assistant_message("late complete", Default::default())
+            .into(),
+    ]);
+    let input_entered = Arc::new(tokio::sync::Notify::new());
+    let release_input = Arc::new(tokio::sync::Notify::new());
+    let wake_entered = Arc::new(tokio::sync::Notify::new());
+    let release_wake = Arc::new(tokio::sync::Notify::new());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:9274-late-wake>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    {
+        let input_entered = input_entered.clone();
+        let release_input = release_input.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::Input,
+            vec![Arc::new(move |event, _| {
+                let is_late = matches!(
+                    event,
+                    maho_ext_api::ExtensionEvent::Input(input) if input.text == "late joiner"
+                );
+                let input_entered = input_entered.clone();
+                let release_input = release_input.clone();
+                Box::pin(async move {
+                    if is_late {
+                        input_entered.notify_one();
+                        release_input.notified().await;
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+    }
+    {
+        let wake_entered = wake_entered.clone();
+        let release_wake = release_wake.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::BeforeAgentStart,
+            vec![Arc::new(move |event, _| {
+                let is_wake = matches!(
+                    event,
+                    maho_ext_api::ExtensionEvent::BeforeAgentStart(start) if start.prompt == "refused wake"
+                );
+                let wake_entered = wake_entered.clone();
+                let release_wake = release_wake.clone();
+                Box::pin(async move {
+                    if is_wake {
+                        wake_entered.notify_one();
+                        release_wake.notified().await;
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+    }
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let bound = std::time::Duration::from_secs(5);
+    let person_session = session.clone();
+    let person = tokio::spawn(async move {
+        person_session
+            .prompt("person turn", PromptOptions::default())
+            .await
+    });
+    tokio::time::timeout(bound, streaming.notified())
+        .await
+        .expect("the person's turn started streaming");
+    let late_session = session.clone();
+    let late = tokio::spawn(async move {
+        late_session
+            .prompt(
+                "late joiner",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(bound, input_entered.notified())
+        .await
+        .expect("the late prompt entered its input handler");
+    finish.notify_one();
+    tokio::time::timeout(bound, person)
+        .await
+        .expect("the person's turn returns")
+        .expect("join")
+        .expect("the person's turn succeeds");
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("the person's turn settles");
+
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let wake_session = session.clone();
+    let wake = tokio::spawn(async move {
+        wake_session
+            .trigger_custom_message_turn_with(
+                wake_harness_message("refused wake"),
+                None,
+                generation,
+                Some(Box::new(|| false)),
+                None,
+            )
+            .await
+    });
+    tokio::time::timeout(bound, wake_entered.notified())
+        .await
+        .expect("the wake entered before_agent_start");
+    release_input.notify_one();
+    let disposition = tokio::time::timeout(bound, late)
+        .await
+        .expect("late prompt acknowledged")
+        .expect("join");
+    assert_eq!(disposition, Ok(PromptDisposition::Queued));
+
+    release_wake.notify_one();
+    let wake_result = tokio::time::timeout(bound, wake)
+        .await
+        .expect("the refused wake exits")
+        .expect("join");
+    assert_eq!(wake_result, Ok(false));
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("late prompt drained");
+    assert_eq!(
+        assistant_texts(&session),
+        ["person turn complete", "late complete"]
+    );
+    session.dispose().await;
+}
+
 /// senpi `9274-wake-turn-admission-seam.test.ts`: input that joined a wake which ended while an `input` handler still
 /// held it starts its own turn.
 #[tokio::test]
