@@ -43,7 +43,8 @@ fn is_truthy(value: &Value) -> bool {
 }
 
 /// Save a failed report under `<stateDir>/feedback/<key>.json`, scoped to the service origin and
-/// project cwd it was built for. Returns whether the private file was written.
+/// project cwd it was built for. Returns whether the private file was written; a key
+/// [`retry_pending`] would refuse is not saved.
 pub fn save_pending(
     state_dir: &Path,
     pending: &PendingReport,
@@ -51,6 +52,9 @@ pub fn save_pending(
     signed_in: bool,
     cwd: Option<&str>,
 ) -> bool {
+    if !is_feedback_idempotency_key(&pending.key) {
+        return false;
+    }
     let dir = state_dir.join("feedback");
     let temp = dir.join(uuid::Uuid::new_v4().to_string());
     let contents = json!({
@@ -195,4 +199,26 @@ pub async fn retry_pending(
         return;
     }
     ui.notify(&result_message(&result), NotificationType::Info);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_no_retry_accepts_is_never_written_to_disk() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state_dir = root.path().join("state");
+        for key in ["", "../escaped", "feedback-abc", "feedback-drf_a/b"] {
+            let pending = PendingReport {
+                json: "{}".into(),
+                key: key.into(),
+            };
+            assert!(
+                !save_pending(&state_dir, &pending, "https://api.omo.dev", false, None),
+                "{key}"
+            );
+        }
+        assert_eq!(fs::read_dir(root.path()).expect("root").count(), 0);
+    }
 }
