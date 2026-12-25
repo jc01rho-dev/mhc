@@ -29393,9 +29393,9 @@ mod model_switch_marker {
             assert_eq!(
                 models,
                 if switches {
-                    vec![PRIMARY.to_owned(), "faux-2".to_owned()]
+                    vec!["faux-1".to_owned(), "faux-2".to_owned()]
                 } else {
-                    vec![PRIMARY.to_owned()]
+                    vec!["faux-1".to_owned()]
                 },
                 "{error_message}"
             );
