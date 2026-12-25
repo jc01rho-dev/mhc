@@ -419,6 +419,37 @@ mod tests {
         assert!(sanitized.fetching.is_empty());
     }
 
+    /// senpi#9180: a sibling process reads the plan verdict back as `codexPlanAllowed`, written only when it holds.
+    #[test]
+    fn the_plan_verdict_round_trips_and_is_written_only_when_it_holds() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("subscription-usage.json");
+        let mut cache = UsageCacheFile::default();
+        for (account, codex_plan_allowed) in [("funded", true), ("spent", false)] {
+            cache.accounts.insert(
+                usage_key("chatgpt-subscription", account),
+                CachedReading {
+                    codex_plan_allowed,
+                    ..reading(None, 1, 2)
+                },
+            );
+        }
+        write_usage_cache(&path, &cache);
+        assert_eq!(read_usage_cache(&path), cache);
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+            .expect("cache JSON");
+        let accounts = &file["accounts"];
+        assert_eq!(
+            accounts["chatgpt-subscription/funded"]["codexPlanAllowed"],
+            json!(true)
+        );
+        assert!(
+            accounts["chatgpt-subscription/spent"]
+                .get("codexPlanAllowed")
+                .is_none()
+        );
+    }
+
     /// senpi#5768: `pending` is kept through the cache's field-by-field check, and a file an older sibling wrote
     /// without it reads as a real reading.
     #[test]

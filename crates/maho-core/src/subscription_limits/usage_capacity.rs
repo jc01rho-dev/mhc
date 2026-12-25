@@ -122,6 +122,52 @@ mod tests {
         );
     }
 
+    /// senpi#9180: the plan verdict covers a ChatGPT account's own full plan windows, not another provider's record
+    /// nor a separately metered feature.
+    #[test]
+    fn an_allowed_chatgpt_plan_shows_capacity_past_its_full_plan_windows_only() {
+        let now = epoch_ms("2026-12-20T04:00:00.000Z").expect("now");
+        let since = now - 10.0;
+        for (provider, codex_plan_allowed, ids, capacity) in [
+            (
+                "chatgpt-subscription",
+                true,
+                ["codex:primary", "codex:secondary"],
+                true,
+            ),
+            (
+                "chatgpt-subscription",
+                false,
+                ["codex:primary", "codex:secondary"],
+                false,
+            ),
+            (
+                "anthropic-subscription",
+                true,
+                ["codex:primary", "codex:secondary"],
+                false,
+            ),
+            (
+                "chatgpt-subscription",
+                true,
+                ["codex:primary", "codex_other:primary"],
+                false,
+            ),
+        ] {
+            let full = ids.map(|id| window(id, 100.0, Some("2026-12-25T00:00:00.000Z")));
+            let reading = AccountLimits {
+                provider: provider.into(),
+                codex_plan_allowed,
+                ..limits("plan", full.to_vec())
+            };
+            assert_eq!(
+                usage_shows_capacity(&reading, since, now),
+                capacity,
+                "{reading:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_error_or_a_stale_reading_shows_nothing() {
         let now = epoch_ms("2026-12-20T04:00:00.000Z").expect("now");
