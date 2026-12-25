@@ -6,20 +6,23 @@ use std::path::Path;
 use std::sync::Arc;
 
 use maho_ext_api::NotificationType;
+use maho_omo_memory::device_session::account_source::CredentialStore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::collect_host::{IdentityHashConsentFacts, identity_hashes_allowed};
 use crate::runtime::{
-    CHOICE_CANCEL, CHOICE_SEND, FeedbackCommandUi, FeedbackReplay, result_message,
+    CHOICE_CANCEL, CHOICE_SEND, FeedbackCommandUi, FeedbackReplay, cli_access_token, result_message,
 };
 use crate::submit::{
-    SubmitResult, TransmitOptions, feedback_uploads_disabled, is_feedback_idempotency_key,
-    transmit_report,
+    FeedbackSubmitRefusal, SubmitResult, TransmitOptions, feedback_uploads_disabled,
+    is_feedback_idempotency_key, transmit_report,
 };
 
 const SAVED_UNREADABLE: &str =
     "Cannot read this saved report for the current service. Check the retry key.";
+pub(crate) const SAVE_FAILED: &str =
+    "Could not save locally. Check disk space and permissions before submitting again.";
 
 /// One report body and the idempotency key it was built under.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,9 +45,20 @@ fn is_truthy(value: &Value) -> bool {
     }
 }
 
+/// Whether only an account may resend a report that did not go out: the failed send carried one, or
+/// the intake asked for one.
+// SAFETY-DIVERGENCE(packages/omo-senpi/src/components/feedback/runtime.ts): upstream saves only whether the failed send carried a token, so a report refused for want of a sign-in is resent anonymously, and refused again, even after `omo login`; mhc saves that it needs an account.
+pub(crate) fn needs_account(signed_in: bool, result: &SubmitResult) -> bool {
+    signed_in
+        || matches!(
+            result,
+            SubmitResult::Refused(FeedbackSubmitRefusal::SignInRequired)
+        )
+}
+
 /// Save a failed report under `<stateDir>/feedback/<key>.json`, scoped to the service origin and
-/// project cwd it was built for. Returns whether the private file was written; a key
-/// [`retry_pending`] would refuse is not saved.
+/// project cwd it was built for. `signed_in` is whether only an account may resend it. Returns
+/// whether the private file was written; a key [`retry_pending`] would refuse is not saved.
 pub fn save_pending(
     state_dir: &Path,
     pending: &PendingReport,
@@ -80,7 +94,7 @@ pub async fn retry_pending(
     replay: &FeedbackReplay,
     api_origin: &str,
     env: &BTreeMap<String, String>,
-    access_token: Option<String>,
+    credential_store: Option<Arc<dyn CredentialStore>>,
     key: &str,
     ui: &dyn FeedbackCommandUi,
 ) {
@@ -150,13 +164,20 @@ pub async fn retry_pending(
             return;
         }
     }
-    if saved_signed_in && access_token.as_deref().is_none_or(str::is_empty) {
-        ui.notify(
-            &format!("Run omo login first, then /bug retry {key}. Your report stays local."),
-            NotificationType::Warning,
-        );
-        return;
-    }
+    // Only a report that needs an account reads the stored sign-in: the OS store can prompt.
+    let access_token = if saved_signed_in {
+        let (token, _) = cli_access_token(api_origin, env, credential_store).await;
+        if token.as_deref().is_none_or(str::is_empty) {
+            ui.notify(
+                &format!("Run omo login first, then /bug retry {key}. Your report stays local."),
+                NotificationType::Warning,
+            );
+            return;
+        }
+        token
+    } else {
+        None
+    };
     let title = format!(
         "Resend the saved report {}?",
         if saved_signed_in {
@@ -174,16 +195,32 @@ pub async fn retry_pending(
         redact: Arc::clone(&replay.redact),
         state_dir: replay.state_dir.clone(),
         api_origin: api_origin.to_string(),
-        access_token: if saved_signed_in { access_token } else { None },
+        access_token,
         transport: Arc::clone(&replay.transport),
     };
     let result = transmit_report(&transmit, json_body, key, false).await;
     if !matches!(&result, SubmitResult::Sent { .. }) {
+        // A sign-in the intake asks for only now has to reach the saved copy, or the next retry goes
+        // out anonymously again.
+        let signed_in = needs_account(saved_signed_in, &result);
+        let kept = signed_in == saved_signed_in
+            || save_pending(
+                &replay.state_dir,
+                &PendingReport {
+                    json: json_body.to_string(),
+                    key: key.to_string(),
+                },
+                api_origin,
+                signed_in,
+                replay.cwd.as_deref(),
+            );
+        let tail = if kept {
+            format!("Still saved locally. /bug retry {key}")
+        } else {
+            SAVE_FAILED.to_string()
+        };
         ui.notify(
-            &format!(
-                "{} Still saved locally. /bug retry {key}",
-                result_message(&result)
-            ),
+            &format!("{} {tail}", result_message(&result)),
             NotificationType::Error,
         );
         return;

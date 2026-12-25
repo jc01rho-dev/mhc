@@ -23,7 +23,7 @@ use crate::draft::{
     BuildDraftOptions, CollectedSection, FeedbackDestination, FeedbackDraft, FeedbackDraftSection,
     FeedbackKind, FeedbackSectionId, UploadRedactor, build_draft, byte_length,
 };
-use crate::pending::{PendingReport, retry_pending, save_pending};
+use crate::pending::{PendingReport, SAVE_FAILED, needs_account, retry_pending, save_pending};
 use crate::submit::{
     FeedbackSubmitRefusal, ReportClient, ReportTransport, ServiceRefusal, SubmitCapture,
     SubmitOptions, SubmitResult, feedback_uploads_disabled, submit_report,
@@ -500,8 +500,7 @@ pub async fn run_feedback_command<P, PF, S, SF>(
 {
     let api = crate::submit::feedback_service_origin(env);
     if let Some(key) = retry_key(args) {
-        let (token, _) = cli_access_token(&api, env, credential_store).await;
-        retry_pending(&replay, &api, env, token, key, ui).await;
+        retry_pending(&replay, &api, env, credential_store, key, ui).await;
         return;
     }
     let prepared = match prepare().await {
@@ -597,14 +596,13 @@ pub async fn run_feedback_command<P, PF, S, SF>(
             &replay.state_dir,
             &pending,
             &api,
-            signed_in,
+            needs_account(signed_in, &result),
             replay.cwd.as_deref(),
         );
         let tail = if saved {
             format!("Saved locally. Retry with /bug retry {}", pending.key)
         } else {
-            "Could not save locally. Check disk space and permissions before submitting again."
-                .to_string()
+            SAVE_FAILED.to_string()
         };
         ui.notify(
             &format!("{} {tail}", result_message(&result)),
@@ -699,8 +697,15 @@ mod tests {
     use super::*;
     use crate::draft::Redaction;
     use crate::submit::{TransportFuture, TransportRequest, TransportResponse};
+    use maho_omo_memory::device_session::account_source::AccountFuture;
     use serde_json::json;
     use std::collections::VecDeque;
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn redactor() -> UploadRedactor {
         Arc::new(|text: &str| Redaction {
@@ -860,6 +865,7 @@ mod tests {
     struct ScriptedUi {
         inputs: Mutex<VecDeque<Option<String>>>,
         selects: Mutex<VecDeque<Option<String>>>,
+        prompts: Mutex<Vec<String>>,
         notices: Mutex<Vec<(String, NotificationType)>>,
     }
 
@@ -874,6 +880,7 @@ mod tests {
             Self {
                 inputs: Mutex::new(own(inputs)),
                 selects: Mutex::new(own(selects)),
+                prompts: Mutex::default(),
                 notices: Mutex::default(),
             }
         }
@@ -889,7 +896,8 @@ mod tests {
                 .flatten();
             Box::pin(async move { next })
         }
-        fn select<'a>(&'a self, _: &'a str, _: &'a [String]) -> UiFuture<'a, Option<String>> {
+        fn select<'a>(&'a self, title: &'a str, _: &'a [String]) -> UiFuture<'a, Option<String>> {
+            lock(&self.prompts).push(title.to_string());
             let next = self
                 .selects
                 .lock()
@@ -1049,104 +1057,228 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// One `/bug` send that fails, then `/bug retry <key>` against an intake that accepts it.
-    async fn assert_failed_send_is_saved_and_replayed(
-        failure: Result<TransportResponse, String>,
-        says: &str,
-    ) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let env = BTreeMap::from([
-            (
-                "OMO_SERVICE_API_URL".to_string(),
-                "https://api.omo.dev".to_string(),
-            ),
-            ("DO_NOT_TRACK".to_string(), "1".to_string()),
-            (
-                "HOME".to_string(),
-                dir.path().to_string_lossy().into_owned(),
-            ),
-            (
-                "MAHO_CODING_AGENT_DIR".to_string(),
-                dir.path().to_string_lossy().into_owned(),
-            ),
-        ]);
-        let requests: Arc<Mutex<Vec<TransportRequest>>> = Arc::default();
-        let first_answer = Arc::new(Mutex::new(Some(failure)));
-        let log = Arc::clone(&requests);
-        let transport: ReportTransport =
-            Arc::new(move |request: TransportRequest| -> TransportFuture {
-                log.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(request);
-                let answer = first_answer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                    .unwrap_or_else(|| {
+    /// A sign-in nothing may ask for.
+    struct UnreadStore;
+
+    impl CredentialStore for UnreadStore {
+        fn read(&self) -> AccountFuture<'_, Option<Value>> {
+            panic!("must not read the stored sign-in")
+        }
+        fn write(&self, _: Value) -> AccountFuture<'_, ()> {
+            panic!("must not write the stored sign-in")
+        }
+        fn clear(&self) -> AccountFuture<'_, ()> {
+            panic!("must not clear the stored sign-in")
+        }
+    }
+
+    fn signed_out() -> FixedStore {
+        FixedStore(Ok(None))
+    }
+
+    fn sign_in(token: &str, expires_at: &str) -> FixedStore {
+        FixedStore(Ok(Some(
+            json!({"accessToken": token, "accessTokenExpiresAt": expires_at}),
+        )))
+    }
+
+    fn signed_in_with(token: &str) -> FixedStore {
+        sign_in(token, "2999-01-01T00:00:00Z")
+    }
+
+    type Answer = Result<TransportResponse, String>;
+
+    fn refused(status: u16, code: &str) -> Answer {
+        Ok(TransportResponse {
+            status,
+            body: format!(r#"{{"error":{{"code":"{code}"}}}}"#),
+        })
+    }
+
+    fn header<'a>(request: &'a TransportRequest, name: &str) -> Option<&'a str> {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// What one `/bug` asked and told the person.
+    #[derive(Debug, PartialEq)]
+    struct Told {
+        prompts: Vec<String>,
+        notices: Vec<(String, NotificationType)>,
+    }
+
+    impl Told {
+        /// The command stopped with one notice, before asking anything.
+        fn stopped(message: &str, kind: NotificationType) -> Self {
+            Self {
+                prompts: Vec::new(),
+                notices: vec![(message.to_string(), kind)],
+            }
+        }
+    }
+
+    /// `/bug` over one state dir: the intake gives `answers` in order, then accepts every report.
+    struct Reporter {
+        root: tempfile::TempDir,
+        env: BTreeMap<String, String>,
+        cwd: String,
+        requests: Arc<Mutex<Vec<TransportRequest>>>,
+        transport: ReportTransport,
+        core: Arc<FeedbackCore>,
+    }
+
+    impl Reporter {
+        fn new(answers: Vec<Answer>) -> Self {
+            Self::with_env(&[("DO_NOT_TRACK", "1")], answers)
+        }
+
+        fn with_env(extra: &[(&str, &str)], answers: Vec<Answer>) -> Self {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().to_string_lossy().into_owned();
+            let mut env = intake_env();
+            env.insert("HOME".to_string(), home.clone());
+            env.insert("MAHO_CODING_AGENT_DIR".to_string(), home);
+            env.extend(
+                extra
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+            );
+            let requests: Arc<Mutex<Vec<TransportRequest>>> = Arc::default();
+            let log = Arc::clone(&requests);
+            let answers = Mutex::new(VecDeque::from(answers));
+            let transport: ReportTransport =
+                Arc::new(move |request: TransportRequest| -> TransportFuture {
+                    lock(&log).push(request);
+                    let answer = lock(&answers).pop_front().unwrap_or_else(|| {
                         Ok(TransportResponse {
                             status: 201,
                             body: r#"{"id":"rep_1"}"#.to_string(),
                         })
                     });
-                Box::pin(async move { answer })
-            });
-        let state = dir.path().to_path_buf();
-        let core = Arc::new(FeedbackCore::new(FeedbackCoreConfig {
-            env: env.clone(),
-            now: Arc::new(Utc::now),
-            omo_version: "1.0.0".into(),
-            maho_version: "2.0.0".into(),
-            channel: "latest".into(),
-            state_dir: Arc::new(move || state.clone()),
-            api_origin: Arc::new(|| "https://api.omo.dev".into()),
-            transport: Arc::clone(&transport),
-            logger: None,
-        }));
-        let redact = redactor();
-        let replay = FeedbackReplay {
-            state_dir: dir.path().to_path_buf(),
-            redact: Arc::clone(&redact),
-            transport: Arc::clone(&transport),
-            cwd: Some("/tmp/project".into()),
-        };
+                    Box::pin(async move { answer })
+                });
+            let state = root.path().to_path_buf();
+            let core = Arc::new(FeedbackCore::new(FeedbackCoreConfig {
+                env: env.clone(),
+                now: Arc::new(Utc::now),
+                omo_version: "1.0.0".into(),
+                maho_version: "2.0.0".into(),
+                channel: "latest".into(),
+                state_dir: Arc::new(move || state.clone()),
+                api_origin: Arc::new(|| "https://api.omo.dev".into()),
+                transport: Arc::clone(&transport),
+                logger: None,
+            }));
+            let cwd = root.path().join("project").to_string_lossy().into_owned();
+            Self {
+                root,
+                env,
+                cwd,
+                requests,
+                transport,
+                core,
+            }
+        }
 
-        let ui = ScriptedUi::new(&[Some("it broke")], &[Some(CHOICE_SEND)]);
-        let prepare_core = Arc::clone(&core);
-        let prepare_redact = Arc::clone(&redact);
-        let submit_core = Arc::clone(&core);
-        let submit_redact = Arc::clone(&redact);
-        run_feedback_command(
-            FeedbackKind::Bug,
-            "",
-            &ui,
-            &env,
-            Some(Arc::new(FixedStore(Ok(None)))),
-            replay.clone(),
-            move || async move { Ok(prepare_core.prepare(None, &json!({}), &prepare_redact)) },
-            move |input, capture| async move {
-                submit_core
-                    .submit(&input, &submit_redact, Some(capture))
-                    .await
-            },
-        )
-        .await;
+        /// Runs `/bug <args>` with `stored` as the sign-in and `choice` as the answer to its prompt.
+        async fn bug(
+            &self,
+            args: &str,
+            stored: impl CredentialStore + 'static,
+            choice: Option<&str>,
+        ) -> Told {
+            let ui = ScriptedUi::new(&[Some("it broke")], &[choice]);
+            let replay = FeedbackReplay {
+                state_dir: self.root.path().to_path_buf(),
+                redact: redactor(),
+                transport: Arc::clone(&self.transport),
+                cwd: Some(self.cwd.clone()),
+            };
+            let session = FeedbackSession {
+                cwd: Some(self.cwd.clone()),
+                session_id: Some("ses_1".into()),
+                ..Default::default()
+            };
+            let prepare_core = Arc::clone(&self.core);
+            let prepare_redact = redactor();
+            let submit_core = Arc::clone(&self.core);
+            let submit_redact = redactor();
+            run_feedback_command(
+                FeedbackKind::Bug,
+                args,
+                &ui,
+                &self.env,
+                Some(Arc::new(stored)),
+                replay,
+                move || async move {
+                    Ok(prepare_core.prepare(Some(session), &json!({}), &prepare_redact))
+                },
+                move |input, capture| async move {
+                    submit_core
+                        .submit(&input, &submit_redact, Some(capture))
+                        .await
+                },
+            )
+            .await;
+            Told {
+                prompts: lock(&ui.prompts).clone(),
+                notices: lock(&ui.notices).clone(),
+            }
+        }
 
-        let (key, first_body) = {
-            let recorded = requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(recorded.len(), 1);
-            let key = recorded[0]
-                .headers
-                .iter()
-                .find(|(name, _)| name == "idempotency-key")
+        /// Sends one anonymous report the intake refuses for now, and returns the key it is saved under.
+        async fn save_anonymous_report(&self) -> String {
+            self.bug("", signed_out(), Some(CHOICE_SEND)).await;
+            self.key()
+        }
+
+        fn requests(&self) -> Vec<TransportRequest> {
+            lock(&self.requests).clone()
+        }
+
+        /// The idempotency key of the first send.
+        fn key(&self) -> String {
+            header(&self.requests()[0], "idempotency-key")
                 .expect("idempotency key")
-                .1
-                .clone();
-            (key, recorded[0].body.clone())
-        };
-        let path = dir.path().join("feedback").join(format!("{key}.json"));
-        assert!(path.exists());
+                .to_string()
+        }
+
+        /// Every file under `<state dir>/feedback`, by name.
+        fn saved(&self) -> BTreeMap<String, String> {
+            let Ok(entries) = std::fs::read_dir(self.root.path().join("feedback")) else {
+                return BTreeMap::new();
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry.expect("entry");
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(entry.path()).expect("saved report"),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// One `/bug` send that fails, then `/bug retry <key>` against an intake that accepts it. A report
+    /// that needs an account waits for a sign-in; any other goes out anonymously without reading one.
+    async fn assert_failed_send_is_saved_and_replayed(
+        stored: FixedStore,
+        failure: Answer,
+        says: &str,
+        with_account: bool,
+    ) {
+        let reporter = Reporter::new(vec![failure]);
+        let failed = reporter.bug("", stored, Some(CHOICE_SEND)).await;
+
+        assert_eq!(reporter.requests().len(), 1);
+        let key = reporter.key();
+        let first_body = reporter.requests()[0].body.clone();
+        let saved = reporter.saved();
+        assert_eq!(saved.len(), 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1157,103 +1289,169 @@ mod tests {
                     .mode()
                     & 0o777
             };
-            assert_eq!(mode(&path), 0o600);
-            assert_eq!(mode(&dir.path().join("feedback")), 0o700);
+            let dir = reporter.root.path().join("feedback");
+            assert_eq!(mode(&dir.join(format!("{key}.json"))), 0o600);
+            assert_eq!(mode(&dir), 0o700);
         }
         let pending: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved report"))
-                .expect("saved report json");
+            serde_json::from_str(&saved[&format!("{key}.json")]).expect("saved report json");
         assert_eq!(pending["key"].as_str(), Some(key.as_str()));
         assert_eq!(pending["json"].as_str(), Some(first_body.as_str()));
-        assert_eq!(pending["signedIn"].as_bool(), Some(false));
+        assert_eq!(pending["signedIn"].as_bool(), Some(with_account));
         assert_eq!(pending["origin"].as_str().expect("origin").len(), 64);
         assert_eq!(pending["project"].as_str().expect("project").len(), 64);
-        {
-            let notices = ui
-                .notices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let notice = &notices.last().expect("notice").0;
-            assert!(notice.starts_with(says), "{notice}");
-            assert!(notice.contains(&format!("/bug retry {key}")));
-        }
+        let notice = &failed.notices.last().expect("notice").0;
+        assert!(notice.starts_with(says), "{notice}");
+        assert!(notice.contains(&format!("/bug retry {key}")));
 
-        let retry_ui = ScriptedUi::new(&[], &[Some(CHOICE_SEND)]);
-        let retry_args = format!("retry {key}");
-        let prepare_core = Arc::clone(&core);
-        let prepare_redact = Arc::clone(&redact);
-        let submit_core = Arc::clone(&core);
-        let submit_redact = Arc::clone(&redact);
-        run_feedback_command(
-            FeedbackKind::Bug,
-            &retry_args,
-            &retry_ui,
-            &env,
-            Some(Arc::new(FixedStore(Ok(None)))),
-            replay,
-            move || async move { Ok(prepare_core.prepare(None, &json!({}), &prepare_redact)) },
-            move |input, capture| async move {
-                submit_core
-                    .submit(&input, &submit_redact, Some(capture))
-                    .await
-            },
-        )
-        .await;
+        let retry = format!("retry {key}");
+        let (resent, prompt) = if with_account {
+            let told = reporter.bug(&retry, signed_out(), Some(CHOICE_SEND)).await;
+            assert_eq!(
+                told,
+                Told::stopped(
+                    &format!(
+                        "Run omo login first, then /bug retry {key}. Your report stays local."
+                    ),
+                    NotificationType::Warning
+                )
+            );
+            assert_eq!(reporter.requests().len(), 1);
+            assert_eq!(reporter.saved(), saved);
+            (
+                reporter
+                    .bug(&retry, signed_in_with("tok_now"), Some(CHOICE_SEND))
+                    .await,
+                "Resend the saved report with your current account?",
+            )
+        } else {
+            (
+                reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await,
+                "Resend the saved report anonymously?",
+            )
+        };
 
-        let recorded = requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[1].body, first_body);
-        assert!(
-            recorded[1]
-                .headers
-                .contains(&("idempotency-key".to_string(), key.clone()))
-        );
-        drop(recorded);
-        assert!(!path.exists());
-        assert_eq!(core.draft_count(), 1);
-        let notices = retry_ui
-            .notices
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = reporter.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].body, first_body);
+        assert_eq!(header(&requests[1], "idempotency-key"), Some(key.as_str()));
         assert_eq!(
-            notices,
-            [(
-                "Thanks. Your report was sent (rep_1).".to_string(),
-                NotificationType::Info
-            )]
+            header(&requests[1], "authorization"),
+            with_account.then_some("Bearer tok_now")
+        );
+        assert!(reporter.saved().is_empty());
+        assert_eq!(reporter.core.draft_count(), 1);
+        assert_eq!(
+            resent,
+            Told {
+                prompts: vec![prompt.to_string()],
+                notices: vec![(
+                    "Thanks. Your report was sent (rep_1).".to_string(),
+                    NotificationType::Info
+                )],
+            }
         );
     }
 
     #[tokio::test]
     async fn a_failed_report_is_saved_and_retried_with_the_same_body_and_key() {
-        let refused = |status: u16, code: &str| {
-            Ok(TransportResponse {
-                status,
-                body: format!(r#"{{"error":{{"code":"{code}"}}}}"#),
-            })
-        };
-        for (failure, says) in [
+        let login = "Sign in to send a report: run omo login";
+        let disabled = "Anonymous reports are temporarily disabled. Try again later.";
+        for (stored, failure, says, with_account) in [
+            (signed_out(), refused(401, "unauthorized"), login, true),
+            (signed_out(), refused(403, "unauthorized"), login, true),
             (
+                sign_in("tok_then", "2000-01-01T00:00:00Z"),
                 refused(401, "unauthorized"),
-                "Sign in to send a report: run omo login",
+                login,
+                true,
             ),
             (
-                refused(403, "unauthorized"),
-                "Sign in to send a report: run omo login",
-            ),
-            (
+                signed_in_with("tok_then"),
                 refused(503, "reports_disabled"),
-                "Anonymous reports are temporarily disabled. Try again later.",
+                disabled,
+                true,
             ),
             (
+                signed_out(),
+                refused(503, "reports_disabled"),
+                disabled,
+                false,
+            ),
+            (
+                signed_out(),
                 Err("connection refused".to_string()),
                 "The report could not be sent right now. Check your connection and try again.",
+                false,
             ),
         ] {
-            assert_failed_send_is_saved_and_replayed(failure, says).await;
+            assert_failed_send_is_saved_and_replayed(stored, failure, says, with_account).await;
         }
+    }
+
+    /// The intake can start asking for a sign-in after a report was saved as anonymous.
+    #[tokio::test]
+    async fn an_anonymous_retry_told_to_sign_in_goes_out_with_the_account_next_time() {
+        let reporter = Reporter::new(vec![
+            refused(503, "reports_disabled"),
+            refused(403, "anonymous_closed"),
+        ]);
+        let key = reporter.save_anonymous_report().await;
+        let retry = format!("retry {key}");
+
+        let told = reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await;
+        assert_eq!(
+            told.notices,
+            [(
+                format!(
+                    "Sign in to send a report: run omo login Still saved locally. /bug retry {key}"
+                ),
+                NotificationType::Error
+            )]
+        );
+        reporter
+            .bug(&retry, signed_in_with("tok_now"), Some(CHOICE_SEND))
+            .await;
+
+        let requests = reporter.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(header(&requests[1], "authorization"), None);
+        assert_eq!(
+            header(&requests[2], "authorization"),
+            Some("Bearer tok_now")
+        );
+        assert_eq!(requests[2].body, requests[0].body);
+        assert_eq!(header(&requests[2], "idempotency-key"), Some(key.as_str()));
+        assert!(reporter.saved().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_cannot_update_the_saved_report_never_calls_it_saved() {
+        let mut reporter = Reporter::new(vec![
+            refused(503, "reports_disabled"),
+            refused(403, "anonymous_closed"),
+        ]);
+        let key = reporter.save_anonymous_report().await;
+        // While the resend is in flight, a plain file takes the place of the directory.
+        let feedback = reporter.root.path().join("feedback");
+        let moved = reporter.root.path().join("moved");
+        let intake = Arc::clone(&reporter.transport);
+        reporter.transport = Arc::new(move |request: TransportRequest| -> TransportFuture {
+            std::fs::rename(&feedback, &moved).expect("move the directory away");
+            std::fs::write(&feedback, "").expect("block the directory");
+            intake(request)
+        });
+
+        let told = reporter
+            .bug(&format!("retry {key}"), UnreadStore, Some(CHOICE_SEND))
+            .await;
+        assert_eq!(
+            told.notices,
+            [(
+                format!("Sign in to send a report: run omo login {SAVE_FAILED}"),
+                NotificationType::Error
+            )]
+        );
     }
 
     #[tokio::test]
