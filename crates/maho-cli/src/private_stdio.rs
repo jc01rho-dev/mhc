@@ -13,7 +13,7 @@
 //! duplicates the std handle as a fresh inheritable handle for exactly the child being spawned.
 //!
 //! The one OS call this needs lives in `maho_tool_child::std_handles` (a crate whose lint table allows
-//! its Windows FFI); this crate forbids unsafe code and only calls the safe wrapper.
+//! its Windows FFI); this crate denies unsafe code here and only calls the safe wrapper.
 
 /// Clears the inherit flag on this process's std handles (a no-op off Windows, where `O_CLOEXEC`
 /// already gives this). Every handle is attempted; the first failure is returned.

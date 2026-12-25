@@ -21,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Crates whose [lints] tables restate the workspace set with unsafe_code relaxed to "deny".
 RESTATING = [
+    "crates/maho-cli/Cargo.toml",
     "crates/maho-tools/Cargo.toml",
     "crates/maho-tool-child/Cargo.toml",
     "crates/maho-support/Cargo.toml",
