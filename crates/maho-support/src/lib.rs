@@ -2,7 +2,7 @@
 //!
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
 //! process-wide log hook and a safe PATH lookup, plus a few string helpers. Behind the `http`
-//! feature, [`http`] builds the HTTPS clients that trust the system certificates.
+//! feature, `http` builds the HTTPS clients that trust the system certificates.
 
 pub mod atomic;
 pub mod git_env;
