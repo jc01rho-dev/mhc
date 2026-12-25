@@ -66,7 +66,7 @@ git-bash flag — there are no aliases. The staged manifest declares the sibling
 | `pinCommit` / `pinSenpi` | the pins that stay unchanged |
 | `versions` | `omoSenpi` 5.1.20 / `sharedSkills` 0.1.0, recorded into the staged manifest in latest mode |
 | `precedence` | `packages/omo-senpi/skills` over `packages/shared-skills/skills` |
-| `selection` | the 29 latest skill names staged in latest mode (= `targetNames`) |
+| `selection` | the 30 latest skill names staged in latest mode (= `targetNames`) |
 | `retired` | `start-work` |
 | `poolDocs` | pool-root docs carried but not staged as skills |
 | `skills` | per skill, the exact file list with `path`/`bytes`/`sha256`/upstream `source` |
