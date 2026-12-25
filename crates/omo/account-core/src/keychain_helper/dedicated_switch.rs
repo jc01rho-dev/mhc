@@ -8,7 +8,10 @@
 
 use super::access::HelperAccess;
 use super::client::{HelperCall, HelperError, HelperLease, HelperReply, HelperStore, HelperVerb};
-use super::dedicated_store::{DedicatedStoreState, dedicated_store_refusal};
+use super::dedicated_store::{
+    DedicatedStoreState, account_home_directory, dedicated_store_refusal,
+    dedicated_store_unreadable,
+};
 
 /// What a switch needs: the ready helper, the account, the session lock and the current store state.
 pub struct StoreSwitchDeps {
@@ -64,7 +67,18 @@ impl std::fmt::Display for StoreSwitchError {
 
 impl std::error::Error for StoreSwitchError {}
 
-const LOGIN_LOCKED: &str = "The login keychain is locked, so the sign-in cannot be moved back and nothing was changed. Sign in at this Mac's screen (or unlock the login keychain) and run omo account store disable again, or run omo logout and then omo account store disable --discard.";
+/// A user who never signed in at the screen may have no login keychain at all. Both failures leave
+/// OmO's store active (#17315).
+fn login_copy_failure(locked: bool) -> StoreSwitchError {
+    let problem = if locked {
+        "locked"
+    } else {
+        "missing or unwritable"
+    };
+    StoreSwitchError(format!(
+        "The login keychain is {problem}, so nothing was changed. OmO's own keychain stays active. Sign in at this Mac's screen to set up or unlock the login keychain and retry omo account store disable, or run omo logout then omo account store disable --discard."
+    ))
+}
 
 fn error_name(error: Option<HelperError>) -> &'static str {
     match error {
@@ -83,13 +97,12 @@ fn error_name(error: Option<HelperError>) -> &'static str {
 
 fn refused(reply: &HelperReply, step: &str) -> StoreSwitchError {
     StoreSwitchError(
-        dedicated_store_refusal(reply, &super::dedicated_store::account_home_directory())
-            .unwrap_or_else(|| {
-                format!(
-                    "OmO's keychain helper could not {step} ({}).",
-                    error_name(reply.error)
-                )
-            }),
+        dedicated_store_refusal(reply, &account_home_directory()).unwrap_or_else(|| {
+            format!(
+                "OmO's keychain helper could not {step} ({}).",
+                error_name(reply.error)
+            )
+        }),
     )
 }
 
@@ -132,10 +145,14 @@ impl<'a> StoreSwitch<'a> {
                 .with_value(value)
                 .with_store(to),
         )?;
-        if written.error == Some(HelperError::Locked) && to == HelperStore::Login {
-            return Err(StoreSwitchError(LOGIN_LOCKED.to_string()));
-        }
         if written.ok != Some(true) {
+            if to == HelperStore::Login
+                && dedicated_store_refusal(&written, &account_home_directory()).is_none()
+            {
+                return Err(login_copy_failure(
+                    written.error == Some(HelperError::Locked),
+                ));
+            }
             return Err(refused(&written, step));
         }
         let back =
@@ -148,9 +165,19 @@ impl<'a> StoreSwitch<'a> {
         Ok(())
     }
 
+    /// A store this user cannot read is never created over, copied from or erased (#17315).
+    fn readable(&self) -> Result<DedicatedStoreState, StoreSwitchError> {
+        match (self.deps.state)() {
+            DedicatedStoreState::Unreadable => Err(StoreSwitchError(dedicated_store_unreadable(
+                &account_home_directory(),
+            ))),
+            state => Ok(state),
+        }
+    }
+
     /// Enables OmO's own keychain: create, copy the login sign-in in, then activate.
     pub fn enable(&self) -> Result<EnableOutcome, StoreSwitchError> {
-        let was_active = (self.deps.state)() == DedicatedStoreState::Active;
+        let was_active = self.readable()? == DedicatedStoreState::Active;
         let created = self
             .ok(
                 HelperCall::new(HelperVerb::StoreCreate, &self.deps.account)
@@ -224,7 +251,7 @@ impl<'a> StoreSwitch<'a> {
 
     /// Disables OmO's own keychain: copy the sign-in back, deactivate, remove, erase.
     pub fn disable(&self, discard: bool) -> Result<DisableOutcome, StoreSwitchError> {
-        let state = (self.deps.state)();
+        let state = self.readable()?;
         if state == DedicatedStoreState::Absent {
             return Ok(DisableOutcome {
                 moved: DisableMoved::None,
