@@ -23,6 +23,8 @@ pub struct QuestionRequest {
     pub questions: Vec<Question>,
     pub wait_for_answer: bool,
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub required: bool,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
@@ -367,6 +369,7 @@ mod parity_tests {
             questions: vec![],
             wait_for_answer: false,
             timeout_ms: 0,
+            required: false,
         };
         let state = AskUserQuestionState::new(request);
         assert_eq!(state.active_question().id, "");
@@ -386,6 +389,7 @@ mod parity_tests {
             }],
             wait_for_answer: false,
             timeout_ms: 0,
+            required: false,
         };
         let mut state = AskUserQuestionState::new(request);
         state.jump_to_question_index(f64::INFINITY);

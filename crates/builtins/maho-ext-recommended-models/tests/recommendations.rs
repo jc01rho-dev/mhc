@@ -118,6 +118,7 @@ fn shipped_list_order_levels_and_no_gateway_providers() {
     assert_eq!(
         RECOMMENDED_DEFAULT_MODELS,
         [
+            ("claude-opus-5-6", ThinkingLevel::Medium),
             ("claude-opus-5-5", ThinkingLevel::Medium),
             ("claude-fable-5-2", ThinkingLevel::Xhigh),
             ("kimi-k3.1-pro", ThinkingLevel::Max),
@@ -132,6 +133,27 @@ fn shipped_list_order_levels_and_no_gateway_providers() {
         assert!(!ranked_providers(id).contains(&"opengateway"));
         assert!(!ranked_providers(id).contains(&"openrouter"));
     }
+}
+
+#[test]
+// Upstream recommended-models/index.ts (senpi v2026.12.24-2): Opus 5.6 leads at medium.
+fn opus_56_is_the_first_recommendation_at_medium() {
+    assert_eq!(
+        RECOMMENDED_DEFAULT_MODELS.first().copied(),
+        Some(("claude-opus-5-6", ThinkingLevel::Medium))
+    );
+    let available = [
+        model("claude-opus-5-5", "anthropic"),
+        model("claude-opus-5-6", "anthropic-subscription"),
+    ];
+    assert_eq!(
+        pick(&available, None),
+        Some((
+            "claude-opus-5-6".into(),
+            "anthropic-subscription".into(),
+            ThinkingLevel::Medium
+        ))
+    );
 }
 
 #[test]

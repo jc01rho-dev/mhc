@@ -290,6 +290,19 @@ pub fn plan_facts_mutation(
         .map_err(MutationPlanError::Git)?
         .ok_or(MutationPlanError::NoHead)?;
 
+    // Swap debris is settled before the pre-state is captured, so a restored target is captured as
+    // restored; the dirty check stays after the capture, where it also catches an edit that lands while
+    // the capture runs.
+    match repo.status_after_swap_recovery() {
+        Ok(_) => {}
+        Err(GitError::StrandedWorktreeSwap(stranded)) => {
+            return Err(MutationPlanError::ParentDirty(
+                FactsPlanParentDirtyError::new(stranded.to_string()),
+            ));
+        }
+        Err(error) => return Err(MutationPlanError::Git(error)),
+    }
+
     let routing = with_live_ledgers(
         repo,
         plan_facts_routing(&repo.dir, &batch.records, people, on_alias_tie)?,

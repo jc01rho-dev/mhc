@@ -58,7 +58,7 @@ fn typed_message_format_drops_unanswered_line() {
             Some(QuestionResolvedBy::TypedMessage),
         )
         .expect("typed message settles");
-    let text = format_result_text(&response, &request.questions);
+    let text = format_result_text(&response, &request.questions, false);
     assert!(
         text.starts_with("The user answered with a message: ship it"),
         "typed body: {text}"
