@@ -372,10 +372,10 @@ fn given_a_curated_child_when_the_session_is_constructed_then_its_allowlist_neve
     );
 
     let unrestricted = curated_tools_for(None);
-    for name in ["read", "bash", "grep", "task_send"] {
+    for name in ["read", "bash", "grep", "task_send", "x_search"] {
         assert!(unrestricted.iter().any(|tool| tool == name), "{name}");
     }
-    for name in ["eval", "write", "edit", "x_search"] {
+    for name in ["eval", "write", "edit"] {
         assert!(!unrestricted.iter().any(|tool| tool == name), "{name}");
     }
 }
