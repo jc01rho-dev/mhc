@@ -396,7 +396,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_reference_file::OwnedFileReference;
+    use crate::config_reference_file::{OwnedFileReference, file_reference_value};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -447,6 +447,7 @@ mod tests {
         assert_eq!(projected.key.as_deref(), Some("work-key"));
     }
 
+    /// Refuses with the field and file it was asked to read, as the production readers do.
     fn reader(
         outcome: Result<&'static str, ConfigReferenceReason>,
     ) -> (
@@ -460,7 +461,11 @@ mod tests {
             let outcome = match outcome {
                 Ok(text) => Ok(text.to_owned()),
                 Err(reason) => Err(ConfigReferenceReadError::Reference(
-                    ConfigReferenceError::new("read.field", json!({ "$file": "ignored" }), reason),
+                    ConfigReferenceError::new(
+                        input.field,
+                        file_reference_value(&input.file),
+                        reason,
+                    ),
                 )),
             };
             Box::pin(async move { outcome })
