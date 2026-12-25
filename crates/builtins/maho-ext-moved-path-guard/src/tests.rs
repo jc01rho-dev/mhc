@@ -245,9 +245,17 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
             let reason = fixture.bash(&guard, format!("cat {path}")).await;
             assert_eq!(reason.is_some(), moved, "{path}: {reason:?}");
         }
-        let other = fixture
-            .bash(&guard, "cat //server/share/x".to_owned())
-            .await;
-        assert_eq!(other, None);
+        for command in [
+            r#"powershell -c "Get-Content \\localhost\share\x""#,
+            r#"cmd /c "type \\.\C:\Users\alice\.t3\userdata\db""#,
+            r#"python -c "read(r'\\server\C$\x')""#,
+        ] {
+            let reason = fixture.bash(&guard, command.to_owned()).await;
+            assert_eq!(reason.is_some(), moved, "{command}: {reason:?}");
+        }
+        for command in ["cat //server/share/x", r"grep '\\s*\\w' notes"] {
+            let other = fixture.bash(&guard, command.to_owned()).await;
+            assert_eq!(other, None, "{command}");
+        }
     }
 }

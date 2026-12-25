@@ -75,7 +75,23 @@ fn drive_path(text: &[char]) -> bool {
     matches!(text, [letter, ':', '\\' | '/', ..] if letter.is_ascii_alphabetic())
 }
 
-fn anchored_path(word: &str, home: &str) -> Option<PathBuf> {
+/// Whether `text` starts like a UNC or device path: two backslashes, a server name or `?` or `.`, and a
+/// separator. A doubled backslash of a regular expression (`\\s*`) is none of these.
+fn unc_start(text: &[char]) -> bool {
+    let ['\\', '\\', rest @ ..] = text else {
+        return false;
+    };
+    let name = rest
+        .iter()
+        .take_while(|letter| letter.is_alphanumeric() || "-._@?".contains(**letter))
+        .count();
+    name > 0 && matches!(rest.get(name), Some('\\' | '/'))
+}
+
+fn anchored_path(word: &str, home: &str, windows: bool) -> Option<PathBuf> {
+    if windows && unc_start(&word.chars().collect::<Vec<_>>()) {
+        return Some(PathBuf::from(word));
+    }
     for anchor in HOME_ANCHORS {
         if word == anchor {
             return Some(PathBuf::from(home));
@@ -102,8 +118,13 @@ fn starts_with(text: &[char], prefix: &str) -> bool {
 }
 
 /// The length of the anchor `text` starts with: `/`, a drive, or a home spelling followed by a separator,
-/// quote or the end.
-fn anchor_length(text: &[char]) -> Option<usize> {
+/// quote or the end, and on Windows the `\\` of a UNC or device path.
+// SAFETY-DIVERGENCE(senpi moved-path-guard/command-paths.ts): a backslash UNC or device path inside a longer
+// quoted string is no anchored path; mhc anchors it on Windows, where the inner shell reads it.
+fn anchor_length(text: &[char], windows: bool) -> Option<usize> {
+    if windows && unc_start(text) {
+        return Some(2);
+    }
     for anchor in HOME_ANCHORS {
         let length = anchor.chars().count();
         if starts_with(text, anchor)
@@ -119,7 +140,7 @@ fn anchor_length(text: &[char]) -> Option<usize> {
 }
 
 /// Where the anchor starts and how long it is, past clustered short flags (`-C/path`) or an `@` reference.
-fn anchor_after_flags(text: &[char]) -> Option<(usize, usize)> {
+fn anchor_after_flags(text: &[char], windows: bool) -> Option<(usize, usize)> {
     let skips: Vec<usize> = match text.first() {
         Some('-') => {
             let letters = text[1..]
@@ -134,13 +155,13 @@ fn anchor_after_flags(text: &[char]) -> Option<(usize, usize)> {
     skips
         .into_iter()
         .chain([0])
-        .find_map(|skip| anchor_length(&text[skip..]).map(|length| (skip, length)))
+        .find_map(|skip| anchor_length(&text[skip..], windows).map(|length| (skip, length)))
 }
 
 /// Every anchored path anywhere in the text (inline code, flag values, quote-concatenated words): it starts
 /// after a shell or quote boundary and runs to the next shell metacharacter. Quotes inside it are dropped, as
 /// the shell drops them.
-fn embedded_paths(text: &str, home: &str) -> Vec<PathBuf> {
+fn embedded_paths(text: &str, home: &str, windows: bool) -> Vec<PathBuf> {
     let letters = text.chars().collect::<Vec<_>>();
     let mut paths = Vec::new();
     let mut at = 0;
@@ -149,7 +170,7 @@ fn embedded_paths(text: &str, home: &str) -> Vec<PathBuf> {
             || letters[at - 1].is_whitespace()
             || "\"'`=(),;|&<>:[{".contains(letters[at - 1]);
         let Some((skip, length)) = bounded
-            .then(|| anchor_after_flags(&letters[at..]))
+            .then(|| anchor_after_flags(&letters[at..], windows))
             .flatten()
         else {
             at += 1;
@@ -167,7 +188,7 @@ fn embedded_paths(text: &str, home: &str) -> Vec<PathBuf> {
             .iter()
             .filter(|letter| !matches!(letter, '"' | '\''))
             .collect::<String>();
-        paths.extend(anchored_path(&word, home));
+        paths.extend(anchored_path(&word, home, windows));
         at = end;
     }
     paths
@@ -234,7 +255,7 @@ fn segments(command: &str) -> Vec<String> {
 }
 
 /// The working directory a leading `cd`/`pushd` moves to, from `cwd`.
-fn cd_target(segment: &str, cwd: &Path, home: &str) -> Option<PathBuf> {
+fn cd_target(segment: &str, cwd: &Path, home: &str, windows: bool) -> Option<PathBuf> {
     let (verb, target) = segment.trim().split_once(char::is_whitespace)?;
     if !["cd", "pushd", "Set-Location", "sl"].contains(&verb) {
         return None;
@@ -251,7 +272,7 @@ fn cd_target(segment: &str, cwd: &Path, home: &str) -> Option<PathBuf> {
     }
     let target = target.strip_prefix(['"', '\'']).unwrap_or(target);
     let target = target.strip_suffix(['"', '\'']).unwrap_or(target);
-    Some(anchored_path(target, home).unwrap_or_else(|| absolute_as_written(cwd, target)))
+    Some(anchored_path(target, home, windows).unwrap_or_else(|| absolute_as_written(cwd, target)))
 }
 
 /// A network URL (`https://host/a/b`) names no local path, but its `//authority/path` tail reads as one
@@ -278,7 +299,7 @@ fn starts_network_url(text: &[char]) -> bool {
 /// The command with every network URL token blanked. A quoted URL runs to its closing quote, an unquoted one
 /// to whitespace or a shell metacharacter; either ends at a comma that starts a local path and at a
 /// substitution, whose operand the shell reads even inside double quotes.
-fn without_network_urls(command: &str) -> String {
+fn without_network_urls(command: &str, windows: bool) -> String {
     let letters = command.chars().collect::<Vec<_>>();
     let mut out = String::new();
     let mut quote = None;
@@ -296,7 +317,7 @@ fn without_network_urls(command: &str) -> String {
                     Some(open) => next == open,
                     None => ";|&<>()\"'`}".contains(next),
                 };
-                let local = next == ',' && anchor_length(&letters[end + 1..]).is_some();
+                let local = next == ',' && anchor_length(&letters[end + 1..], windows).is_some();
                 if next.is_whitespace() || next == '`' || substitution || closed || local {
                     break;
                 }
@@ -327,28 +348,33 @@ fn note(paths: &mut Vec<CommandPath>, path: PathBuf, guess: bool) {
 
 /// Every anchored path embedded anywhere in the text, whole quoted strings that are paths, and relative words
 /// that contain a separator, below the directory the latest `cd` in the same text moved to, else `cwd`.
-pub(crate) fn command_paths(command: &str, cwd: &Path, home: &Path) -> Vec<CommandPath> {
+pub(crate) fn command_paths(
+    command: &str,
+    cwd: &Path,
+    home: &Path,
+    windows: bool,
+) -> Vec<CommandPath> {
     let home = home.to_string_lossy();
-    let text = without_network_urls(command);
+    let text = without_network_urls(command, windows);
     let mut paths = Vec::new();
-    for path in embedded_paths(&text, &home) {
+    for path in embedded_paths(&text, &home, windows) {
         note(&mut paths, path, true);
     }
-    for path in embedded_paths(&split_quoted(&text).1, &home) {
+    for path in embedded_paths(&split_quoted(&text).1, &home, windows) {
         if let Some(known) = paths.iter_mut().find(|known| known.path == path) {
             known.guess = false;
         }
     }
     let mut current = cwd.to_path_buf();
     for segment in segments(&text) {
-        if let Some(moved) = cd_target(&segment, &current, &home) {
+        if let Some(moved) = cd_target(&segment, &current, &home, windows) {
             current = moved.clone();
             note(&mut paths, moved, false);
             continue;
         }
         for word in words(&segment) {
             let relative = word.contains(['/', '\\']) || word.starts_with('.');
-            let path = anchored_path(&word, &home)
+            let path = anchored_path(&word, &home, windows)
                 .or_else(|| relative.then(|| absolute_as_written(&current, &word)));
             if let Some(path) = path {
                 note(&mut paths, path, true);

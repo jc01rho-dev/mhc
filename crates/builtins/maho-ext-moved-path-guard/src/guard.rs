@@ -83,7 +83,7 @@ impl MovedPathGuard {
             guess: false,
         };
         let named = |text: &str, is_command: bool| {
-            command_paths(text, cwd, &self.home)
+            command_paths(text, cwd, &self.home, self.windows)
                 .into_iter()
                 .filter(|named| !is_own_stream(&named.path))
                 .map(move |named| Target {
