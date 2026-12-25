@@ -1805,6 +1805,8 @@ pub struct AgentSessionInner {
     /// senpi `_pendingInputs`: identified queued input in durable custody (senpi#3549). Set once the session exists.
     pending_inputs: std::sync::OnceLock<Arc<crate::pending_input_session::SessionPendingInputs>>,
     delivered_held_inputs: Mutex<Vec<(String, u64)>>,
+    /// senpi `_admissionIdleWaiters`: woken when a pending prompt start ends.
+    prompt_start_settled: tokio::sync::Notify,
     held_preparation: tokio::sync::Mutex<()>,
     reserved_held_inputs: Mutex<BTreeSet<String>>,
     observed_held_inputs: Mutex<BTreeSet<String>>,
@@ -2864,7 +2866,7 @@ impl Drop for MessagePersistenceGuard<'_> {
 }
 impl Drop for PromptStartGuard<'_> {
     fn drop(&mut self) {
-        self.0.state().prompt_start_pending = false;
+        self.0.end_prompt_start();
     }
 }
 
@@ -6164,6 +6166,7 @@ impl AgentSession {
                 held_inputs: Mutex::new(held_inputs),
                 pending_inputs: std::sync::OnceLock::new(),
                 delivered_held_inputs: Mutex::new(Vec::new()),
+                prompt_start_settled: tokio::sync::Notify::new(),
                 held_preparation: tokio::sync::Mutex::new(()),
                 reserved_held_inputs: Mutex::new(BTreeSet::new()),
                 observed_held_inputs: Mutex::new(BTreeSet::new()),
@@ -9432,7 +9435,7 @@ impl AgentSession {
                     state.work.as_ref().and_then(std::sync::Weak::upgrade)
                 };
                 if let Some(inner) = weak.upgrade() {
-                    AgentSession { inner }.state().prompt_start_pending = false;
+                    AgentSession { inner }.end_prompt_start();
                 }
                 if let Some(work) = work {
                     work.release();
@@ -10670,7 +10673,7 @@ impl AgentSession {
             {
                 state.aborted = true;
                 drop(state);
-                self.state().prompt_start_pending = false;
+                self.end_prompt_start();
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
             let work = Arc::new(SessionWorkRelease {
@@ -10695,13 +10698,13 @@ impl AgentSession {
                     }
                     // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
                     if let Some(inner) = weak.upgrade() {
-                        AgentSession { inner }.state().prompt_start_pending = false;
+                        AgentSession { inner }.end_prompt_start();
                     }
                 });
                 // An already-aborted signal never fires a listener added after it: fail here instead.
                 if signal.aborted() {
                     work.release();
-                    self.state().prompt_start_pending = false;
+                    self.end_prompt_start();
                     return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
                 }
             }
@@ -20576,6 +20579,7 @@ impl AgentSession {
                         let mut guard = self.retry_fallback.lock().await;
                         if let Some(controller) = guard.as_mut() {
                             controller.note_served(&candidate);
+                            self.state().spent_accounts = controller.spent_accounts();
                         }
                     }
                     return Ok(value);
@@ -20596,6 +20600,7 @@ impl AgentSession {
                         let mut guard = self.retry_fallback.lock().await;
                         if let Some(controller) = guard.as_mut() {
                             controller.note_health_failure(&candidate, Some(&error));
+                            self.state().spent_accounts = controller.spent_accounts();
                         }
                     }
                     fallbacks.remove(0);
@@ -29376,10 +29381,22 @@ impl AgentSession {
     /// admission barriers, continuations) and a pending prompt start settle.
     pub async fn wait_for_session_work(&self) {
         self.wait_for_settled_work().await;
-        while self.state().prompt_start_pending {
-            tokio::task::yield_now().await;
+        loop {
+            // Registered before the flag is read, so a start that ends in between still wakes this wait.
+            let start_settled = self.prompt_start_settled.notified();
+            tokio::pin!(start_settled);
+            start_settled.as_mut().enable();
+            if !self.state().prompt_start_pending {
+                return;
+            }
+            start_settled.await;
             self.wait_for_settled_work().await;
         }
+    }
+
+    fn end_prompt_start(&self) {
+        self.state().prompt_start_pending = false;
+        self.prompt_start_settled.notify_waiters();
     }
 
     /// The barrier half of `wait_for_idle`, without completing a retained off-runtime abort.

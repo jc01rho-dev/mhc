@@ -6107,7 +6107,7 @@ fn extension_settings_read_live_configured_values() {
         &serde_json::json!({
             "lookAt":{"enabled":false,"models":["faux/faux-1"]},
             "askUser":{"enabled":false,"timeoutMinutes":200},
-            "images":{"autoResize":false,"blockImages":true},
+            "images":{"autoResize":false,"blockImages":true,"maxHistoricalImages":3},
             "compaction":{"reserveTokens":100,"keepRecentTokens":200,"modelOverrides":{"faux/faux-1":{"reserveTokens":300,"keepRecentTokens":400}}},
             "promptCache":{"goalBackstopMaxSeconds":99,"keepAlive":{"enabled":true,"maxRequestsPerSession":7,"maxCostUsdPerSession":0.3,"marginSeconds":11}}
         }).as_object().unwrap().clone())).unwrap();
@@ -6130,7 +6130,7 @@ fn extension_settings_read_live_configured_values() {
         maho_ext_api::ImageSettings {
             auto_resize: false,
             block_images: true,
-            max_historical_images: None,
+            max_historical_images: Some(3),
         }
     );
     assert_eq!(
@@ -16200,6 +16200,118 @@ async fn with_fallback_models_returns_the_last_error_and_respects_abort() {
         .expect_err("aborted request");
     assert_eq!(error, "503 faux-1");
     assert_eq!(lock(&asked_abort).clone(), ["faux/faux-1"]);
+}
+
+/// senpi `_withFallbackModels`: an exhausted overflow and a cancelled execution never move to another model.
+#[tokio::test]
+async fn with_fallback_models_stops_on_an_exhausted_overflow_and_a_cancellation() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    let exhausted = crate::compaction::overflow_retry::SummarizationOverflowExhaustedError {
+        attempts: 3,
+        elapsed_ms: 1.0,
+    }
+    .to_string();
+    for terminal in [exhausted.as_str(), "Compaction cancelled"] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let error = session
+            .with_fallback_models::<(), _, _>(&model, &signal, true, |candidate| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    lock(&seen).push(candidate.id.clone());
+                    Err(terminal.to_owned())
+                }
+            })
+            .await
+            .expect_err("terminal error");
+        assert_eq!(error, terminal);
+        assert_eq!(lock(&asked).clone(), ["faux-1"]);
+    }
+}
+
+/// A health failure the walk records reaches the synchronous compaction-model resolver.
+#[tokio::test]
+async fn with_fallback_models_publishes_the_account_it_spends() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    session
+        .with_fallback_models::<(), _, _>(&model, &signal, true, |candidate| async move {
+            Err(if candidate.id == "faux-1" {
+                "You've hit your session limit".to_owned()
+            } else {
+                "503 faux-2".to_owned()
+            })
+        })
+        .await
+        .expect_err("every model fails");
+    let now = session.fallback_now();
+    assert!(session.state().spent_accounts.is_spent("faux", now));
+}
+
+/// senpi `_resolveCompactionModel` (senpi#6175): a spent session with its own fallback profile compacts on a
+/// designated rung that fits, never on another authenticated model.
+#[tokio::test]
+async fn spent_session_with_a_fallback_profile_compacts_only_on_its_designated_chain() {
+    let (session, _provider) = spent_account_session(
+        &[("tiny", 1_000), ("other", 128_000), ("roomy", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    let designate = |rung: &str| {
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([(
+                "retry".to_owned(),
+                serde_json::json!({"fallbackChains": {"faux/primary": [rung]}}),
+            )]))
+        });
+    };
+    designate("roomy/roomy");
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated rung");
+    assert_eq!(resolved.provider, "roomy");
+    designate("tiny/tiny");
+    let error = session
+        .resolve_compaction_model(&session.model())
+        .expect_err("only models outside the chain fit");
+    assert_eq!(
+        error,
+        "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+}
+
+/// senpi `waitForSessionWork` parks while a prompt start is pending and is woken when it ends; it never
+/// wakes itself.
+#[test]
+fn wait_for_session_work_sleeps_until_the_pending_prompt_start_ends() {
+    struct Wakes(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let session = test_session();
+    session.state().prompt_start_pending = true;
+    let wakes = Arc::new(Wakes(Default::default()));
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut wait = std::pin::pin!(session.wait_for_session_work());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    session.end_prompt_start();
+    assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(wait.as_mut().poll(&mut context).is_ready());
 }
 
 /// senpi 3131-spent-account.test.ts "reports the account limit without a summary request when no usable
