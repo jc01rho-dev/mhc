@@ -633,6 +633,16 @@ fn defer_tracked_model(
                     wait_session.wait_for_session_work().await;
                     wait_on_idle(waiting_id);
                 });
+            } else if ledger.take_waiting_model_if(waiting_id) {
+                // Unlike the idle path, no later `AgentIdle` would retry this switch: fail it now.
+                on_cancel(EffectOutcome {
+                    kind: EffectOutcomeKind::Error,
+                    reason: Some("no_runtime".into()),
+                    detail: Some("no async runtime could wait for compaction to settle".into()),
+                    action: Some("send set_model again with a new effectId".into()),
+                    abort_source: None,
+                    aborted_by: None,
+                });
             }
         } else {
             on_idle(waiting_id);
@@ -1721,6 +1731,61 @@ mod tests {
         .expect("held switch applied although compaction ended mid-check");
         assert_eq!(settled.disposition.as_deref(), Some("applied"));
         forget("ec-tracked-compaction-race");
+    }
+
+    /// No `AgentIdle` follows a compaction without a turn, so a switch nothing can wait for must not stay held.
+    #[tokio::test]
+    async fn defer_tracked_model_fails_a_compaction_hold_that_no_runtime_can_wait_for() {
+        let (fake, ctx) = context("ec-tracked-compaction-no-runtime");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let command = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-no-runtime","settingsRevision":"rev-1","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-no-runtime",
+                &command,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-1".into(),
+                }),
+            )
+            .await
+            .expect("begin e-no-runtime");
+        fake.compacting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let thread_ledger = Arc::clone(&ledger);
+        let thread_session = Arc::clone(&ctx.session);
+        std::thread::spawn(move || {
+            let _ = defer_tracked_model(
+                &thread_ledger,
+                &thread_session,
+                TrackedModelRequest {
+                    id: Value::Null,
+                    effect_id: "e-no-runtime".into(),
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    expected_durable: durable,
+                    session_id: None,
+                },
+            );
+        })
+        .join()
+        .expect("non-tokio defer thread");
+        let failed = ledger.status("e-no-runtime", None).expect("status");
+        assert_eq!(failed.state, EffectState::Failed);
+        assert_eq!(
+            failed.outcome.as_ref().and_then(|o| o.reason.as_deref()),
+            Some("no_runtime")
+        );
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        forget("ec-tracked-compaction-no-runtime");
     }
 
     #[tokio::test]
