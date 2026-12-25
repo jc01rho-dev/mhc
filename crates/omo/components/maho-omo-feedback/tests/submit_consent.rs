@@ -163,6 +163,7 @@ async fn prepare_then_submit(
         .submit(
             &json!({"draftId": draft.draft_id, "kind": "bug", "description": "it broke"}),
             &redact,
+            None,
         )
         .await;
     let bodies = harness
