@@ -92,6 +92,12 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
         Box::pin(async move {
             call.signal.check()?;
             let input: FindToolInput = serde_json::from_value(call.params)?;
+            #[cfg(windows)]
+            let input = {
+                let mut input = input;
+                input.pattern = input.pattern.replace('\\', "/");
+                input
+            };
             let root = crate::path_utils::resolve_to_cwd(
                 input
                     .path
@@ -179,8 +185,6 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     command.args(["--max-results", &limit.to_string()]);
                 }
                 let pattern = input.pattern;
-                #[cfg(windows)]
-                let pattern = pattern.replace('\\', "/");
                 let args =
                     fd_pattern_args(&pattern).map_err(|error| ToolError::Message(error.message))?;
                 command.args(args);
