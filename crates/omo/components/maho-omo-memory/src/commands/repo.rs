@@ -40,7 +40,9 @@ pub fn run_git(
 ) -> std::io::Result<GitExecResult> {
     let exec: Arc<dyn GitExec> = deps.exec.clone().unwrap_or_else(system_git_exec);
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(name, _)| !maho_support::is_repository_env(name))
+        .collect();
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     exec.run(
         &argv,
@@ -64,4 +66,71 @@ pub fn has_git_repo(identity: &MemoryCommandIdentity) -> bool {
 
 pub fn repo_git_dir(identity: &MemoryCommandIdentity) -> PathBuf {
     identity.identity_paths.repo.join(".git")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::commands::test_support::{FakeDepsOverrides, fake_deps};
+
+    #[derive(Default)]
+    struct RecordedEnv(Mutex<BTreeMap<String, String>>);
+
+    impl GitExec for RecordedEnv {
+        fn run(&self, _: &[String], options: &GitExecOptions) -> std::io::Result<GitExecResult> {
+            *self.0.lock().expect("recorded") = options.env.clone();
+            Ok(GitExecResult {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                termination: None,
+            })
+        }
+    }
+
+    #[test]
+    fn raw_git_drops_an_inherited_repository_and_keeps_configuration() {
+        const CHILD: &str = "MAHO_TEST_RAW_GIT_ENV";
+        if std::env::var_os(CHILD).is_some() {
+            let recorded = Arc::new(RecordedEnv::default());
+            let overrides = FakeDepsOverrides {
+                exec: Some(recorded.clone()),
+                ..Default::default()
+            };
+            run_git(
+                &fake_deps(None, overrides).deps,
+                Path::new("."),
+                &["status"],
+            )
+            .expect("run");
+            let env = recorded.0.lock().expect("recorded");
+            assert_eq!(env.get("GIT_DIR"), None);
+            assert_eq!(env.get("GIT_INDEX_FILE"), None);
+            assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("0"));
+            assert_eq!(
+                env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+                Some("0")
+            );
+            return;
+        }
+        // The inherited variables are set on a child process: this process's environment is shared.
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "commands::repo::tests::raw_git_drops_an_inherited_repository_and_keeps_configuration",
+            ])
+            .env(CHILD, "1")
+            .env("GIT_DIR", "elsewhere")
+            .env("GIT_INDEX_FILE", "elsewhere")
+            .env("GIT_CONFIG_COUNT", "0")
+            .output()
+            .expect("child test");
+
+        assert!(output.status.success(), "{output:?}");
+        // A filter that matched nothing would also exit successfully.
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+    }
 }
