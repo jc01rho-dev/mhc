@@ -66,15 +66,34 @@ pub fn children() -> Option<std::collections::BTreeSet<u32>> {
     let mut pids = [0_i32; 256];
     let size = i32::try_from(std::mem::size_of_val(&pids)).ok()?;
     let parent = i32::try_from(std::process::id()).ok()?;
+    // A failed listing returns 0, the same as no child, and only sets errno: clear it first.
+    // SAFETY: `__error` points at this thread's errno.
+    unsafe { *libc::__error() = 0 };
     // SAFETY: the buffer holds `size` writable bytes of aligned pid_t values.
     let count = unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), size) };
-    if count < 0 || pids.last() != Some(&0) {
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    listed(count, errno, &pids)
+}
+
+/// The children `proc_listchildpids` wrote; `None` when it failed or filled the buffer.
+fn listed(count: i32, errno: i32, pids: &[i32]) -> Option<std::collections::BTreeSet<u32>> {
+    if count < 0 || (count == 0 && errno != 0) || pids.last() != Some(&0) {
         return None;
     }
     Some(
-        pids.into_iter()
-            .filter(|pid| *pid > 0)
-            .map(i32::unsigned_abs)
+        pids.iter()
+            .filter(|pid| **pid > 0)
+            .map(|pid| pid.unsigned_abs())
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_failed_listing_is_not_read_as_no_children() {
+        assert_eq!(super::listed(0, libc::EPERM, &[0, 0]), None);
+        assert_eq!(super::listed(0, 0, &[0, 0]), Some([].into()));
+        assert_eq!(super::listed(1, 0, &[42, 0]), Some([42].into()));
+    }
 }
