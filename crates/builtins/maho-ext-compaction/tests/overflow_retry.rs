@@ -75,3 +75,30 @@ fn cjk_density_is_charged_in_wire_fields() {
     assert_eq!(estimate_total_tokens(&[ascii]), 25);
     assert_eq!(estimate_total_tokens(&[cjk]), 75);
 }
+// senpi#9336: several old tool groups leave in one forward pass, keeping later ones until needed.
+#[test]
+fn several_old_tool_pairs_are_removed_in_one_pass() {
+    let messages = [
+        json!({"role":"assistant","content":[{"type":"toolCall","id":"one","name":"bash","arguments":{}}]}),
+        json!({"role":"toolResult","toolCallId":"one","content":[{"type":"text","text":"a".repeat(4000)}]}),
+        json!({"role":"assistant","content":[{"type":"toolCall","id":"two","name":"bash","arguments":{}}]}),
+        json!({"role":"toolResult","toolCallId":"two","content":[{"type":"text","text":"b".repeat(4000)}]}),
+        json!({"role":"user","content":"latest"}),
+    ];
+    let total = estimate_total_tokens(&messages);
+    let first_pair = estimate_total_tokens(&messages[..2]);
+    let kept = prune_old_messages_to_budget(&messages, total - first_pair);
+    assert_eq!(kept, messages[2..].to_vec());
+    let all_gone = prune_old_messages_to_budget(&messages, 10);
+    assert_eq!(all_gone, vec![messages[4].clone()]);
+}
+// senpi#9336: an image block's base64 `data` is not scanned for CJK density.
+#[test]
+fn image_block_data_does_not_pay_the_cjk_surcharge() {
+    let ascii_data = json!({"role":"user","content":[{"type":"image","data":"x".repeat(4000),"mimeType":"image/png"},{"type":"text","text":"hi"}]});
+    let cjk_data = json!({"role":"user","content":[{"type":"image","data":"\u{ac00}".repeat(4000),"mimeType":"image/png"},{"type":"text","text":"hi"}]});
+    assert_eq!(
+        estimate_total_tokens(&[ascii_data]),
+        estimate_total_tokens(&[cjk_data])
+    );
+}

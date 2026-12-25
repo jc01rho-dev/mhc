@@ -4,7 +4,6 @@ mod file;
 mod git_bash;
 mod platform;
 mod spawn;
-mod std_handles;
 mod which;
 
 pub use file::{RuntimeFile, bun_file, bun_write};
@@ -19,5 +18,4 @@ pub use spawn::{
     AbortController, AbortRegistration, AbortSignal, SpawnOptions, SpawnSyncResult, SpawnedProcess,
     StdioMode, spawn, spawn_sync,
 };
-pub use std_handles::keep_std_handles_private;
 pub use which::bun_which;
