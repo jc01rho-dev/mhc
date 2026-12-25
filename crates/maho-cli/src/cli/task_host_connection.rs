@@ -18,6 +18,7 @@ fn failure(error: impl std::fmt::Display) -> HostError {
         message: error.to_string(),
     }
 }
+<<<<<<< HEAD
 #[cfg(unix)]
 fn host_command_error(error: maho_rpc::rpc_client::RpcClientError) -> HostError {
     let message = error.to_string();
@@ -72,6 +73,21 @@ fn settle_queued_input(
         }
         Err(error) => Err(error),
     }
+=======
+/// The ids of a session listing. Absence from it ends a child, so a row that names no session is an
+/// error, never a session that is not there.
+#[cfg(unix)]
+fn listed_session_ids(rows: &[Value]) -> Result<Vec<String>, HostError> {
+    rows.iter()
+        .map(|row| {
+            row["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| failure("list_sessions answered a row without a session id"))
+        })
+        .collect()
+>>>>>>> origin/main
 }
 #[derive(Default)]
 pub struct TurnData {
@@ -104,8 +120,12 @@ impl LiveClient {
         turn: TurnState,
     ) -> Arc<Self> {
         let observed = turn.clone();
+        let limit_reset =
+            Mutex::new(senpi_task::runners::rpc::turn_outcome::TurnLimitTracker::default());
         let subscription = client.on_event(Arc::new(move |event| {
             let mut state = observed.0.lock().expect("host turn state lock poisoned");
+            let mut limit_reset = limit_reset.lock().expect("host limit reset lock poisoned");
+            limit_reset.observe(event);
             if event["type"] == "agent_start" {
                 state.generation += 1;
                 state.outcome = None;
@@ -114,8 +134,12 @@ impl LiveClient {
                 }
             }
             if event["type"] == "agent_end" && event["willRetry"] != true {
-                let outcome =
-                    senpi_task::runners::rpc::turn_outcome::agent_end_outcome(event, None, None);
+                let outcome = senpi_task::runners::rpc::turn_outcome::agent_end_outcome(
+                    event,
+                    None,
+                    None,
+                    limit_reset.take().as_ref(),
+                );
                 state.outcome = Some(outcome.clone());
                 state.watches.retain(|_, (started, tx)| {
                     if *started {
@@ -314,6 +338,18 @@ impl HostRpcClient for LiveClient {
         }));
         Box::new(move || drop(subscription))
     }
+    fn list_sessions(&self) -> Result<Option<Vec<String>>, HostError> {
+        let client = self.client.clone();
+        let rows = self.call(async move {
+            client
+                .list_sessions(maho_rpc::rpc_client::ListSessionsOptions {
+                    observe: None,
+                    include_workers: Some(true),
+                })
+                .await
+        })?;
+        listed_session_ids(&rows).map(Some)
+    }
     fn close(&self, _: &str) -> Result<(), HostError> {
         let client = self.client.clone();
         self.call(async move { client.close_session(None).await })
@@ -410,6 +446,7 @@ impl Drop for LiveClient {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+<<<<<<< HEAD
     use maho_rpc::rpc_client::{RpcClient, RpcClientError, RpcCommandError};
     use senpi_task::manager::child_handle::ManagedChildEvent;
     use senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere;
@@ -542,4 +579,19 @@ mod tests {
             .expect("listener ran")
             .expect("the steer was written");
     }
+=======
+
+    #[test]
+    fn a_listing_row_without_a_session_id_is_an_error_not_an_absent_session() {
+        let listed = listed_session_ids(&[json!({"sessionId": "a"}), json!({"sessionId": "b"})]);
+        assert_eq!(listed.expect("ids"), ["a", "b"]);
+        assert!(listed_session_ids(&[]).expect("empty").is_empty());
+        for row in [json!({}), json!({"sessionId": ""}), json!({"sessionId": 7})] {
+            assert!(
+                listed_session_ids(&[json!({"sessionId": "a"}), row.clone()]).is_err(),
+                "{row}"
+            );
+        }
+    }
+>>>>>>> origin/main
 }

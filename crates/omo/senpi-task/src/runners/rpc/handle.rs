@@ -33,7 +33,8 @@ use crate::runners::rpc::protocol_client::{RpcClientError, RpcClientPort};
 use crate::runners::rpc::turn_async_work::{TurnAsyncWork, session_is_idle};
 use crate::runners::rpc::turn_claim::{TurnClaim, create_turn_claim};
 use crate::runners::rpc::turn_outcome::{
-    agent_end_outcome, exit_turn_outcome, extract_assistant_text, prompt_failure_outcome,
+    TurnLimitTracker, agent_end_outcome, exit_turn_outcome, extract_assistant_text,
+    prompt_failure_outcome,
 };
 use crate::runners::rpc_host::session_wire::{
     is_session_held_elsewhere_code, is_session_held_elsewhere_message, session_held_elsewhere_error,
@@ -70,6 +71,8 @@ struct HandleState {
     /// The raw terminal assistant `message_end` payload of the current turn.
     terminal_wire_message: Option<Value>,
     aborted_by_user: bool,
+    /// The usage-limit reset clock the current turn's `turn_end` carried.
+    limit_reset: TurnLimitTracker,
     last_seen_at: Option<i64>,
     exit: Option<ChildExitOutcome>,
     disposed: bool,
@@ -167,6 +170,7 @@ impl HandleShared {
             }
             state = self.lock();
         }
+        state.limit_reset.observe(event);
         match event.get("type").and_then(Value::as_str) {
             Some("message_end") => {
                 if let Some(terminal) = event.get("message").and_then(terminal_message) {
@@ -178,6 +182,7 @@ impl HandleShared {
                 }
             }
             Some("agent_end") if event.get("willRetry").and_then(Value::as_bool) == Some(false) => {
+                let reset = state.limit_reset.take();
                 let settled = if state.aborted_by_user {
                     RunnerOutcome::Cancelled
                 } else {
@@ -185,6 +190,7 @@ impl HandleShared {
                         &with_terminal_fallback(event, state.terminal_wire_message.as_ref()),
                         state.turn_baseline.as_deref(),
                         state.final_text.as_deref(),
+                        reset.as_ref(),
                     )
                 };
                 // A completed answer given while the child's own async work is pending is a progress
