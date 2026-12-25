@@ -41,10 +41,11 @@ pub fn is_session_held_elsewhere_code(code: Option<&str>) -> bool {
     )
 }
 
+/// Whether a message leads with the held error's name or code as a whole `:`-delimited token (omo
+/// `readErrorCode`), so a longer code sharing a prefix is not read as held.
 pub fn is_session_held_elsewhere_message(message: &str) -> bool {
-    message.starts_with(SESSION_HELD_ELSEWHERE_NAME)
-        || message.starts_with(SESSION_HELD_ELSEWHERE_CODE)
-        || message.starts_with(SESSION_HELD_RPC_CODE)
+    let token = message.split(':').next().unwrap_or_default().trim();
+    token == SESSION_HELD_ELSEWHERE_NAME || is_session_held_elsewhere_code(Some(token))
 }
 
 /// Whether a failure is the typed "held elsewhere" refusal.
@@ -107,6 +108,13 @@ mod tests {
         assert!(!is_session_held_elsewhere_code(Some("unknown_session")));
         assert!(is_session_held_elsewhere_message(
             "session_path_in_use: session /tmp/s is held"
+        ));
+        assert!(is_session_held_elsewhere_message("session_held"));
+        assert!(!is_session_held_elsewhere_message(
+            "session_held_without_run"
+        ));
+        assert!(!is_session_held_elsewhere_message(
+            "session_path_in_use_elsewhere: session /tmp/s"
         ));
     }
 }
