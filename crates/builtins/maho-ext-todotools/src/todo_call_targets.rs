@@ -57,6 +57,21 @@ pub fn field_has_data(field: &TodoReadField) -> bool {
     )
 }
 
+/// The first phased field sent with entries but no task in them: a target the call failed to fill.
+pub fn taskless_field(read: &TodoCallRead) -> Option<&'static str> {
+    let taskless = |field: &TodoReadField| matches!(field, TodoReadField::Taskless);
+    if taskless(&read.list) {
+        return Some("list");
+    }
+    if taskless(&read.items) {
+        return Some("items");
+    }
+    read.alias
+        .as_ref()
+        .filter(|alias| taskless(&alias.value))
+        .map(|alias| alias.name.as_str())
+}
+
 pub struct Collected {
     pub texts: Vec<String>,
 }

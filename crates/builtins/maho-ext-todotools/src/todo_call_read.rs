@@ -70,6 +70,8 @@ pub struct TodoCallRead {
     pub blank_task: bool,
     /// `phase` was sent as a blank string (so it reads as absent).
     pub blank_phase: bool,
+    /// The first of `items`, `list`, `init`, `append` sent with nothing but blanks (so it reads as absent).
+    pub blank_field: Option<&'static str>,
     pub task: TodoReadField,
     pub items: TodoReadField,
     pub list: TodoReadField,
@@ -224,14 +226,15 @@ fn is_blank_string(value: Option<&Value>) -> bool {
         .is_some_and(|text| js_trim(text).is_empty())
 }
 
-/// A blank `task`, or a `task` array that holds nothing but blanks.
-fn is_blank_task(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Array(entries)) => {
-            !entries.is_empty() && entries.iter().all(|entry| is_blank_string(Some(entry)))
+/// A target field sent with nothing but blanks: a blank string, or entries that hold no task text, so it reads as
+/// absent. An empty array is serializer padding, not a blank.
+fn is_blank_target(value: Option<&Value>, field: &TodoReadField) -> bool {
+    matches!(field, TodoReadField::Absent)
+        && match value {
+            Some(Value::String(_) | Value::Object(_)) => true,
+            Some(Value::Array(entries)) => !entries.is_empty(),
+            _ => false,
         }
-        other => is_blank_string(other),
-    }
 }
 
 pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
@@ -245,6 +248,7 @@ pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
             phase_issue: None,
             blank_task: false,
             blank_phase: false,
+            blank_field: None,
             task: TodoReadField::Absent,
             items: TodoReadField::Absent,
             list: TodoReadField::Absent,
@@ -302,6 +306,15 @@ pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
     let list = read_list_field(read_raw(&entries, "list"), &mut notes);
     let init_alias = read_alias_value(read_raw(&entries, "init"), "init", &mut notes);
     let append_alias = read_alias_value(read_raw(&entries, "append"), "append", &mut notes);
+    let blank_field = [
+        ("items", &items),
+        ("list", &list),
+        ("init", &init_alias),
+        ("append", &append_alias),
+    ]
+    .into_iter()
+    .find(|(name, field)| is_blank_target(read_raw(&entries, name), field))
+    .map(|(name, _)| name);
     if let Some(candidate) = punct_candidate
         && op_issue.is_none()
     {
@@ -355,8 +368,9 @@ pub fn read_todo_call(raw_args: &Value) -> TodoCallRead {
         op_issue,
         phase,
         phase_issue,
-        blank_task: is_blank_task(raw_task_value),
+        blank_task: is_blank_target(raw_task_value, &task),
         blank_phase: is_blank_string(raw_phase_value),
+        blank_field,
         task,
         items,
         list,

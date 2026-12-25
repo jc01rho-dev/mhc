@@ -1969,6 +1969,69 @@ fn an_unreadable_or_missing_target_never_falls_back_to_the_whole_list_or_the_cur
 }
 
 #[test]
+fn a_target_field_without_a_task_is_refused_before_any_fallback() {
+    let view = r#"{"op":"view"}"#.to_owned();
+    let rm_all = r#"{"op":"rm"}"#.to_owned();
+    for args in [
+        json!({"op": "rm", "items": [{"phase": "P2", "items": []}]}),
+        json!({"op": "rm", "items": {"phase": "P2"}}),
+        json!({"op": "rm", "append": [{"phase": "P2", "items": []}]}),
+        json!({"op": "rm", "append": [{"phase": "P2"}]}),
+        json!({"op": "rm", "init": {"phase": "P2", "items": [""]}}),
+        json!({"op": "rm", "phase": "P1", "items": [{"phase": "P2", "items": []}]}),
+        json!({"op": "rm", "items": [""]}),
+        json!({"op": "rm", "items": ""}),
+        json!({"op": "rm", "items": {"content": ""}}),
+        json!({"op": "rm", "list": ""}),
+        json!({"op": "rm", "init": [""]}),
+        json!({"op": "rm", "append": ""}),
+        json!({"op": "rm", "task": {"content": ""}}),
+        json!({"op": "rm", "task": [{"content": ""}]}),
+    ] {
+        let TodoResolved::Refused { recovery, .. } = resolve_todo_call(&args, &open_list()) else {
+            panic!("{args} must be refused");
+        };
+        assert_eq!(recovery, vec![view.clone(), rm_all.clone()], "{args}");
+    }
+    for args in [
+        json!({"op": "done", "list": [{"phase": "P2", "items": []}]}),
+        json!({"op": "done", "items": [{"phase": "P2", "items": []}]}),
+        json!({"op": "done", "append": [{"phase": "P2"}]}),
+        json!({"op": "done", "phase": "P1", "items": [{"phase": "P2", "items": []}]}),
+        json!({"op": "drop", "items": [{"phase": "P2"}]}),
+        json!({"op": "drop", "init": {"phase": "P2"}}),
+        json!({"op": "init", "list": [], "items": [{"phase": "P2", "items": []}]}),
+        json!({"op": "init", "list": [], "init": [{"phase": "P2"}]}),
+        json!({"op": "init", "list": [], "append": [{"phase": "P2"}]}),
+    ] {
+        let TodoResolved::Refused { recovery, .. } = resolve_todo_call(&args, &open_list()) else {
+            panic!("{args} must be refused");
+        };
+        assert_eq!(recovery, vec![view.clone()], "{args}");
+    }
+}
+
+#[test]
+fn padding_and_named_targets_still_run_beside_unfilled_fields() {
+    for args in [
+        json!({"op": "rm", "items": [], "init": []}),
+        json!({"op": "rm", "task": "", "phase": "", "items": [""], "list": ""}),
+    ] {
+        let TodoResolved::Ran { phases, .. } = resolve_todo_call(&args, &open_list()) else {
+            panic!("{args} clears the list");
+        };
+        assert!(phases.iter().all(|phase| phase.tasks.is_empty()), "{args}");
+    }
+    let TodoResolved::Ran { phases, .. } = resolve_todo_call(
+        &json!({"op": "rm", "items": ["Ship release"], "list": [{"phase": "P2", "items": []}]}),
+        &open_list(),
+    ) else {
+        panic!("the named task is removed");
+    };
+    assert_eq!(phases, vec![open_list().remove(0), ph("P2", &[])]);
+}
+
+#[test]
 fn an_empty_list_beside_an_omitted_op_is_padding() {
     for args in [
         json!({"list": []}),

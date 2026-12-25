@@ -6,7 +6,7 @@ use crate::todo_call_decode::json_quote;
 use crate::todo_call_read::{TodoCallRead, TodoReadField};
 use crate::todo_call_targets::{
     AllTargets, PhaseOp, TargetOp, collect_targets, field_has_data, resolve_all_texts,
-    resolve_phase_name, resolve_task_text,
+    resolve_phase_name, resolve_task_text, taskless_field,
 };
 use crate::todo_near_match::{MatchOptions, TaskMatch, match_task};
 use crate::todo_query::next_actionable_task;
@@ -142,6 +142,15 @@ pub fn interpret_status(
             }
         }
     }
+    if let Some(field) = taskless_field(read) {
+        return refuse_decision(
+            format!(
+                "{} got a \"{field}\" without tasks; nothing was changed. Name the task or phase in \"task\" or \"phase\".",
+                op.as_str()
+            ),
+            vec![RecoveryCall::View],
+        );
+    }
     if let Some(issue) = &read.phase_issue {
         return refuse_decision(issue.clone(), vec![RecoveryCall::View]);
     }
@@ -170,8 +179,9 @@ pub fn interpret_status(
     run_decision(op.command_targets(vec![target]), notes.clone())
 }
 
-/// A blank `task` or `phase` sent alone reads as a target the model failed to fill, not as a request
-/// to clear the list: only no target at all, or both blank (all-fields serializer padding), clears it.
+/// A blank `task`, `phase` or other target field sent alone reads as a target the model failed to fill, not as a
+/// request to clear the list: only no target at all, or both `task` and `phase` blank (all-fields serializer
+/// padding), clears it.
 fn single_blank_target(read: &TodoCallRead) -> Option<&'static str> {
     if read.blank_task && !read.blank_phase && read.phase.is_none() {
         return Some("task");
@@ -179,7 +189,10 @@ fn single_blank_target(read: &TodoCallRead) -> Option<&'static str> {
     if read.blank_phase && !read.blank_task && !field_has_data(&read.task) {
         return Some("phase");
     }
-    None
+    if read.blank_task && read.blank_phase {
+        return None;
+    }
+    read.blank_field
 }
 
 pub fn interpret_rm(
@@ -201,6 +214,14 @@ pub fn interpret_rm(
             }
         }
     }
+    if let Some(field) = taskless_field(read) {
+        return refuse_decision(
+            format!(
+                "rm got a \"{field}\" without tasks; nothing was removed. Name the task or phase to remove, or send rm with no target to clear the whole list."
+            ),
+            vec![RecoveryCall::View, RecoveryCall::RmAll],
+        );
+    }
     if let Some(issue) = &read.phase_issue {
         return refuse_decision(issue.clone(), vec![RecoveryCall::View]);
     }
@@ -221,12 +242,6 @@ pub fn interpret_rm(
             format!(
                 "rm got a blank \"{blank_field}\" and no other target; nothing was removed. Name the task or phase to remove, or send rm with no target to clear the whole list."
             ),
-            vec![RecoveryCall::View, RecoveryCall::RmAll],
-        );
-    }
-    if matches!(&read.list, TodoReadField::Taskless) {
-        return refuse_decision(
-            "rm got a \"list\" without tasks; nothing was removed. Name the task or phase to remove, or send rm with no target to clear the whole list.",
             vec![RecoveryCall::View, RecoveryCall::RmAll],
         );
     }

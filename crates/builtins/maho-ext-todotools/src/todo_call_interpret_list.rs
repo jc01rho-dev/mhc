@@ -4,7 +4,7 @@ use crate::todo_call_command::{
 };
 use crate::todo_call_decode::{TodoPhaseSpec, json_quote};
 use crate::todo_call_read::{AliasName, TodoCallRead, TodoReadField};
-use crate::todo_call_targets::{field_has_data, unique_preserving_order};
+use crate::todo_call_targets::{field_has_data, taskless_field, unique_preserving_order};
 use crate::todo_query::next_actionable_task;
 use crate::todo_types::{DEFAULT_INIT_PHASE, TodoPhase, TodoStatus};
 use std::collections::{HashMap, HashSet};
@@ -254,6 +254,14 @@ pub fn interpret_init(
     };
     let Some(flat_source) = flat_source else {
         if matches!(&read.list, TodoReadField::Empty) {
+            if let Some(field) = taskless_field(read) {
+                return refuse_decision(
+                    format!(
+                        "init got a \"{field}\" without tasks beside an empty \"list\"; nothing was changed. Pass at least one task, or send an empty \"list\" alone to clear the list."
+                    ),
+                    vec![RecoveryCall::View],
+                );
+            }
             return run_decision(TodoCommand::Init { phases: Vec::new() }, notes.clone());
         }
         if matches!(&read.list, TodoReadField::Taskless) {
