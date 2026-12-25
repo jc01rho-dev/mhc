@@ -14,6 +14,10 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Child};
 pub const MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS: u64 = 5000;
 const MAX_BYTES: usize = 2048;
+/// The diagnostic reruns of one connection, by failure cause. A rerun starts the server once more, so a failure
+/// that repeats across automatic reconnects reuses the first result.
+pub type McpDiagnosticReruns =
+    Arc<Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>>;
 fn meaningful_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -171,6 +175,7 @@ pub async fn diagnose_mcp_connect_failure(
     env: Option<&BTreeMap<String, String>>,
     cause: &McpError,
     logger: Arc<Mutex<McpLogger>>,
+    reruns: &McpDiagnosticReruns,
 ) -> McpError {
     // maybeDiagnoseStdioFailure returns null for non-stdio servers; the cause is still wrapped and redacted.
     if config.transport != Some(Transport::Stdio) {
@@ -191,6 +196,23 @@ pub async fn diagnose_mcp_connect_failure(
     else {
         return connect_error(server, cause, None);
     };
+    let rerun = reruns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(cause.message.clone())
+        .or_default()
+        .clone();
+    let diagnostic = rerun
+        .get_or_init(|| rerun_for_diagnostic(command, config, env))
+        .await
+        .clone();
+    connect_error(server, cause, diagnostic)
+}
+async fn rerun_for_diagnostic(
+    command: &str,
+    config: &McpServerConfig,
+    env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
     let merged = crate::stdio_env::spawn_env(
         &crate::stdio_env::server_env(env, config.env.as_ref(), cfg!(windows)),
         true,
@@ -203,18 +225,17 @@ pub async fn diagnose_mcp_connect_failure(
     )
     .stdin(Stdio::null())
     .spawn();
-    let diagnostic = match spawned {
+    match spawned {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let cwd = config.cwd.clone().unwrap_or_else(|| {
                 std::env::current_dir()
                     .map_or_else(|_| String::new(), |path| path.display().to_string())
             });
-            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",searched_path(&merged, cfg!(windows)))).join("\n"))
+            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.", searched_path(&merged, cfg!(windows)))).join("\n"))
         }
         Err(_) => None,
         Ok(child) => diagnostic_output(child).await,
-    };
-    connect_error(server, cause, diagnostic)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -243,7 +264,15 @@ mod tests {
             McpErrorKind::Connect,
             "rejected diagnose-resolved-secret-value",
         );
-        let error = diagnose_mcp_connect_failure("remote", &config, None, &cause, logger).await;
+        let error = diagnose_mcp_connect_failure(
+            "remote",
+            &config,
+            None,
+            &cause,
+            logger,
+            &McpDiagnosticReruns::default(),
+        )
+        .await;
         assert_eq!(
             error.message,
             "MCP server remote failed during connect: rejected <redacted>"

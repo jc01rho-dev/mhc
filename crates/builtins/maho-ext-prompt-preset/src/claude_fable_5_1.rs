@@ -3,7 +3,10 @@ use maho_core::dynamic_prompt::{
     build::{
         BuildDynamicSystemPromptOptions, DynamicPromptCoreContext, build_dynamic_system_prompt,
     },
-    handoff::{CHAT_FINAL_MESSAGE, HandoffSectionOptions, build_handoff_section},
+    handoff::{
+        BriefUpdatesBetweenHandoffs, CHAT_FINAL_MESSAGE, HandoffSectionOptions,
+        build_handoff_section,
+    },
     tool_categorization::get_tools_prompt_display,
     verification::{APP_UNRUN_CHECK_RULE, build_test_discipline_section},
     workstation::WorkstationDialect,
@@ -42,7 +45,7 @@ fn build_claude_fable51_core(context: &DynamicPromptCoreContext) -> String {
         "\n\n".into(),
         build_handoff_section(HandoffSectionOptions {
             turn_end_rule_stated_elsewhere: true,
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::EveryWave,
             surface,
             shared_sections: Some(context.shared_sections),
             ..Default::default()
