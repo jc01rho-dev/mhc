@@ -103,9 +103,7 @@ mod deep_category_tests {
         ] {
             let key = super::category_property_name(retired);
             assert!(
-                !CATEGORY_CONFIG_PROPERTY_NAMES
-                    .iter()
-                    .any(|name| *name == key),
+                !CATEGORY_CONFIG_PROPERTY_NAMES.contains(&key),
                 "{key} is still emitted"
             );
         }

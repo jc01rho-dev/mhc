@@ -33,26 +33,25 @@ fn claude_lane() -> FakeRegistry {
 
 #[test]
 fn with_the_gate_on_by_default_a_fable_head_rung_resolves_to_the_next_rung() {
-    for category in ["visual-engineering"] {
-        let resolved = expect_resolved(gated(category, json!({}), &claude_lane()));
-        assert_eq!(
-            (
-                resolved.spec.provider.as_str(),
-                resolved.spec.model_id.as_str()
-            ),
-            ("anthropic", "claude-opus-5-5"),
-            "{category}"
-        );
-        assert!(
-            !resolved
-                .spec
-                .fallback_models
-                .unwrap_or_default()
-                .iter()
-                .any(|fallback| fallback.model_id.contains("fable")),
-            "{category}: a blocked Fable rung reached the runtime chain"
-        );
-    }
+    let category = "visual-engineering";
+    let resolved = expect_resolved(gated(category, json!({}), &claude_lane()));
+    assert_eq!(
+        (
+            resolved.spec.provider.as_str(),
+            resolved.spec.model_id.as_str()
+        ),
+        ("anthropic", "claude-opus-5-5"),
+        "{category}"
+    );
+    assert!(
+        !resolved
+            .spec
+            .fallback_models
+            .unwrap_or_default()
+            .iter()
+            .any(|fallback| fallback.model_id.contains("fable")),
+        "{category}: a blocked Fable rung reached the runtime chain"
+    );
 }
 
 #[test]
