@@ -167,7 +167,9 @@ pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BranchConversation {
     has_entries: bool,
-    projections: Vec<TranscriptProjection>,
+    /// `None` when the messages were not read: such a branch journals nothing, unlike one that was
+    /// read and has none.
+    projections: Option<Vec<TranscriptProjection>>,
 }
 impl BranchConversation {
     /// The conversation of the session's branch.
@@ -193,14 +195,14 @@ impl BranchConversation {
         );
         Self {
             has_entries: has_entries.get(),
-            projections: builder.finish(),
+            projections: Some(builder.finish()),
         }
     }
     /// Only whether the branch has entries, for a session whose messages are not journaled.
     pub fn unread(session: &dyn maho_ext_api::SessionManager) -> Self {
         Self {
             has_entries: session.get_branch_tail(0, &mut |_| true).0 > 0,
-            projections: Vec::new(),
+            projections: None,
         }
     }
     /// Whether the branch has no entry at all, not even one that is no message.
@@ -214,7 +216,7 @@ impl<T: AsRef<[Value]> + ?Sized> From<&T> for BranchConversation {
         let entries = entries.as_ref();
         Self {
             has_entries: !entries.is_empty(),
-            projections: project_session_entries(entries),
+            projections: Some(project_session_entries(entries)),
         }
     }
 }
@@ -287,7 +289,10 @@ impl MemoryJournalWiring {
         if cancel.is_some_and(|cancel| cancel()) {
             return Err(JournalError::Aborted);
         }
-        let Some(id) = session_id.filter(|id| !id.is_empty()) else {
+        let (Some(id), Some(projections)) = (
+            session_id.filter(|id| !id.is_empty()),
+            conversation.projections.as_deref(),
+        ) else {
             return Ok(AppendResult {
                 appended: 0,
                 skipped: 0,
@@ -295,7 +300,7 @@ impl MemoryJournalWiring {
         };
         match self
             .journal_for(id)
-            .reconcile_with_cancel(&conversation.projections, cancel)
+            .reconcile_with_cancel(projections, cancel)
         {
             Err(error)
                 if matches!(&error, JournalError::LockTimeout(_))
@@ -596,8 +601,8 @@ mod tests {
         assert_eq!(read, BranchConversation::from(&session.0));
         // The user message, both assistant messages and both results; no bookkeeping entry.
         assert_eq!(session.1.load(std::sync::atomic::Ordering::Relaxed), 5);
-        let rows: Vec<&str> = read
-            .projections
+        let projections = read.projections.as_deref().unwrap();
+        let rows: Vec<&str> = projections
             .iter()
             .map(|projection| match projection {
                 TranscriptProjection::User { message_id, .. }
@@ -607,15 +612,14 @@ mod tests {
             .collect();
         assert_eq!(rows, ["u1", "a1", "a2", "a2"]);
         for index in [1, 2] {
-            let TranscriptProjection::Assistant { tool_calls, .. } = &read.projections[index]
-            else {
+            let TranscriptProjection::Assistant { tool_calls, .. } = &projections[index] else {
                 panic!("assistant")
             };
             assert_eq!(tool_calls[0].result_text.as_deref(), Some("newer"));
             assert_eq!(tool_calls[0].result_ok, Some(true));
         }
         assert!(matches!(
-            &read.projections[3],
+            &projections[3],
             TranscriptProjection::Error { text, .. } if text == "aborted"
         ));
     }
@@ -627,7 +631,7 @@ mod tests {
         );
         let read = BranchConversation::read(&bookkeeping);
         assert!(!read.is_empty());
-        assert!(read.projections.is_empty());
+        assert_eq!(read.projections, Some(Vec::new()));
         assert!(BranchConversation::read(&OneAtATime(Vec::new(), Default::default())).is_empty());
     }
     #[test]

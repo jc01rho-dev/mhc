@@ -249,32 +249,37 @@ fn register_settled_handler(
             let now = now.clone();
             let warn = warn.clone();
             Box::pin(async move {
+                let session = context.session_manager.session_id();
                 let provenance = context.session_manager.fork_provenance();
                 let mut ui = NativeFooter::new(context.ui.clone());
                 let observer = maho_ext_api::current_settle_observer();
                 let signal = observer
                     .as_ref()
                     .map(maho_ext_api::SettleObserver::tool_signal);
-                let journals = {
-                    let mut locked = wiring.lock().await;
-                    if let Some(prov) = provenance {
-                        locked.record_provenance(context.session_manager.session_id(), prov);
-                    }
-                    locked.journals_session(context.session_manager.session_id())
-                };
-                // Read outside the wiring lock. A session bound in between journaled its branch in that bind.
-                let conversation = if journals {
+                let journals = wiring.lock().await.journals_session(session);
+                // Read outside the wiring lock, and only for a session that journals it.
+                let mut conversation = if journals {
                     BranchConversation::read(context.session_manager.as_ref())
                 } else {
                     BranchConversation::unread(context.session_manager.as_ref())
                 };
                 let mut locked = wiring.lock().await;
+                if !journals && locked.journals_session(session) {
+                    // Bound since the check, by a bind that may have read the branch before this
+                    // turn's last message.
+                    drop(locked);
+                    conversation = BranchConversation::read(context.session_manager.as_ref());
+                    locked = wiring.lock().await;
+                }
+                if let Some(prov) = provenance {
+                    locked.record_provenance(session, prov);
+                }
                 if let Some(observer) = observer.as_ref().filter(|_| !conversation.is_empty()) {
                     observer.phase("onSettled.journal.reconcileSession")?;
                 }
                 locked
                     .on_settled_observed(
-                        context.session_manager.session_id(),
+                        session,
                         conversation,
                         &api,
                         now() as i64,
@@ -2000,6 +2005,77 @@ mod tests {
             assert_eq!(observer.hook_label(), "onSettled.journal.reconcileSession");
             assert!(!paths.transcripts.join("session").exists());
         }
+    }
+    #[tokio::test]
+    async fn a_session_bound_between_the_two_locks_of_a_settle_has_the_settled_turn_journaled() {
+        // Given: a session whose restart dropped its binding, and a bind that read the branch before
+        // the reply arrived.
+        let mut session = bind_with_reconcile(|| async {}).await;
+        let entries = settle_entries();
+        session.context.session_manager = std::sync::Arc::new(BranchSession(
+            entries
+                .iter()
+                .map(|data| maho_ext_api::SessionEntry {
+                    id: data["id"].as_str().unwrap().into(),
+                    parent_id: None,
+                    timestamp: "2026-01-01T00:00:00.000Z".into(),
+                    kind: "message".into(),
+                    data: data.clone(),
+                })
+                .collect(),
+        ));
+        let mut held = session.wiring.lock().await;
+        let identity = held.runtime.resolve_context("session").cloned().unwrap();
+        held.unbind("session");
+        // When: the wiring goes to whoever asked first, so the bind lands between the settle's check
+        // and its second lock.
+        let mut event = maho_ext_api::ExtensionEvent::AgentSettled;
+        let mut bind_api = new_test_api();
+        let bind = async {
+            session
+                .wiring
+                .lock()
+                .await
+                .after_bind(
+                    &mut bind_api,
+                    MemoryAfterBindInput {
+                        session_id: "session",
+                        identity: identity.clone(),
+                        conversation: (&entries[..1]).into(),
+                        now_ms: 0,
+                    },
+                    None,
+                    None,
+                    || async {},
+                    Some(disabled_facts(&identity.identity_paths)),
+                    |_, error| panic!("{error}"),
+                )
+                .await
+        };
+        let (settled, bound, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(
+                biased;
+                (session.handler)(&mut event, &session.context),
+                bind,
+                async { drop(held) },
+            )
+        })
+        .await
+        .expect("the settle and the bind waited on each other");
+        settled.unwrap();
+        bound.unwrap();
+        // Then
+        let rows = session
+            .wiring
+            .lock()
+            .await
+            .runtime
+            .journal_wiring_for(&identity)
+            .journal_for("session")
+            .read_entries()
+            .unwrap();
+        let journaled: Vec<&str> = rows.iter().map(|row| row.source_message_id()).collect();
+        assert_eq!(journaled, ["user", "assistant"]);
     }
     #[tokio::test]
     async fn settled_handler_under_an_aborted_observer_journals_nothing() {
