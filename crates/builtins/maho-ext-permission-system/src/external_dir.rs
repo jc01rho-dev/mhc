@@ -87,15 +87,17 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
         _ => input.into(),
     }
 }
-/// `path.resolve(cwd, path)`: join and normalize `.`/`..` without touching the filesystem.
+/// `path.resolve(cwd, path)`: join and normalize `.`/`..` without touching the filesystem. The join is the one the tools
+/// make themselves (`resolve_to_cwd`), so on Windows a path rooted without a drive (`/x`, `\x`) is on the drive of `cwd`,
+/// never on the one this process is on.
 pub fn lexical_resolve(cwd: &Path, path: &Path) -> PathBuf {
     let (root, separator, parts) = split_root(&cwd.join(path));
     join_root(&root, separator, &normalize_parts(parts))
 }
 /// The root of `path` exactly as written (`/`, `C:\`, `\\?\C:\`), the separator to join its
 /// components with, and its components (on Windows split on either separator, elsewhere a backslash is
-/// part of a name). A drive-less rooted path keeps the separator it was written with, so `/Users/x`
-/// stays `/Users/x` on Windows.
+/// part of a name). A path that is still without a drive after the join (its folder has none either) keeps
+/// the separator it was written with, so `/Users/x` stays `/Users/x` on Windows.
 fn split_root(path: &Path) -> (String, char, Vec<String>) {
     let text = path.to_string_lossy();
     let mut root_len = 0;

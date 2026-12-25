@@ -40,6 +40,14 @@ pub struct CanonicalPath {
 }
 
 impl CanonicalPath {
+    /// The form of `resolved`, a path the system has already spelled out.
+    pub(crate) fn of_resolved(resolved: &Path, folds_case: bool) -> Self {
+        Self {
+            path: comparable(resolved),
+            folds_case,
+        }
+    }
+
     /// Both name one file, whether it exists yet or not.
     pub(crate) fn is_same_file(&self, other: &Self) -> bool {
         self.path == other.path
@@ -205,6 +213,8 @@ fn from_home(pattern: String, home: &Path) -> String {
     }
 }
 
+/// The form of one rule for a session working in `cwd`. Its folder goes through the same [`lexical_resolve`] as the paths
+/// the tools open, so on Windows `/secret/*` and `\secret\*` name a folder on the drive of `cwd`.
 fn rule_form(pattern: &str, cwd: &Path, home: &Path, unavailable: &Cell<bool>) -> RuleForm {
     let mut pattern = from_home(
         maho_tools::path_utils::native_shell_path(pattern).into_owned(),
@@ -234,21 +244,21 @@ fn rule_form(pattern: &str, cwd: &Path, home: &Path, unavailable: &Cell<bool>) -
     }
 }
 
-/// The path rules of one decision, by the files they name.
-pub struct RuleIdentities<'a> {
-    cwd: &'a Path,
-    home: &'a Path,
+/// The path rules of one decision, or of one walk, by the files they name.
+pub struct RuleIdentities {
+    cwd: PathBuf,
+    home: PathBuf,
     canonical_cwd: Option<String>,
     forms: RefCell<HashMap<String, RuleForm>>,
     unavailable: Cell<bool>,
 }
 
-impl<'a> RuleIdentities<'a> {
-    pub fn new(cwd: &'a Path, home: &'a Path) -> Self {
+impl RuleIdentities {
+    pub fn new(cwd: &Path, home: &Path) -> Self {
         let unavailable = Cell::new(false);
         Self {
-            cwd,
-            home,
+            cwd: cwd.to_owned(),
+            home: home.to_owned(),
             canonical_cwd: known_form(cwd, &unavailable),
             forms: RefCell::default(),
             unavailable,
@@ -270,7 +280,7 @@ impl<'a> RuleIdentities<'a> {
             .forms
             .borrow_mut()
             .entry(rule.pattern.clone())
-            .or_insert_with(|| rule_form(&rule.pattern, self.cwd, self.home, &self.unavailable))
+            .or_insert_with(|| rule_form(&rule.pattern, &self.cwd, &self.home, &self.unavailable))
             .clone();
         let fold = |text: &str| {
             if target.folds_case {
@@ -314,6 +324,28 @@ mod tests {
             ("...", "..."),
         ] {
             assert_eq!(windows_file_name(written), opened, "{written:?}");
+        }
+    }
+
+    /// Nothing is on the drive, so the folder of a rule is known by its written form alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_rule_without_a_drive_is_on_the_drive_of_the_session() {
+        let rules = RuleIdentities::new(Path::new(r"Q:\project"), Path::new(r"C:\Users\u"));
+        let target = |path: &str| CanonicalPath {
+            path: path.into(),
+            folds_case: true,
+        };
+        for pattern in ["/secret/*", r"\secret\*", "/secret/key"] {
+            let rule = Rule {
+                preset: false,
+                narrow_only: false,
+                permission: "read".into(),
+                pattern: pattern.into(),
+                action: Action::Deny,
+            };
+            assert!(rules.covers(&rule, &target("Q:/secret/key")), "{pattern}");
+            assert!(!rules.covers(&rule, &target("C:/secret/key")), "{pattern}");
         }
     }
 

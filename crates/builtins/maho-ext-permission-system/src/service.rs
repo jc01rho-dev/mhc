@@ -5,7 +5,7 @@ use crate::{
     events::{PermissionEventEmitter, PermissionRepliedEvent},
     external_spellings::{Decision, decide_external_paths},
     path_facts::canonical_path,
-    path_identity::{ExecutedPaths, RuleIdentities},
+    path_identity::{CanonicalPath, ExecutedPaths, RuleIdentities},
     types::{
         Action, ActivePermissionPreset, PermissionDecision, PermissionError, PermissionPresetLayer,
         Reply, ReplyInput, Request, Rule, Ruleset,
@@ -193,7 +193,12 @@ impl PermissionService {
     }
     fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
-        let session_cwd = options.executed.as_ref().map(|executed| &*executed.cwd);
+        // A request that names no opened file (a tool's own parser) is still read in the folder of the session.
+        let session_cwd = options
+            .executed
+            .as_ref()
+            .map(|executed| executed.cwd.as_path())
+            .or(self.project_dir.as_deref());
         crate::path_facts::decide_in(session_cwd, || {
             self.decide_rules(permission, pattern, options)
         })
@@ -553,14 +558,16 @@ impl PermissionService {
     }
     /// The decision a direct call on a walked entry gets (TS `dispatchDecision` with
     /// `identity.canonical`, senpi#7687): every spelling in `spellings` (the first is the entry as
-    /// walked) and the canonical identity are rule aliases of one target. On a case-folding volume a
-    /// configured rule spelled in another case than the entry on disk also decides, since the volume
-    /// opens the same entry under either case.
+    /// walked) and the canonical identity are rule aliases of one target, and `opened`, the walk's rules
+    /// and the file the entry leads to, lets a rule decide that file in any spelling. On a case-folding
+    /// volume a configured rule spelled in another case than the entry on disk also decides, since the
+    /// volume opens the same entry under either case.
     pub fn decide_walked(
         &self,
         permission: &str,
         spellings: &[String],
         canonical: Option<&CanonicalIdentity>,
+        opened: Option<(&RuleIdentities, &CanonicalPath)>,
     ) -> Action {
         let Some(walked) = spellings.first() else {
             return Action::Ask;
@@ -576,8 +583,28 @@ impl PermissionService {
             original_paths: None,
             ..Default::default()
         };
-        let action = self.decide(permission, walked, &options).action;
-        // `decide` already applied the refuse conversion (Ask -> Deny); a walked Ask in a refuse
+        let action = match opened {
+            Some((rules, target)) => {
+                self.refresh_approved();
+                let targets: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                let decided = self.decide_covered(
+                    permission,
+                    &targets,
+                    walked,
+                    None,
+                    &options,
+                    Some(&|rule: &Rule| rules.covers(rule, target)),
+                );
+                // A rule the worker did not answer for may be the deny.
+                if rules.unavailable() || (self.refuse_approvals && decided.action == Action::Ask) {
+                    Action::Deny
+                } else {
+                    decided.action
+                }
+            }
+            None => self.decide(permission, walked, &options).action,
+        };
+        // The refuse conversion (Ask -> Deny) is already applied; a walked Ask in a refuse
         // session therefore arrives here as Deny and is excluded, exactly like a direct call.
         // Only `Action::Deny` returns early so an `Allow` rule still reaches the case-folded deny
         // check below even when `refuse_approvals` is set.

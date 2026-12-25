@@ -101,13 +101,14 @@ enum TargetResolver {
     Tool,
     /// apply_patch writes `resolve_patch_path(cwd, path)` for every patch-body path.
     Patch,
-    /// No known tool implementation: the union of the raw and resolved readings.
+    /// No known tool implementation: the union of the raw and resolved readings, and of the plain join, to which a `~` is
+    /// only a name (look_at opens that one).
     UnknownTool,
     /// grep: an existing literal name wins; only a missing name with a file prefix is a selector.
     Grep,
 }
-/// `resolveToCwd(raw, cwd)`: the tool's own path expansion, then a lexical resolve that keeps the root
-/// as written (a drive-less `/etc` stays `/etc` on Windows, a `\\?\C:\` root keeps its prefix).
+/// `resolveToCwd(raw, cwd)`: the tool's own path expansion, then [`lexical_resolve`] from `cwd`, which gives a drive-less
+/// `/etc` the drive of `cwd` on Windows, as the tool does, and keeps the prefix of a `\\?\C:\` root.
 fn to_cwd(raw: &str, cwd: &Path) -> String {
     lexical_resolve(cwd, &maho_tools::path_utils::expand_path(raw, cwd))
         .to_string_lossy()
@@ -129,7 +130,11 @@ impl TargetResolver {
                     .to_string_lossy()
                     .into_owned(),
             ],
-            Self::UnknownTool => vec![raw.to_owned(), to_cwd(raw, cwd)],
+            Self::UnknownTool => vec![
+                raw.to_owned(),
+                cwd.join(raw).to_string_lossy().into_owned(),
+                to_cwd(raw, cwd),
+            ],
             Self::Grep => vec![grep_target(&to_cwd(raw, cwd))],
         }
     }
@@ -297,11 +302,18 @@ fn credential(
         .cloned()
         .collect();
     if !paths.is_empty() {
-        requests.push(request("credential_file", paths.clone(), paths));
+        requests.push(PermissionRequest {
+            executed: executed_paths(&paths, location, resolver),
+            ..request("credential_file", paths.clone(), paths)
+        });
     }
     requests
 }
-fn fallback_for_tool(name: &str, input: &Value) -> Vec<PermissionRequest> {
+fn fallback_for_tool(
+    name: &str,
+    input: &Value,
+    location: (&Path, &Path),
+) -> Vec<PermissionRequest> {
     let Some((key, arg)) = [
         "path",
         "file_path",
@@ -323,6 +335,13 @@ fn fallback_for_tool(name: &str, input: &Value) -> Vec<PermissionRequest> {
     // "Allow always" keeps the exact arg; a wider scope is a separate, labelled choice (senpi#3403).
     let mut request = request(name, vec![arg.into()], vec![arg.into()]);
     request.wider_always = crate::always_scope::wider_always_scope(name, key, arg);
+    if matches!(key, "path" | "file_path" | "filePath") {
+        request.executed = executed_paths(&request.patterns, location, TargetResolver::UnknownTool);
+        if arg.starts_with('~') {
+            // A stored `~` is the home directory; its reading as a name in the project is remembered beside it.
+            request.always.push(format!("./{arg}"));
+        }
+    }
     vec![request]
 }
 
@@ -433,7 +452,7 @@ impl ParserRegistry {
                     .map(PermissionRequest::from)
                     .collect();
             }
-            fallback_for_tool(name, input)
+            fallback_for_tool(name, input, location)
         })
     }
 }

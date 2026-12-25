@@ -1,10 +1,12 @@
 //! senpi#4391: a path rule decides by the file a call opens, whatever spelling the call used.
+use maho_ext_gpt_apply_patch::workspace::resolve_patch_path;
 use maho_ext_permission_system::{
     events::PermissionEventEmitter,
     parsers::create_builtin_parser_registry,
     service::{DecisionOptions, PermissionService},
     types::{Action, Rule},
 };
+use maho_tools::path_utils::{expand_path, resolve_to_cwd};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -69,16 +71,23 @@ fn decide_at(
     action
 }
 
-fn with_path(rules: &[Rule], cwd: &Path, tool: &str, path: &str) -> Action {
-    let input = if tool == "apply_patch" {
-        json!({ "input": format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch") })
-    } else {
-        json!({ "path": path, "pattern": "x" })
-    };
-    decide(rules, &[], cwd, tool, &input)
+fn input_with(tool: &str, path: &str) -> Value {
+    match tool {
+        "apply_patch" => {
+            json!({ "input": format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch") })
+        }
+        "look_at" => json!({ "file_path": path, "goal": "x" }),
+        "lsp_diagnostics" => json!({ "filePath": path }),
+        _ => json!({ "path": path, "pattern": "x" }),
+    }
 }
 
-const PATH_TOOLS: [&str; 10] = [
+fn with_path(rules: &[Rule], cwd: &Path, tool: &str, path: &str) -> Action {
+    decide(rules, &[], cwd, tool, &input_with(tool, path))
+}
+
+/// The last two have no parser of ours.
+const PATH_TOOLS: [&str; 12] = [
     "read",
     "write",
     "edit",
@@ -89,6 +98,8 @@ const PATH_TOOLS: [&str; 10] = [
     "find",
     "glob",
     "monitor",
+    "look_at",
+    "lsp_diagnostics",
 ];
 
 fn denied_secret() -> [Rule; 2] {
@@ -125,6 +136,111 @@ fn a_denied_folder_is_denied_in_every_spelling() {
             );
         }
     }
+}
+
+/// The rules judge what the tool opens, read from the folder of the session. On Windows `/x` and `\x` are on the drive
+/// of that folder, whatever drive this process is on.
+#[test]
+fn a_path_is_judged_where_its_tool_opens_it() {
+    // This process runs elsewhere, and nothing has to be there.
+    let project = Path::new(if cfg!(windows) {
+        r"Q:\mhc-absent\project"
+    } else {
+        "/mhc-absent/project"
+    });
+    for tool in PATH_TOOLS {
+        for raw in ["secret/key", "/secret/key", r"\secret\key"] {
+            let opened = match tool {
+                "apply_patch" => resolve_patch_path(project, Path::new(raw)),
+                "monitor" => project.join(expand_path(raw, project)),
+                _ => resolve_to_cwd(raw, project),
+            };
+            if cfg!(windows) {
+                assert!(opened.starts_with(r"Q:\"), "{tool} {raw}: {opened:?}");
+            }
+            let judged: Vec<PathBuf> = create_builtin_parser_registry()
+                .parse(
+                    tool,
+                    &input_with(tool, raw),
+                    (project, Path::new("/home/u")),
+                )
+                .into_iter()
+                .filter_map(|request| request.executed)
+                .flat_map(|executed| executed.opened)
+                .map(|(_, path)| path)
+                .collect();
+            assert!(
+                !judged.is_empty() && judged.iter().all(|path| *path == opened),
+                "{tool} {raw} opens {opened:?}, judged {judged:?}"
+            );
+        }
+    }
+}
+
+/// `path` without its drive: `\x` for `C:\x`.
+#[cfg(windows)]
+fn without_drive(path: &Path) -> String {
+    let rooted: PathBuf = path.components().skip(1).collect();
+    rooted.display().to_string()
+}
+
+/// The temporary folder of a CI runner and its checkout are on two drives, so this process is not on the session's.
+#[cfg(windows)]
+#[test]
+fn a_path_and_a_rule_without_a_drive_are_on_the_drive_of_the_session() {
+    let (_root, project) = project();
+    let secret = project.join("secret");
+    let bare = without_drive(&secret);
+    let spellings = [secret.display().to_string(), bare.replace('\\', "/"), bare];
+    for folder in &spellings {
+        let rules = [
+            rule("*", "*", Action::Allow),
+            rule("*", &format!("{folder}/*"), Action::Deny),
+        ];
+        for tool in PATH_TOOLS {
+            for written in &spellings {
+                assert_eq!(
+                    with_path(&rules, &project, tool, &format!("{written}/key")),
+                    Action::Deny,
+                    "{tool} {written} beside a rule on {folder}"
+                );
+            }
+            assert_eq!(
+                with_path(&rules, &project, tool, "docs/guide"),
+                Action::Allow,
+                "{tool} beside a rule on {folder}"
+            );
+        }
+    }
+}
+
+/// A request of a tool's own parser names no opened file. Its paths are still read in the folder of the session, not in
+/// the one, or on the drive, this process runs in.
+#[test]
+fn a_request_without_an_opened_file_is_read_in_the_folder_of_the_session() {
+    let (root, project) = project();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside");
+    let service = PermissionService::new(
+        vec![
+            rule("*", "*", Action::Allow),
+            rule(
+                "external_directory",
+                &format!("{}/*", outside.display()),
+                Action::Deny,
+            ),
+        ],
+        Vec::new(),
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(&root.path().join("agent"), &project);
+    let decided = |path: &str| {
+        service
+            .decide("external_directory", path, &DecisionOptions::default())
+            .action
+    };
+    assert_eq!(decided("../outside/key"), Action::Deny);
+    assert_eq!(decided("../other/key"), Action::Allow);
 }
 
 #[test]
@@ -235,6 +351,39 @@ fn a_parent_step_after_a_link_is_read_the_way_the_tool_opens_it() {
             "{tool}"
         );
     }
+}
+
+/// Such a tool may read `~` as the home directory or, like look_at, as a name in the project, so both are judged.
+#[cfg(unix)]
+#[test]
+fn a_tool_without_a_parser_is_judged_on_every_reading_of_a_home_path() {
+    let (_root, project) = project();
+    let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
+    let decided = |rules: &[Rule], approved: &[Rule], path: &str| {
+        let input = input_with("look_at", path);
+        decide_at(rules, approved, (&project, &home), "look_at", &input)
+    };
+    let mut rules = denied_secret().to_vec();
+    let private = home.join("mhc-absent/*").display().to_string();
+    rules.push(rule("*", &private, Action::Deny));
+    assert_eq!(decided(&rules, &[], "~/mhc-absent/key"), Action::Deny);
+    assert_eq!(decided(&rules, &[], "~/mhc-other/key"), Action::Allow);
+    std::os::unix::fs::symlink("secret", project.join("~")).expect("link");
+    assert_eq!(decided(&rules, &[], "~/mhc-other/key"), Action::Deny);
+    // "Allow always" remembers both, so the same call is not asked about again.
+    let remembered: Vec<Rule> = create_builtin_parser_registry()
+        .parse(
+            "look_at",
+            &input_with("look_at", "~/key"),
+            (&project, &home),
+        )
+        .into_iter()
+        .flat_map(|request| request.always)
+        .map(|pattern| rule("look_at", &pattern, Action::Allow))
+        .collect();
+    let ask = [rule("*", "*", Action::Ask)];
+    assert_eq!(decided(&ask, &[], "~/key"), Action::Ask);
+    assert_eq!(decided(&ask, &remembered, "~/key"), Action::Allow);
 }
 
 /// Links named like the home spellings must not lead the tool to another file than the one the rules judged.

@@ -6,6 +6,7 @@ use maho_ext_permission_system::{
     external_dir::{extract_external_paths, is_credential_path},
     non_interactive::handle_no_ui,
     parsers::{ShellKind, create_builtin_parser_registry_in},
+    service::{DecisionOptions, PermissionService},
     types::*,
 };
 use std::path::Path;
@@ -365,6 +366,59 @@ fn a_credential_file_is_protected_under_its_other_names() {
             .any(|request| request.permission == "credential_file"),
         agent.join("AUTH.JSON").exists()
     );
+}
+
+/// A rule on a credential file names that file, whatever spelling a call or a command uses for it.
+#[test]
+fn a_credential_rule_is_decided_by_the_file_a_call_opens() {
+    let root = tempfile::tempdir().expect("root");
+    let (project, agent) = (root.path().join("project"), root.path().join("agent"));
+    std::fs::create_dir(&project).expect("project");
+    std::fs::create_dir(&agent).expect("agent");
+    std::fs::write(agent.join("auth.json"), "{}").expect("auth");
+    let rule = |pattern: &str, action| Rule {
+        preset: false,
+        narrow_only: false,
+        permission: "credential_file".into(),
+        pattern: pattern.into(),
+        action,
+    };
+    let denied = agent.join("auth.json").display().to_string();
+    let service = PermissionService::new(
+        vec![rule("*", Action::Allow), rule(&denied, Action::Deny)],
+        Vec::new(),
+        PermissionEventEmitter::default(),
+    );
+    let registry = create_builtin_parser_registry_in(&agent, ShellKind::Bash);
+    for (tool, input) in [
+        ("read", serde_json::json!({ "path": "../agent/auth.json" })),
+        ("write", serde_json::json!({ "path": "../agent/auth.json" })),
+        (
+            "monitor",
+            serde_json::json!({ "path": "../agent/auth.json" }),
+        ),
+        (
+            "bash",
+            serde_json::json!({ "command": "cat ../agent/auth.json" }),
+        ),
+    ] {
+        let request = registry
+            .parse(tool, &input, (&project, Path::new("/home/u")))
+            .into_iter()
+            .find(|request| request.permission == "credential_file")
+            .unwrap_or_else(|| panic!("{tool}: no credential_file request"));
+        let options = DecisionOptions {
+            executed: request.executed.clone(),
+            ..DecisionOptions::default()
+        };
+        assert_eq!(
+            service
+                .decide("credential_file", &request.patterns[0], &options)
+                .action,
+            Action::Deny,
+            "{tool}"
+        );
+    }
 }
 
 /// The lock file does not exist yet, so only its name can be compared.
