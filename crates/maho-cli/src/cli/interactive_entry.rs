@@ -197,7 +197,7 @@ pub async fn run(
     // senpi#7494: read and removed from the process environment on the single-threaded entry thread in
     // `main::run`, before the runtime and any child exist. `None` when the terminal exported no usable token.
     resume_token: Option<String>,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
         tui_renderer::TuiMode,
@@ -567,7 +567,7 @@ pub async fn run(
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
     #[cfg(unix)]
-    let mut interrupt_exit = false;
+    let mut exit_code = 0_i32;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -578,7 +578,7 @@ pub async fn run(
             // senpi's `start()` requests an ordinary (unforced) first frame; paint it now.
             screen.do_render(&mut terminal);
             terminal.pump(150).map_err(|error| error.to_string())?;
-            return Ok(());
+            return Ok(0);
         }
         let progress_active = &mut progress_active;
         // The first code block would otherwise load the syntax grammars on the render thread.
@@ -601,7 +601,7 @@ pub async fn run(
                 if interrupt.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
                     signal_exit = true;
-                    interrupt_exit = true;
+                    exit_code = 130;
                     mode.shutdown_requested = true;
                     break;
                 }
@@ -732,6 +732,11 @@ pub async fn run(
                         #[cfg(not(unix))]
                         suspend_process()?;
                     }
+                }
+                #[cfg(unix)]
+                {
+                    let (_, _, interrupt) = &mut signals;
+                    drain_interrupt_signals(interrupt).await;
                 }
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
                 screen.base_mut().reset_for_stop();
@@ -923,9 +928,9 @@ pub async fn run(
                         biased;
                         signalled = std::future::poll_fn(|context| {
                             if interrupt.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(Some(130))
+                                std::task::Poll::Ready(true)
                             } else if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(Some(0))
+                                std::task::Poll::Ready(false)
                             } else {
                                 std::task::Poll::Pending
                             }
@@ -937,11 +942,13 @@ pub async fn run(
                         }
                         () = input.wait(terminal.input_wait_ms(wait_ms)) => None,
                     };
-                    if let Some(code) = signalled {
+                    if let Some(interrupted) = signalled {
                         crate::utils::shell::kill_tracked_detached_children();
                         signal_exit = true;
                         mode.shutdown_requested = true;
-                        interrupt_exit = code == 130;
+                        if interrupted {
+                            exit_code = 130;
+                        }
                         break;
                     }
                     terminal.pump(0)
@@ -973,7 +980,7 @@ pub async fn run(
             }
             tokio::task::yield_now().await;
         }
-        Ok(())
+        Ok(0)
     }.await;
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
@@ -1034,12 +1041,6 @@ pub async fn run(
         result.and(stopped)?;
         std::process::exit(1);
     }
-    #[cfg(unix)]
-    if interrupt_exit {
-        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
-        result.and(stopped)?;
-        std::process::exit(130);
-    }
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
     let resume_command = session.with_session_manager(|manager| {
         maho_interactive::interactive_mode::format_resume_command(
@@ -1052,7 +1053,17 @@ pub async fn run(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
     }
-    result.and(stopped)
+    result.and(stopped)?;
+    // The caller exits with this code after its `session_shutdown` and dispose. SIGINT keeps the
+    // shell convention 130; every other exit here is 0.
+    #[cfg(unix)]
+    {
+        Ok(exit_code)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(0)
+    }
 }
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
@@ -1278,9 +1289,14 @@ fn route_terminal_input(
             .get_focused_component()
             .is_some_and(|focused| Rc::ptr_eq(&focused, root))
     };
+    // The mounted root is a line buffer, so the mode answers for the editor or dialog behind it.
     if root_focused(&*screen)
         && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
-        && alt.handle_viewport_input(&data, maho_tui::keys::is_key_release(&data))
+        && alt.handle_viewport_input_for(
+            &data,
+            maho_tui::keys::is_key_release(&data),
+            mode.captures_viewport_input(),
+        )
     {
         return None;
     }
@@ -1356,6 +1372,20 @@ fn owns_foreground_terminal() -> bool {
         return true;
     }
     same_process_group(groups[0], groups[1]).unwrap_or(true)
+}
+
+/// Discards SIGINT delivered while the terminal was handed to an external editor or a suspended
+/// shell: that Ctrl+C belonged to the other program, not to this session. Yielding first lets
+/// tokio's signal driver move a pending signal from the handler pipe into the stream.
+#[cfg(unix)]
+async fn drain_interrupt_signals(interrupt: &mut tokio::signal::unix::Signal) {
+    loop {
+        tokio::task::yield_now().await;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if interrupt.poll_recv(&mut context).is_pending() {
+            return;
+        }
+    }
 }
 
 /// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`. The kernel stops this process
@@ -1505,6 +1535,30 @@ mod tests {
         assert_eq!(same_process_group("0123", "0123"), None);
         assert_eq!(same_process_group("-1", "123"), None);
         assert_eq!(same_process_group("12a", "123"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_interrupt_signals_discards_a_sigint_delivered_while_the_terminal_was_handed_over()
+     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).expect("interrupt stream");
+        let mut probe = signal(SignalKind::interrupt()).expect("probe stream");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(std::process::id()).expect("pid fits i32")),
+            nix::sys::signal::Signal::SIGINT,
+        )
+        .expect("raise SIGINT");
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe.recv())
+            .await
+            .expect("signal delivered")
+            .expect("signal stream open");
+        drain_interrupt_signals(&mut interrupt).await;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            interrupt.poll_recv(&mut context).is_pending(),
+            "the handed-over program's Ctrl+C must not end the session"
+        );
     }
 
     #[test]

@@ -1345,7 +1345,6 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
                     resume_token,
                 )
                 .await
-                .map(|()| 0)
             }
         }
     };
