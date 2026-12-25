@@ -104,7 +104,9 @@ fn resolve_dream_target(worktree: &Path, target: &str) -> Result<PathBuf, std::i
     Ok(worktree.join(relative))
 }
 
-const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write";
+/// `apply_patch` is what the GPT apply-patch extension puts in place of `edit`/`write`; without it
+/// on the list such a child has no tool that writes.
+const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write,apply_patch";
 
 fn task_prompt(
     run: &ReservedRun,
@@ -740,7 +742,7 @@ mod tests {
             first
                 .args
                 .windows(2)
-                .any(|a| a == ["--tools", "read,grep,find,ls,edit,write"]),
+                .any(|a| a == ["--tools", "read,grep,find,ls,edit,write,apply_patch"]),
             "the reflection child gets the memory file tools and no shell (#15772, #16172): {:?}",
             first.args
         );

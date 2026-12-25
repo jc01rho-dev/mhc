@@ -6,7 +6,7 @@
 use crate::manager::TerminalManager;
 use crate::notify::NOTICE_TAIL_MAX_CHARS;
 use crate::output_format::sanitize_terminal_output;
-use crate::settings::{TERMINAL_SETTINGS_DEFAULTS, TimeoutAction};
+use crate::settings::{ShellPolicy, TERMINAL_SETTINGS_DEFAULTS, TimeoutAction};
 use crate::tools::bash::{execute_configured_bash_with_launch, pty_bash_schema};
 use crate::tools::bash_input::{BashInputInput, bash_input_schema, execute_bash_input};
 use crate::tools::bash_output::{bash_output_schema, execute_bash_output_view};
@@ -24,12 +24,15 @@ use maho_tool_child::entry::{
 };
 use maho_tool_child::launch_gate::LaunchRequest;
 use maho_tool_child::protocol::{LaunchApi, LaunchContainment, LaunchLifetime, LaunchOrigin};
+use maho_tools::bash_sandbox::BashSandboxMode;
 use maho_tools::definition::{ToolCall, ToolError, ToolResult, ToolUpdateCallback};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub use crate::tools::child_placement::TERMINAL_CHILD_JOB_KINDS as TERMINAL_JOB_KINDS;
 
@@ -41,6 +44,13 @@ pub struct TerminalJobArgs {
     pub cwd: String,
     pub env: HashMap<String, String>,
     pub shell_path: Option<String>,
+    /// Why the server could not load the shell settings; the command is refused.
+    pub policy_error: Option<String>,
+    /// `None` only when the server says scrubbing is off; absent scrubs everything.
+    pub env_passthrough: Option<Vec<String>>,
+    pub sandbox: BashSandboxMode,
+    pub agent_dir: Option<PathBuf>,
+    pub session_id: String,
     pub default_cols: f64,
     pub default_rows: f64,
     pub redact_secrets_in_output: bool,
@@ -79,6 +89,29 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         shell_path: field("shellPath")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        policy_error: field("policyError")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        env_passthrough: match field("bashEnvPassthrough") {
+            Some(Value::Null) => None,
+            names => Some(
+                names
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+        },
+        sandbox: field("bashSandbox")
+            .and_then(Value::as_str)
+            .map(BashSandboxMode::parse)
+            .unwrap_or_default(),
+        agent_dir: field("agentDir").and_then(Value::as_str).map(PathBuf::from),
+        session_id: field("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned(),
         default_cols: number_or_zero(field("defaultCols")),
         default_rows: number_or_zero(field("defaultRows")),
         redact_secrets_in_output: field("redactSecretsInOutput") == Some(&Value::Bool(true)),
@@ -89,6 +122,9 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         },
     })
 }
+
+/// This child runs for one session, which is warned once about a missing sandbox.
+static SANDBOX_WARNED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
 
 /// The execution barrier of one job: `admit` records the started session with the server (ledgered as `pty.spawn`);
 /// the command's go-line is written only once it resolves (`tools/bash.rs`).
@@ -388,6 +424,16 @@ async fn run_job(
                 .collect::<BTreeMap<_, _>>(),
             cwd: args.cwd.clone().into(),
         };
+        let policy = ShellPolicy {
+            load_error: args.policy_error,
+            shell_path: args.shell_path,
+            env_passthrough: args.env_passthrough,
+            sandbox: args.sandbox,
+            agent_dir: args.agent_dir,
+            session_id: args.session_id,
+            sandbox_warned: SANDBOX_WARNED.clone(),
+            ..Default::default()
+        };
         let result = execute_configured_bash_with_launch(
             manager.clone(),
             ToolCall {
@@ -399,7 +445,7 @@ async fn run_job(
             },
             std::env::var("PI_BASH_FOREGROUND_SECONDS").ok().as_deref(),
             &settings,
-            args.shell_path.as_deref(),
+            &policy,
             Some(&launch),
         )
         .await
@@ -538,6 +584,82 @@ mod tests {
             (args.default_cols, args.default_rows, args.timeout_action),
             (0.0, 0.0, None)
         );
+    }
+
+    /// `bashEnvPassthrough` has three states, and only an explicit `null` turns scrubbing off.
+    #[test]
+    fn job_args_read_the_shell_policy_fields() {
+        let parse = |fields: Value| {
+            let mut value = json!({ "toolCallId": "t", "cwd": "/", "env": {} });
+            if let (Some(target), Value::Object(fields)) = (value.as_object_mut(), fields) {
+                target.extend(fields);
+            }
+            parse_args(&value).expect("valid args")
+        };
+        let absent = parse(json!({}));
+        assert_eq!(absent.env_passthrough, Some(Vec::new()));
+        assert_eq!(absent.sandbox, BashSandboxMode::Off);
+        assert_eq!(absent.policy_error, None);
+        assert_eq!(absent.agent_dir, None);
+        assert_eq!(absent.session_id, "default");
+        for (sent, read) in [
+            (json!(null), None),
+            (json!([]), Some(Vec::new())),
+            (json!(["GH_TOKEN"]), Some(vec!["GH_TOKEN".to_owned()])),
+        ] {
+            let args = parse(json!({ "bashEnvPassthrough": sent }));
+            assert_eq!(args.env_passthrough, read);
+        }
+        let args = parse(json!({
+            "policyError": "unreadable",
+            "bashSandbox": "required",
+            "agentDir": "/agent",
+            "sessionId": "s1",
+        }));
+        assert_eq!(args.policy_error.as_deref(), Some("unreadable"));
+        assert_eq!(args.sandbox, BashSandboxMode::Required);
+        assert_eq!(args.agent_dir, Some(PathBuf::from("/agent")));
+        assert_eq!(args.session_id, "s1");
+    }
+
+    /// What the server's placement sends is what the child reads back.
+    #[test]
+    fn the_servers_job_args_parse_back_to_its_shell_policy() {
+        for (passthrough, sandbox, load_error) in [
+            (None, BashSandboxMode::Off, None),
+            (Some(Vec::new()), BashSandboxMode::Auto, None),
+            (
+                Some(vec!["GH_TOKEN".to_owned()]),
+                BashSandboxMode::Required,
+                Some("unreadable".to_owned()),
+            ),
+        ] {
+            let policy = ShellPolicy {
+                load_error: load_error.clone(),
+                shell_path: Some("/bin/sh".to_owned()),
+                env_passthrough: passthrough.clone(),
+                sandbox,
+                agent_dir: Some(PathBuf::from("/agent")),
+                session_id: "s1".to_owned(),
+                ..Default::default()
+            };
+            let context = crate::tools::context::TerminalToolContext::new(
+                Arc::new(Mutex::new((TERMINAL_SETTINGS_DEFAULTS, policy))),
+                Arc::new(BTreeMap::new),
+            );
+            let job = crate::tools::child_placement::terminal_child_job(
+                &context,
+                TERMINAL_CHILD_JOB_KINDS.bash,
+            );
+            let args = parse_args(&(job.args)(&json!({ "command": "true" }), "call", None))
+                .expect("valid args");
+            assert_eq!(args.policy_error, load_error);
+            assert_eq!(args.shell_path.as_deref(), Some("/bin/sh"));
+            assert_eq!(args.env_passthrough, passthrough);
+            assert_eq!(args.sandbox, sandbox);
+            assert_eq!(args.agent_dir, Some(PathBuf::from("/agent")));
+            assert_eq!(args.session_id, "s1");
+        }
     }
 
     /// A start carries `autoDetached` only when the session really auto-detached: the child parse

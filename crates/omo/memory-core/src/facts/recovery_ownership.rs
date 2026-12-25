@@ -27,7 +27,7 @@ pub fn capture_owned_facts_state(
         .map(|entry| entry.path.as_str())
         .collect();
 
-    let dirty = repo.status(&[] as &[&str])?;
+    let dirty = repo.status_after_swap_recovery()?;
     for line in dirty.lines().filter(|l| !l.trim().is_empty()) {
         let Some(path) = parse_porcelain_path(line) else {
             return Ok(None);
