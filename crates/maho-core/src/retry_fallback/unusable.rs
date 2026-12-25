@@ -406,6 +406,38 @@ mod tests {
         assert_eq!(unusable.spent_accounts(), SpentAccounts::default());
     }
 
+    /// senpi `noteServed` (senpi#3467, senpi#4577): a served response releases the entry, its account and the
+    /// gateway upstream behind it, and no other provider's hold.
+    #[test]
+    fn a_served_response_releases_the_entry_account_and_upstream_holds() {
+        let Ok(mut cooldowns) = SelectorCooldowns::new(|| 0.0, || 0.0) else {
+            panic!("cooldowns")
+        };
+        let (mut errors, mut upstream_errors) = (HashMap::new(), HashMap::new());
+        let mut unusable = UnusableEntries::new(&mut cooldowns, &mut errors, &mut upstream_errors);
+        let (a, b, other) = (model("p", "a"), model("p", "b"), model("q", "c"));
+        unusable.note(
+            &a,
+            failure("Premium models are not included: usage limit reached"),
+            &[],
+        );
+        unusable.note(&a, failure("You've hit your session limit"), &[]);
+        unusable.note(&other, failure("You've hit your session limit"), &[]);
+        unusable.note_served(&a);
+        assert!(!unusable.is_unusable(&a));
+        assert!(!unusable.is_unusable(&b));
+        assert_eq!(unusable.account_error("p"), None);
+        assert!(unusable.is_unusable(&other));
+
+        let opus = model("gw", "anthropic/claude-opus-5-5");
+        let gateway = [opus.clone(), model("gw", "gpt-6.1-sol")];
+        unusable.note(&opus, failure(UPSTREAM_BILLING), &gateway);
+        assert!(unusable.is_spent(&opus));
+        unusable.note_served(&opus);
+        assert!(!unusable.is_spent(&opus));
+        assert_eq!(unusable.spent_error(&opus), None);
+    }
+
     /// senpi 4577: a failure naming no vendor holds the whole gateway account, as before.
     #[test]
     fn a_failure_naming_no_vendor_holds_the_whole_gateway() {

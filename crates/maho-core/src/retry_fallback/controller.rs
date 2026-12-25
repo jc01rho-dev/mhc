@@ -144,6 +144,7 @@ mod tests {
         /// `(level, event, selector)` for every decision line the controller wrote.
         logs: Vec<(FallbackLogLevel, String, Option<String>)>,
         pause_switch: Option<tokio::sync::oneshot::Sender<()>>,
+        unauthenticated: Vec<String>,
     }
     impl RetryFallbackDeps for Deps {
         fn settings(&self) -> ResolvedRetryFallbackSettings {
@@ -161,8 +162,11 @@ mod tests {
         fn current(&self) -> Option<(Model, Option<ModelThinkingLevel>)> {
             Some(self.current.clone())
         }
-        fn is_auth_available(&self, _: &str) -> bool {
-            true
+        fn is_auth_available(&self, provider: &str) -> bool {
+            !self
+                .unauthenticated
+                .iter()
+                .any(|missing| missing == provider)
         }
         fn switch_model<'a>(
             &'a mut self,
@@ -213,6 +217,7 @@ mod tests {
             model_config_fallback: false,
             logs: Vec::new(),
             pause_switch: None,
+            unauthenticated: Vec::new(),
         };
         RetryFallbackController::new(
             deps,
@@ -254,6 +259,66 @@ mod tests {
                 "no_fallback_for_limit".to_owned(),
                 Some("p/a".to_owned())
             )]
+        );
+    }
+    /// senpi `compactionFallbackCandidates` (senpi#9308): the chain's usable models in order, without the
+    /// current model, repeats, unknown, unauthenticated or held entries, up to the limit.
+    #[tokio::test]
+    async fn compaction_candidates_follow_the_active_chain_and_skip_unusable_entries() {
+        let mut controller = controller();
+        let a = controller.deps.models[0].clone();
+        for (provider, id) in [("p", "c"), ("p", "d"), ("q", "e")] {
+            let mut model = a.clone();
+            model.provider = provider.into();
+            model.id = id.into();
+            controller.deps.models.push(model);
+        }
+        controller.deps.chains = FallbackChains::from([
+            (
+                "p/a".to_owned(),
+                ["p/a", "p/b", "p/b:high", "p/missing", "q/e", "p/c", "p/d"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            ("p/b".to_owned(), vec!["p/d".to_owned()]),
+        ]);
+        controller.deps.unauthenticated = vec!["q".to_owned()];
+        let ids = |models: Vec<Model>| models.into_iter().map(|model| model.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 4)),
+            ["b", "c", "d"]
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 2)),
+            ["b", "c"]
+        );
+        let held = controller.deps.models[2].clone();
+        controller.note_unusable(
+            &held,
+            SelectorFailure {
+                retry_after_ms: None,
+                error_message: Some("You've hit your weekly limit for premium models"),
+            },
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 4)),
+            ["b", "d"]
+        );
+        // Outside an episode `p/b` has its own chain; inside one the chain the walk started on governs.
+        let b = controller.deps.models[1].clone();
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&b, None, 4)),
+            ["d"]
+        );
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&b, None, 4)),
+            ["a", "d"]
         );
     }
     #[tokio::test]
@@ -696,6 +761,7 @@ mod tests {
             model_config_fallback: false,
             logs: Vec::new(),
             pause_switch: None,
+            unauthenticated: Vec::new(),
         };
         let mut controller = RetryFallbackController::new(
             deps,
