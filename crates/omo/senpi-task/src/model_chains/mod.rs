@@ -186,6 +186,7 @@ mod upstream_cases {
                     "built-in",
                     &ChainRungState::Fallback
                 ),
+                ("claude-opus-5-6", "built-in", &ChainRungState::NoLogin),
                 (
                     "anthropic/claude-opus-5-5",
                     "built-in",
@@ -235,6 +236,7 @@ mod upstream_cases {
                     "built-in",
                     &ChainRungState::NotReached
                 ),
+                ("claude-opus-5-6", "built-in", &ChainRungState::NoLogin),
                 (
                     "kimi-for-coding/k3.1-pro",
                     "built-in",
