@@ -1690,6 +1690,7 @@ mod tests {
             .bind("session", identity.clone(), &api, 0, None, None)
             .unwrap();
         wiring.reflection_live.rpc.lock().unwrap().attach("session");
+        wiring.reflection_live.rpc.lock().unwrap().subscribe();
         let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = published.clone();
         let subscription = api.events.on(

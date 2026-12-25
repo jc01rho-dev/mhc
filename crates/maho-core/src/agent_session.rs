@@ -1095,6 +1095,12 @@ struct AgentSessionState {
     post_compaction_deferred_steering_messages: Vec<AgentMessage>,
     post_compaction_deferred_follow_up_messages: Vec<AgentMessage>,
     prompt_start_pending: bool,
+    /// The named hold of the prompt currently starting, shared with abort listeners; `None` when no
+    /// prompt start claim is held (senpi#9470).
+    prompt_start_hold: Option<crate::idle_hold_watch::IdleHold>,
+    /// The latest prompt start claim. A prompt that was abandoned unwinds later than its abort releases it, so
+    /// only the claim's own id may touch `prompt_start_pending` and `prompt_start_hold`.
+    prompt_start_id: u64,
     prompt_prep_abort: Option<maho_ai::utils::abort::AbortController>,
     prompt_prep_done: Option<tokio::sync::watch::Sender<bool>>,
     had_cleared_queued_messages: bool,
@@ -1906,6 +1912,8 @@ pub struct AgentSessionInner {
         Option<crate::retry_fallback::controller::RetryFallbackController<SessionFallbackDeps>>,
     >,
     work_barrier: Arc<crate::session_work_barrier::SessionWorkBarrier>,
+    /// senpi `_idleHolds` (senpi#9470): names every holder of a session while no run is active.
+    idle_holds: Arc<crate::idle_hold_watch::IdleHoldWatch>,
     relocation_host: Mutex<Option<Arc<dyn crate::session_relocation::SessionRelocationHost>>>,
     /// Installed by the interactive mode before it binds extensions; `pi.session.registerControlEndpoint` needs one.
     control_endpoint_host:
@@ -2324,6 +2332,20 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
         maho_ext_api::ExtensionFailure,
     > {
         Ok(self.registry.stream_simple(model, context, options))
+    }
+    fn stream_simple_with_transforms(
+        &self,
+        model: &Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+        transforms: maho_ai::models::ModelsRequestTransforms,
+    ) -> Result<
+        maho_ai::utils::event_stream::AssistantMessageEventStream,
+        maho_ext_api::ExtensionFailure,
+    > {
+        Ok(self
+            .registry
+            .stream_simple_with_transforms(model, context, options, transforms))
     }
     fn stream(
         &self,
@@ -2802,13 +2824,33 @@ struct PendingCompactionAdmission {
     completed: std::sync::atomic::AtomicBool,
 }
 
-struct PromptStartGuard<'a>(&'a AgentSession);
+struct PromptStartGuard<'a> {
+    session: &'a AgentSession,
+    id: u64,
+    started: bool,
+}
+
+impl PromptStartGuard<'_> {
+    fn at(&self, stage: &str) {
+        self.session.prompt_start_at(self.id, stage);
+    }
+
+    /// The run is starting: the named hold ends here, so a long turn is never reported as held without one.
+    fn mark_started(&mut self) {
+        if !self.started {
+            self.session.end_prompt_start_hold(self.id);
+            self.started = true;
+        }
+    }
+}
 
 /// Serializes preflight abandonment with `work_barrier.begin()` so neither `input_hold` nor
 /// `work_barrier` refreshes lifecycle state while the other is still active (senpi#8514).
 #[derive(Default)]
 struct PreflightAbortState {
     aborted: bool,
+    /// The prompt start this preflight claimed.
+    prompt_start: Option<u64>,
     work: Option<std::sync::Weak<SessionWorkRelease>>,
 }
 
@@ -2817,10 +2859,45 @@ struct PreflightLifecycle {
     abort: Arc<std::sync::Mutex<PreflightAbortState>>,
 }
 
+/// One session-work barrier guard and its named idle hold (senpi#9470): whichever releases the work
+/// ends the hold first, then releases the barrier.
+struct SessionWorkHold {
+    guard: Option<crate::session_work_barrier::SessionWorkGuard>,
+    hold: Option<crate::idle_hold_watch::IdleHold>,
+}
+
+impl SessionWorkHold {
+    fn from_guard(guard: crate::session_work_barrier::SessionWorkGuard) -> Self {
+        Self {
+            guard: Some(guard),
+            hold: None,
+        }
+    }
+
+    fn finish(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            hold.end();
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.finish();
+        }
+    }
+}
+
+impl Drop for SessionWorkHold {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// The prompt's own work-barrier guard, releasable from its abandonment listener as well as its own path
 /// (senpi#8061, senpi `5b0570bf50` `releaseStart`): whichever takes the guard releases it, once.
 struct SessionWorkRelease {
-    guard: std::sync::Mutex<Option<crate::session_work_barrier::SessionWorkGuard>>,
+    guard: std::sync::Mutex<Option<SessionWorkHold>>,
     input_hold: Option<Arc<crate::external_admission::InputHold>>,
     admission: crate::external_admission::ExternalAdmission,
 }
@@ -2877,7 +2954,15 @@ impl Drop for MessagePersistenceGuard<'_> {
 }
 impl Drop for PromptStartGuard<'_> {
     fn drop(&mut self) {
-        self.0.state().prompt_start_pending = false;
+        // A later prompt holds the claim now: this one released its own when it was abandoned.
+        if !self.session.release_prompt_start(self.id) {
+            return;
+        }
+        // An accepted input ended its own hold while this claim still counted as work, so nothing else
+        // reports the end (senpi#9470).
+        if !self.started && !self.session.external_admission.has_input_work() {
+            self.session.refresh_lifecycle();
+        }
     }
 }
 
@@ -3875,7 +3960,8 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             if executing {
                 return Ok(maho_ext_api::ApplyCompactionResult::Rejected);
             }
-            let _work = session.work_barrier.begin();
+            let _work =
+                session.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Compaction);
             let model = session.model();
             let (request_id, owns_controller) = {
                 let mut state = session.state();
@@ -4260,7 +4346,8 @@ impl SessionExtensionActions {
             let deferred_options = options.clone();
             let spawner = session.clone();
             if lock(&session.settled_delivery).defer_trigger_turn(move |claim| {
-                let guard = deferred_session.work_barrier.begin();
+                let guard = deferred_session
+                    .begin_session_work(crate::idle_hold_watch::IdleHoldKind::UserMessage);
                 spawner.spawn_session_task(async move {
                     if deferred_session.state().disposed || deferred_session.monitor_generation.load(Ordering::SeqCst) != deferred_generation
                         || deferred_session.user_abort_generation.load(Ordering::SeqCst) != deferred_abort_generation {
@@ -4305,7 +4392,7 @@ impl SessionExtensionActions {
                 (text.join("\n"), images, media)
             }
         };
-        let guard = session.work_barrier.begin();
+        let guard = session.begin_session_work(crate::idle_hold_watch::IdleHoldKind::UserMessage);
         session.clone().spawn_session_task(async move {
             let mut readiness = readiness;
             if session.state().disposed
@@ -6064,6 +6151,8 @@ impl AgentSession {
             post_compaction_deferred_steering_messages: Vec::new(),
             post_compaction_deferred_follow_up_messages: Vec::new(),
             prompt_start_pending: false,
+            prompt_start_hold: None,
+            prompt_start_id: 0,
             prompt_prep_abort: None,
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
@@ -6155,6 +6244,30 @@ impl AgentSession {
         let held_inputs = crate::held_inputs::HeldInputs::new(
             &config.session_manager.entries_of_types(&["custom"]),
         );
+        let idle_holds = {
+            let cell = Arc::clone(&session_cell);
+            let logger = session_logger.clone();
+            Arc::new(crate::idle_hold_watch::IdleHoldWatch::new(
+                maho_ext_host::runner::handler_budget::DEFAULT_EXTENSION_EVENT_HANDLER_WARN_MS,
+                Arc::new(move || {
+                    cell.get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|inner| inner.agent_run_active.load(Ordering::SeqCst))
+                }),
+                Arc::new(move |report: crate::idle_hold_watch::IdleHoldReport| {
+                    let mut data = Map::new();
+                    data.insert(
+                        "kind".to_owned(),
+                        Value::String(report.kind.as_str().to_owned()),
+                    );
+                    if let Some(stage) = &report.stage {
+                        data.insert("stage".to_owned(), Value::String(stage.clone()));
+                    }
+                    data.insert("ageMs".to_owned(), serde_json::json!(report.age_ms));
+                    logger.warn("session_held_without_run", Some(&data));
+                }),
+            ))
+        };
         let session = Self {
             inner: Arc::new(AgentSessionInner {
                 agent,
@@ -6238,6 +6351,7 @@ impl AgentSession {
                         })
                     }),
                 ),
+                idle_holds,
                 relocation_host: Mutex::new(None),
                 control_endpoint_host: Mutex::new(None),
                 session_control: Mutex::new(None),
@@ -9424,13 +9538,18 @@ impl AgentSession {
                     outcome.settle(false);
                 }
                 let inputs_settled = abort_hold.upgrade().is_some_and(|hold| hold.end_quietly());
-                let work = {
+                let (work, prompt_start) = {
                     let mut state = lock(&abort_state);
                     state.aborted = true;
-                    state.work.as_ref().and_then(std::sync::Weak::upgrade)
+                    (
+                        state.work.as_ref().and_then(std::sync::Weak::upgrade),
+                        state.prompt_start,
+                    )
                 };
-                if let Some(inner) = weak.upgrade() {
-                    AgentSession { inner }.state().prompt_start_pending = false;
+                if let Some(id) = prompt_start
+                    && let Some(inner) = weak.upgrade()
+                {
+                    AgentSession { inner }.release_prompt_start(id);
                 }
                 if let Some(work) = work {
                     work.release();
@@ -9673,6 +9792,63 @@ impl AgentSession {
         }
     }
 
+    fn begin_session_work(&self, kind: crate::idle_hold_watch::IdleHoldKind) -> SessionWorkHold {
+        let hold = self.idle_holds.begin(kind);
+        SessionWorkHold {
+            guard: Some(self.work_barrier.begin()),
+            hold: Some(hold),
+        }
+    }
+
+    fn claim_prompt_start(&self, state: &mut AgentSessionState) -> PromptStartGuard<'_> {
+        state.prompt_start_pending = true;
+        state.prompt_start_id += 1;
+        state.prompt_start_hold = Some(
+            self.idle_holds
+                .begin(crate::idle_hold_watch::IdleHoldKind::PromptStart),
+        );
+        PromptStartGuard {
+            session: self,
+            id: state.prompt_start_id,
+            started: false,
+        }
+    }
+
+    fn prompt_start_at(&self, id: u64, stage: &str) {
+        let state = self.state();
+        if state.prompt_start_id == id
+            && let Some(hold) = &state.prompt_start_hold
+        {
+            hold.at(stage);
+        }
+    }
+
+    fn end_prompt_start_hold(&self, id: u64) {
+        let hold = {
+            let mut state = self.state();
+            if state.prompt_start_id != id {
+                return;
+            }
+            state.prompt_start_hold.take()
+        };
+        if let Some(hold) = hold {
+            hold.end();
+        }
+    }
+
+    /// Gives the prompt start claim `id` back; `false` when a later prompt claimed since.
+    fn release_prompt_start(&self, id: u64) -> bool {
+        {
+            let mut state = self.state();
+            if state.prompt_start_id != id {
+                return false;
+            }
+            state.prompt_start_pending = false;
+        }
+        self.end_prompt_start_hold(id);
+        true
+    }
+
     /// A person's input (prompt, steer, follow-up, answer) attends the session and releases what it holds.
     fn begin_person_input(&self) {
         self.record_user_activity(UserActivityKind::Prompt);
@@ -9680,6 +9856,10 @@ impl AgentSession {
             tracker.clear_hold();
         }
         self.engine_resume_window.store(false, Ordering::SeqCst);
+        // A person's input does not queue behind a prompt whose preflight handler already stalled (senpi#9470).
+        if let Some(runner) = self.extension_runner_snapshot() {
+            runner.release_stalled_preflight_handlers();
+        }
         if !self.draining_here.load(Ordering::SeqCst) {
             let mut hold = lock(&self.engine_turn_hold);
             lock(&self.engine_turn_input).begin(&mut hold);
@@ -10329,7 +10509,7 @@ impl AgentSession {
     /// detached from the prompt that noticed it, whose own answer is already `queued` (upstream's
     /// `_scheduleContinuationAfterCurrentEvent`), and its work guard keeps the session busy meanwhile.
     fn run_kept_queue(&self) {
-        let guard = self.work_barrier.begin();
+        let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::KeptRun);
         let session = self.clone();
         self.spawn_session_task(async move {
             session.continue_kept_queue().await;
@@ -10465,18 +10645,21 @@ impl AgentSession {
             pending_compaction.is_some() || compaction_generation.is_some();
         let streaming = self.is_streaming();
         let compacting = self.is_compacting();
-        let (had_prompt_start_pending, _prompt_start) = {
+        let (had_prompt_start_pending, mut _prompt_start) = {
             let mut state = self.state();
             let already_pending = state.prompt_start_pending;
             let guard =
                 if !waits_for_manual_compaction && !streaming && !compacting && !already_pending {
-                    state.prompt_start_pending = true;
-                    Some(PromptStartGuard(self))
+                    Some(self.claim_prompt_start(&mut state))
                 } else {
                     None
                 };
             (already_pending, guard)
         };
+        let prompt_start_id = _prompt_start.as_ref().map(|guard| guard.id);
+        if let Some(preflight) = &preflight {
+            lock(&preflight.abort).prompt_start = prompt_start_id;
+        }
         // senpi `prompt()`: a prompt that cannot queue waits for the running turn, auto-compaction and
         // other settled session work instead of failing. Native extension prompts are delivered by a
         // task that already holds a work guard, so they keep the queue route below.
@@ -10487,6 +10670,9 @@ impl AgentSession {
         {
             // senpi#8061: a preflight abandoned at the handoff grace stops waiting here too, instead of waiting on
             // work that may never settle.
+            if let Some(guard) = &_prompt_start {
+                guard.at("session_work");
+            }
             let abandon = maho_ai::utils::abort::operation_signal(options.preflight_abort.clone());
             if race_prep_abort(
                 &abandon,
@@ -10667,12 +10853,12 @@ impl AgentSession {
                     .is_some_and(|signal| signal.aborted())
             {
                 state.aborted = true;
-                drop(state);
-                self.state().prompt_start_pending = false;
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
             let work = Arc::new(SessionWorkRelease {
-                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                guard: std::sync::Mutex::new(Some(SessionWorkHold::from_guard(
+                    self.work_barrier.begin(),
+                ))),
                 input_hold: preflight_hold,
                 admission: self.external_admission.clone(),
             });
@@ -10680,7 +10866,9 @@ impl AgentSession {
             work
         } else {
             let work = Arc::new(SessionWorkRelease {
-                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                guard: std::sync::Mutex::new(Some(SessionWorkHold::from_guard(
+                    self.work_barrier.begin(),
+                ))),
                 input_hold: preflight_hold,
                 admission: self.external_admission.clone(),
             });
@@ -10692,14 +10880,15 @@ impl AgentSession {
                         work.release();
                     }
                     // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
-                    if let Some(inner) = weak.upgrade() {
-                        AgentSession { inner }.state().prompt_start_pending = false;
+                    if let Some(id) = prompt_start_id
+                        && let Some(inner) = weak.upgrade()
+                    {
+                        AgentSession { inner }.release_prompt_start(id);
                     }
                 });
                 // An already-aborted signal never fires a listener added after it: fail here instead.
                 if signal.aborted() {
                     work.release();
-                    self.state().prompt_start_pending = false;
                     return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
                 }
             }
@@ -10714,6 +10903,9 @@ impl AgentSession {
             return prep_cancelled_result(&options.signal);
         }
         let expand_prompt_templates = options.expand_prompt_templates;
+        if let Some(guard) = &_prompt_start {
+            guard.at("input");
+        }
         let Some(input_result) = race_prep_abort(
             &prep_signal,
             heap_future(|| self.run_input_handlers(text, options.images, options.source, None)),
@@ -10753,6 +10945,9 @@ impl AgentSession {
             return Err(rejection.to_string());
         }
         let text = expanded;
+        if let Some(guard) = &_prompt_start {
+            guard.at("admission");
+        }
         let compaction_failed = {
             let state = self.state();
             let lifecycle = state.compaction_lifecycle.state();
@@ -11039,6 +11234,9 @@ impl AgentSession {
         let consumed = std::mem::take(&mut self.state().pending_next_turn_messages);
         // senpi#2115: a real turn's before_agent_start never runs beside a preview pass.
         self.prompt_cache_prefix_builds.cancel_all();
+        if let Some(guard) = &_prompt_start {
+            guard.at("before_agent_start");
+        }
         let Some(before) = race_prep_abort(&prep_signal, async {
             let mut runner = self.extension_runner.lock().await.clone();
             match runner.as_mut() {
@@ -11099,6 +11297,9 @@ impl AgentSession {
         messages.push(user_message);
         messages.extend(consumed.clone());
         self.apply_before_agent_start_result(&mut messages, before, prompt_index)?;
+        if let Some(guard) = &_prompt_start {
+            guard.at("final_admission");
+        }
         let Some(admission_res) = race_prep_abort(
             &prep_signal,
             heap_future(|| self.enforce_final_provider_admission(&messages)),
@@ -11238,6 +11439,7 @@ impl AgentSession {
             || prep_signal.aborted()
         {
             self.agent_run_active.store(false, Ordering::SeqCst);
+            self.idle_holds.run_settled();
             if let Some(spec) = &options.tool_barrier {
                 self.release_tool_barrier(&spec.id);
             }
@@ -11245,6 +11447,9 @@ impl AgentSession {
                 .pending_next_turn_messages
                 .splice(0..0, consumed);
             return prep_cancelled_result(&options.signal);
+        }
+        if let Some(guard) = &mut _prompt_start {
+            guard.mark_started();
         }
         // senpi `_promptAgent`: a new turn admitted arms the inactivity lease and the hard max-runtime cap,
         // and owns the held handler waits it starts. The turn's scope is fixed first, here, so a preparation
@@ -12090,7 +12295,7 @@ impl AgentSession {
             return;
         }
         let session = self.clone();
-        let guard = self.work_barrier.begin();
+        let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::KeptRun);
         tokio::spawn(async move {
             let parked = session.continue_kept_person_queue().await;
             // Back in the queue before the barrier settles, so whoever waits for idle finds it queued again.
@@ -12107,7 +12312,7 @@ impl AgentSession {
         if !self.can_run_kept_person_queue() {
             return Vec::new();
         }
-        let _work = self.work_barrier.begin();
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
         self.agent_run_active.store(true, Ordering::SeqCst);
         self.hydrate_runtime_messages_for_run_offloaded().await;
         // Parked after the last await, so nothing queued while this waited runs through the Stop's hold.
@@ -12115,6 +12320,7 @@ impl AgentSession {
         // Nothing of the person's left to run: no human input to admit, and no continuation of an empty queue.
         if !self.person_input_queued() || !self.agent.has_queued_messages() {
             self.agent_run_active.store(false, Ordering::SeqCst);
+            self.idle_holds.run_settled();
             return parked;
         }
         self.human_input_admitted(HumanInputKind::FollowUp);
@@ -12132,6 +12338,7 @@ impl AgentSession {
         {
             self.settle_refused_continuation(error);
             self.agent_run_active.store(false, Ordering::SeqCst);
+            self.idle_holds.run_settled();
             return parked;
         }
         let finish_ok = self.finish_provider_turn().await.is_ok();
@@ -12396,7 +12603,11 @@ impl AgentSession {
             .or(fallback)
             .or_else(|| tokio::runtime::Handle::try_current().ok());
         if let Some(runtime) = runtime {
-            let work_guard = self.work_barrier.begin();
+            // The hold's timer needs a runtime, and this caller may be outside one.
+            let work_guard = {
+                let _runtime = runtime.enter();
+                self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation)
+            };
             let session = self.clone();
             runtime.spawn(async move {
                 let _work_guard = work_guard;
@@ -12950,7 +13161,7 @@ impl AgentSession {
             controller: pending.clone(),
             completed: std::sync::atomic::AtomicBool::new(false),
         });
-        let _work = self.work_barrier.begin();
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Compaction);
         {
             let mut state = self.state();
             if let Some(prior) = state
@@ -13019,7 +13230,7 @@ impl AgentSession {
             .store(result.is_ok(), Ordering::SeqCst);
         if result.is_ok() && self.agent.has_queued_messages() {
             let session = self.clone();
-            let guard = self.work_barrier.begin();
+            let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
             tokio::spawn(async move {
                 if let Err(error) = session.continue_session_internal(Some(generation)).await {
@@ -13293,7 +13504,7 @@ impl AgentSession {
             },
             controller.clone(),
         );
-        let _work = self.work_barrier.begin();
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Compaction);
         let mut rejection = None;
         let mut rejection_aborted = false;
         let mut rejection_reason = None;
@@ -18434,7 +18645,8 @@ impl AgentSession {
         // under it (senpi#4120). It is session work: a prompt, tick or delivery arriving meanwhile waits for it
         // instead of starting a run on the leaf it is moving (senpi#4154).
         self.set_branch_summary_abort_controller(Some(controller));
-        let session_work = self.work_barrier.begin();
+        let session_work =
+            self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::TreeNavigation);
         let signal = maho_ext_api::AbortSignal::default();
         let hook_signal = signal.clone();
         let abort_signal = navigation_signal.clone();
@@ -19829,6 +20041,8 @@ impl AgentSession {
                 reason: Some(reason.to_owned()),
             });
         }
+        // Prompts admitted from here on wait for the rebuilt runtime instead of starting on the retiring one.
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Reload);
         self.rebuild_runtime_for_reload().await
     }
 
@@ -19865,25 +20079,22 @@ impl AgentSession {
     /// admission; this one waits for it and then rebuilds under the new trust.
     pub async fn apply_project_trust_change(&self) -> Result<(), String> {
         let _reload = self.reload_admission.lock().await;
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Reload);
         self.rebuild_runtime_for_reload().await.map(|_| ())
     }
 
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
         // retire the runner it installed (senpi#2852 review). `dispose` can also land at any await below, so the
-        // check repeats after the shutdown event and before the new runner and its control endpoints are installed;
-        // a skipped rebuild answers as senpi's `{ cancelled: false }`.
+        // check repeats after each load and before the new runner is installed; a skipped rebuild answers as
+        // senpi's `{ cancelled: false }`.
         if self.state().disposed {
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         self.ensure_extension_recreation().await?;
         self.abort().await;
+        let old = self.extension_runner.lock().await.clone();
         let session_flag_values = self.state().flag_values.clone();
-        self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
-            .await;
-        if self.state().disposed {
-            return Ok(maho_ext_api::ReloadVetoDecision::default());
-        }
         let mut trust_epoch = self.with_settings_manager_mut(|manager| {
             manager.reload();
             manager.trust_epoch()
@@ -19892,28 +20103,102 @@ impl AgentSession {
         // `modelRuntime.reloadConfig()`: the registry's runtime shares its config/provider state, so
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
-        self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
         // Each reload starts from no allow-list (senpi#7777).
-        self.state().skill_allow_list = None;
+        let (discovered_resources, skill_allow_list) = {
+            let mut state = self.state();
+            (
+                std::mem::take(&mut state.discovered_resources),
+                state.skill_allow_list.take(),
+            )
+        };
+        let mut next: Option<ExtensionRunner> = None;
+        let mut retired = false;
+        let stale = "This extension ctx is stale after session replacement or reload.";
         let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
-            // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
-            // the session with what the previous trust allowed; load again until the trust stops moving.
-            while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
-                trust_epoch = self.with_settings_manager_mut(|manager| {
-                    manager.reload();
-                    manager.trust_epoch()
-                });
-                self.load_resources_with_refresh(true).await?;
+            if self.state().disposed {
+                return Ok(());
+            }
+            // The next extensions are loaded before the running ones shut down (senpi#9485): a load that
+            // fails here leaves them untouched, with their terminals, work and API providers in place.
+            if let Some(old) = old.as_ref() {
+                next = Some(
+                    old.recreate_with_context(crate::sdk::extension_context::create(self))
+                        .await
+                        .map_err(|error| error.message)?,
+                );
+            }
+            loop {
+                // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not
+                // leave the session with what the previous trust allowed; load again until the trust stops
+                // moving. Nothing is installed until a load matches the trust at install time.
+                while !self.state().disposed
+                    && self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch
+                {
+                    trust_epoch = self.with_settings_manager_mut(|manager| {
+                        manager.reload();
+                        manager.trust_epoch()
+                    });
+                    if let Some(candidate) = next.take() {
+                        candidate.invalidate(stale);
+                    }
+                    self.load_resources_with_refresh(true).await?;
+                    if self.state().disposed {
+                        return Ok(());
+                    }
+                    if let Some(old) = old.as_ref() {
+                        next = Some(
+                            old.recreate_with_context(crate::sdk::extension_context::create(self))
+                                .await
+                                .map_err(|error| error.message)?,
+                        );
+                    }
+                }
+                // A session closed meanwhile shut its extensions down itself, and starts no others.
+                if self.state().disposed {
+                    if let Some(candidate) = next.take() {
+                        candidate.invalidate(stale);
+                    }
+                    return Ok(());
+                }
+                if retired {
+                    break;
+                }
+                // Let the running extensions go only once their successors are loaded; trust can move while
+                // they shut down, so the loop checks it once more (senpi#9487).
+                self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
+                    .await;
+                retired = true;
             }
             Ok(())
         }
         .await;
         if let Err(error) = loaded {
-            // The old runner has not been replaced or invalidated, so it survives this failed reload:
-            // it was shut down above, and its handlers start again (senpi#8095, senpi#7546).
-            self.emit_reload_session_start().await;
+            if self.state().disposed {
+                if let Some(candidate) = next.take() {
+                    candidate.invalidate(stale);
+                }
+                return Ok(maho_ext_api::ReloadVetoDecision::default());
+            }
+            // The old extensions stay, and so does what they contributed and the skills they hid.
+            {
+                let mut state = self.state();
+                state.discovered_resources = discovered_resources;
+                state.skill_allow_list = skill_allow_list;
+            }
+            // Only a load repeated after the shutdown can fail with the old extensions already shut down:
+            // they start again on the same instances (senpi#8095, senpi#9487). A failure before the
+            // shutdown left them untouched, so nothing is emitted there.
+            if retired && old.is_some() {
+                self.emit_reload_session_start().await;
+            }
             return Err(error);
+        }
+        if self.state().disposed {
+            if let Some(candidate) = next.take() {
+                candidate.invalidate(stale);
+            }
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         // Only a rebuild that got this far retires the old runner (senpi `_rebuildRuntimeForReload`).
         self.invalidate_extension_runtime().await;
@@ -19921,12 +20206,20 @@ impl AgentSession {
         self.rebuild_system_prompt();
         self.publish_eval_only_tool_hints();
         if self.state().disposed {
+            if let Some(candidate) = next.take() {
+                candidate.invalidate(stale);
+            }
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         let retiring = self.install_session_control();
-        let renewed = self
-            .renew_extension_runtime(maho_ext_api::SessionReason::Reload)
-            .await;
+        let renewed = match (old, next) {
+            (Some(old), Some(next)) => {
+                self.install_extension_generation(old, next, maho_ext_api::SessionReason::Reload)
+                    .await
+            }
+            (Some(_), None) => Err("Extension runtime factory is not bound".to_owned()),
+            (None, _) => Ok(()),
+        };
         self.retire_session_control(retiring).await;
         renewed?;
         // The renewal carried the retired runtime's flag values over (`recreate_with_context`).
@@ -23523,13 +23816,25 @@ impl AgentSession {
         reason: maho_ext_api::SessionReason,
     ) -> Result<(), String> {
         let old = self.extension_runner.lock().await.clone();
-        let Some(mut old) = old else {
+        let Some(old) = old else {
             return Ok(());
         };
         let next = old
             .recreate_with_context(crate::sdk::extension_context::create(self))
             .await
             .map_err(|error| error.message)?;
+        old.invalidate("This extension ctx is stale after session replacement or reload.");
+        self.install_extension_generation(old, next, reason).await
+    }
+
+    /// Installs `next` in place of `old`: the old generation's providers go before the next ones bind,
+    /// its tools and hints are restored, and the extensions it no longer carries are told.
+    async fn install_extension_generation(
+        &self,
+        mut old: ExtensionRunner,
+        next: ExtensionRunner,
+        reason: maho_ext_api::SessionReason,
+    ) -> Result<(), String> {
         let paths: BTreeSet<_> = next
             .extensions
             .iter()
@@ -23541,7 +23846,6 @@ impl AgentSession {
             .filter(|extension| !paths.contains(&extension.identity.resolved_path))
             .map(|extension| extension.identity.clone())
             .collect();
-        old.invalidate("This extension ctx is stale after session replacement or reload.");
         old.runtime
             .dispose_providers()
             .map_err(|error| error.message)?;
@@ -23595,7 +23899,7 @@ impl AgentSession {
         }
         let session = self.clone();
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
-        let guard = self.work_barrier.begin();
+        let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
         self.spawn_session_task(async move {
             if let Err(error) = session.continue_session_internal(Some(generation)).await {
                 session.emit(AgentSessionEvent::ContinuationError {
@@ -24510,7 +24814,7 @@ impl AgentSession {
         expected_abort_generation: Option<u64>,
     ) -> Result<(), ContinueSessionError> {
         let _admission = self.prompt_admission.lock().await;
-        let _work = self.work_barrier.begin();
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
         if expected_abort_generation.is_some_and(|generation| {
             generation != self.user_abort_generation.load(Ordering::SeqCst)
         }) {
@@ -24559,6 +24863,7 @@ impl AgentSession {
         {
             self.settle_refused_continuation(error);
             self.agent_run_active.store(false, Ordering::SeqCst);
+            self.idle_holds.run_settled();
             return Err(ContinueSessionError::Refused(error));
         }
         let finish_error = self.finish_provider_turn().await.err();
@@ -24768,6 +25073,7 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        self.idle_holds.run_settled();
         // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
         // run, so this end resolves as `queued`; a required-compaction refusal still holds it.
         let kept = (resume_queue && self.can_run_kept_queue())
@@ -25438,7 +25744,8 @@ impl AgentSession {
 
     pub async fn bind_extensions(&self, bindings: ExtensionBindings) {
         let _settlement = self.begin_session_start_settlement();
-        let binding_work = self.work_barrier.begin();
+        let binding_work =
+            self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::ExtensionBinding);
         let pending = Arc::new(Mutex::new(Vec::new()));
         *lock(&self.binding_readiness) = Some(pending.clone());
         let readiness_scope = ExtensionBindingReadiness {
@@ -26503,7 +26810,8 @@ impl AgentSession {
                     let spawner = self.clone();
                     let deferred_flight = flight_guard.take();
                     settled_delivery.defer_trigger_turn(move |claim| {
-                        let guard = deferred_session.work_barrier.begin();
+                        let guard = deferred_session
+                            .begin_session_work(crate::idle_hold_watch::IdleHoldKind::CustomMessage);
                         let mut delivery_guard = deferred_guard;
                         spawner.spawn_session_task(async move {
                             if deferred_session.state().disposed
@@ -26651,7 +26959,8 @@ impl AgentSession {
                     "custom message turn dropped before settlement",
                 )
             });
-            let guard = self.work_barrier.begin();
+            let guard =
+                self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::CustomMessage);
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
             let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
             let session = self.clone();
@@ -26841,7 +27150,7 @@ impl AgentSession {
                 self.prompt_admission.lock().await
             }
         };
-        let _work = self.work_barrier.begin();
+        let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::CustomMessage);
         let app_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
             message.clone(),
         ));
@@ -27648,6 +27957,7 @@ impl AgentSession {
         if self.state().disposed {
             return;
         }
+        self.idle_holds.stop();
         self.structured_lane.dispose();
         if let Some(unregister) = lock(&self.inner.memory_report_unregister).take() {
             unregister();
