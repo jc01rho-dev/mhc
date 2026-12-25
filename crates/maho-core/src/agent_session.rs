@@ -1933,6 +1933,8 @@ pub struct AgentSessionInner {
     settled_observer_windows: Arc<AtomicU64>,
     /// senpi `_isAgentRunActive`: set right before the agent run starts, cleared when it settles.
     agent_run_active: std::sync::atomic::AtomicBool,
+    /// When the unsettled turn started (epoch ms), `0` once it settled.
+    turn_started_at_ms: AtomicU64,
     /// One delivery is offered to input handlers at a time, so the one out of its place is always the only one and
     /// an unhandled one goes back to exactly the index it left.
     delivery_offer_turn: tokio::sync::Mutex<()>,
@@ -6457,6 +6459,7 @@ impl AgentSession {
                 settling_with_background_work: std::sync::atomic::AtomicBool::new(false),
                 settled_observer_windows: Arc::new(AtomicU64::new(0)),
                 agent_run_active: std::sync::atomic::AtomicBool::new(false),
+                turn_started_at_ms: AtomicU64::new(0),
                 delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
                 runtime_messages_tokenized: std::sync::atomic::AtomicBool::new(false),
@@ -6778,6 +6781,17 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    // A retry continues its turn, so the tasks the failed attempt started stay this turn's.
+                    let retry = state
+                        .pending_agent_end
+                        .as_ref()
+                        .is_some_and(|end| end.retry);
+                    if !retry || self.turn_started_at_ms.load(Ordering::SeqCst) == 0 {
+                        self.turn_started_at_ms.store(
+                            maho_ai::utils::diagnostics::now_ms() as u64,
+                            Ordering::SeqCst,
+                        );
+                    }
                     if let Some(pending) = state.pending_agent_end.take() {
                         // senpi `_emitExtensionEvent`: a retry continuation reads `retry`, any other start
                         // `queued` (senpi#3900).
@@ -8067,6 +8081,11 @@ impl AgentSession {
         turn_id: &str,
     ) -> maho_ext_api::RunBackgroundStopOutcome {
         self.run_background_jobs.stop(turn_id).await
+    }
+
+    /// When the unsettled turn started (epoch ms); `0` when no turn has started since the last one settled.
+    pub fn turn_started_at_ms(&self) -> u64 {
+        self.turn_started_at_ms.load(Ordering::SeqCst)
     }
 
     /// The provider failure of the last agent_end (senpi agent_end `failure`). The maho-ext-api agent_end
@@ -25357,6 +25376,7 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        self.turn_started_at_ms.store(0, Ordering::SeqCst);
         self.idle_holds.run_settled();
         // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
         // run, so this end resolves as `queued`; a required-compaction refusal still holds it.

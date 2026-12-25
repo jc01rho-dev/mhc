@@ -379,7 +379,7 @@ fn refuse_approvals_walked_allow_still_enforces_case_folded_deny() {
         folds_case: true,
     };
     assert_eq!(
-        service.decide_walked("read", &walked, Some(&canonical)),
+        service.decide_walked("read", &walked, Some(&canonical), None),
         Action::Deny,
         "an Allow rule in a refuse-approvals session must not skip the case-folded Deny check"
     );
