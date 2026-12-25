@@ -1652,6 +1652,13 @@ pub trait SessionManager: ToolSessionManager {
         None
     }
     fn get_branch(&self) -> Vec<SessionEntry>;
+    /// senpi `sessionManager.getFullBranch()`: the root-to-current-leaf path over the whole
+    /// persisted history, including entries before a compaction trim. Hosts without a trimmed
+    /// mirror answer with `get_branch()`; callers that must exclude branches the session navigated
+    /// away from use this instead of `get_entries()`.
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.get_branch()
+    }
     /// Whether the live branch still holds `id`. Callers that only validate a remembered leaf must
     /// ask this instead of cloning the branch with `get_branch()`; on long sessions that clone is
     /// megabytes of JSON on the interactive thread (measured part of the post-Enter freeze).

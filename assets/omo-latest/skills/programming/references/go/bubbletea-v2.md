@@ -1,6 +1,6 @@
 # Bubbletea v2 — TUI with First-Class CJK / IME Support
 
-The TUI stack for 2026. Use **v2 RC**, not v1. If your users include Korean, Japanese, or Chinese speakers, v1 is broken — IME composition lands in the wrong cells. v2 fixes this. This document is the canonical setup.
+The TUI stack for 2026. Use **v2**, stable since 2026, not v1. If your users include Korean, Japanese, or Chinese speakers, v1 is broken because IME composition lands in the wrong cells. v2 fixes this. This document is the canonical setup.
 
 The reference implementation this document is distilled from: [`code-yeongyu/bubbletea-wm`](https://github.com/code-yeongyu/bubbletea-wm) — a floating window manager built specifically to nail down v2 + IME.
 
@@ -32,12 +32,12 @@ Together: IME popups appear where the user is typing. As they should.
 ```go
 module github.com/your-org/mytui
 
-go 1.23
+go 1.26
 
 require (
-    charm.land/bubbletea/v2 v2.0.0-rc.2
-    charm.land/bubbles/v2   v2.0.0-rc.1
-    charm.land/lipgloss/v2  v2.0.0-beta.3
+    charm.land/bubbletea/v2 v2.4.1
+    charm.land/bubbles/v2   v2.2.2
+    charm.land/lipgloss/v2  v2.1.1
     github.com/mattn/go-runewidth v0.0.19
 )
 ```
@@ -103,7 +103,7 @@ func (m model) View() tea.View {
 }
 
 func main() {
-    if _, err := tea.NewProgram(initial(), tea.WithAltScreen()).Run(); err != nil {
+    if _, err := tea.NewProgram(initial()).Run(); err != nil {
         log.Fatal(err)
     }
     fmt.Println("bye")
@@ -295,7 +295,7 @@ internal/ui/
 ## Testing TUI code — `teatest`
 
 ```go
-import "charm.land/bubbletea/v2/teatest"
+import "charm.land/x/exp/teatest/v2"
 
 func TestModel_typing_cjk_keeps_cursor_in_position(t *testing.T) {
     // Given

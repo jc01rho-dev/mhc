@@ -4194,6 +4194,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-builtin-loose",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "nix 0.28.0",
  "regex",

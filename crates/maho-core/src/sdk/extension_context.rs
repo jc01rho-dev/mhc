@@ -106,6 +106,19 @@ impl SessionManager for SessionView {
             })
         })
     }
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        (self.session)().map_or_else(Vec::new, |session| {
+            session.with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(entry)
+                    .collect()
+            })
+        })
+    }
     fn get_branch_tail(
         &self,
         min_entries: usize,
