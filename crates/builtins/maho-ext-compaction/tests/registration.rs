@@ -300,6 +300,7 @@ struct PolicyActions {
     settings: std::sync::Mutex<ResolvedCompactionSettings>,
     usage: Option<ContextUsage>,
     idle_probe: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    applied: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 impl PolicyActions {
     fn new(settings: ResolvedCompactionSettings) -> Self {
@@ -307,6 +308,7 @@ impl PolicyActions {
             settings: std::sync::Mutex::new(settings),
             usage: None,
             idle_probe: None,
+            applied: None,
         }
     }
 }
@@ -464,6 +466,9 @@ impl ExtensionContextActions for PolicyActions {
         _: CompactionResult,
         _: ApplyCompactionOptions,
     ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        if let Some(applied) = &self.applied {
+            applied.send(()).expect("apply subscription");
+        }
         Box::pin(async { Ok(ApplyCompactionResult::Rejected) })
     }
     fn get_system_prompt(&self) -> String {
@@ -1688,6 +1693,276 @@ async fn registered_idle_retry_dispatches_without_prompt_arrival() {
     run_idle_retry_prompt_scenario(false).await;
 }
 
+/// The registered extension over an idle RPC session with something to compact.
+fn idle_session(model: Model, actions: Arc<PolicyActions>) -> (ExtensionApi, ExtensionContext) {
+    let branch = vec![
+        SessionEntry {
+            id: "old".into(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: "message".into(),
+            data: serde_json::json!({"message":{"role":"user","content":"old ".repeat(2000),"timestamp":0}}),
+        },
+        SessionEntry {
+            id: "keep".into(),
+            parent_id: Some("old".into()),
+            timestamp: String::new(),
+            kind: "message".into(),
+            data: serde_json::json!({"message":{"role":"user","content":"next","timestamp":0}}),
+        },
+    ];
+    let mut ctx = context();
+    ctx.mode = ExtensionMode::Rpc;
+    ctx.model = Some(model.clone());
+    ctx.session_manager = Arc::new(AuthSession { actions, branch });
+    ctx.model_registry = Arc::new(AuthRegistry {
+        model,
+        auth: ResolvedRequestAuth {
+            ambient: false,
+            auth: maho_ai::models::ProviderAuthResult {
+                api_key: Some("faux".into()),
+                headers: None,
+                base_url: None,
+            },
+            extra_body: None,
+            upstream_model_id: None,
+            service_tier: None,
+            env: None,
+            request_time_auth: false,
+        },
+    });
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("compaction", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_compaction::CompactionExtension.register(&mut api);
+    (api, ctx)
+}
+
+/// An append-only session on a 1M window whose provider answers one summary request with a valid chunk.
+struct AppendOnlyIdle {
+    api: ExtensionApi,
+    ctx: ExtensionContext,
+    provider: maho_ai::providers::faux::FauxProviderRegistration,
+    /// One event per summary request, and one per attempt to replace the context.
+    requests: tokio::sync::mpsc::UnboundedReceiver<()>,
+    applied: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+impl AppendOnlyIdle {
+    /// The session right after a response ended a turn, so its provider cache is warm.
+    async fn after_a_turn(api_name: &str, tokens: u64) -> Self {
+        use maho_ai::providers::faux::{
+            FauxResponseStep, RegisterFauxProviderOptions, faux_assistant_message,
+        };
+        let provider = maho_ai::compat::register_faux_provider(RegisterFauxProviderOptions {
+            api: Some(api_name.into()),
+            tokens_per_second: Some(0.),
+            ..Default::default()
+        })
+        .expect("register faux API provider");
+        let (request, requests) = tokio::sync::mpsc::unbounded_channel();
+        provider.set_responses(vec![FauxResponseStep::Factory(Arc::new(
+            move |_, _, _, _| {
+                request.send(()).expect("summary request subscription");
+                Box::pin(async {
+                    faux_assistant_message(
+                        r#"{"goal":[],"decisions":[],"facts":[],"done":[],"todo":["carry on"],"forbidden":[]}"#,
+                        Default::default(),
+                    )
+                })
+            },
+        ))]);
+        let mut settings = policy_settings();
+        settings.strategy = maho_ext_api::CompactionStrategy::AppendOnly;
+        settings.idle_compaction_enabled = true;
+        settings.keep_recent_tokens = 1;
+        let (apply, applied) = tokio::sync::mpsc::unbounded_channel();
+        let actions = Arc::new(PolicyActions {
+            settings: std::sync::Mutex::new(settings),
+            usage: Some(ContextUsage {
+                tokens: Some(tokens),
+                context_window: 1_000_000,
+                percent: None,
+            }),
+            idle_probe: None,
+            applied: Some(apply),
+        });
+        let model = provider.get_model(None).expect("summary model");
+        let (api, ctx) = idle_session(model, actions);
+        let session = Self {
+            api,
+            ctx,
+            provider,
+            requests,
+            applied,
+        };
+        let response = faux_assistant_message("done", Default::default());
+        session
+            .emit(ExtensionEvent::MessageEnd {
+                message: maho_ai::types::Message::Assistant(Arc::new(response)).into(),
+            })
+            .await;
+        session
+            .emit(ExtensionEvent::AgentEnd {
+                messages: Vec::new(),
+                aborted: Some(false),
+                will_retry: Some(false),
+                abort_source: None,
+            })
+            .await;
+        session
+    }
+    async fn emit(&self, mut event: ExtensionEvent) {
+        let kind = event.kind();
+        for handler in &self.api.registered.handlers[&kind] {
+            handler(&mut event, &self.ctx)
+                .await
+                .expect("registered hook");
+        }
+    }
+    async fn close(self) {
+        self.emit(ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            closed: false,
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        }))
+        .await;
+        self.provider
+            .unregister()
+            .expect("unregister faux provider");
+    }
+}
+/// Nothing arrives for `seconds` of virtual time.
+async fn stays_silent(events: &mut tokio::sync::mpsc::UnboundedReceiver<()>, seconds: u64) {
+    let event = tokio::time::timeout(std::time::Duration::from_secs(seconds), events.recv()).await;
+    assert!(event.is_err(), "unexpected event: {event:?}");
+}
+async fn arrives(events: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await;
+    assert!(matches!(event, Ok(Some(()))), "missing event: {event:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn append_only_idle_compaction_waits_until_the_provider_cache_is_cold() {
+    let mut session = AppendOnlyIdle::after_a_turn("append-only-idle-cold", 250_000).await;
+    stays_silent(&mut session.requests, 299).await;
+    arrives(&mut session.requests).await;
+    arrives(&mut session.applied).await;
+    session.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keepalive_ping_postpones_append_only_idle_compaction() {
+    let mut session = AppendOnlyIdle::after_a_turn("append-only-idle-ping", 250_000).await;
+    stays_silent(&mut session.requests, 200).await;
+    session
+        .api
+        .events
+        .emit("cache_warm_ping", &serde_json::json!({}));
+    stays_silent(&mut session.requests, 299).await;
+    arrives(&mut session.requests).await;
+    session.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_ends_the_append_only_wait_for_a_cold_cache() {
+    let mut session = AppendOnlyIdle::after_a_turn("append-only-idle-prompt", 250_000).await;
+    stays_silent(&mut session.requests, 100).await;
+    session
+        .emit(ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+            prompt: "next".into(),
+            trigger: "prompt".into(),
+            preview: false,
+            images: None,
+            system_prompt: "base".into(),
+            system_prompt_options: Default::default(),
+        }))
+        .await;
+    stays_silent(&mut session.requests, 900).await;
+    session.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_append_only_chunk_is_applied_only_once_the_cache_is_cold() {
+    let mut session = AppendOnlyIdle::after_a_turn("append-only-idle-warm", 600_000).await;
+    arrives(&mut session.requests).await;
+    stays_silent(&mut session.applied, 299).await;
+    arrives(&mut session.applied).await;
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_branch_summary_in_an_append_only_session_stays_outside_the_chunk_log() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_assistant_message};
+    let provider = maho_ai::compat::register_faux_provider(RegisterFauxProviderOptions {
+        api: Some("append-only-branch-summary".into()),
+        tokens_per_second: Some(0.),
+        ..Default::default()
+    })
+    .expect("register faux API provider");
+    let model = provider.get_model(None).expect("summary model");
+    provider.set_responses(vec![
+        faux_assistant_message("branch digest", Default::default()).into(),
+        maho_ai::utils::lazy::setup_error_message(&model, "senpi:no-turn-retry:provider died")
+            .into(),
+    ]);
+    let mut settings = policy_settings();
+    settings.strategy = maho_ext_api::CompactionStrategy::AppendOnly;
+    let (api, ctx) = idle_session(model, Arc::new(PolicyActions::new(settings)));
+    let mut summaries = Vec::new();
+    // The provider's own summary, then the deterministic one that stands in for a dead provider.
+    for _ in 0..2 {
+        let event = SessionBeforeCompactEvent {
+            reason: CompactionReason::Branch,
+            will_retry: false,
+            request_id: "branch".into(),
+            preparation: CompactionPreparation {
+                settings: CompactionSettings {
+                    enabled: true,
+                    reserve_tokens: 100,
+                    keep_recent_tokens: 0,
+                },
+                messages_to_summarize: vec![
+                    serde_json::from_value(
+                        serde_json::json!({"role":"user","content":"old work","timestamp":0}),
+                    )
+                    .expect("user message"),
+                ],
+                turn_prefix_messages: Vec::new(),
+                tokens_before: 1000,
+                first_kept_entry_id: "keep".into(),
+                previous_summary: None,
+                previous_chunk_log: None,
+                anchor: None,
+            },
+            branch_entries: Vec::new(),
+            custom_instructions: None,
+            signal: AbortSignal::default(),
+        };
+        let result = maho_ext_compaction::extension_wiring::generate_core_route_compaction(
+            &api, &ctx, &event, None,
+        )
+        .await
+        .expect("branch compaction");
+        let EventResult::SessionBefore(SessionBeforeEventResult {
+            compaction: Some(compaction),
+            ..
+        }) = result
+        else {
+            panic!("missing branch summary")
+        };
+        let details = compaction.details.expect("summary details");
+        assert!(details.get("chunkLog").is_none(), "{details}");
+        summaries.push(compaction.summary);
+    }
+    provider.unregister().expect("unregister faux provider");
+    assert_eq!(summaries[0], "branch digest");
+    assert!(!summaries[1].contains("## Opaque"), "{}", summaries[1]);
+}
+
 async fn run_idle_retry_prompt_scenario(prompt_arrives: bool) {
     use maho_ai::providers::faux::{
         FauxAssistantMessageOptions, FauxResponseStep, RegisterFauxProviderOptions,
@@ -1737,50 +2012,9 @@ async fn run_idle_retry_prompt_scenario(prompt_arrives: bool) {
             percent: Some(55.),
         }),
         idle_probe: Some(probe),
+        applied: None,
     });
-    let branch = vec![
-        SessionEntry {
-            id: "old".into(),
-            parent_id: None,
-            timestamp: String::new(),
-            kind: "message".into(),
-            data: serde_json::json!({"message":{"role":"user","content":"old ".repeat(2000),"timestamp":0}}),
-        },
-        SessionEntry {
-            id: "keep".into(),
-            parent_id: Some("old".into()),
-            timestamp: String::new(),
-            kind: "message".into(),
-            data: serde_json::json!({"message":{"role":"user","content":"next","timestamp":0}}),
-        },
-    ];
-    let mut ctx = context();
-    ctx.mode = ExtensionMode::Rpc;
-    ctx.model = Some(model.clone());
-    ctx.session_manager = Arc::new(AuthSession { actions, branch });
-    ctx.model_registry = Arc::new(AuthRegistry {
-        model,
-        auth: ResolvedRequestAuth {
-            ambient: false,
-            auth: maho_ai::models::ProviderAuthResult {
-                api_key: Some("faux".into()),
-                headers: None,
-                base_url: None,
-            },
-            extra_body: None,
-            upstream_model_id: None,
-            service_tier: None,
-            env: None,
-            request_time_auth: false,
-        },
-    });
-    let mut api = ExtensionApi::new(
-        LoadedExtension::new("compaction", "/tmp".into(), SourceInfo::default()),
-        ExtensionSessionProfile::default(),
-        EventBus::default(),
-        ExtensionRuntime::default(),
-    );
-    maho_ext_compaction::CompactionExtension.register(&mut api);
+    let (api, ctx) = idle_session(model, actions);
     let mut end = ExtensionEvent::AgentEnd {
         messages: Vec::new(),
         aborted: Some(false),

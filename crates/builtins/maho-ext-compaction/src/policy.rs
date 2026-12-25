@@ -177,6 +177,14 @@ pub fn append_only_ceiling(context_window: f64, reserve_tokens: f64) -> f64 {
     (context_window - reserve_tokens).max(0.0)
 }
 
+/// How long the provider cache must stay untouched before the idle trigger: five minutes at least, and never less
+/// than the model's cache TTL.
+pub fn append_only_idle_after_ms(idle_after_ms: Option<f64>, cache_ttl_ms: f64) -> f64 {
+    300_000.0_f64
+        .max(idle_after_ms.unwrap_or(300_000.0))
+        .max(cache_ttl_ms)
+}
+
 /// Cache-safe dual trigger used by append-only compaction. Ceiling always wins;
 /// idle is best-effort and only fires after the resolved provider cache TTL.
 pub fn should_trigger_append_only(input: &AppendOnlyTriggerInput) -> Option<AppendOnlyTrigger> {
@@ -194,9 +202,7 @@ pub fn should_trigger_append_only(input: &AppendOnlyTriggerInput) -> Option<Appe
     let minimum = (input.context_window / 2.0)
         .floor()
         .min(200_000.0_f64.max(input.idle_min_tokens.unwrap_or(200_000.0)));
-    let idle_after = 300_000.0_f64
-        .max(input.idle_after_ms.unwrap_or(300_000.0))
-        .max(input.cache_ttl_ms);
+    let idle_after = append_only_idle_after_ms(input.idle_after_ms, input.cache_ttl_ms);
     let cache_cold = input
         .last_cache_touch_ms
         .is_none_or(|last| input.now_ms - last >= idle_after);
