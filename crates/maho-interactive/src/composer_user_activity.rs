@@ -98,6 +98,9 @@ impl<E: EditorComponent> Component for ObservedComposer<E> {
     fn wants_key_release(&self) -> bool {
         self.editor.wants_key_release()
     }
+    fn captures_viewport_input(&self) -> bool {
+        self.editor.captures_viewport_input()
+    }
     fn invalidate(&mut self) {
         self.editor.invalidate();
     }

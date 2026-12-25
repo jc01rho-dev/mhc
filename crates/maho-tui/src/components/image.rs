@@ -6,8 +6,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::bounded_cache::{BoundedCache, BoundedCacheOptions, utf16_bytes};
 use crate::terminal_image::{
-    ImageRenderOptions, allocate_image_id, get_capabilities, get_cell_dimensions,
-    get_image_dimensions, image_fallback, render_image,
+    ImageRenderOptions, TerminalCapabilities, allocate_image_id, get_capabilities,
+    get_cell_dimensions, get_image_dimensions, image_fallback, render_image,
 };
 use crate::terminal_text::ImageDimensions;
 use crate::tui::Component;
@@ -15,6 +15,7 @@ use crate::utils::truncate_to_width;
 
 struct CachedImageRender {
     width: usize,
+    capabilities: TerminalCapabilities,
     lines: Vec<String>,
 }
 
@@ -128,8 +129,10 @@ impl Image {
 
 impl Component for Image {
     fn render(&mut self, width: usize) -> Vec<String> {
+        let caps = get_capabilities();
         if let Some(cached) = rendered_images().get(&self.cache_key)
             && cached.width == width
+            && cached.capabilities == caps
         {
             return cached.lines.clone();
         }
@@ -145,7 +148,6 @@ impl Component for Image {
         .max(1.0) as u32;
         let max_height = self.options.max_height_cells.unwrap_or(default_max_height);
 
-        let caps = get_capabilities();
         let lines: Vec<String> = match caps.images {
             Some(protocol) => {
                 let kitty = protocol == crate::terminal_capabilities::ImageProtocol::Kitty;
@@ -172,9 +174,9 @@ impl Component for Image {
                         }
 
                         if kitty && result.lines.is_some() {
-                            // Unicode placeholder placement (tmux passthrough): each row is a
-                            // real text line of placeholder cells; the first row also carries
-                            // the virtual-placement transmission.
+                            // Unicode placeholder placement: each row is a real text line of
+                            // placeholder cells; the first row also carries the virtual-placement
+                            // transmission.
                             result.lines.unwrap_or_default()
                         } else if kitty {
                             // For Kitty: C=1 prevents cursor movement.
@@ -215,6 +217,7 @@ impl Component for Image {
             self.cache_key,
             CachedImageRender {
                 width,
+                capabilities: caps,
                 lines: lines.clone(),
             },
         );
@@ -323,5 +326,53 @@ mod tests {
         assert_eq!(Rc::strong_count(&source), before + 1);
         assert!(Rc::ptr_eq(&source, &cloned));
         assert!(Rc::ptr_eq(&source, &image.base64_data));
+    }
+
+    #[test]
+    fn render_cache_is_keyed_by_terminal_capabilities() {
+        use crate::terminal_capabilities::ImageProtocol;
+        use crate::terminal_image::{TerminalCapabilities, with_capabilities};
+        use crate::tui::Component;
+
+        let kitty = TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            true_color: true,
+            hyperlinks: false,
+            tmux_passthrough: false,
+            kitty_unicode_placeholders: false,
+            image_probe: None,
+        };
+        let plain = TerminalCapabilities {
+            images: None,
+            ..kitty
+        };
+        let mut image = Image::new(
+            "AAAA".to_string(),
+            "image/png",
+            theme(),
+            ImageOptions::default(),
+            Some(ImageDimensions {
+                width_px: 10,
+                height_px: 10,
+            }),
+        );
+        let kitty_lines = with_capabilities(kitty, || image.render(20));
+        assert!(
+            kitty_lines.iter().any(|line| line.contains("\x1b_G")),
+            "{kitty_lines:?}"
+        );
+        // A cached Kitty frame must not leak when the capability changes.
+        let fallback = with_capabilities(plain, || image.render(20));
+        assert!(
+            fallback.iter().all(|line| !line.contains("\x1b_G")),
+            "{fallback:?}"
+        );
+        assert_ne!(fallback, kitty_lines);
+        // Returning to Kitty renders (and caches) the image again rather than reusing fallback.
+        let kitty_again = with_capabilities(kitty, || image.render(20));
+        assert!(
+            kitty_again.iter().any(|line| line.contains("\x1b_G")),
+            "{kitty_again:?}"
+        );
     }
 }

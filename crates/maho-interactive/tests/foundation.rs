@@ -213,9 +213,10 @@ fn grapheme_counter_handles_combining_append_and_reset() {
 fn smooth_reveal_buffers_then_converges_with_explicit_ticks() {
     let target = json!({"content":[{"type":"text","text":"x".repeat(1000)}]});
     let mut controller = StreamingRevealController::new(true, 60., false);
+    // senpi#9209: the arrival frame shows the first glyph; the reserve still holds back the rest.
     assert_eq!(
         controller.begin(target.clone(), 0.)["content"][0]["text"],
-        ""
+        "x"
     );
     assert!(controller.tick(40.).is_none());
     let mut display = Value::Null;
@@ -229,6 +230,18 @@ fn smooth_reveal_buffers_then_converges_with_explicit_ticks() {
     controller.stop();
     assert!(!controller.is_pacing_head(&target));
 }
+#[test]
+fn smooth_reveal_shows_the_first_answer_glyph_through_leading_whitespace_on_arrival() {
+    let target = json!({"content":[{"type":"text","text":"\n\n  Hi there"}]});
+    let mut controller = StreamingRevealController::new(true, 60., false);
+    let display = controller.begin(target, 0.);
+    assert_eq!(display["content"][0]["text"], "\n\n  H");
+    // Before the glyph arrived, nothing is shown; whitespace alone cannot reveal a glyph.
+    let whitespace = json!({"content":[{"type":"text","text":"  \n "}]});
+    let mut blank = StreamingRevealController::new(true, 60., false);
+    assert_eq!(blank.begin(whitespace, 0.)["content"][0]["text"], "");
+}
+
 #[test]
 fn tool_calls_bypass_smooth_reveal() {
     let target =
@@ -298,7 +311,7 @@ fn copied_heads_reveal_the_recorded_units_each_frame_as_the_stream_grows() {
     assert_eq!(
         units,
         [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 4, 8, 12, 16, 19, 24, 29, 33, 38, 42, 45, 49, 52, 55,
+            0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 3, 4, 8, 12, 16, 19, 24, 29, 33, 38, 42, 45, 49, 52, 55,
             58, 60, 62, 65, 66, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
             67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
         ]

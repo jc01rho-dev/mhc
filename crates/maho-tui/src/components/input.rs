@@ -8,7 +8,7 @@
 //! location differs, and it must be deleted in favor of the shared modules once todo 8 lands.
 
 use crate::keybindings::get_keybindings;
-use crate::keys::decode_kitty_printable;
+use crate::keys::decode_printable_key;
 use crate::tui::{
     CURSOR_MARKER, Component, Focusable, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult,
     TuiMouseEventType,
@@ -98,25 +98,19 @@ impl Input {
         &self.value
     }
 
+    /// Continue typing at the end. Only ordinary inputs save the replaced value for undo.
     pub fn set_value(&mut self, value: impl Into<String>) {
         let value = value.into();
         if self.secret && !Self::is_secret_input_char_valid(&value) {
             self.notify_invalid_input();
             return;
         }
-        self.value = value;
-        if self.cursor >= self.value.len() {
-            self.cursor = self.value.len();
-        } else {
-            let mut boundary = 0;
-            for glyph in graphemes(&self.value) {
-                if boundary + glyph.len() > self.cursor {
-                    break;
-                }
-                boundary += glyph.len();
-            }
-            self.cursor = boundary;
+        self.last_action = None;
+        if !self.secret && value != self.value {
+            self.push_undo();
         }
+        self.value = value;
+        self.cursor = self.value.len();
     }
 
     fn is_secret_input_char_valid(value: &str) -> bool {
@@ -330,8 +324,8 @@ impl Input {
             return;
         }
 
-        if let Some(kitty_printable) = decode_kitty_printable(&data) {
-            self.insert_character(&kitty_printable);
+        if let Some(printable) = decode_printable_key(&data) {
+            self.insert_character(&printable);
             return;
         }
 

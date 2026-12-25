@@ -1658,6 +1658,10 @@ impl Component for SessionSelectorComponent {
         self.current_load_inflight || self.all_load_inflight
     }
 
+    fn captures_viewport_input(&self) -> bool {
+        self.mode == SessionSelectorMode::List
+    }
+
     fn focusable_get(&self) -> Option<bool> {
         Some(self.focused)
     }
