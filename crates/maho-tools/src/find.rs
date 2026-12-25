@@ -116,6 +116,9 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
             )
             .await?;
             call.signal.check()?;
+            let identity_walk = maho_machine_ops::identity_walk(&root)
+                .await
+                .map_err(|error| ToolError::Message(error.message))?;
             maho_machine_ops::check_identity_access(&root)
                 .await
                 .map_err(|error| ToolError::Message(error.message))?;
@@ -128,9 +131,6 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     refused.display()
                 )));
             }
-            let identity_walk = maho_machine_ops::identity_walk(&root)
-                .await
-                .map_err(|error| ToolError::Message(error.message))?;
             let custom = options.operations.is_some();
             let results = if let Some(ops) = &options.operations {
                 if !ops.exists(&root).await? {

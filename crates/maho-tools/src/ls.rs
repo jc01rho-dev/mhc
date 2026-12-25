@@ -173,10 +173,10 @@ pub fn create_ls_tool_definition(cwd: PathBuf, options: LsToolOptions) -> ToolDe
                     "ls",
                 )
                 .await?;
-                maho_machine_ops::check_identity_access(&path)
+                maho_machine_ops::identity_walk(&path)
                     .await
                     .map_err(|error| ToolError::Message(error.message))?;
-                maho_machine_ops::identity_walk(&path)
+                maho_machine_ops::check_identity_access(&path)
                     .await
                     .map_err(|error| ToolError::Message(error.message))?;
                 let identity = IdentityGuard::load()

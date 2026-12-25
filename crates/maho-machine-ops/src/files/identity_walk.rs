@@ -396,7 +396,17 @@ pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
 /// (senpi `identityWalk`).
 pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> {
     let dirs = protected_directories().await?;
-    let start = canonicalize_filesystem_path(root).await?;
+    let start = match canonicalize_filesystem_path(root).await {
+        Ok(start) => start,
+        Err(error) if error.code == OpErrorCode::PermissionDenied => {
+            let written = resolve(Path::new(""), root);
+            if let Some(denied) = dirs.iter().find(|dir| inside(dir, &written)) {
+                return Err(refused(denied));
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(denied) = dirs.iter().find(|dir| inside(dir, &start)) {
         return Err(refused(denied));
     }

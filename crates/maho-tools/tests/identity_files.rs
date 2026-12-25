@@ -232,8 +232,9 @@ async fn ls_find_and_grep_refuse_an_unreadable_protected_directory() {
     let directory = tempdir().expect("tempdir");
     let root = directory.path().canonicalize().expect("canonical root");
     let service = root.join("svc");
-    fs::create_dir_all(&service).expect("create service dir");
+    fs::create_dir_all(service.join("sub")).expect("create service dir");
     fs::write(service.join("notes.txt"), "needle\n").expect("write notes");
+    fs::write(service.join("sub/deep.txt"), "needle\n").expect("write deep");
     fs::set_permissions(&service, fs::Permissions::from_mode(0o000)).expect("chmod 000");
     let _restore = RestoreMode(service.clone());
     if fs::read_dir(&service).is_ok() {
@@ -243,17 +244,19 @@ async fn ls_find_and_grep_refuse_an_unreadable_protected_directory() {
     let find = create_find_tool_definition(root.clone(), FindToolOptions::default());
     let grep = create_grep_tool_definition(root.clone(), GrepToolOptions::default());
     with_device_identity_directory(Some(service.clone()), async {
-        for tool in [&ls, &find, &grep] {
-            let error = run(
-                tool,
-                json!({"pattern": "needle", "path": service.to_string_lossy()}),
-            )
-            .await
-            .expect_err("an unreadable protected directory is refused");
-            assert!(
-                error.to_string().contains("IDENTITY_FILE_REFUSED"),
-                "{error}"
-            );
+        for target in [service.clone(), service.join("sub")] {
+            for tool in [&ls, &find, &grep] {
+                let error = run(
+                    tool,
+                    json!({"pattern": "needle", "path": target.to_string_lossy()}),
+                )
+                .await
+                .expect_err("an unreadable protected directory is refused");
+                assert!(
+                    error.to_string().contains("IDENTITY_FILE_REFUSED"),
+                    "{error}"
+                );
+            }
         }
     })
     .await;
