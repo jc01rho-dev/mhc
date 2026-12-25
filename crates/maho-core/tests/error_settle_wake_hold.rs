@@ -274,3 +274,47 @@ async fn engine_wake_after_error_settle_aborts_cleanly_without_running() {
     assert_eq!(harness.provider.get_call_log().len(), 1);
     harness.session.dispose().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn standalone_session_defaults_to_zero_hold_without_rpc_controller() {
+    let mut harness = create_wake_harness(vec![
+        faux_assistant_message(
+            "",
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("stream error".to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+        faux_assistant_message("immediate wake ok", Default::default()).into(),
+    ])
+    .await;
+    assert_eq!(
+        harness.session.error_settle_wake_hold_duration(),
+        Duration::ZERO
+    );
+
+    harness
+        .session
+        .prompt("failing turn", Default::default())
+        .await
+        .expect("prompt completes");
+    tokio::time::timeout(Duration::from_secs(5), harness.settled_rx.recv())
+        .await
+        .expect("first settle timeout")
+        .expect("first settle event");
+
+    harness
+        .session
+        .send_custom_message(wake_message(), wake_options())
+        .await
+        .expect("wake accepted");
+    tokio::time::timeout(Duration::from_secs(2), harness.settled_rx.recv())
+        .await
+        .expect("standalone session must not hold engine wake")
+        .expect("second settle event");
+
+    assert_eq!(harness.provider.get_call_log().len(), 2);
+    harness.session.dispose().await;
+}

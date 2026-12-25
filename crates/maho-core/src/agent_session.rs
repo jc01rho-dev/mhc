@@ -6376,8 +6376,10 @@ impl AgentSession {
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
                 ),
+                // Standalone SDK/TUI sessions have no external controller reacting to `agent_settled`
+                // with `set_model`; RPC handlers enable `DEFAULT_ERROR_SETTLE_WAKE_HOLD` while attached.
                 error_settle_wake_hold: Mutex::new(
-                    crate::error_settle_wake_hold::ErrorSettleWakeHold::default(),
+                    crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
                 monitor_generation: AtomicU64::new(0),
@@ -26720,6 +26722,12 @@ impl AgentSession {
             })
             .ok_or("delivered batch has no transcript entry")?;
         Ok(crate::itemized_send::delivered_receipts(&items, &entry_id))
+    }
+
+    /// Returns the configured hold window applied to background engine wakes after an unretried
+    /// error settlement (`Duration::ZERO` when disabled).
+    pub fn error_settle_wake_hold_duration(&self) -> std::time::Duration {
+        lock(&self.error_settle_wake_hold).duration()
     }
 
     /// Configures the bounded hold window applied to background engine wakes after an unretried

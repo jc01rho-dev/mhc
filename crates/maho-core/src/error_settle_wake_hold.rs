@@ -76,6 +76,14 @@ impl ErrorSettleWakeHold {
         }
     }
 
+    pub fn disabled() -> Self {
+        Self::new(Duration::ZERO)
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
     pub fn set_duration(&mut self, duration: Duration) {
         self.duration = duration;
         if duration.is_zero() {
