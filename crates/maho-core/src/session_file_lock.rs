@@ -311,10 +311,11 @@ fn sweep_orphan_lock_temps(lock_path: &Path) {
             continue;
         }
         let path = entry.path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
-        let orphaned = match parse_lock_owner(&raw) {
+        // A torn record need not be UTF-8: it names no owner and ages out like an empty one.
+        let orphaned = match parse_lock_owner(&String::from_utf8_lossy(&raw)) {
             Some(owner) => owner_gone(&owner),
             None => is_stale(&path),
         };
@@ -451,13 +452,17 @@ mod tests {
         std::fs::write(&abandoned, "").expect("empty temp");
         filetime::set_file_mtime(&abandoned, filetime::FileTime::from_unix_time(0, 0))
             .expect("age temp");
+        let torn = sibling(format!("{name}.7.8c9d.tmp"));
+        std::fs::write(&torn, [0xff, 0xfe]).expect("torn temp");
+        filetime::set_file_mtime(&torn, filetime::FileTime::from_unix_time(0, 0))
+            .expect("age torn temp");
         std::fs::write(&live, record(start)).expect("live temp");
         std::fs::write(&being_written, "").expect("fresh temp");
         std::fs::write(&unrelated, record(1)).expect("another lock's temp");
 
         drop(lock_transcript(&path).expect("lock"));
 
-        for removed in [&dead_publish, &dead_reclaim, &abandoned] {
+        for removed in [&dead_publish, &dead_reclaim, &abandoned, &torn] {
             assert!(!removed.exists(), "{}", removed.display());
         }
         for kept in [&live, &being_written, &unrelated] {
