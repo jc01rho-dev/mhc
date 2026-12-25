@@ -10545,32 +10545,33 @@ impl AgentSession {
         let compacting = self.is_compacting();
         // senpi#9274: a plain prompt arriving while an engine wake is starting or streaming joins that wake's
         // follow-up queue and is acknowledged at once. During a person's turn, or while the wake compacts, it waits
-        // as before.
-        let wake_claim = if compacting {
-            None
-        } else {
-            self.state().active_wake_turn_claim.clone()
-        };
-        let wake_turn_active = wake_claim.is_some();
-        let queue_behavior = options
-            .streaming_behavior
-            .or(wake_turn_active.then_some(StreamingBehavior::FollowUp));
-        let (had_prompt_start_pending, _prompt_start) = {
+        // as before. The wake claim and the start this prompt takes are read and set under one lock, so a wake sent
+        // meanwhile cannot claim between them.
+        let (wake_claim, had_prompt_start_pending, _prompt_start) = {
             let mut state = self.state();
+            let wake_claim = if compacting {
+                None
+            } else {
+                state.active_wake_turn_claim.clone()
+            };
             let already_pending = state.prompt_start_pending;
             let guard = if !waits_for_manual_compaction
                 && !streaming
                 && !compacting
                 && !already_pending
-                && !wake_turn_active
+                && wake_claim.is_none()
             {
                 state.prompt_start_pending = true;
                 Some(PromptStartGuard(self))
             } else {
                 None
             };
-            (already_pending, guard)
+            (wake_claim, already_pending, guard)
         };
+        let wake_turn_active = wake_claim.is_some();
+        let queue_behavior = options
+            .streaming_behavior
+            .or(wake_turn_active.then_some(StreamingBehavior::FollowUp));
         // senpi `prompt()`: a prompt that cannot queue waits for the running turn, auto-compaction and
         // other settled session work instead of failing. Native extension prompts are delivered by a
         // task that already holds a work guard, so they keep the queue route below.
@@ -26767,11 +26768,17 @@ impl AgentSession {
             // right after this message joins it. Behind other session work the turn claims once it is admitted, and
             // a held session's next prompt must release the hold, not queue behind a wake the hold keeps back.
             let held = lock(&self.engine_turn_hold).held();
-            let starts_now =
-                !held && !self.work_barrier.has_active_work() && !self.state().prompt_start_pending;
-            let wake_turn = starts_now
-                .then(|| self.claim_wake_turn(&message.custom_type))
-                .flatten();
+            // The idle check and the claim share one lock with `prompt()`'s start, so only one of the two wins.
+            let wake_turn = if held {
+                None
+            } else {
+                let mut state = self.state();
+                if self.work_barrier.has_active_work() || state.prompt_start_pending {
+                    None
+                } else {
+                    self.claim_wake_turn_in(&mut state, &message.custom_type)
+                }
+            };
             let guard = self.work_barrier.begin();
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
             let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
@@ -26944,6 +26951,17 @@ impl AgentSession {
     /// Claims the turn an engine wake is about to start (senpi#9274). A person's own custom turn and a TTSR
     /// correction claim nothing: a plain prompt waits for those.
     fn claim_wake_turn(&self, custom_type: &str) -> Option<WakeTurnGuard> {
+        let mut state = self.state();
+        self.claim_wake_turn_in(&mut state, custom_type)
+    }
+
+    /// `claim_wake_turn` under the caller's state lock, so what the caller read to decide the claim still holds
+    /// when the claim is set.
+    fn claim_wake_turn_in(
+        &self,
+        state: &mut AgentSessionState,
+        custom_type: &str,
+    ) -> Option<WakeTurnGuard> {
         if crate::input_origin::custom_turn_origin(custom_type) != InputOrigin::Engine
             || custom_type == "ttsr-injection"
         {
@@ -26951,7 +26969,7 @@ impl AgentSession {
         }
         // A later wake replaces the claim, as upstream assigns it unconditionally. Until the replaced wake's run
         // starts, its cut of the follow-ups ahead of it holds.
-        let active = self.state().active_wake_turn_claim.clone();
+        let active = state.active_wake_turn_claim.clone();
         let follow_ups_ahead = match active.filter(|claim| !claim.started.load(Ordering::SeqCst)) {
             Some(claim) => claim.follow_ups_ahead.clone(),
             None => self
@@ -26962,7 +26980,7 @@ impl AgentSession {
             follow_ups_ahead,
             ..Default::default()
         });
-        self.state().active_wake_turn_claim = Some(claim.clone());
+        state.active_wake_turn_claim = Some(claim.clone());
         Some(WakeTurnGuard {
             session: self.clone(),
             claim,
