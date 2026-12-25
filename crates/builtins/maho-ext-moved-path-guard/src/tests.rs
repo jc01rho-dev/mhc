@@ -270,7 +270,11 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
             let reason = fixture.bash(&guard, command.to_owned()).await;
             assert_eq!(reason.is_some(), moved, "{command}: {reason:?}");
         }
-        for command in ["cat //server/share/x", r"grep '\\s*\\w' notes"] {
+        for command in [
+            "cat //server/share/x",
+            r"grep '\\s*\\w' notes",
+            r#"cmd /c "type \\?\C:\Users\alice\notes""#,
+        ] {
             let other = fixture.bash(&guard, command.to_owned()).await;
             assert_eq!(other, None, "{command}");
         }

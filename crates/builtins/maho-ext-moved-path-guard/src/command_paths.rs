@@ -199,12 +199,17 @@ fn embedded_paths(text: &str, home: &str, windows: bool) -> Vec<PathBuf> {
             home,
             windows,
         ));
-        // Both may belong to a file name, so the whole word above stays a path of its own.
-        if let Some(cut) = letters[start + length..end]
-            .iter()
-            .position(|letter| matches!(letter, ':' | ']'))
+        // Both may belong to a file name, so the whole word above stays a path of its own. The `:` of
+        // `\\?\C:` names a drive.
+        let device_drive = matches!(
+            letters.get(start..start + 4),
+            Some(['\\' | '/', '\\' | '/', '?' | '.', '\\' | '/'])
+        )
+        .then_some(start + 5);
+        if let Some(cut) = (start + length..end)
+            .find(|&at| matches!(letters[at], ':' | ']') && Some(at) != device_drive)
         {
-            end = start + length + cut;
+            end = cut;
             paths.extend(anchored_path(
                 &unquoted(&letters[start..end]),
                 home,
@@ -252,9 +257,10 @@ fn words(segment: &str) -> Vec<String> {
         .flat_map(|word| word.split('='))
         .flat_map(|word| {
             // A relative word in a list (`dir:/mount`, `[dir]`) is taken whole and in its parts.
+            let listed = !word.starts_with(['/', '\\']);
             let parts = word
                 .split([':', '[', ']'])
-                .filter(move |part| *part != word && part.contains(['/', '\\']));
+                .filter(move |part| listed && *part != word && part.contains(['/', '\\']));
             std::iter::once(word).chain(parts)
         })
         .map(str::to_owned)
