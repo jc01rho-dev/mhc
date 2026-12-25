@@ -466,7 +466,9 @@ pub fn acquire_lock(
     record: &LockRecord,
     options: &AcquireLockOptions,
 ) -> Result<(), AcquireLockError> {
-    acquire_lock_with_clock(lock_path, record, options, std::time::SystemTime::now)
+    acquire_lock_with_clock(lock_path, record, options, std::time::SystemTime::now)?;
+    crate::git::repo_config_defaults::restore_line_endings_under_writer_lock(lock_path);
+    Ok(())
 }
 
 fn acquire_lock_with_clock(

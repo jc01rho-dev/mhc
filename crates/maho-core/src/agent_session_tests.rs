@@ -7073,16 +7073,26 @@ async fn replacement_reloads_factories_invalidates_old_handles_and_removes_old_t
     );
     let runtimes = Arc::new(Mutex::new(Vec::<maho_ext_api::ExtensionRuntime>::new()));
     let captured = runtimes.clone();
+    let reloading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reloading_hook = reloading.clone();
+    let saw_live_during_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_live_hook = saw_live_during_reload.clone();
     let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
         path: "replacement".into(),
         source_info: empty_source_info(),
         factory: Arc::new(move |api| {
             let first = lock(&captured).is_empty();
-            if let Some(previous) = lock(&captured).last() {
-                assert!(
-                    previous.assert_active().is_err(),
-                    "invalidate before invoking replacement factories"
-                );
+            let previous = lock(&captured).last().cloned();
+            if let Some(previous) = previous {
+                if reloading_hook.load(Ordering::SeqCst) {
+                    // senpi#9487: the next generation is loaded while the old one still runs.
+                    saw_live_hook.store(previous.assert_active().is_ok(), Ordering::SeqCst);
+                } else {
+                    assert!(
+                        previous.assert_active().is_err(),
+                        "invalidate before invoking replacement factories"
+                    );
+                }
             }
             lock(&captured).push(api.runtime.clone());
             if first {
@@ -7179,7 +7189,13 @@ async fn replacement_reloads_factories_invalidates_old_handles_and_removes_old_t
     current
         .ui
         .notify("new runtime", maho_ext_api::NotificationType::Info);
+    reloading.store(true, Ordering::SeqCst);
     assert!(!session.reload().await.unwrap().cancelled);
+    assert!(
+        saw_live_during_reload.load(Ordering::SeqCst),
+        "reload loads the next extensions before the running generation shuts down"
+    );
+    assert!(lock(&runtimes)[1].assert_active().is_err());
     assert!(current.actions().is_err());
     assert_eq!(lock(&runtimes).len(), 3);
     assert_eq!(
@@ -11336,6 +11352,444 @@ fn stalled_log_stages(agent_dir: &Path, handler_event: &str) -> Vec<String> {
         .collect()
 }
 
+fn named_log_entries(agent_dir: &Path, event: &str) -> Vec<Value> {
+    std::fs::read_to_string(agent_dir.join("logs").join("session.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["event"] == event)
+        .collect()
+}
+
+async fn yield_until_log_event(agent_dir: &Path, event: &str, count: usize) -> Vec<Value> {
+    for _ in 0..2_000 {
+        let entries = named_log_entries(agent_dir, event);
+        if entries.len() >= count {
+            return entries;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("session.log never recorded {count} {event} entries");
+}
+
+fn stalled_preflight_session(agent_dir: &Path) -> AgentSession {
+    use maho_ai::providers::faux::{
+        RegisterFauxProviderOptions, faux_assistant_message, faux_provider, faux_streams,
+    };
+    let session = test_session_in_agent_dir(agent_dir);
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message("first reply", Default::default()).into(),
+        faux_assistant_message("second reply", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 60_000, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    session
+}
+
+/// An extension whose `stall_call`-th `event_kind` handler waits until the returned notify fires;
+/// earlier calls settle at once. `turn_starts` counts the runs the session actually starts.
+fn held_preflight_extension(
+    session: &AgentSession,
+    event_kind: maho_ext_api::EventKind,
+    stall_call: usize,
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    turn_starts: Arc<std::sync::atomic::AtomicUsize>,
+) -> (maho_ext_api::LoadedExtension, Arc<tokio::sync::Notify>) {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler_release = release.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held-preflight>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        event_kind,
+        vec![Arc::new(move |_, _| {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let entered = entered.clone();
+            let release = handler_release.clone();
+            Box::pin(async move {
+                if call == stall_call {
+                    let _ = entered.send(());
+                    release.notified().await;
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::TurnStart,
+        vec![Arc::new(move |_, _| {
+            turn_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    (extension, release)
+}
+
+// senpi#9470: a prompt whose input / before_agent_start handler never returns is reported once the
+// warning age passes, and the next person's input moves on from the stalled handler.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_preflight_handler_is_reported_at_sixty_seconds_and_a_person_input_moves_on() {
+    use maho_ext_api::EventKind;
+    for (kind, handler_event) in [
+        (EventKind::Input, "input"),
+        (EventKind::BeforeAgentStart, "before_agent_start"),
+    ] {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let session = stalled_preflight_session(agent_dir.path());
+        let turn_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (extension, _release) =
+            held_preflight_extension(&session, kind, 1, entered, turn_starts.clone());
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let prompted = session.clone();
+        let extension_prompt = tokio::spawn(async move {
+            prompted
+                .prompt(
+                    "from the extension",
+                    PromptOptions {
+                        source: Some(InputSource::Extension),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{handler_event}: handler did not start"))
+            .expect("entered message");
+        tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            named_log_entries(agent_dir.path(), "extension_handler_stalled").is_empty(),
+            "{handler_event}: no stall report before 60 s"
+        );
+        assert!(
+            named_log_entries(agent_dir.path(), "session_held_without_run").is_empty(),
+            "{handler_event}: no hold report before 60 s"
+        );
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        let stalls = yield_until_log_event(agent_dir.path(), "extension_handler_stalled", 1).await;
+        assert!(
+            stalls.iter().any(|entry| {
+                entry["handlerEvent"] == handler_event && entry["stage"] == "warn"
+            }),
+            "{handler_event}: missing warn: {stalls:?}"
+        );
+        let holds = yield_until_log_event(agent_dir.path(), "session_held_without_run", 1).await;
+        let hold = holds
+            .iter()
+            .find(|entry| entry["kind"] == "prompt_start" && entry["stage"] == handler_event)
+            .unwrap_or_else(|| panic!("{handler_event}: missing hold: {holds:?}"));
+        assert_eq!(hold["ageMs"], 60_000);
+
+        let disposition = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.prompt(
+                "typed",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::Steer),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("person input does not wait for admission")
+        .expect("admitted");
+        assert_eq!(disposition, PromptDisposition::Queued);
+        tokio::time::timeout(std::time::Duration::from_secs(5), extension_prompt)
+            .await
+            .expect("the extension prompt settles after the person's input")
+            .expect("task")
+            .expect("prompt result");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("session settles");
+        assert_eq!(
+            turn_starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{handler_event}: both inputs share one run"
+        );
+        let mut texts: Vec<String> = raw_user_texts(&session)
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["from the extension", "typed"], "{handler_event}");
+        assert!(!session.is_streaming());
+        session.dispose().await;
+    }
+}
+
+// senpi#9470: an input moves on only from a handler already reported as stalled, never from one
+// that is merely slow.
+#[tokio::test(start_paused = true)]
+async fn a_slow_preflight_handler_under_the_warning_is_awaited_even_after_a_person_types() {
+    use maho_ext_api::EventKind;
+    for (kind, handler_event) in [
+        (EventKind::Input, "input"),
+        (EventKind::BeforeAgentStart, "before_agent_start"),
+    ] {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let session = stalled_preflight_session(agent_dir.path());
+        let turn_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (extension, release) =
+            held_preflight_extension(&session, kind, 1, entered, turn_starts.clone());
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let prompted = session.clone();
+        let extension_prompt = tokio::spawn(async move {
+            prompted
+                .prompt(
+                    "from the extension",
+                    PromptOptions {
+                        source: Some(InputSource::Extension),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{handler_event}: handler did not start"))
+            .expect("entered message");
+        tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let disposition = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.prompt(
+                "typed",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::Steer),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("person input queues")
+        .expect("admitted");
+        assert_eq!(disposition, PromptDisposition::Queued);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            turn_starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{handler_event}: a handler under the warning still holds the prompt start"
+        );
+        assert!(
+            !extension_prompt.is_finished(),
+            "{handler_event}: the prompt still awaits its slow handler"
+        );
+        assert!(named_log_entries(agent_dir.path(), "extension_handler_stalled").is_empty());
+        assert!(named_log_entries(agent_dir.path(), "session_held_without_run").is_empty());
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), extension_prompt)
+            .await
+            .expect("the prompt settles once its handler returns")
+            .expect("task")
+            .expect("prompt result");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("session settles");
+        assert_eq!(
+            turn_starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{handler_event}: both inputs share one run"
+        );
+        let mut texts: Vec<String> = raw_user_texts(&session)
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["from the extension", "typed"], "{handler_event}");
+        session.dispose().await;
+    }
+}
+
+// senpi#9470: an input an extension handled holds no work once the prompt returns, so the session
+// records itself idle again.
+#[tokio::test]
+async fn an_extension_handled_input_records_an_idle_session_again() {
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = stalled_preflight_session(agent_dir.path());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:handled-input>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            Box::pin(async move {
+                if let maho_ext_api::ExtensionEvent::Input(input) = event
+                    && input.text == "mine"
+                {
+                    return Ok(maho_ext_api::EventResult::Input(
+                        maho_ext_api::InputEventResult::Handled,
+                    ));
+                }
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Continue,
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt("hello", Default::default())
+        .await
+        .expect("first prompt runs");
+    assert_eq!(session.lifecycle_snapshot()["state"], "done");
+    assert_eq!(
+        session.prompt("mine", Default::default()).await,
+        Ok(PromptDisposition::Handled)
+    );
+    assert_eq!(session.lifecycle_snapshot()["state"], "done");
+    session.dispose().await;
+}
+
+// senpi#9470: a prompt cancelled while its preflight handler is still running gives up its start
+// claim without a turn, so the lifecycle records the idle session.
+#[tokio::test]
+async fn cancelling_a_prompt_while_its_preflight_handler_runs_records_an_idle_session() {
+    use maho_ext_api::EventKind;
+    for (kind, handler_event) in [
+        (EventKind::Input, "input"),
+        (EventKind::BeforeAgentStart, "before_agent_start"),
+    ] {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let session = stalled_preflight_session(agent_dir.path());
+        let turn_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (extension, release) =
+            held_preflight_extension(&session, kind, 2, entered, turn_starts);
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        session
+            .prompt("hello", Default::default())
+            .await
+            .expect("first prompt runs through its handler");
+        session.refresh_lifecycle();
+        assert_eq!(session.lifecycle_snapshot()["state"], "done");
+
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let _subscription = session.on_extension_event(
+            "session_lifecycle",
+            Arc::new(move |data| {
+                if data["lifecycle"]["state"] == "done"
+                    && let Some(done) = lock(&done).take()
+                {
+                    let _ = done.send(());
+                }
+            }),
+        );
+        let controller = maho_ai::utils::abort::AbortController::new();
+        let cancelling = session.clone();
+        let signal = controller.signal();
+        let cancelled = tokio::spawn(async move {
+            cancelling
+                .prompt(
+                    "cancelled",
+                    PromptOptions {
+                        signal: Some(signal),
+                        source: Some(InputSource::Extension),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{handler_event}: handler did not start"))
+            .expect("entered message");
+        session.refresh_lifecycle();
+        assert_eq!(
+            session.lifecycle_snapshot()["state"],
+            "running",
+            "{handler_event}: the held prompt start is session work"
+        );
+        controller.abort(None);
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .unwrap_or_else(|_| panic!("{handler_event}: lifecycle never reached done"))
+            .expect("done edge");
+        assert_eq!(
+            session.lifecycle_snapshot()["state"],
+            "done",
+            "{handler_event}"
+        );
+        release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), cancelled)
+            .await
+            .unwrap_or_else(|_| panic!("{handler_event}: cancelled prompt did not settle"))
+            .expect("task");
+        assert_eq!(
+            result,
+            Err("Prompt cancelled".to_owned()),
+            "{handler_event}"
+        );
+        assert!(!session.is_streaming());
+        session.dispose().await;
+    }
+}
+
 // senpi#3650: the session's turn deadline / abort path releases the current run's held handler waits.
 #[tokio::test]
 async fn a_held_lifecycle_handler_is_released_through_the_session() {
@@ -12678,27 +13132,349 @@ async fn unbound_reload_keeps_flag_values_and_still_starts_the_rebuilt_extension
     session.dispose().await;
 }
 
-/// senpi#7546: the surviving runner of a failed reload starts again with `session_start { reason: "reload" }`.
+fn extension_provider_model(id: &str) -> maho_ext_api::ProviderModelConfig {
+    maho_ext_api::ProviderModelConfig {
+        model_type: None,
+        output: None,
+        image_cost: None,
+        input_limits: None,
+        prompt_cache: None,
+        supports_assistant_prefill: None,
+        default_thinking_level: None,
+        id: id.into(),
+        name: id.into(),
+        upstream_model_id: None,
+        api: None,
+        base_url: Some("http://127.0.0.1:9".into()),
+        reasoning: false,
+        recover_text_tool_calls: None,
+        thinking_level_map: None,
+        input: vec![maho_ai::types::InputModality::Text],
+        cost: Default::default(),
+        context_window: 32_000,
+        max_tokens: 100,
+        headers: None,
+        extra_body: None,
+        compat: None,
+    }
+}
+
+/// senpi#9487: a resource load that fails before the running extensions shut down leaves them
+/// untouched, and the next successful reload loads the replacement first, then shuts the old one
+/// down and starts the new one.
 #[tokio::test]
-async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_start() {
+async fn a_failed_reload_before_shutdown_keeps_the_runner_and_provider_then_retries_in_order() {
     let session = test_session();
     let reasons = Arc::new(Mutex::new(Vec::new()));
+    let lifecycle = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:reload-recovery>",
         session.cwd().into(),
         Default::default(),
     );
     let seen = reasons.clone();
+    let traced_start = lifecycle.clone();
     extension.handlers.insert(
         maho_ext_api::EventKind::SessionStart,
         vec![Arc::new(move |event, _| {
             if let maho_ext_api::ExtensionEvent::SessionStart(start) = event {
                 lock(&seen).push(start.reason);
+                lock(&traced_start).push("start".to_owned());
             }
             Box::pin(async { Ok(maho_ext_api::EventResult::None) })
         })],
     );
-    // A bound runtime factory lets reload get past the recreation check and reach the resource load.
+    let traced_shutdown = lifecycle.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |_, _| {
+            lock(&traced_shutdown).push("shutdown".to_owned());
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    let retained = extension.clone();
+    let traced_load = lifecycle.clone();
+    let refuse_load = Arc::new(AtomicBool::new(false));
+    let refused = refuse_load.clone();
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        let extension = retained.clone();
+        let traced_load = traced_load.clone();
+        let refused = refused.clone();
+        Box::pin(async move {
+            if refused.load(Ordering::SeqCst) {
+                return Err(maho_ext_api::ExtensionFailure::new(
+                    "next generation refused",
+                ));
+            }
+            lock(&traced_load).push("load".to_owned());
+            Ok(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+    let old_runner = session
+        .extension_runner
+        .lock()
+        .await
+        .clone()
+        .expect("runner");
+    old_runner
+        .runtime
+        .register_provider(
+            maho_ext_api::ProviderRegistration::Config {
+                name: "fixture".into(),
+                config: Box::new(maho_ext_api::ProviderConfig {
+                    api: Some("openai-completions".into()),
+                    models: Some(vec![extension_provider_model("old")]),
+                    ..Default::default()
+                }),
+            },
+            "fixture",
+        )
+        .expect("old provider");
+    assert!(
+        session
+            .model_runtime()
+            .get_model("fixture", "old")
+            .is_some()
+    );
+
+    let contributed = maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["listed".to_owned()]),
+        ..Default::default()
+    };
+    {
+        let mut state = session.state();
+        state.discovered_resources = contributed.clone();
+        state.skill_allow_list = Some(vec!["listed".to_owned()]);
+    }
+    let assert_old_generation_kept = || {
+        assert!(lock(&reasons).is_empty());
+        assert!(lock(&lifecycle).is_empty());
+        assert!(
+            session
+                .model_runtime()
+                .get_model("fixture", "old")
+                .is_some(),
+            "a failed reload keeps the running generation's providers"
+        );
+        assert!(old_runner.runtime.assert_active().is_ok());
+        let state = session.state();
+        assert_eq!(state.discovered_resources, contributed);
+        assert_eq!(
+            state.skill_allow_list.as_deref(),
+            Some(["listed".to_owned()].as_slice()),
+            "a failed reload keeps the skills hidden"
+        );
+    };
+
+    // An npm source whose name climbs out of the package install root is refused while its path is
+    // computed (no network, no npm), so the resource load fails before the replacement load and the
+    // old extensions never shut down.
+    session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
+        additional_extension_paths: vec!["npm:../../outside".to_owned()],
+        ..Default::default()
+    });
+    let error = session.reload().await.expect_err("resource load fails");
+    assert!(!error.is_empty());
+    assert_old_generation_kept();
+
+    session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs::default());
+    refuse_load.store(true, Ordering::SeqCst);
+    let error = session
+        .reload()
+        .await
+        .expect_err("the next generation fails to load");
+    assert!(error.contains("next generation refused"), "{error}");
+    assert_old_generation_kept();
+    refuse_load.store(false, Ordering::SeqCst);
+    assert!(!session.reload().await.expect("reload").cancelled);
+    assert_eq!(
+        *lock(&lifecycle),
+        ["load", "shutdown", "start"],
+        "the next extensions load before the running ones shut down"
+    );
+    assert_eq!(*lock(&reasons), vec![maho_ext_api::SessionReason::Reload]);
+    assert!(
+        session
+            .model_runtime()
+            .get_model("fixture", "old")
+            .is_none(),
+        "the replaced generation's providers are removed"
+    );
+    assert!(old_runner.runtime.assert_active().is_err());
+    session.dispose().await;
+}
+
+/// An abandoned prompt gives its claim back at the abort and unwinds later: by then another prompt may be starting.
+#[tokio::test]
+async fn an_abandoned_prompt_start_leaves_the_next_ones_claim_alone() {
+    let session = test_session();
+    let first = session.claim_prompt_start(&mut session.state());
+    assert!(session.release_prompt_start(first.id));
+    assert!(!session.state().prompt_start_pending);
+
+    let second = session.claim_prompt_start(&mut session.state());
+    assert!(!session.release_prompt_start(first.id));
+    session.end_prompt_start_hold(first.id);
+    drop(first);
+    {
+        let state = session.state();
+        assert!(state.prompt_start_pending);
+        assert!(state.prompt_start_hold.is_some());
+    }
+
+    drop(second);
+    let state = session.state();
+    assert!(!state.prompt_start_pending);
+    assert!(state.prompt_start_hold.is_none());
+}
+
+#[tokio::test]
+async fn reload_binds_the_next_generations_providers_after_the_old_generation_shuts_down() {
+    let session = test_session();
+    let generation = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_at_shutdown = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+    let factory_seen = Arc::clone(&seen_at_shutdown);
+    let weak = Arc::downgrade(&session.inner);
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "<inline:provider-generation>".into(),
+        source_info: Default::default(),
+        factory: Arc::new(move |api| {
+            let current_generation =
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let model_id = if current_generation == 1 {
+                "old"
+            } else {
+                "new"
+            };
+            api.register_provider(
+                "fixture",
+                maho_ext_api::ProviderConfig {
+                    api: Some("openai-completions".into()),
+                    models: Some(vec![extension_provider_model(model_id)]),
+                    ..Default::default()
+                },
+            )
+            .expect("register provider");
+            let weak = weak.clone();
+            let seen = factory_seen.clone();
+            api.on(
+                maho_ext_api::EventKind::SessionShutdown,
+                Arc::new(move |_, _| {
+                    let weak = weak.clone();
+                    let seen = seen.clone();
+                    Box::pin(async move {
+                        if let Some(inner) = weak.upgrade() {
+                            let session = AgentSession { inner };
+                            lock(&seen).push((
+                                session
+                                    .model_runtime()
+                                    .get_model("fixture", "old")
+                                    .is_some(),
+                                session
+                                    .model_runtime()
+                                    .get_model("fixture", "new")
+                                    .is_some(),
+                            ));
+                        }
+                        Ok(maho_ext_api::EventResult::None)
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .expect("factory");
+    session.set_extension_runner(runner).await;
+    assert!(
+        session
+            .model_runtime()
+            .get_model("fixture", "old")
+            .is_some()
+    );
+    assert!(!session.reload().await.expect("reload").cancelled);
+    assert_eq!(
+        *lock(&seen_at_shutdown),
+        [(true, false)],
+        "the old provider stays registered while the old generation shuts down; the new one binds after"
+    );
+    assert!(
+        session
+            .model_runtime()
+            .get_model("fixture", "old")
+            .is_none()
+    );
+    assert!(
+        session
+            .model_runtime()
+            .get_model("fixture", "new")
+            .is_some()
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_failed_reload_after_shutdown_restarts_the_surviving_runner_with_a_reload_session_start()
+{
+    let session = test_session();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let lifecycle = Arc::new(Mutex::new(Vec::<String>::new()));
+    let weak = Arc::downgrade(&session.inner);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:reload-trust-race>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = reasons.clone();
+    let traced_start = lifecycle.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionStart,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::SessionStart(start) = event {
+                lock(&seen).push(start.reason);
+                lock(&traced_start).push("start".to_owned());
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    // A project trust change lands while the running extensions shut down; the repeated load under
+    // the new trust fails, so the already shut down runner starts again with `session_start reload`.
+    let traced_shutdown = lifecycle.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |_, _| {
+            lock(&traced_shutdown).push("shutdown".to_owned());
+            if let Some(inner) = weak.upgrade() {
+                let session = AgentSession { inner };
+                session.with_settings_manager_mut(|manager| {
+                    let trusted = manager.is_project_trusted();
+                    manager.set_project_trusted(!trusted);
+                });
+                session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
+                    additional_extension_paths: vec!["npm:../../outside".to_owned()],
+                    ..Default::default()
+                });
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
     let retained = extension.clone();
     let mut runner = maho_ext_host::ExtensionRunner::new(
         vec![extension],
@@ -12718,28 +13494,115 @@ async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_sta
         })
     }));
     session.set_extension_runner(runner).await;
+    let old_runner = session
+        .extension_runner
+        .lock()
+        .await
+        .clone()
+        .expect("runner");
 
-    // An npm source whose name climbs out of the package install root is refused while its path is
-    // computed (no network, no npm), so the resource load fails before the runner swap and reload
-    // takes the Err branch: the surviving runner starts again and the error is returned.
-    session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
-        additional_extension_paths: vec!["npm:../../outside".to_owned()],
-        ..Default::default()
-    });
-    let error = session.reload().await.expect_err("resource load fails");
-
+    let error = session
+        .reload()
+        .await
+        .expect_err("reload fails after shutdown");
     assert!(!error.is_empty());
-    // Only the resource-load Err branch emits this start: an earlier refusal (no factory) emits none,
-    // and a load that succeeded would have returned Ok.
+    assert_eq!(*lock(&lifecycle), ["shutdown", "start"]);
     assert_eq!(*lock(&reasons), vec![maho_ext_api::SessionReason::Reload]);
-    // The surviving runner was never invalidated: its runtime is still active.
-    let runner = session.extension_runner.lock().await.clone();
-    let runner = runner.expect("the surviving runner is still installed");
     assert!(
-        runner.runtime.assert_active().is_ok(),
-        "the surviving runtime must not be stale"
+        old_runner.runtime.assert_active().is_ok(),
+        "the surviving runner is still active"
     );
+    let installed = session
+        .extension_runner
+        .lock()
+        .await
+        .clone()
+        .expect("the surviving runner is still installed");
+    assert!(installed.runtime.assert_active().is_ok());
     session.dispose().await;
+}
+
+#[tokio::test]
+async fn dispose_during_the_next_generation_load_shuts_the_old_one_down_once_and_starts_no_others()
+{
+    let session = test_session();
+    let generation = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (loading, mut loading_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "<inline:disposed-load>".into(),
+        source_info: Default::default(),
+        factory: {
+            let generation = generation.clone();
+            let events = events.clone();
+            let release = release.clone();
+            Arc::new(move |api| {
+                let current_generation =
+                    generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let start_events = events.clone();
+                api.on(
+                    maho_ext_api::EventKind::SessionStart,
+                    Arc::new(move |event, _| {
+                        if let maho_ext_api::ExtensionEvent::SessionStart(start) = event {
+                            lock(&start_events)
+                                .push(format!("{current_generation} start:{:?}", start.reason));
+                        }
+                        Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                    }),
+                );
+                let shutdown_events = events.clone();
+                api.on(
+                    maho_ext_api::EventKind::SessionShutdown,
+                    Arc::new(move |event, _| {
+                        if let maho_ext_api::ExtensionEvent::SessionShutdown(shutdown) = event {
+                            lock(&shutdown_events).push(format!(
+                                "{current_generation} shutdown:{:?}",
+                                shutdown.reason
+                            ));
+                        }
+                        Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                    }),
+                );
+                if current_generation == 2 {
+                    let loading = loading.clone();
+                    let release = release.clone();
+                    return Box::pin(async move {
+                        let _ = loading.send(());
+                        release.notified().await;
+                        Ok(())
+                    });
+                }
+                Box::pin(async { Ok(()) })
+            })
+        },
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .expect("factory");
+    session.set_extension_runner(runner).await;
+    lock(&events).clear();
+    let reloading = session.clone();
+    let reload = tokio::spawn(async move { reloading.reload().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), loading_rx.recv())
+        .await
+        .expect("next generation load starts")
+        .expect("loading signal");
+    session.dispose().await;
+    release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reload)
+        .await
+        .expect("reload settles")
+        .expect("task");
+    assert!(
+        result.is_ok(),
+        "a disposed reload answers normally: {result:?}"
+    );
+    assert_eq!(*lock(&events), ["1 shutdown:Quit"]);
 }
 
 #[tokio::test]
