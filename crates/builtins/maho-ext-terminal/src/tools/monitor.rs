@@ -5,6 +5,7 @@ use crate::{
         CommandMonitor, MonitorFireWindow, MonitorRegistry, MonitorSnapshotEntry,
         allocate_monitor_id,
     },
+    settings::ShellPolicy,
     shared::*,
 };
 use serde_json::{Value, json};
@@ -25,7 +26,7 @@ pub fn execute_monitor(
         input,
         cwd,
         approved_parent,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
     )
 }
@@ -63,7 +64,7 @@ pub fn execute_configured_monitor(
     input: &Value,
     cwd: &std::path::Path,
     approved_parent: Option<&std::path::Path>,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
 ) -> TerminalToolResult {
     execute_configured_monitor_in(
@@ -72,7 +73,7 @@ pub fn execute_configured_monitor(
         input,
         cwd,
         approved_parent,
-        shell,
+        policy,
         settings,
         None,
     )
@@ -87,7 +88,7 @@ pub fn execute_configured_monitor_in(
     input: &Value,
     cwd: &std::path::Path,
     approved_parent: Option<&std::path::Path>,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     terminal_dir: Option<&std::path::Path>,
 ) -> TerminalToolResult {
@@ -255,11 +256,14 @@ pub fn execute_configured_monitor_in(
         .expect("epoch")
         .as_secs_f64()
         * 1000.0;
-    let (mut options, stdin) = match super::spawn::command_options(command, Some(cwd), shell) {
-        Ok(options) => options,
+    let launch = match super::spawn::command_options(command, Some(cwd), policy) {
+        Ok(launch) => launch,
         Err(error) => return error_result(error.to_string()),
     };
-    options = options.size(settings.default_cols as u16, settings.default_rows as u16);
+    let stdin = launch.stdin;
+    let mut options = launch
+        .options
+        .size(settings.default_cols as u16, settings.default_rows as u16);
     if !persistent {
         options = options.timeout(std::time::Duration::from_millis(timeout));
     }
@@ -277,7 +281,7 @@ pub fn execute_configured_monitor_in(
             Err(error) => return error_result(error.to_string()),
         }
     }
-    let id = match manager.create(command, options) {
+    let id = match manager.create_with_id_command(command, &launch.shell, options) {
         Ok(id) => id,
         Err(error) => return error_result(error.to_string()),
     };
@@ -526,7 +530,7 @@ pub async fn execute_monitor_recorded(
             input,
             cwd,
             approved_parent,
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
     };
@@ -545,7 +549,7 @@ pub async fn execute_monitor_recorded(
         input,
         cwd,
         approved_parent,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
     );
     let now = std::time::SystemTime::now()
@@ -593,7 +597,7 @@ pub(crate) mod tests {
             &json!({"description":"approved","path":"watch","event":"modify"}),
             dir.path(),
             Some(&approved),
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
         assert!(
@@ -609,7 +613,7 @@ pub(crate) mod tests {
             &json!({"description":"retarget","path":"watch","event":"modify"}),
             dir.path(),
             Some(other.path()),
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
         assert_eq!(
@@ -805,10 +809,13 @@ pub(crate) mod tests {
         let default_shell = maho_tools::shell::get_shell_config(None)
             .ok()
             .map(|s| s.shell);
-        let shell = if cfg!(windows) {
-            default_shell.as_deref()
-        } else {
-            Some("/bin/bash")
+        let policy = ShellPolicy {
+            shell_path: if cfg!(windows) {
+                default_shell
+            } else {
+                Some("/bin/bash".to_owned())
+            },
+            ..Default::default()
         };
         let result = execute_configured_monitor(
             &mut manager,
@@ -816,7 +823,7 @@ pub(crate) mod tests {
             &json!({"description":"geometry","command":"stty size","filter":"^33 91$"}),
             &tmp,
             None,
-            shell,
+            &policy,
             &settings,
         );
         assert!(result.is_error.is_none());
@@ -843,7 +850,7 @@ pub(crate) mod tests {
                 &json!({"description":"env","command":"printf 'env:%s:%s\\n' \"$SENPI_MONITOR_ID\" \"$SENPI_MONITOR_STATE_DIR\"","filter":"^env:","persistent":persistent}),
                 &tmp,
                 None,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 Some(terminal_dir.path()),
             );

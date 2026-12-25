@@ -3,8 +3,8 @@ use account_core::protocol::{Credentials, DeviceRef, Grant, Token};
 use account_core::protocol_v2::owned_credential;
 use account_core::recovery_clock::RecoveryClockReading;
 use account_core::refresh_attempt::{
-    REFRESH_SEND_BUDGET_MS, RefreshAttemptState, eligible_attempt, new_idempotency_key,
-    new_refresh_attempt,
+    LOOKUP_BUDGET_MS, REFRESH_SEND_BUDGET_MS, RefreshAttemptState, eligible_attempt,
+    eligible_legacy_attempt, new_idempotency_key, new_refresh_attempt,
 };
 use account_core::signed_out_marker::{
     clear_signed_out_marker, read_signed_out_marker, signed_out_marker_path,
@@ -40,6 +40,77 @@ fn journaled() -> serde_json::Value {
         new_idempotency_key().expect("random key"),
     );
     serde_json::to_value(attempt).expect("serialize")
+}
+
+/// The writer-protocol-1 journal of the same attempt: a device and no owner yet.
+fn legacy() -> serde_json::Value {
+    let current = journaled();
+    serde_json::json!({
+        "writerProtocol": 1,
+        "state": "sent_unknown",
+        "deviceId": "dev_1",
+        "origin": current["origin"],
+        "refreshTokenHash": current["refreshTokenHash"],
+        "idempotencyKey": current["idempotencyKey"],
+        "firstSend": current["firstSend"],
+        "deadline": 1_000_000 + LOOKUP_BUDGET_MS,
+    })
+}
+
+fn legacy_is_eligible(attempt: &serde_json::Value, now: Option<&RecoveryClockReading>) -> bool {
+    eligible_legacy_attempt(
+        attempt,
+        "https://accounts.example.com",
+        "dev_1",
+        "refresh-token",
+        now,
+    )
+}
+
+#[test]
+fn a_legacy_attempt_is_looked_up_only_as_it_was_journaled() {
+    let soon = reading(1_000_500, 50_500.0);
+    assert!(legacy_is_eligible(&legacy(), Some(&soon)));
+    assert!(!legacy_is_eligible(&legacy(), None));
+    for (field, value) in [
+        ("writerProtocol", serde_json::json!(2)),
+        ("state", serde_json::json!("ready")),
+        ("state", serde_json::json!("exhausted")),
+        ("deviceId", serde_json::json!("dev_2")),
+        ("origin", serde_json::json!("https://other.example.com")),
+        ("refreshTokenHash", serde_json::json!("0".repeat(64))),
+        ("idempotencyKey", serde_json::json!("k".repeat(42))),
+        ("idempotencyKey", serde_json::json!("+".repeat(43))),
+        ("deadline", serde_json::json!(1_000_001 + LOOKUP_BUDGET_MS)),
+        ("firstSend", serde_json::json!(null)),
+    ] {
+        let mut changed = legacy();
+        changed[field] = value;
+        assert!(
+            !legacy_is_eligible(&changed, Some(&soon)),
+            "{field}: {changed}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_attempt_ends_with_its_budget_its_boot_or_a_clock_that_went_back() {
+    let budget = LOOKUP_BUDGET_MS;
+    let last = reading(1_000_000 + budget - 1, 50_000.0);
+    assert!(legacy_is_eligible(&legacy(), Some(&last)));
+    let rebooted = RecoveryClockReading {
+        boot_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+        ..reading(1_000_500, 50_500.0)
+    };
+    for now in [
+        reading(1_000_000 + budget, 50_000.0),
+        reading(1_000_000, 50_000.0 + budget as f64),
+        reading(999_999, 50_500.0),
+        reading(1_000_500, 49_999.0),
+        rebooted,
+    ] {
+        assert!(!legacy_is_eligible(&legacy(), Some(&now)), "{now:?}");
+    }
 }
 
 #[test]

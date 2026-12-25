@@ -1645,6 +1645,7 @@ impl McpService {
         loop {
             hop += 1;
             if connection.credentials_current() {
+                connection.forget_diagnosis().await;
                 let result = if let Some(shared) = &connection.shared {
                     shared.renew().await
                 } else if let Some(reconnect) = &connection.reconnect {
@@ -2109,6 +2110,9 @@ impl McpService {
     /// commands.ts `testServer`: connect, list tools, and record the call either way.
     pub async fn test_server(&self, name: &str) -> Result<(f64, usize), McpTestFailure> {
         let started = tokio::time::Instant::now();
+        if let Some(connection) = self.connections.get(name) {
+            connection.forget_diagnosis().await;
+        }
         let result = async {
             self.connect_server(name).await?;
             let connection = self.connections.get(name).ok_or_else(|| {

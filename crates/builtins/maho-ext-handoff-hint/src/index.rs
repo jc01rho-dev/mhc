@@ -639,7 +639,7 @@ impl Extension for HandoffHint {
                             state.ctx = Some(ctx.clone());
                             state.last_request_at_ms = Some((shared.deps.now)());
                         }
-                        ExtensionEvent::AgentSettled => {
+                        ExtensionEvent::AgentSettled { .. } => {
                             lock(&shared.state).ctx = Some(ctx.clone());
                             arm(&shared);
                         }
@@ -828,7 +828,9 @@ mod tests {
         assert_eq!(second, branch.uncached());
         assert_eq!(branch.reads(), 1);
 
-        state.forget_first_reply_on(&ExtensionEvent::AgentSettled);
+        state.forget_first_reply_on(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        });
         assert_eq!(
             first_reply_tokens(&mut state.first_reply, &branch),
             Some(60)

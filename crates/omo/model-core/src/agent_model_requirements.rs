@@ -30,6 +30,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                     fallback_chain: vec![
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -129,6 +134,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                             &["google", "github-copilot", "opencode"],
                             "gemini-3.1-pro",
                             Some("high"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
@@ -241,6 +251,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -266,6 +281,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
                             "claude-fable-5-1",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
                             Some("max"),
                         ),
                         entry(
@@ -306,6 +326,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.2-astra",
                             Some("high"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],

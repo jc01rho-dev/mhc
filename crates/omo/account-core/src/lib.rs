@@ -31,6 +31,7 @@ mod loopback_server;
 pub mod machine_device;
 pub mod machine_digest;
 pub mod machine_reconcile;
+pub mod machine_sign_in_decision;
 pub mod owned_refresh;
 pub mod protocol;
 pub mod protocol_request;
