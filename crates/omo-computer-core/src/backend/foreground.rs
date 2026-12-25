@@ -19,6 +19,8 @@ pub struct Visit {
     pub space: Option<(String, String)>,
 }
 
+/// What a lease samples, activates and restores. A backend without one still holds a lease: it
+/// restores nothing, and window input goes only to the window that already has the focus.
 pub trait Foreground {
     /// # Errors
     /// The desktop cannot be sampled.

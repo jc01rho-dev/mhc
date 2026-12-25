@@ -14,6 +14,7 @@ mod recovery;
 mod secure;
 mod standalone;
 mod swallowed;
+mod untracked;
 
 use omo_computer_core::error::Reason;
 use std::fs;
