@@ -10629,6 +10629,46 @@ impl AgentSession {
         }
     }
 
+    /// senpi#8002: whether the run a queued input was meant for settled while it was being admitted (an `input`
+    /// handler outlived it) and no continuation holds the queue, so nothing else would ever drain it. Input that
+    /// joined a wake is drained by that wake's end unless the end came first; a wake that started while the input
+    /// was being admitted takes it the same way (senpi#9274).
+    fn queued_input_is_undrained(&self, wake_claim: Option<Arc<WakeTurnClaim>>) -> bool {
+        // One lock for both reads: a wake sets its claim before it begins its work, so one that starts between two
+        // separate reads would look like ordinary work that drains the queue by itself.
+        let (claim, busy) = {
+            let state = self.state();
+            (
+                wake_claim.or_else(|| state.active_wake_turn_claim.clone()),
+                self.work_barrier.has_active_work(),
+            )
+        };
+        claim.map_or(!busy, |claim| claim.join())
+    }
+
+    /// Starts the turn undrained input needs. A pending prompt start takes the queue itself when it runs, and so
+    /// does a wake that claimed the session since `queued_input_is_undrained` answered.
+    fn start_undrained_input(&self, mode: StreamingBehavior) {
+        if !self.state().prompt_start_pending
+            && self.state().active_wake_turn_claim.is_none()
+            && self.can_run_kept_queue()
+        {
+            self.session_logger.warn(
+                "queued_input_on_idle_session",
+                Some(&serde_json::Map::from_iter([(
+                    "mode".to_owned(),
+                    Value::String(match mode {
+                        StreamingBehavior::Steer => "steer".to_owned(),
+                        StreamingBehavior::FollowUp => "followUp".to_owned(),
+                    }),
+                )])),
+            );
+            self.run_kept_queue();
+        } else {
+            self.drain_joined_input();
+        }
+    }
+
     async fn continue_kept_queue(&self) {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         if let Err(error) = heap_future(|| self.continue_session_internal(Some(generation))).await {
@@ -10869,34 +10909,8 @@ impl AgentSession {
             if options.prompt_admitted.is_some() {
                 *disposition_reported = true;
             }
-            // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
-            // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
-            // own turn. A pending prompt start or active wake turn takes the queue itself when it runs, so it is
-            // left alone. Input that joined a wake is drained by that wake's end unless the end came first.
-            // A wake that started while this input was being admitted takes it the same way (senpi#9274).
-            let joined_claim = wake_claim.or_else(|| self.state().active_wake_turn_claim.clone());
-            let undrained = match &joined_claim {
-                Some(claim) => claim.join(),
-                None => !self.work_barrier.has_active_work(),
-            };
-            if undrained
-                && !self.state().prompt_start_pending
-                && self.state().active_wake_turn_claim.is_none()
-                && self.can_run_kept_queue()
-            {
-                self.session_logger.warn(
-                    "queued_input_on_idle_session",
-                    Some(&serde_json::Map::from_iter([(
-                        "mode".to_owned(),
-                        Value::String(match mode {
-                            StreamingBehavior::Steer => "steer".to_owned(),
-                            StreamingBehavior::FollowUp => "followUp".to_owned(),
-                        }),
-                    )])),
-                );
-                self.run_kept_queue();
-            } else if undrained && joined_claim.is_some() {
-                self.drain_joined_input();
+            if self.queued_input_is_undrained(wake_claim) {
+                self.start_undrained_input(mode);
             }
             return Ok(PromptDisposition::Queued);
         }

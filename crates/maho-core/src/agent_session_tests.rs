@@ -36720,6 +36720,33 @@ async fn a_prompt_queued_after_a_later_wake_started_drains_when_that_wake_is_ref
     session.dispose().await;
 }
 
+/// senpi#9274: a wake can claim the session after a queued input was found undrained and before that input starts
+/// its turn. The input joins it, so a wake that never runs still leaves the input to be answered.
+#[tokio::test]
+async fn an_undrained_input_joins_a_wake_that_claims_the_session_meanwhile() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("queued answered", Default::default())
+            .into(),
+    ]);
+    session
+        .agent
+        .follow_up(make_user_message("queued input", None, None, None));
+    assert!(session.queued_input_is_undrained(None));
+    let wake = session.claim_wake_turn("monitor").expect("an engine wake");
+    session.start_undrained_input(StreamingBehavior::FollowUp);
+    assert!(
+        assistant_texts(&session).is_empty(),
+        "the wake owns the queue"
+    );
+    // The wake ends without running.
+    drop(wake);
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("the queued input settles");
+    assert_eq!(assistant_texts(&session), vec!["queued answered"]);
+    session.dispose().await;
+}
+
 /// senpi `9274-wake-turn-admission-seam.test.ts`: input that joined a wake which ended while an `input` handler still
 /// held it starts its own turn.
 #[tokio::test]
