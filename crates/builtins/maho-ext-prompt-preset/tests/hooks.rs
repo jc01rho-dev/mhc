@@ -24,7 +24,8 @@ fn custom_prompt_truthiness_and_append_preservation() {
     let mut options = BuildSystemPromptOptions::default();
     assert!(!has_user_system_prompt(&options));
     options.custom_prompt = Some(String::new());
-    assert!(!has_user_system_prompt(&options));
+    // senpi#9381: a zero-byte --system-prompt file loads as an empty override and is still active.
+    assert!(has_user_system_prompt(&options));
     options.custom_prompt = Some(" ".into());
     assert!(has_user_system_prompt(&options));
     options.append_system_prompt = Some("\nfixture ".into());

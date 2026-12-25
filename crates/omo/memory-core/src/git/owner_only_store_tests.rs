@@ -251,6 +251,7 @@ fn given_a_walk_that_fails_when_defaults_are_ensured_then_the_marker_is_not_reco
             "commit.gpgsign" => Some("false".to_string()),
             "gc.auto" => Some("0".to_string()),
             "core.autocrlf" => Some("false".to_string()),
+            "core.eol" => Some("lf".to_string()),
             _ => None,
         })
     };

@@ -14791,6 +14791,7 @@ impl InteractiveMode {
                                 .collect(),
                         })
                         .collect(),
+                    required: request.required,
                 };
                 if options.deliver == maho_ext_api::QuestionDelivery::UserMessage
                     || !request.wait_for_answer
@@ -15530,7 +15531,10 @@ impl InteractiveMode {
             })
             .collect();
         Some(maho_ext_ask_user::format::format_user_message(
-            response, request_id, &questions,
+            response,
+            request_id,
+            &questions,
+            entry.request.required,
         ))
     }
 
@@ -18045,6 +18049,69 @@ fn project_trust_lapse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// senpi#2949: dismissing a required question tells the model to leave the gated action alone.
+    #[tokio::test]
+    async fn a_dismissed_required_question_keeps_its_action_gated() {
+        use maho_test_support::{faux::FauxScript, faux_session::FauxSession};
+        struct Host;
+        impl maho_tui::components::editor::EditorTuiHost for Host {
+            fn request_render(&self) {}
+            fn terminal_rows(&self) -> usize {
+                32
+            }
+        }
+        let handle = FauxSession::new(FauxScript {
+            name: "required-question".into(),
+            prompt: String::new(),
+            responses: vec![],
+        })
+        .run_native_handle()
+        .await
+        .expect("private session");
+        let mut mode = InteractiveMode::new(
+            std::sync::Arc::new(handle.agent_session().clone()),
+            crate::theme::Theme::builtin("dark", crate::theme::ColorMode::Truecolor)
+                .expect("theme"),
+            std::rc::Rc::new(Host),
+        );
+        for required in [true, false] {
+            let id = format!("required-{required}");
+            let (reply, _answer) = tokio::sync::oneshot::channel();
+            mode.handle_ui_request(crate::interactive_extension_ui::UiRequest::Question {
+                request: maho_ext_api::QuestionRequest {
+                    request_id: id.clone(),
+                    wait_for_answer: false,
+                    timeout_ms: 0,
+                    required,
+                    questions: vec![maho_ext_api::Question {
+                        id: "q".into(),
+                        header: "Deploy".into(),
+                        question: "Deploy now?".into(),
+                        multi_select: false,
+                        options: vec![],
+                    }],
+                },
+                options: Box::default(),
+                reply,
+            });
+            let dismissed = maho_ext_api::QuestionResponse {
+                status: maho_ext_api::QuestionStatus::Cancelled,
+                answers: Default::default(),
+                comment: None,
+                unanswered: vec!["q".into()],
+                auto_resolved_after_ms: None,
+                cancel_origin: Some(maho_ext_api::QuestionCancelOrigin::User),
+                resolved_by: None,
+            };
+            let frame = mode.question_frame(&id, &dismissed).expect("pending");
+            assert_eq!(
+                frame.contains("do not take the action it gates"),
+                required,
+                "{frame}"
+            );
+        }
+    }
 
     #[test]
     fn an_implicit_trust_lapses_only_when_the_folder_needs_an_undecided_decision() {
