@@ -410,7 +410,22 @@ fn read_index(file: &mut File, size: u64) -> std::io::Result<Option<SegmentIndex
     if footer.get(16..36) != Some(sha1_digest(&bytes).as_slice()) {
         return Ok(None);
     }
-    Ok(serde_json::from_slice(&bytes).ok())
+    // Later reads add and subtract these ranges unchecked, so a row outside the texts makes the file
+    // no segment.
+    let inside = |position: u64, length: u64| {
+        position >= HEADER_BYTES
+            && position
+                .checked_add(length)
+                .is_some_and(|end| end <= offset)
+    };
+    Ok(serde_json::from_slice::<SegmentIndex>(&bytes)
+        .ok()
+        .filter(|index| {
+            index
+                .rows
+                .iter()
+                .all(|row| inside(row.3, row.4) && inside(row.5, row.6))
+        }))
 }
 
 /// Writes one segment without ever holding more than a chunk of its text. Dropped unfinished, it

@@ -194,7 +194,11 @@ impl RecallTextStore {
         };
         match acquire_lock(&lock, &record, &options) {
             Ok(()) => {}
-            Err(AcquireLockError::Contention(_)) => return Ok(false),
+            Err(AcquireLockError::Contention(_)) => {
+                // The holder may have published what this process is missing while it waited.
+                self.refresh();
+                return Ok(false);
+            }
             Err(error) => return Err(Error::other(error)),
         }
         let written = self.write_locked(live, fill);

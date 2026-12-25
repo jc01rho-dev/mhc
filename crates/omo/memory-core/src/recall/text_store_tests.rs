@@ -17,7 +17,7 @@ use crate::recall::provider::{
 };
 use crate::recall::select::{RecallCandidate, SelectRecallOptions, select_recall_candidates};
 use crate::recall::strategy::RecallStrategy;
-use crate::recall::text_segment::SegmentInput;
+use crate::recall::text_segment::{SegmentInput, SegmentWriter};
 
 // The words cover what byte offsets and UTF-16 offsets disagree on: two-, three- and four-byte
 // characters, and a letter whose lowercase form has another length.
@@ -535,6 +535,30 @@ fn a_damaged_text_left_to_carry_over_does_not_discard_the_new_notes() {
         }
     }
     assert!(!errors.lock().expect("errors").is_empty());
+}
+
+#[test]
+fn a_write_that_gave_up_on_the_lock_sees_what_was_published_meanwhile() {
+    let (dir, mut store) = empty_store();
+    let texts = texts_dir(dir.path());
+    std::fs::create_dir_all(&texts).expect("texts dir");
+    store.refresh();
+    let lock = texts.join("write.lock");
+    let holder =
+        create_lock_record("test-holder", CreateLockRecordOptions::default()).expect("record");
+    acquire_lock(&lock, &holder, &AcquireLockOptions::new()).expect("hold");
+    // The holder's file, which the waiting store has not listed yet.
+    let mut writer = SegmentWriter::create(&texts, &store.fingerprint).expect("writer");
+    writer
+        .add(SegmentInput::new(NOTE.to_string(), Some(("d", "body"))))
+        .expect("note");
+    writer.finish().expect("finish");
+
+    let wrote = store.write(&live(), 0, |_, _| Ok(())).expect("write");
+
+    assert!(!wrote);
+    assert!(store.find(NOTE).is_some());
+    release_lock(&lock, &holder).expect("release");
 }
 
 #[test]
