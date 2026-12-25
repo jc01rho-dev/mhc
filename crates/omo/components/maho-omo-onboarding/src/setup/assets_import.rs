@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(read_mcp_target(&path), McpTarget::default());
         let text = r#"{"mcpServers":{}}"#;
         let marked = format!("\u{feff}{text}");
-        let utf16 = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16: Vec<u8> = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
         for bytes in [marked.into_bytes(), utf16] {
             std::fs::write(&path, bytes).expect("write");
             let target = read_mcp_target(&path);
