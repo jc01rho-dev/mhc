@@ -5773,8 +5773,8 @@ impl StagedPair {
             "dock {tail:?}: staged tail bytes differ from a full render"
         );
         assert_eq!(
-            self.staged.base.state.borrow().previous_lines,
-            self.full.base.state.borrow().previous_lines
+            self.staged.base.state.borrow().previous_lines(),
+            self.full.base.state.borrow().previous_lines()
         );
         assert_eq!(
             self.staged.base.previous_lines_utf16_bytes(),
@@ -5826,10 +5826,56 @@ fn staged_dock_tail_drops_removed_blank_rows_from_the_committed_frame() {
     assert!(pair.update(dock_rows(&["> a", "  b"])));
 
     assert_eq!(
-        pair.staged.base.state.borrow().previous_lines.len(),
+        pair.staged.base.state.borrow().previous_lines().len(),
         pair.history.len() + 2
     );
     assert!(!pair.update(dock_rows(&["  a", "> b"])));
+}
+
+#[test]
+fn staged_dock_tail_treats_a_removed_empty_row_as_a_change() {
+    let mut pair = StagedPair::new(&dock_rows(&["> a", ""]));
+    // Committed rows are normally blank but not empty once normalized; make this one empty.
+    let last = pair.history.len() + 1;
+    pair.staged
+        .base
+        .state
+        .borrow_mut()
+        .replace_previous_line(last, String::new());
+    let renders_before = *pair.staged_renders.borrow();
+    let tail = dock_rows(&["> a"]);
+    *pair.staged_lines.borrow_mut() = pair.history.iter().chain(&tail).cloned().collect();
+    pair.staged
+        .base
+        .stage_raw_tail_update(pair.history.len(), tail);
+
+    pair.staged.base.do_render(&mut pair.staged_term);
+
+    assert_ne!(
+        *pair.staged_renders.borrow(),
+        renders_before,
+        "the staged path kept the removed row instead of handing it to the full render"
+    );
+}
+
+#[test]
+fn staged_dock_shrink_tracks_the_scroll_caused_by_erasing_rows_below_the_viewport() {
+    let mut pair = StagedPair::new(&model_dock(0, 6));
+    let bottom_top = pair.history.len() + 6 - 24;
+    assert_eq!(
+        pair.staged.base.state.borrow().previous_viewport_top,
+        bottom_top
+    );
+    // Leave the last two committed rows below the viewport.
+    pair.staged.base.state.borrow_mut().previous_viewport_top = bottom_top - 2;
+    pair.full.base.state.borrow_mut().previous_viewport_top = bottom_top - 2;
+
+    assert!(!pair.update(model_dock(1, 4)));
+
+    assert_eq!(
+        pair.staged.base.state.borrow().previous_viewport_top,
+        bottom_top
+    );
 }
 
 #[test]
@@ -5875,7 +5921,7 @@ fn staged_dock_tail_repaints_history_left_by_a_closed_overlay() {
         .show_overlay(Rc::new(RefCell::new(TabStatusOverlay)), None);
     pair.render();
     assert!(
-        !pair.staged.base.state.borrow().previous_lines[..pair.history.len()]
+        !pair.staged.base.state.borrow().previous_lines()[..pair.history.len()]
             .iter()
             .all(|line| line.contains("history line")),
         "the overlay must cover a history row for this case"

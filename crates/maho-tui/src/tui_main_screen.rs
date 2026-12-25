@@ -380,7 +380,7 @@ impl TuiMainScreen {
     ) {
         let (hit, overlay_result) = self.base.dispatch_mouse_to_overlay(&event);
         let placement_epoch = self.base.state.borrow().placement_epoch;
-        let previous_lines_len = self.base.state.borrow().previous_lines.len();
+        let previous_lines_len = self.base.state.borrow().previous_lines().len();
 
         let result = if let Some(overlay_result) = overlay_result {
             Some(overlay_result)
@@ -410,7 +410,7 @@ impl TuiMainScreen {
             self.mouse_press = Some(MousePress {
                 target: result.target,
                 epoch: placement_epoch,
-                frame: self.base.state.borrow().previous_lines.clone(),
+                frame: self.base.state.borrow().previous_lines().to_vec(),
                 components: self.collect_mouse_components(),
                 x: raw.x,
                 y: raw.y,
@@ -481,7 +481,7 @@ impl TuiMainScreen {
 
     fn press_layout_unchanged(&self, press: &MousePress) -> bool {
         let components = self.collect_mouse_components();
-        press.frame == self.base.state.borrow().previous_lines
+        press.frame == self.base.state.borrow().previous_lines()
             && components.len() == press.components.len()
             && components
                 .iter()
@@ -520,7 +520,7 @@ impl TuiMainScreen {
     pub fn capture_render_state(&self) -> TuiMainScreenRenderState {
         let state = self.base.state.borrow();
         TuiMainScreenRenderState {
-            previous_lines: state.previous_lines.clone(),
+            previous_lines: state.previous_lines().to_vec(),
             previous_width: state.previous_width,
             previous_height: state.previous_height,
             cursor_row: state.cursor_row,
@@ -594,9 +594,17 @@ mod tests {
             x: 0,
             y: 0,
         };
-        screen.base.state.borrow_mut().previous_lines = vec!["after".into()];
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["after".into()]);
         assert!(!screen.press_layout_unchanged(&press));
-        screen.base.state.borrow_mut().previous_lines = vec!["before".into()];
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["before".into()]);
         assert!(screen.press_layout_unchanged(&press));
         let mut stale = press;
         stale.components.push(Rc::new(RefCell::new(Target)));
@@ -604,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn lines_generation_tracks_direct_line_replacement() {
+    fn lines_generation_tracks_line_replacement() {
         let screen = super::TuiMainScreen::new();
         let initial = screen.base.lines_generation();
         assert_eq!(
@@ -612,19 +620,73 @@ mod tests {
             "an untouched empty frame is not a line change"
         );
         assert_eq!(screen.base.lines_generation(), initial);
-        screen.base.state.borrow_mut().previous_lines = vec!["a".into(), "b".into()];
-        let replaced = screen.base.lines_generation();
-        assert_ne!(replaced, initial);
-        assert_eq!(screen.base.lines_generation(), replaced);
-        screen.base.state.borrow_mut().previous_lines = vec!["a".into(), "c".into()];
-        let substituted = screen.base.lines_generation();
-        assert_ne!(substituted, replaced);
         screen
             .base
             .state
             .borrow_mut()
-            .previous_lines
-            .push("c".into());
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let replaced = screen.base.lines_generation();
+        assert_ne!(replaced, initial);
+        assert_eq!(screen.base.lines_generation(), replaced);
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "c".into()]);
+        let substituted = screen.base.lines_generation();
+        assert_ne!(substituted, replaced);
+        screen.base.state.borrow_mut().replace_previous_lines(vec![
+            "a".into(),
+            "c".into(),
+            "c".into(),
+        ]);
         assert_ne!(screen.base.lines_generation(), substituted);
+    }
+
+    #[test]
+    fn replacing_one_row_in_place_refreshes_generation_and_bytes() {
+        let screen = super::TuiMainScreen::new();
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let generation = screen.base.lines_generation();
+
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_line(1, "longer".into());
+
+        assert_ne!(screen.base.lines_generation(), generation);
+        assert_eq!(screen.base.state.borrow().previous_lines(), ["a", "longer"]);
+        assert_eq!(
+            screen.base.previous_lines_bytes(),
+            crate::tui::frame_line_bytes("a") + crate::tui::frame_line_bytes("longer")
+        );
+    }
+
+    #[test]
+    fn clearing_and_refilling_the_same_length_is_a_line_change() {
+        let screen = super::TuiMainScreen::new();
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let generation = screen.base.lines_generation();
+
+        {
+            let mut state = screen.base.state.borrow_mut();
+            state.clear_previous_lines();
+            state.replace_previous_lines(vec!["cc".into(), "ddd".into()]);
+        }
+
+        assert_ne!(screen.base.lines_generation(), generation);
+        assert_eq!(
+            screen.base.previous_lines_bytes(),
+            crate::tui::frame_line_bytes("cc") + crate::tui::frame_line_bytes("ddd")
+        );
     }
 }

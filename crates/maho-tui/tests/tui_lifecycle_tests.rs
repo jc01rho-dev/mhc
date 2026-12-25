@@ -101,7 +101,7 @@ fn stop_parks_cursor_below_the_last_frame_and_shows_it() {
         let mut terminal = RecordingTerminal::default();
         {
             let mut state = base.state.borrow_mut();
-            state.previous_lines = vec!["a".into(), "b".into(), "c".into()];
+            state.replace_previous_lines(vec!["a".into(), "b".into(), "c".into()]);
             state.hardware_cursor_row = 1;
         }
         base.begin_stop(&mut terminal);
@@ -115,7 +115,9 @@ fn stop_with_preserved_screen_only_shows_the_cursor() {
     with_overrides(&[("TMUX", None)], || {
         let mut base = TuiBase::new();
         let mut terminal = RecordingTerminal::default();
-        base.state.borrow_mut().previous_lines = vec!["a".into()];
+        base.state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into()]);
         base.begin_stop(&mut terminal);
         base.finish_stop_output(&mut terminal, true);
         assert_eq!(terminal.out, "\x1b[?25h");
@@ -277,7 +279,7 @@ fn frame_line_bytes_track_cjk_tail_replacements_growth_shrink_and_stop() {
         let expected: usize = base
             .state
             .borrow()
-            .previous_lines
+            .previous_lines()
             .iter()
             .map(|line| frame_line_bytes(line))
             .sum();
@@ -305,7 +307,7 @@ fn unchanged_prefix_reuses_the_held_total() {
     let expected: usize = base
         .state
         .borrow()
-        .previous_lines
+        .previous_lines()
         .iter()
         .map(|line| frame_line_bytes(line))
         .sum();
