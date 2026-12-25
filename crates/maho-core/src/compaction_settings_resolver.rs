@@ -39,6 +39,13 @@ fn finite_number(value: Option<f64>, fallback: f64) -> f64 {
     }
 }
 
+/// A share of the context window. At 0 the cap would evict every chunk, and at 1 the summary could fill the window.
+fn window_fraction(value: Option<f64>, fallback: f64) -> f64 {
+    value
+        .filter(|value| *value > 0.0 && *value < 1.0)
+        .unwrap_or(fallback)
+}
+
 pub fn resolve_compaction_settings(
     settings: Option<&CompactionSettings>,
     for_model: Option<CompactionModelSelector<'_>>,
@@ -94,7 +101,7 @@ pub fn resolve_compaction_settings(
             Some("append-only") => CompactionStrategy::AppendOnly,
             _ => CompactionStrategy::Rewrite,
         },
-        summary_cap_ratio: finite_number(
+        summary_cap_ratio: window_fraction(
             settings.and_then(|settings| settings.summary_cap_ratio),
             0.6,
         ),
@@ -168,6 +175,21 @@ mod tests {
         assert!((resolved.idle_compaction_after_ms - 600_000.0).abs() < f64::EPSILON);
         assert!((resolved.idle_compaction_min_tokens - 100_000.0).abs() < f64::EPSILON);
         assert_eq!(resolved.summarization_max_duration_ms, Some(120000.0));
+    }
+
+    #[test]
+    fn a_summary_cap_outside_the_window_falls_back_to_the_default() {
+        for ratio in [0.0, -0.5, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let settings = CompactionSettings {
+                summary_cap_ratio: Some(ratio),
+                ..Default::default()
+            };
+            let resolved = resolve_compaction_settings(Some(&settings), None).expect("resolved");
+            assert!(
+                (resolved.summary_cap_ratio - 0.6).abs() < f64::EPSILON,
+                "{ratio}"
+            );
+        }
     }
 
     #[test]

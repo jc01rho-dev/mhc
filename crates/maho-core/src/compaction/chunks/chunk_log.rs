@@ -1,7 +1,8 @@
 //! Port of senpi `packages/coding-agent/src/core/compaction/chunks/chunk-log.ts`.
 
 use super::chunk_core::{
-    BudgetConfig, Chunk, Decision, Slots, Tagged, WorkItem, build_chunk, enforce,
+    BudgetConfig, Chunk, Decision, Slots, Tagged, WorkItem, build_chunk, enforce, resolve_work,
+    truncate_utf8,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,8 +54,12 @@ fn decision_line(item: &Decision) -> String {
     )
 }
 
+/// A finished item recorded by text has a code-assigned id nothing else explains, so its text is shown.
 fn work_line(item: &WorkItem) -> String {
-    format!("- {}", item.id)
+    match item.text.as_deref() {
+        Some(text) => format!("- {}: {text}", item.id),
+        None => format!("- {}", item.id),
+    }
 }
 
 fn todo_line(item: &WorkItem) -> String {
@@ -158,6 +163,57 @@ pub fn adopt_legacy_summary(summary: &str) -> ChunkLog {
         }],
         evicted: Vec::new(),
     }
+}
+
+/// The log a new chunk is appended to: the stored one while it still matches `summary`, else the legacy summary as
+/// its first chunk. A blank summary carries nothing, so the next chunk opens a new log with its anchor.
+pub fn resolve_previous_chunk_log(
+    stored: Option<&Value>,
+    summary: Option<&str>,
+) -> Option<ChunkLog> {
+    let summary = summary.filter(|text| !text.trim().is_empty())?;
+    read_chunk_log(stored, summary).or_else(|| Some(adopt_legacy_summary(summary)))
+}
+
+const INDEX_TODO_MAX_BYTES: usize = 200;
+
+/// senpi#9268 design 4.2: the short index of open todo ids and decision keys that rides a chunk request. Earlier
+/// chunks never travel with it, so without the index no answer could close an earlier todo.
+pub fn open_reference_index(log: &ChunkLog) -> Option<String> {
+    let chunks: Vec<Chunk> = log
+        .chunks
+        .iter()
+        .map(|record| record.chunk.clone())
+        .collect();
+    let (_, open) = resolve_work(&chunks);
+    let mut keys: Vec<&str> = Vec::new();
+    for decision in chunks.iter().flat_map(|chunk| &chunk.decisions) {
+        if !keys.contains(&decision.key.as_str()) {
+            keys.push(&decision.key);
+        }
+    }
+    if open.is_empty() && keys.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "Already sealed in earlier chunks, listed for reference only; do not repeat them:"
+            .to_owned(),
+    ];
+    if !open.is_empty() {
+        lines.push("Open todo ids (put an id in done when these messages finish it):".to_owned());
+        lines.extend(
+            open.iter().map(|item| {
+                truncate_utf8(&todo_line(item).replace('\n', " "), INDEX_TODO_MAX_BYTES)
+            }),
+        );
+    }
+    if !keys.is_empty() {
+        lines.push(format!(
+            "Decision keys (reuse a key to replace its decision): {}",
+            keys.join(", ")
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 pub fn create_chunk_log(slots: Slots, anchor: &str, seq: u64) -> ChunkLog {
@@ -396,6 +452,114 @@ mod tests {
     }
 
     #[test]
+    fn append_rollup_keeps_open_todo_text_in_rendered_log() {
+        let one = append_chunk_log(
+            None,
+            Slots {
+                todo: vec![WorkInput::with_text("t1", "open work")],
+                ..slots()
+            },
+            "anchor",
+            &budget(),
+            &|_| 1,
+            None,
+        );
+        let two = append_chunk_log(
+            Some(&one),
+            Slots {
+                goal: vec!["second".into()],
+                ..slots()
+            },
+            "",
+            &budget(),
+            &|_| 1,
+            None,
+        );
+        let three = append_chunk_log(
+            Some(&two),
+            Slots {
+                goal: vec!["third".into()],
+                ..slots()
+            },
+            "",
+            &budget(),
+            &|_| 1,
+            None,
+        );
+        let head = &three.chunks[0];
+        assert_eq!(head.chunk.kind, ChunkKind::Rollup);
+        assert_eq!(head.chunk.todo.len(), 1);
+        assert_eq!(head.chunk.todo[0].text.as_deref(), Some("open work"));
+        assert!(
+            head.text.contains("## Todo\n- t1: open work"),
+            "{}",
+            head.text
+        );
+    }
+
+    #[test]
+    fn a_blank_previous_summary_opens_a_new_log_with_its_anchor() {
+        for blank in [None, Some(""), Some(" \n")] {
+            assert_eq!(resolve_previous_chunk_log(None, blank), None);
+        }
+        let legacy = resolve_previous_chunk_log(None, Some("legacy summary")).expect("legacy log");
+        assert_eq!(legacy.chunks[0].text, "legacy summary");
+        let stored = create_chunk_log(
+            Slots {
+                goal: vec!["goal".into()],
+                ..slots()
+            },
+            "anchor",
+            1,
+        );
+        let value = serde_json::to_value(&stored).expect("json");
+        assert_eq!(
+            resolve_previous_chunk_log(Some(&value), Some(&render_log(&stored))),
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn the_reference_index_lists_only_open_todos_and_decision_keys() {
+        assert_eq!(open_reference_index(&adopt_legacy_summary("legacy")), None);
+        let one = append_chunk_log(
+            None,
+            Slots {
+                decisions: vec![SlotDecision {
+                    key: "store".into(),
+                    decision: Some("sqlite".into()),
+                    ..SlotDecision::default()
+                }],
+                todo: vec![
+                    WorkInput::with_text("t1.1", "write tests"),
+                    WorkInput::with_text("t1.2", "ship it"),
+                ],
+                ..slots()
+            },
+            "",
+            &budget(),
+            &|_| 1,
+            None,
+        );
+        let two = append_chunk_log(
+            Some(&one),
+            Slots {
+                done: vec![WorkInput::id("t1.1")],
+                ..slots()
+            },
+            "",
+            &budget(),
+            &|_| 1,
+            None,
+        );
+        let index = open_reference_index(&two).expect("index");
+        assert!(index.contains("\n- t1.2: ship it"), "{index}");
+        assert!(!index.contains("t1.1"), "{index}");
+        assert!(index.ends_with(": store"), "{index}");
+        assert!(!index.contains("sqlite"), "{index}");
+    }
+
+    #[test]
     fn read_chunk_log_rejects_tampered_or_truncated_logs() {
         let log = create_chunk_log(
             Slots {
@@ -479,7 +643,10 @@ mod tests {
                     ..SlotDecision::default()
                 }],
                 facts: vec!["`fact`".into()],
-                done: vec![WorkInput::id("t1")],
+                done: vec![
+                    WorkInput::id("t1"),
+                    WorkInput::with_text("d3.2", "released"),
+                ],
                 todo: vec![WorkInput::with_text("t2", "continue")],
                 forbidden: vec!["never".into()],
                 opaque: vec!["raw".into()],
@@ -493,7 +660,7 @@ mod tests {
         assert!(text.contains("## Goal\n- goal line"));
         assert!(text.contains("## Decisions\n- k: pick (why) (seq 3)"));
         assert!(text.contains("## Facts\n- `fact`"));
-        assert!(text.contains("## Done\n- t1"));
+        assert!(text.contains("## Done\n- t1\n- d3.2: released\n"));
         assert!(text.contains("## Todo\n- t2: continue"));
         assert!(text.contains("## Forbidden\n- never"));
         assert!(text.contains("## Opaque\nraw"));

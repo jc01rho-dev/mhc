@@ -278,7 +278,17 @@ fn newest(items: &[WorkItem], id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Done removes Todo: an id ends in the state of its newest mention, and Done wins a tie.
+/// The newest description of `id`; an id-only mention does not erase an older one.
+fn latest_text(items: &[WorkItem], id: &str) -> Option<String> {
+    items
+        .iter()
+        .filter(|item| item.id == id && item.text.is_some())
+        .max_by_key(|item| item.seq)
+        .and_then(|item| item.text.clone())
+}
+
+/// Done removes Todo: an id ends in the state of its newest mention, and Done wins a tie. Upstream drops the
+/// description here, which left every open item of a rolled-up log as a bare id.
 fn reconcile(done: &[WorkItem], todo: &[WorkItem]) -> (Vec<WorkItem>, Vec<WorkItem>) {
     let mut ids: Vec<&str> = Vec::new();
     for item in done.iter().chain(todo) {
@@ -295,7 +305,7 @@ fn reconcile(done: &[WorkItem], todo: &[WorkItem]) -> (Vec<WorkItem>, Vec<WorkIt
         .filter(|(_, done_seq, todo_seq)| done_seq >= todo_seq)
         .map(|(id, done_seq, _)| WorkItem {
             id: (*id).to_owned(),
-            text: None,
+            text: latest_text(done, id).or_else(|| latest_text(todo, id)),
             seq: *done_seq,
         })
         .collect();
@@ -305,7 +315,7 @@ fn reconcile(done: &[WorkItem], todo: &[WorkItem]) -> (Vec<WorkItem>, Vec<WorkIt
         .filter(|(_, done_seq, todo_seq)| done_seq < todo_seq)
         .map(|(id, _, todo_seq)| WorkItem {
             id: (*id).to_owned(),
-            text: None,
+            text: latest_text(todo, id),
             seq: *todo_seq,
         })
         .collect();
@@ -640,6 +650,50 @@ mod tests {
         assert_eq!(rolled.facts[0].seq, 2);
         assert_eq!(rolled.facts[1].text, "new");
         assert_eq!(rolled.facts[1].seq, 2);
+    }
+
+    #[test]
+    fn rollup_keeps_the_description_of_open_and_finished_work() {
+        fn work(items: &[WorkItem]) -> Vec<(&str, Option<&str>)> {
+            items
+                .iter()
+                .map(|item| (item.id.as_str(), item.text.as_deref()))
+                .collect()
+        }
+        let one = build_chunk(
+            1,
+            Slots {
+                todo: vec![
+                    WorkInput::with_text("t1.1", "write the regression test"),
+                    WorkInput::with_text("t1.2", "update the changelog"),
+                ],
+                ..slots()
+            },
+            "anchor",
+        );
+        let two = build_chunk(
+            2,
+            Slots {
+                done: vec![
+                    WorkInput::id("t1.2"),
+                    WorkInput::with_text("d2.2", "bumped the version"),
+                ],
+                ..slots()
+            },
+            "",
+        );
+        let rolled = rollup(&[one, two]).expect("rollup");
+        assert_eq!(
+            work(&rolled.todo),
+            vec![("t1.1", Some("write the regression test"))]
+        );
+        assert_eq!(
+            work(&rolled.done),
+            vec![
+                ("t1.2", Some("update the changelog")),
+                ("d2.2", Some("bumped the version")),
+            ]
+        );
     }
 
     #[test]

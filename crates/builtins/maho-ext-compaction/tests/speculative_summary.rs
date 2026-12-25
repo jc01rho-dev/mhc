@@ -772,6 +772,181 @@ fn summary_snapshot(
     }
 }
 
+fn append_only_model() -> Model {
+    serde_json::from_value(json!({"id":"m","name":"m","provider":"faux","api":"faux","baseUrl":"","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":8192})).expect("model")
+}
+
+/// Summarizes over a sealed chunk that holds the open todo `t1.1`, against one scripted answer per request.
+/// Returns the outcome and the instruction each request ended with.
+async fn run_append_only(
+    answers: &[(&'static str, maho_ai::types::StopReason)],
+) -> (
+    Result<
+        Option<maho_ext_api::CompactionResult>,
+        maho_ext_compaction::speculative::SummaryGenerationError,
+    >,
+    Vec<String>,
+) {
+    use maho_ai::types::{AssistantMessageEvent, DoneReason, ErrorReason, StopReason};
+    use maho_core::compaction::{
+        chunks::{Slots, WorkInput, create_chunk_log},
+        settings::CompactionStrategy,
+    };
+    use std::sync::{Arc, Mutex};
+    let mut snapshot = summary_snapshot(append_only_model(), Vec::new(), 200_000, Vec::new());
+    snapshot.prompt_variant = maho_ext_compaction::prompts::PromptVariant::AppendOnly;
+    snapshot.preparation.settings.strategy = Some(CompactionStrategy::AppendOnly);
+    snapshot.preparation.previous_chunk_log = Some(create_chunk_log(
+        Slots {
+            todo: vec![WorkInput::with_text("t1.1", "write tests")],
+            ..Slots::default()
+        },
+        "",
+        1,
+    ));
+    let script = Arc::new(Mutex::new(std::collections::VecDeque::from(
+        answers.to_vec(),
+    )));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&prompts);
+    let runner: SummaryStreamRunner = Arc::new(move |model, context, _| {
+        let last = serde_json::to_value(context.messages.last()).expect("instruction");
+        recorded.lock().expect("prompts").push(
+            last["content"][0]["text"]
+                .as_str()
+                .expect("instruction text")
+                .to_owned(),
+        );
+        let (text, stop_reason) = script
+            .lock()
+            .expect("script")
+            .pop_front()
+            .expect("scripted answer");
+        let mut response = maho_ai::utils::lazy::setup_error_message(model, "provider failed");
+        response.stop_reason = stop_reason;
+        response.content = vec![maho_ai::types::ContentBlock::text(text)];
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        stream.push(match stop_reason {
+            StopReason::Error => AssistantMessageEvent::Error {
+                reason: ErrorReason::Error,
+                error: response,
+            },
+            StopReason::Aborted => AssistantMessageEvent::Error {
+                reason: ErrorReason::Aborted,
+                error: response,
+            },
+            _ => {
+                response.error_message = None;
+                AssistantMessageEvent::Done {
+                    reason: DoneReason::Stop,
+                    message: response,
+                }
+            }
+        });
+        stream
+    });
+    let result = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        Some("faux".into()),
+        false,
+        false,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await;
+    let prompts = prompts.lock().expect("prompts").clone();
+    (result, prompts)
+}
+
+const CHUNK_ANSWER: &str = r#"{"goal":[],"decisions":[],"facts":[],"done":[{"id":"t1.1"}],"todo":["open the PR"],"forbidden":[]}"#;
+
+#[tokio::test]
+async fn an_append_only_answer_becomes_the_next_chunk_and_can_close_an_offered_todo() {
+    let (result, prompts) =
+        run_append_only(&[(CHUNK_ANSWER, maho_ai::types::StopReason::Stop)]).await;
+    let result = result.expect("compaction").expect("summary");
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("\n- t1.1: write tests"),
+        "{}",
+        prompts[0]
+    );
+    let details = result.details.expect("details");
+    let log =
+        maho_core::compaction::chunks::read_chunk_log(details.get("chunkLog"), &result.summary)
+            .expect("a log that matches its summary");
+    assert_eq!(log.chunks.len(), 2);
+    assert_eq!(log.chunks[0].text, "## Todo\n- t1.1: write tests");
+    assert_eq!(
+        log.chunks[1].text,
+        "## Done\n- t1.1\n\n## Todo\n- t2.1: open the PR"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_append_only_answer_is_corrected_once_then_sealed_verbatim() {
+    use maho_ai::types::StopReason;
+    for (second, sealed) in [
+        (
+            CHUNK_ANSWER,
+            "## Done\n- t1.1\n\n## Todo\n- t2.1: open the PR",
+        ),
+        ("still prose", "## Opaque\nstill prose"),
+    ] {
+        let (result, prompts) =
+            run_append_only(&[("prose", StopReason::Stop), (second, StopReason::Stop)]).await;
+        let result = result.expect("compaction").expect("summary");
+        assert_eq!(
+            result.summary,
+            format!("## Todo\n- t1.1: write tests\n\n{sealed}")
+        );
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].starts_with(&prompts[0]));
+        assert!(prompts[1].contains("invalid JSON"), "{}", prompts[1]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_or_aborted_correction_seals_nothing() {
+    use maho_ai::types::StopReason;
+    use maho_ext_compaction::speculative::SummaryGenerationError;
+    let (failed, prompts) = run_append_only(&[
+        ("prose", StopReason::Stop),
+        ("partial text before the failure", StopReason::Error),
+    ])
+    .await;
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        matches!(failed, Err(SummaryGenerationError::Request(_))),
+        "{failed:?}"
+    );
+    let (aborted, _) = run_append_only(&[
+        ("prose", StopReason::Stop),
+        ("partial", StopReason::Aborted),
+    ])
+    .await;
+    assert!(matches!(aborted, Ok(None)), "{aborted:?}");
+}
+
+#[test]
+fn a_branch_summary_keeps_its_own_prompt_in_an_append_only_session() {
+    use maho_ext_compaction::{prompts::PromptVariant, speculative::get_prompt_variant};
+    let mut preparation =
+        summary_snapshot(append_only_model(), Vec::new(), 200_000, Vec::new()).preparation;
+    preparation.settings.strategy =
+        Some(maho_core::compaction::settings::CompactionStrategy::AppendOnly);
+    assert_eq!(
+        get_prompt_variant("branch", &preparation),
+        PromptVariant::Branch
+    );
+    assert_eq!(
+        get_prompt_variant("manual", &preparation),
+        PromptVariant::AppendOnly
+    );
+}
+
 fn read_tool() -> maho_ai::types::Tool {
     serde_json::from_value(json!({
         "name": "read",

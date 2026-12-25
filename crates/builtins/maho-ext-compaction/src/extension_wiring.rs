@@ -756,23 +756,16 @@ pub async fn generate_core_route_compaction(
     let messages = convert(&event.preparation.messages_to_summarize)?;
     let prefix = convert(&event.preparation.turn_prefix_messages)?;
     let resolved = context.get_resolved_compaction_settings()?;
-    let settings = resolved_settings(&event.preparation.settings, resolved.as_ref())?;
+    let mut settings = resolved_settings(&event.preparation.settings, resolved.as_ref())?;
+    if event.reason == maho_ext_api::CompactionReason::Branch {
+        // A branch summary is written once, outside any chunk log, whatever strategy the session compacts with.
+        settings.strategy = Some(maho_ext_api::CompactionStrategy::Rewrite);
+    }
     let previous_summary = event.preparation.previous_summary.clone();
-    let previous_chunk_log = event
-        .preparation
-        .previous_chunk_log
-        .as_ref()
-        .and_then(|value| {
-            maho_core::compaction::chunks::read_chunk_log(
-                Some(value),
-                previous_summary.as_deref().unwrap_or(""),
-            )
-        })
-        .or_else(|| {
-            previous_summary
-                .as_deref()
-                .map(maho_core::compaction::chunks::adopt_legacy_summary)
-        });
+    let previous_chunk_log = maho_core::compaction::chunks::resolve_previous_chunk_log(
+        event.preparation.previous_chunk_log.as_ref(),
+        previous_summary.as_deref(),
+    );
     let preparation = maho_core::compaction::compaction::CompactionPreparation {
         first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
         source_messages: messages.clone(),

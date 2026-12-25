@@ -210,16 +210,7 @@ The structured output portion MUST be wrapped as `<summary>...</summary>` XML.
 
 IMPORTANT: Respond with ONLY the <summary>...</summary> block as your text output."###;
 
-pub const APPEND_ONLY_COMPACTION_PROMPT: &str = r###"[USER]
-[INTERNAL APPEND-ONLY COMPACTION INSTRUCTION: NOT CONVERSATION HISTORY]
-Summarize only the messages in this request. Earlier summary chunks are already sealed and are not included.
-Return exactly one JSON object with these keys and no others:
-{"goal":["string"],"decisions":[{"key":"topic","decision":"choice","why":"reason"}],"facts":["verbatim fact with literals in backticks"],"done":[{"id":"todo-id"}],"todo":["open work"],"forbidden":["verbatim user constraint"]}
-Rules:
-- Preserve exact paths, identifiers, errors, hashes, and user constraints from the messages.
-- Facts must quote every literal in backticks exactly as it appears in the messages.
-- Use only todo ids supplied in the messages; code assigns ids when absent.
-- Do not include markdown fences or explanatory text."###;
+pub use maho_core::compaction::chunks::APPEND_ONLY_COMPACTION_PROMPT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptVariant {

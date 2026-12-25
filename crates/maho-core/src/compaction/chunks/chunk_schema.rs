@@ -3,6 +3,18 @@
 use super::chunk_core::{SlotDecision, Slots, WorkInput};
 use serde_json::Value;
 
+/// The instruction whose answer [`parse_chunk_answer`] validates, shared by the core and builtin-extension routes.
+pub const APPEND_ONLY_COMPACTION_PROMPT: &str = r###"[USER]
+[INTERNAL APPEND-ONLY COMPACTION INSTRUCTION: NOT CONVERSATION HISTORY]
+Summarize only the messages in this request. Earlier summary chunks are already sealed and are not included.
+Return exactly one JSON object with these keys and no others:
+{"goal":["string"],"decisions":[{"key":"topic","decision":"choice","why":"reason"}],"facts":["verbatim fact with literals in backticks"],"done":[{"id":"todo-id"}],"todo":["open work"],"forbidden":["verbatim user constraint"]}
+Rules:
+- Preserve exact paths, identifiers, errors, hashes, and user constraints from the messages.
+- Facts must quote every literal in backticks exactly as it appears in the messages.
+- Use only todo ids supplied in the messages; code assigns ids when absent.
+- Do not include markdown fences or explanatory text."###;
+
 const KEYS: [&str; 6] = ["goal", "decisions", "facts", "done", "todo", "forbidden"];
 const MAX_ITEM_CHARS: usize = 2000;
 const MAX_ITEMS: usize = 64;
@@ -17,6 +29,10 @@ fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && utf16_len(text) <= MAX_ITEM_CHARS
+}
+
 fn strings(value: Option<&Value>, name: &str, errors: &mut Vec<String>) -> Vec<String> {
     let Some(Value::Array(items)) = value else {
         errors.push(format!("{name} must be an array"));
@@ -28,10 +44,10 @@ fn strings(value: Option<&Value>, name: &str, errors: &mut Vec<String>) -> Vec<S
             errors.push(format!("{name} has invalid item"));
             continue;
         };
-        if text.trim().is_empty() || utf16_len(text) > MAX_ITEM_CHARS {
-            errors.push(format!("{name} has invalid item"));
-        } else {
+        if valid_text(text) {
             result.push(text.to_owned());
+        } else {
+            errors.push(format!("{name} has invalid item"));
         }
     }
     if result.len() > MAX_ITEMS {
@@ -44,7 +60,7 @@ fn explicit_object_id(item: &Value) -> Option<String> {
     item.as_object()
         .and_then(|record| record.get("id"))
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+        .filter(|id| valid_text(id))
         .map(str::to_owned)
 }
 
@@ -52,7 +68,7 @@ fn object_text(item: &Value) -> Option<String> {
     item.as_object()
         .and_then(|record| record.get("text"))
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.trim().is_empty())
         .map(str::to_owned)
 }
 
@@ -138,11 +154,10 @@ pub fn parse_chunk_answer(
                     explicit_object_id(item)
                 };
                 let text = match item {
-                    Value::String(text) if !text.is_empty() => Some(text.clone()),
-                    Value::String(_) => None,
+                    Value::String(text) => Some(text.clone()),
                     _ => object_text(item),
                 };
-                let Some(text) = text.filter(|text| utf16_len(text) <= MAX_ITEM_CHARS) else {
+                let Some(text) = text.filter(|text| valid_text(text)) else {
                     errors.push("todo has invalid item".to_owned());
                     continue;
                 };
@@ -180,11 +195,18 @@ pub fn parse_chunk_answer(
                 let why = record
                     .and_then(|record| record.get("why"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .filter(|why| !why.trim().is_empty());
+                if !valid_text(key)
+                    || !valid_text(decision)
+                    || why.is_some_and(|why| !valid_text(why))
+                {
+                    errors.push("decisions has invalid item".to_owned());
+                    continue;
+                }
                 decisions.push(SlotDecision {
                     key: key.to_owned(),
                     decision: Some(decision.to_owned()),
-                    why,
+                    why: why.map(str::to_owned),
                     value: None,
                 });
             }
@@ -202,10 +224,13 @@ pub fn parse_chunk_answer(
                     explicit_object_id(item)
                 };
                 let text = object_text(item);
+                // `d`, not upstream's `t`: a todo of this chunk with the same id would count as finished.
                 let id = explicit_id
                     .clone()
-                    .or_else(|| text.as_ref().map(|_| format!("t{seq}.{}", index + 1)));
-                let Some(id) = id else {
+                    .or_else(|| text.as_ref().map(|_| format!("d{seq}.{}", index + 1)));
+                let Some(id) =
+                    id.filter(|id| valid_text(id) && text.as_deref().is_none_or(valid_text))
+                else {
                     errors.push("done has invalid item".to_owned());
                     continue;
                 };
@@ -220,6 +245,15 @@ pub fn parse_chunk_answer(
             }
         }
         _ => errors.push("done must be an array".to_owned()),
+    }
+    for (name, count) in [
+        ("todo", todo.len()),
+        ("decisions", decisions.len()),
+        ("done", done.len()),
+    ] {
+        if count > MAX_ITEMS {
+            errors.push(format!("{name} has too many items"));
+        }
     }
 
     for fact in &facts {
@@ -259,6 +293,7 @@ pub fn parse_chunk_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compaction::chunks::chunk_core::build_chunk;
     use serde_json::json;
 
     #[test]
@@ -392,7 +427,92 @@ mod tests {
         .to_string();
         let result = parse_chunk_answer(&done, "", 4, &[]);
         assert!(result.slots.is_some());
-        assert_eq!(result.slots.expect("slots").done[0].id, "t4.1");
+        assert_eq!(result.slots.expect("slots").done[0].id, "d4.1");
+    }
+
+    #[test]
+    fn finished_text_never_closes_the_open_todo_at_the_same_index() {
+        let answer = json!({
+            "goal": [], "decisions": [], "facts": [],
+            "done": [{"text": "finished"}], "todo": ["open"], "forbidden": []
+        })
+        .to_string();
+        let result = parse_chunk_answer(&answer, "", 2, &[]);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let chunk = build_chunk(2, result.slots.expect("slots"), "");
+        assert_eq!(chunk.todo.len(), 1);
+        assert_eq!(chunk.todo[0].text.as_deref(), Some("open"));
+        assert_eq!(chunk.done.len(), 1);
+        assert_eq!(chunk.done[0].text.as_deref(), Some("finished"));
+    }
+
+    #[test]
+    fn blank_and_oversized_items_are_invalid_in_the_work_and_decision_slots() {
+        let long = "x".repeat(MAX_ITEM_CHARS + 1);
+        let answer = json!({
+            "goal": [], "facts": [], "forbidden": [],
+            "decisions": [
+                {"key": " ", "decision": "keep"},
+                {"key": "k", "decision": ""},
+                {"key": long, "decision": "v"},
+                {"key": "k", "decision": "v", "why": long}
+            ],
+            "done": ["", " ", {"text": long}, {"id": "t1.1", "text": long}, {"id": " "}],
+            "todo": [" ", {"text": " "}, {"text": long}]
+        })
+        .to_string();
+        let result = parse_chunk_answer(&answer, "", 1, &[]);
+        assert!(result.slots.is_none());
+        let invalid = |slot: &str| {
+            let expected = format!("{slot} has invalid item");
+            result
+                .errors
+                .iter()
+                .filter(|error| **error == expected)
+                .count()
+        };
+        assert_eq!(
+            (invalid("decisions"), invalid("done"), invalid("todo")),
+            (4, 5, 3)
+        );
+    }
+
+    #[test]
+    fn a_blank_reason_or_done_text_counts_as_absent() {
+        let answer = json!({
+            "goal": [], "facts": [], "todo": [], "forbidden": [],
+            "decisions": [{"key": "k", "decision": "v", "why": ""}],
+            "done": [{"id": "t1.1", "text": ""}]
+        })
+        .to_string();
+        let result = parse_chunk_answer(&answer, "", 2, &["t1.1".to_owned()]);
+        let slots = result.slots.expect("slots");
+        assert_eq!(slots.decisions[0].why, None);
+        assert_eq!(slots.done, vec![WorkInput::id("t1.1")]);
+    }
+
+    #[test]
+    fn every_slot_is_capped_at_the_same_item_count() {
+        let answer = json!({
+            "goal": vec!["item"; MAX_ITEMS + 1],
+            "decisions": vec![json!({"key": "k", "decision": "v"}); MAX_ITEMS + 1],
+            "facts": vec!["item"; MAX_ITEMS + 1],
+            "done": (0..=MAX_ITEMS).map(|index| format!("d{index}")).collect::<Vec<_>>(),
+            "todo": vec!["open work"; MAX_ITEMS + 1],
+            "forbidden": vec!["constraint"; MAX_ITEMS + 1]
+        })
+        .to_string();
+        let result = parse_chunk_answer(&answer, "constraint", 1, &[]);
+        assert!(result.slots.is_none());
+        for slot in ["goal", "decisions", "facts", "done", "todo", "forbidden"] {
+            assert!(
+                result
+                    .errors
+                    .contains(&format!("{slot} has too many items")),
+                "missing {slot} cap: {:?}",
+                result.errors
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub use chunk_core::{
 };
 pub use chunk_log::{
     CHUNK_LOG_SCHEMA, ChunkLog, ChunkRecord, FileOpsLists, adopt_legacy_summary, append_chunk_log,
-    create_chunk_log, hash_text, read_chunk_log, render_chunk, render_log,
+    create_chunk_log, hash_text, open_reference_index, read_chunk_log, render_chunk, render_log,
+    resolve_previous_chunk_log,
 };
-pub use chunk_schema::{ValidationResult, parse_chunk_answer};
+pub use chunk_schema::{APPEND_ONLY_COMPACTION_PROMPT, ValidationResult, parse_chunk_answer};

@@ -1,6 +1,9 @@
 use crate::prompts::PromptVariant;
 use maho_core::compaction::{
-    chunks::{BudgetConfig, Chunk, Slots, append_chunk_log, parse_chunk_answer, render_log},
+    chunks::{
+        BudgetConfig, Chunk, Slots, append_chunk_log, open_reference_index, parse_chunk_answer,
+        render_log,
+    },
     compaction::CompactionPreparation,
     settings::CompactionStrategy,
     utils::serialize_conversation,
@@ -28,11 +31,10 @@ pub struct SpeculativeCompactionSnapshot {
 }
 
 pub fn get_prompt_variant(reason: &str, preparation: &CompactionPreparation) -> PromptVariant {
-    if preparation.settings.strategy == Some(CompactionStrategy::AppendOnly) {
-        return PromptVariant::AppendOnly;
-    }
     if reason == "branch" {
         PromptVariant::Branch
+    } else if preparation.settings.strategy == Some(CompactionStrategy::AppendOnly) {
+        PromptVariant::AppendOnly
     } else if preparation
         .previous_summary
         .as_ref()
@@ -449,7 +451,7 @@ async fn run_extension_compaction_with_body(
     let inherited_intent =
         crate::task_intent::resolve_inherited_task_intent(&snapshot.branch_entries);
     let append_only = snapshot.prompt_variant == PromptVariant::AppendOnly;
-    let prompt = crate::prompts::build_prompt(&crate::prompts::PromptOptions {
+    let mut prompt = crate::prompts::build_prompt(&crate::prompts::PromptOptions {
         variant: snapshot.prompt_variant,
         previous_summary: if append_only {
             None
@@ -464,6 +466,16 @@ async fn run_extension_compaction_with_body(
         prompt_family: None,
         custom_instructions: snapshot.custom_instructions.as_deref(),
     });
+    if append_only
+        && let Some(index) = snapshot
+            .preparation
+            .previous_chunk_log
+            .as_ref()
+            .and_then(open_reference_index)
+    {
+        prompt.user.push_str("\n\n");
+        prompt.user.push_str(&index);
+    }
     let prompt_tokens = prompt.user.encode_utf16().count().div_ceil(4) as u64;
     let source_messages: Vec<Value> = snapshot
         .preparation
@@ -651,16 +663,21 @@ async fn run_extension_compaction_with_body(
                 )
                 .await
                 .map_err(SummaryGenerationError::Stream)?;
-                if let Some(retry_response) = retry_attempt {
-                    if retry_response.stop_reason == StopReason::Aborted {
-                        return Ok(None);
-                    }
-                    let retry_serialized = serde_json::to_value(&retry_response)
-                        .expect("assistant messages serialize");
-                    let retry_summary = summary::get_summary_text(&retry_serialized);
-                    if !retry_summary.is_empty() {
-                        text = retry_summary;
-                    }
+                let Some(retry_response) = retry_attempt else {
+                    return Ok(None);
+                };
+                if retry_response.stop_reason == StopReason::Aborted {
+                    return Ok(None);
+                }
+                // As for the first answer: whatever text an error carries is never sealed into the log.
+                if retry_response.stop_reason == StopReason::Error {
+                    return Err(SummaryGenerationError::Request(Box::new(retry_response)));
+                }
+                let retry_serialized =
+                    serde_json::to_value(&retry_response).expect("assistant messages serialize");
+                let retry_summary = summary::get_summary_text(&retry_serialized);
+                if !retry_summary.is_empty() {
+                    text = retry_summary;
                 }
             }
         }
