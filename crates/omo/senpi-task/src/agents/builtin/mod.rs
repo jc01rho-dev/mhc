@@ -168,6 +168,7 @@ pub static AGENT_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFallba
                 vec![
                     entry(&claude, "claude-fable-5-2", Some("max")),
                     entry(&claude, "claude-fable-5-1", Some("max")),
+                    entry(&claude, "claude-opus-5-6", Some("max")),
                     entry(&claude, "claude-opus-5-5", Some("max")),
                     entry(
                         &["opencode-go", "kimi-for-coding", "moonshotai"],
@@ -201,6 +202,7 @@ pub static AGENT_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFallba
                         "gpt-6.2-astra",
                         Some("high"),
                     ),
+                    entry(&claude, "claude-opus-5-6", Some("max")),
                     entry(&claude, "claude-opus-5-5", Some("max")),
                     entry(
                         &["google", "google-vertex", "opencode"],

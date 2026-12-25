@@ -63,6 +63,8 @@ mod eval_status;
 mod eval_status_ticker;
 #[path = "eval_tool_lifecycle.rs"]
 mod eval_tool_lifecycle;
+#[path = "eval_turn_hold.rs"]
+mod eval_turn_hold;
 #[path = "extension_bindings.rs"]
 mod extension_bindings;
 #[path = "extension_factory.rs"]

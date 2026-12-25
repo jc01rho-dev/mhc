@@ -159,7 +159,7 @@ fn the_gpt_lanes_default_to_astra_medium_on_the_subscription_lane() {
     );
     assert_eq!(
         config("unspecified-high"),
-        ("anthropic/claude-opus-5-5", Some("medium"))
+        ("anthropic/claude-opus-5-6", Some("medium"))
     );
 }
 

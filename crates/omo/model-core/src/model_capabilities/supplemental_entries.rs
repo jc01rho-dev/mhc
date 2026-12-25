@@ -118,6 +118,25 @@ pub static SUPPLEMENTAL_MODEL_CAPABILITIES: LazyLock<
             },
         ),
         (
+            "claude-opus-5-6".to_string(),
+            ModelCapabilitiesSnapshotEntry {
+                id: "claude-opus-5-6".to_string(),
+                family: Some("claude-opus".to_string()),
+                reasoning: Some(true),
+                temperature: Some(false),
+                tool_call: Some(true),
+                modalities: Some(SnapshotModalities {
+                    input: strings(&["text", "image", "pdf"]),
+                    output: strings(&["text"]),
+                }),
+                limit: Some(SnapshotLimit {
+                    context: Some(1000000),
+                    input: None,
+                    output: Some(128000),
+                }),
+            },
+        ),
+        (
             "claude-fable-5-2".to_string(),
             ModelCapabilitiesSnapshotEntry {
                 id: "claude-fable-5-2".to_string(),

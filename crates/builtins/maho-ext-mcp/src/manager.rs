@@ -8,7 +8,10 @@ use maho_tui::{components::select_list::SelectItem, tui::Component, utils::wrap_
 use tokio::sync::{Mutex, broadcast};
 
 use crate::{
-    commands::{McpCommandHost, McpManagerCommand, McpNotify, ReattachContext},
+    commands::{
+        McpCommandHost, McpManagerCommand, McpNotify, ReattachContext, ReattachOutcome,
+        is_session_gone,
+    },
     config_schema::{Exposure, McpServerConfig, McpServerSource},
     manager_view::{
         BoxFuture, McpManagerMenu, McpManagerSurface, McpManagerView, MenuBuild, MenuSubscribe,
@@ -96,15 +99,22 @@ pub async fn show_mcp_manager(
     let reattach: ManagerReattach = {
         let service = host.service.clone();
         let context = ReattachContext::from(ctx);
+        let view = handle.clone();
         Arc::new(move || {
             let service = service.clone();
             let context = context.clone();
+            let view = view.clone();
             Box::pin(async move {
                 let mut service = service.lock().await;
-                context
-                    .reattach(&mut service)
-                    .await
-                    .map_err(|error| error.to_string())
+                match context.reattach(&mut service).await {
+                    Ok(ReattachOutcome::Attached) => Ok(()),
+                    // The view belongs to the gone session: close it rather than report in it.
+                    Ok(ReattachOutcome::SessionGone) => {
+                        view.finish(JsonValue::Null);
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             })
         })
     };
@@ -124,6 +134,8 @@ pub async fn show_mcp_manager(
         }
     };
     match outcome {
+        // senpi#9563: a session closed or replaced while the view was open gets no follow-up.
+        _ if is_session_gone(ctx.session_manager.as_ref()) => {}
         // The existing auth flow retains notices in the transcript; do not hide it behind a custom view.
         Ok(Some(action)) => {
             crate::commands::run_manager_command(action.command, &action.name, ctx, host, None)

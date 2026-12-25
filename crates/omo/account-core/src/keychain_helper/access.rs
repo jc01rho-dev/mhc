@@ -9,7 +9,7 @@ use super::client::{
     call_helper,
 };
 use super::location::{HelperLocation, locate_helper};
-use super::pin::{PinResult, pin_verified_copy};
+use super::pin::{PinResult, check_pinned_path, pin_verified_copy};
 use super::signature::{SignatureVerdict, process_signature_checker};
 use super::test_preload::{KeychainHelperUnderTestPreload, under_test_run};
 
@@ -91,8 +91,8 @@ fn default_verify() -> Arc<VerifyFn> {
     Arc::new(|path: &Path| process_signature_checker().check(&path.to_string_lossy()))
 }
 
-/// The only way the store reaches a helper process. The located copy is pinned (copied into this
-/// process's private directory and verified there), and the pinned copy is checked again before
+/// The only way the store reaches a helper process. The located copy is pinned (copied into the
+/// user's private directory and verified there), and the pinned copy is checked again before
 /// EVERY spawn through the process's one checker. So an unsigned, ad-hoc-signed or tampered file is
 /// never executed: not at resolution, not after a later swap at the original path (never spawned),
 /// and not after a change to the pinned copy (refused). Under the test preload a port that brings no
@@ -132,7 +132,16 @@ pub fn resolve_helper_access(
     let spawn: Arc<dyn HelperSpawner + Send + Sync> =
         spawn.unwrap_or_else(|| Arc::new(DetachedSpawner));
     let checked = pinned_path.clone();
+    // An injected pin step answers with its own paths, which are not held to the layout.
+    let check_layout = pin.is_none();
     let call: Arc<HelperCallFn> = Arc::new(move |request, lease| {
+        if check_layout {
+            check_pinned_path(&checked).map_err(|error| {
+                HelperProtocolError(format!(
+                    "OmO's keychain helper could not be checked before it ran: {error}"
+                ))
+            })?;
+        }
         if verify(&checked) != SignatureVerdict::Valid {
             return Err(HelperProtocolError(
                 "OmO's keychain helper changed on disk and failed its signature check; it was not run."

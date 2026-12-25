@@ -373,6 +373,7 @@ mod tests {
                     multi_select: false,
                     options: vec![],
                 }],
+                required: false,
             },
             options: Box::default(),
             reply,

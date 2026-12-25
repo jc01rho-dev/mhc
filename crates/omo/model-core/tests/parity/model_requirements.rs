@@ -38,6 +38,24 @@ fn oracle_has_gpt_5_6_sol_xhigh_as_primary() {
         oracle[1],
         entry(&["github-copilot"], "gpt-5.6-sol", Some("high"))
     );
+    assert_eq!(
+        oracle[4],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-6",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        oracle[5],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(oracle[6], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(oracle.len(), 7);
 }
 
 #[test]
@@ -46,10 +64,18 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
     let sisyphus = &AGENT_MODEL_REQUIREMENTS["sisyphus"];
     let chain = &sisyphus.fallback_chain;
 
-    assert_eq!(chain.len(), 6);
+    assert_eq!(chain.len(), 7);
     assert_eq!(sisyphus.requires_any_model, Some(true));
     assert_eq!(
         chain[0],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-6",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[1],
         entry(
             &["anthropic", "github-copilot", "opencode"],
             "claude-opus-5-5",
@@ -57,7 +83,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[1],
+        chain[2],
         entry(
             &[
                 "opencode-go",
@@ -70,7 +96,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[2],
+        chain[3],
         entry(
             &[
                 "opencode",
@@ -84,7 +110,7 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
         )
     );
     assert_eq!(
-        chain[3],
+        chain[4],
         entry(
             &[
                 "openai",
@@ -96,10 +122,10 @@ fn sisyphus_keeps_opus_primary_before_kimi_k3_1_pro_kimi_k3_gpt_5_6_sol_glm_5_2_
             Some("medium")
         )
     );
-    assert_eq!(chain[4].providers[0], "zai-coding-plan");
-    assert_eq!(chain[4].model, "glm-5.2");
-    assert_eq!(chain[5].providers[0], "opencode");
-    assert_eq!(chain[5].model, "big-pickle");
+    assert_eq!(chain[5].providers[0], "zai-coding-plan");
+    assert_eq!(chain[5].model, "glm-5.2");
+    assert_eq!(chain[6].providers[0], "opencode");
+    assert_eq!(chain[6].model, "big-pickle");
 }
 
 #[test]
@@ -170,7 +196,7 @@ fn prometheus_uses_fable_5_2_xhigh_then_fable_5_1_xhigh_then_opus_5_5_max_before
  {
     let chain = chain("prometheus");
 
-    assert_eq!(chain.len(), 5);
+    assert_eq!(chain.len(), 6);
     assert_eq!(
         chain[0],
         entry(
@@ -191,19 +217,27 @@ fn prometheus_uses_fable_5_2_xhigh_then_fable_5_1_xhigh_then_opus_5_5_max_before
         chain[2],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[3],
         entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[4],
+        entry(
             &["opencode-go", "kimi-for-coding", "moonshotai"],
             "kimi-k3.1-pro",
             Some("max")
         )
     );
-    assert_eq!(chain[4], entry(&["opencode"], "kimi-k3", Some("max")));
+    assert_eq!(chain[5], entry(&["opencode"], "kimi-k3", Some("max")));
 }
 
 #[test]
@@ -211,7 +245,7 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
  {
     let chain = chain("metis");
 
-    assert_eq!(chain.len(), 5);
+    assert_eq!(chain.len(), 6);
     assert_eq!(
         chain[0],
         entry(
@@ -232,19 +266,27 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
         chain[2],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[3],
         entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[4],
+        entry(
             &["opencode-go", "kimi-for-coding", "moonshotai"],
             "kimi-k3.1-pro",
             Some("max")
         )
     );
-    assert_eq!(chain[4], entry(&["opencode"], "kimi-k3", Some("max")));
+    assert_eq!(chain[5], entry(&["opencode"], "kimi-k3", Some("max")));
 }
 
 #[test]
@@ -288,12 +330,20 @@ fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[4],
         entry(
             &["anthropic", "github-copilot", "opencode"],
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             Some("max")
         )
     );
     assert_eq!(
         chain[5],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        chain[6],
         entry(
             &["google", "google-vertex", "opencode"],
             "gemini-4-argon",
@@ -301,15 +351,15 @@ fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6
         )
     );
     assert_eq!(
-        chain[6],
+        chain[7],
         entry(
             &["google", "github-copilot", "opencode"],
             "gemini-3.1-pro",
             Some("high")
         )
     );
-    assert_eq!(chain[7], entry(&["opencode-go"], "glm-5.2", None));
-    assert_eq!(chain.len(), 8);
+    assert_eq!(chain[8], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(chain.len(), 9);
     assert!(chain.iter().all(|entry| entry.model != "gpt-6-astra"));
     assert!(
         chain
@@ -472,7 +522,7 @@ fn visual_engineering_starts_with_fable_5_2_max() {
 }
 
 #[test]
-fn visual_engineering_follows_the_approved_5_rung_chain() {
+fn visual_engineering_follows_the_approved_6_rung_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"].fallback_chain,
         vec![
@@ -484,6 +534,11 @@ fn visual_engineering_follows_the_approved_5_rung_chain() {
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-fable-5-1",
+                Some("max")
+            ),
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
                 Some("max")
             ),
             entry(
@@ -594,10 +649,15 @@ fn unspecified_low_follows_the_approved_11_rung_chain_headed_by_claude_sonnet_5_
 }
 
 #[test]
-fn unspecified_high_follows_the_approved_opus_first_3_rung_chain() {
+fn unspecified_high_follows_the_approved_opus_first_4_rung_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["unspecified-high"].fallback_chain,
         vec![
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
+                Some("medium")
+            ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-opus-5-5",

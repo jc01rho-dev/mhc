@@ -516,7 +516,7 @@ fn fallback_chain_lengths_match_transcription() {
         .collect();
     assert_eq!(
         lengths,
-        vec![("explore", 6), ("plan-consultant", 5), ("plan-reviewer", 8)]
+        vec![("explore", 6), ("plan-consultant", 6), ("plan-reviewer", 9)]
     );
 }
 
@@ -559,6 +559,7 @@ fn fallback_chain_table_is_pinned() {
             vec![
                 entry(&claude, "claude-fable-5-2", Some("max")),
                 entry(&claude, "claude-fable-5-1", Some("max")),
+                entry(&claude, "claude-opus-5-6", Some("max")),
                 entry(&claude, "claude-opus-5-5", Some("max")),
                 entry(
                     &["opencode-go", "kimi-for-coding", "moonshotai"],
@@ -591,6 +592,7 @@ fn fallback_chain_table_is_pinned() {
                     "gpt-6.2-astra",
                     Some("high"),
                 ),
+                entry(&claude, "claude-opus-5-6", Some("max")),
                 entry(&claude, "claude-opus-5-5", Some("max")),
                 entry(
                     &["google", "google-vertex", "opencode"],

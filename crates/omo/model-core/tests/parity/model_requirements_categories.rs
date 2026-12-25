@@ -39,7 +39,7 @@ fn visual_engineering_starts_with_fable_5_2_max() {
 }
 
 #[test]
-fn visual_engineering_follows_the_approved_5_rung_chain() {
+fn visual_engineering_follows_the_approved_6_rung_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"].fallback_chain,
         vec![
@@ -51,6 +51,11 @@ fn visual_engineering_follows_the_approved_5_rung_chain() {
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-fable-5-1",
+                Some("max")
+            ),
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
                 Some("max")
             ),
             entry(
@@ -161,10 +166,15 @@ fn unspecified_low_follows_the_approved_11_rung_chain_headed_by_claude_sonnet_5_
 }
 
 #[test]
-fn unspecified_high_follows_the_approved_opus_first_3_rung_chain() {
+fn unspecified_high_follows_the_approved_opus_first_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["unspecified-high"].fallback_chain,
         vec![
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
+                Some("medium")
+            ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-opus-5-5",

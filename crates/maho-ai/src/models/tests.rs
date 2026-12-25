@@ -18,8 +18,9 @@ fn builtin(provider: &str, id: &str) -> Model {
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
     // SENPI_CATALOG_PIN (v2026.12.20) `models.json` rows (2011) + the 7 `meta` rows from
-    // providers/data/meta.json.
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2011 + 7);
+    // providers/data/meta.json (senpi#9396).
+    // The 2 Anthropic Claude Opus/Sonnet 5.6 rows land ahead of the pin bump.
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2013 + 7);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -150,7 +151,7 @@ fn anthropic_claude_models_resolve_with_senpi_context_windows() {
         .into_iter()
         .filter(|m| m.id.starts_with("claude-"))
         .collect();
-    assert_eq!(claude.len(), 16);
+    assert_eq!(claude.len(), 18);
     let expected = [
         ("claude-fable-5", 1_000_000, 128_000),
         ("claude-fable-5-1", 1_000_000, 128_000),
@@ -3480,4 +3481,64 @@ async fn cancel_deferred_resolves_the_provider_and_rejects_unknown_or_incapable_
         error, "Provider cancel-less does not support deferred responses",
         "{title}"
     );
+}
+
+#[test]
+fn claude_5_6_catalog_rows_keep_the_adaptive_thinking_contract() {
+    for (id, name) in [
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        let model = builtin("anthropic", id);
+        assert_eq!(model.name, name);
+        assert!(model.reasoning);
+        assert_eq!(
+            (model.context_window, model.max_tokens),
+            (1_000_000, 128_000)
+        );
+        assert_eq!(
+            model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&L::Xhigh)),
+            Some(&Some("xhigh".to_owned()))
+        );
+        let compat = model
+            .compat
+            .as_ref()
+            .map(|compat| compat.anthropic_messages());
+        assert_eq!(
+            compat
+                .as_ref()
+                .and_then(|compat| compat.supports_strict_tools),
+            Some(true)
+        );
+        assert_eq!(
+            compat
+                .as_ref()
+                .and_then(|compat| compat.force_adaptive_thinking),
+            Some(true)
+        );
+        assert_eq!(
+            compat
+                .as_ref()
+                .and_then(|compat| compat.supports_disabled_thinking),
+            Some(false)
+        );
+    }
+    let opus = builtin("anthropic", "claude-opus-5-6");
+    let compat = opus
+        .compat
+        .as_ref()
+        .map(|compat| compat.anthropic_messages())
+        .expect("anthropic compat");
+    let fallbacks = compat.allowed_fallback_models.unwrap_or_default();
+    let fallback_ids: Vec<&str> = fallbacks
+        .iter()
+        .map(|fallback| match fallback {
+            crate::types::AllowedFallbackModel::Model(entry) => entry.model.as_str(),
+            crate::types::AllowedFallbackModel::Id(id) => id.as_str(),
+        })
+        .collect();
+    assert_eq!(fallback_ids, ["claude-opus-5", "claude-opus-5-5"]);
 }

@@ -8,7 +8,7 @@ use crate::facts::extraction::{
     ApplyFactsBatchOptions, FactsBatch, FactsExtractionRecord, apply_facts_batch,
 };
 use crate::facts::mutation_plan::{FactsApplyRecovery, plan_facts_mutation};
-use crate::facts::recovery::{apply_facts_recovery, find_facts_batch_receipt};
+use crate::facts::recovery::{FactsRecoveryResult, apply_facts_recovery, find_facts_batch_receipt};
 
 fn author() -> GitCommitAuthor {
     GitCommitAuthor {
@@ -54,6 +54,37 @@ fn test_find_facts_batch_receipt_matches_the_batch_trailer_and_ignores_unknown_b
             .expect("receipt lookup")
             .is_none()
     );
+}
+
+#[test]
+fn swap_debris_a_live_writer_may_own_refuses_the_recovery_as_dirty() {
+    let dir = tempdir().expect("tempdir");
+    let repo = crate::support::test_repo::init_test_repo(dir.path());
+    let recovery = plan_facts_mutation(
+        &repo,
+        &sample_batch(),
+        None,
+        None,
+        &Default::default(),
+        None,
+    )
+    .expect("plan mutation");
+    let debris = dir.path().join(format!(
+        ".note.md.omo-moved-{}-0f8fad5b-d9cb-469f-a165-70867728950e",
+        std::process::id()
+    ));
+    std::fs::write(&debris, "a write in progress\n").expect("debris");
+
+    let result = apply_facts_recovery(&repo, &recovery, 1, &author()).expect("apply recovery");
+
+    let FactsRecoveryResult::ParentDirty {
+        detail: Some(detail),
+    } = result
+    else {
+        panic!("the debris names why the repository is dirty");
+    };
+    assert!(detail.contains(".note.md.omo-moved-"), "{detail}");
+    assert!(debris.exists());
 }
 
 #[test]

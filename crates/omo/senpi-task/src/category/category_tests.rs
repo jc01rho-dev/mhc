@@ -508,7 +508,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
             ),
             (
                 "unspecified-high",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-opus-5-6",
                 Some("medium")
             ),
             ("architect", "anthropic/claude-fable-5-2", Some("xhigh")),
@@ -628,7 +628,7 @@ fn routed_categories_use_the_requested_primary_model_and_effort() {
             (
                 "unspecified-high",
                 BuiltinCategoryConfig {
-                    model: "anthropic/claude-opus-5-5",
+                    model: "anthropic/claude-opus-5-6",
                     variant: Some("medium")
                 }
             ),
