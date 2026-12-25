@@ -1124,6 +1124,8 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
+    /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
+    last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
     hint_deadline_ms: Option<f64>,
     cumulative_hinted_wait_ms: f64,
@@ -1951,6 +1953,7 @@ pub struct AgentSessionInner {
     /// The in-place replacements (new, switch, import, fork) this session went through.
     session_replacements: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
+    error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
     monitor_generation: AtomicU64,
     settlement_epoch: AtomicU64,
@@ -6083,6 +6086,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
+            last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
             cumulative_hinted_wait_ms: 0.0,
@@ -6271,6 +6275,9 @@ impl AgentSession {
                 session_replacements: AtomicU64::new(0),
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
+                ),
+                error_settle_wake_hold: Mutex::new(
+                    crate::error_settle_wake_hold::ErrorSettleWakeHold::default(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
                 monitor_generation: AtomicU64::new(0),
@@ -6585,6 +6592,7 @@ impl AgentSession {
                     }
                     // The new run is not the aborted one's kept queue.
                     state.resume_queue_after_abort = false;
+                    state.last_turn_ended_with_error = false;
                     // core-c (main): reset run_limit on a new run.
                     state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
@@ -6792,6 +6800,9 @@ impl AgentSession {
                 }
                 self.emit_queue_update();
             }
+        }
+        if matches!(event, AgentEvent::AgentStart) {
+            lock(&self.error_settle_wake_hold).release();
         }
         // senpi `_endSelectedModels`: frozen when the end arrives, before any await lets a queued run or a
         // fallback switch replace the selection the failing request was dispatched under.
@@ -7062,6 +7073,13 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            self.state().last_turn_ended_with_error = !boundary.will_retry
+                && boundary
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(AgentMessage::as_assistant)
+                    .is_some_and(|message| message.stop_reason == StopReason::Error);
             // A turn that was served (or one that ended without an account refusal) is not that refusal: the
             // recorded episode must not answer the next failure (senpi#7870).
             if !boundary
@@ -12628,6 +12646,7 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         if !system {
             self.state().user_aborted = true;
         }
@@ -16956,6 +16975,7 @@ impl AgentSession {
                 budget,
                 notice,
             });
+            lock(&self.error_settle_wake_hold).release();
             return Ok(None);
         }
         if context_changed {
@@ -17092,6 +17112,7 @@ impl AgentSession {
                         budget: post_hook_budget,
                         notice,
                     });
+                    lock(&self.error_settle_wake_hold).release();
                     return Ok(None);
                 }
                 let admitted = if matches!(
@@ -17182,6 +17203,7 @@ impl AgentSession {
             source,
             effect_id: effect_id.map(str::to_owned),
         });
+        lock(&self.error_settle_wake_hold).release();
         if old_tier != self.service_tier() {
             self.emit(AgentSessionEvent::ServiceTierChanged {
                 tier: self.service_tier(),
@@ -23740,6 +23762,7 @@ impl AgentSession {
         }
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.audit_queued_custom_receipts("session invalidated before custom message delivery");
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
             runner.invalidate("This extension ctx is stale after session replacement or reload.");
@@ -24834,6 +24857,12 @@ impl AgentSession {
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
+        let ended_with_error = std::mem::take(&mut self.state().last_turn_ended_with_error);
+        if ended_with_error && !kept {
+            lock(&self.error_settle_wake_hold).arm();
+        } else {
+            lock(&self.error_settle_wake_hold).release();
+        }
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
@@ -26400,6 +26429,12 @@ impl AgentSession {
         Ok(crate::itemized_send::delivered_receipts(&items, &entry_id))
     }
 
+    /// Configures the bounded hold window applied to background engine wakes after an unretried
+    /// error settlement. Setting `Duration::ZERO` disables the hold.
+    pub fn set_error_settle_wake_hold_duration(&self, duration: std::time::Duration) {
+        lock(&self.error_settle_wake_hold).set_duration(duration);
+    }
+
     pub async fn send_custom_message(
         &self,
         message: maho_ext_api::CustomMessage,
@@ -26651,16 +26686,71 @@ impl AgentSession {
             }
             self.state().pending_custom_messages.push(message);
         } else if options.trigger_turn {
+            let is_engine_wake = crate::input_origin::custom_turn_origin(&message.custom_type)
+                == InputOrigin::Engine
+                && message.custom_type
+                    != crate::host_restart_continuation::SESSION_CONTROL_DELIVERY_TYPE;
+            if is_engine_wake && let Some(waiter) = lock(&self.error_settle_wake_hold).waiter() {
+                let hold_id = waiter.id();
+                let mut delivery_guard = receipt.clone().map(|receipt| {
+                    maho_ext_api::MessageDeliveryGuard::new(
+                        receipt,
+                        "held engine wake dropped before release",
+                    )
+                });
+                let generation = self.user_abort_generation.load(Ordering::SeqCst);
+                let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
+                let session = self.clone();
+                let turn_flight = flight_guard.take();
+                self.spawn_session_task(async move {
+                    let _ = waiter.wait().await;
+                    lock(&session.error_settle_wake_hold).clear_if_id(hold_id);
+                    if session.state().disposed
+                        || session.monitor_generation.load(Ordering::SeqCst) != runtime_generation
+                        || session.user_abort_generation.load(Ordering::SeqCst) != generation
+                    {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(
+                                "held engine wake cancelled before turn started".to_owned(),
+                            );
+                        }
+                        if let Some(guard) = &mut delivery_guard {
+                            guard.disarm();
+                        }
+                        if let Some(flight) = turn_flight {
+                            flight.finish().await;
+                        }
+                        return;
+                    }
+                    if let Some(guard) = &mut delivery_guard {
+                        guard.disarm();
+                    }
+                    if let Err(error) = session.send_custom_message_content_with_receipt_and_flight(
+                        message,
+                        options,
+                        receipt.clone(),
+                        turn_flight,
+                    ) {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(error.message.clone());
+                        }
+                        session.emit(AgentSessionEvent::ContinuationError {
+                            error_message: error.message,
+                        });
+                    }
+                });
+                return Ok(());
+            }
             if let Some(receipt) = receipt.clone() {
                 self.track_queued_custom_receipt(message.clone(), receipt);
             }
+            let guard = self.work_barrier.begin();
             let mut delivery_guard = receipt.clone().map(|receipt| {
                 maho_ext_api::MessageDeliveryGuard::new(
                     receipt,
                     "custom message turn dropped before settlement",
                 )
             });
-            let guard = self.work_barrier.begin();
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
             let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
             let session = self.clone();
@@ -27675,6 +27765,7 @@ impl AgentSession {
             tracker.disarm();
         }
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
         // senpi `dispose`: nothing may title a session that no longer exists.
         self.state().pending_session_title_prompt = None;
