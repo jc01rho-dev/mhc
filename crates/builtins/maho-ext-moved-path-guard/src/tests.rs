@@ -214,11 +214,11 @@ async fn image_tools_are_judged_for_what_they_write_and_miss() {
 
 #[tokio::test]
 async fn a_call_with_too_many_strings_is_refused_whole() {
-    let guard = Fixture::new().guard();
-    let cwd = guard.home.clone();
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
     for (count, refused) in [(4096, false), (4097, true)] {
         let input = json!({ "items": vec!["x"; count] });
-        let reason = guard.check_call("third_party", &input, &cwd).await;
+        let reason = guard.check_call("third_party", &input, &fixture.home).await;
         assert_eq!(reason.is_some(), refused, "{count}: {reason:?}");
     }
 }
