@@ -8,11 +8,16 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 
 use crate::api::constrained_sampling::{
-    get_json_schema_tool_parameters, resolve_json_schema_strict_sampling,
+    get_json_schema_tool_parameters, prefers_json_schema_strict_sampling,
+    resolve_json_schema_strict_sampling,
 };
 use crate::api::simple_options::{
     BEDROCK_RESERVED_BODY_KEYS, adjust_max_tokens_for_thinking, apply_extra_body,
     build_base_options, clamp_max_tokens_to_context, clamp_reasoning,
+};
+use crate::api::strict_tool_rejections::{
+    StrictToolRejectionReason, have_strict_tools_been_rejected, mark_strict_tools_rejected,
+    strict_tool_rejection_reason,
 };
 use crate::api::transform_messages::{TransformMessagesOptions, transform_messages};
 use crate::models::calculate_cost;
@@ -300,7 +305,35 @@ fn rejects_disabled_thinking(model: &Model) -> bool {
                 || candidate.contains("mythos-5")
                 || candidate.contains("opus-5-5")
                 || candidate.contains("opus-5.5")
+                || candidate.contains("opus-5-6")
+                || candidate.contains("opus-5.6")
+                || candidate.contains("sonnet-5-6")
+                || candidate.contains("sonnet-5.6")
         })
+}
+
+/// Bedrock refused this request's strict tools (ValidationException, 400): returns why.
+fn bedrock_strict_tool_rejection(message: &str) -> Option<StrictToolRejectionReason> {
+    strict_tool_rejection_reason(message)
+}
+
+fn bedrock_strict_tools_fallback_diagnostic(
+    reason: StrictToolRejectionReason,
+    message: &str,
+) -> AssistantMessageDiagnostic {
+    let mut details = Map::new();
+    details.insert("reason".into(), Value::from(reason.as_str()));
+    AssistantMessageDiagnostic {
+        kind: BEDROCK_STRICT_TOOLS_FALLBACK_DIAGNOSTIC.into(),
+        timestamp: now_ms(),
+        error: Some(crate::utils::diagnostics::DiagnosticErrorInfo {
+            name: Some("ValidationException".into()),
+            message: message.to_owned(),
+            stack: None,
+            code: None,
+        }),
+        details: Some(details),
+    }
 }
 
 fn map_thinking_level_to_effort(model: &Model, level: Option<ThinkingLevel>) -> &'static str {
@@ -579,19 +612,22 @@ fn convert_messages(
     Ok(result)
 }
 
+/// Returns the Bedrock toolConfig and whether it carries a strict tool that only prefers strict sampling.
 fn convert_tool_config(
     tools: Option<&[Tool]>,
     tool_choice: Option<&Value>,
     supports_strict_mode: bool,
-) -> Result<Option<Value>, String> {
+    disable_preferred_strict_tools: bool,
+) -> Result<(Option<Value>, bool), String> {
     let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     if tool_choice.and_then(Value::as_str) == Some("none") {
-        return Ok(None);
+        return Ok((None, false));
     }
 
     let mut bedrock_tools: Vec<Value> = Vec::new();
+    let mut has_preferred_strict_tools = false;
     for tool in tools {
         let mut wire_tool = tool.clone();
         if let Some(schema) = tool.parameters.as_object() {
@@ -599,7 +635,15 @@ fn convert_tool_config(
                 crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root(schema),
             );
         }
-        let strict = resolve_json_schema_strict_sampling(&wire_tool, supports_strict_mode)?;
+        let strict = if disable_preferred_strict_tools && prefers_json_schema_strict_sampling(tool)
+        {
+            None
+        } else {
+            resolve_json_schema_strict_sampling(&wire_tool, supports_strict_mode)?
+        };
+        if strict == Some(true) && prefers_json_schema_strict_sampling(tool) {
+            has_preferred_strict_tools = true;
+        }
         let parameters = get_json_schema_tool_parameters(&wire_tool, strict)
             .map_err(|error| error.to_string())?;
         let mut spec = Map::new();
@@ -628,7 +672,7 @@ fn convert_tool_config(
     if let Some(choice) = bedrock_tool_choice {
         config.insert("toolChoice".into(), choice);
     }
-    Ok(Some(Value::Object(config)))
+    Ok((Some(Value::Object(config)), has_preferred_strict_tools))
 }
 
 fn get_configured_bedrock_region(options: &StreamOptions) -> Option<String> {
@@ -1016,6 +1060,8 @@ fn frame_error(frame: &EventFrame) -> BedrockFailure {
     }
 }
 
+const BEDROCK_STRICT_TOOLS_FALLBACK_DIAGNOSTIC: &str = "bedrock_strict_tools_fallback";
+
 pub fn stream(
     model: &Model,
     context: &Context,
@@ -1182,17 +1228,8 @@ async fn drive(
         status: None,
         request_id: None,
     })?;
-    let tool_config = convert_tool_config(
-        context.tools.as_deref(),
-        options.extra.get("toolChoice"),
-        supports_strict_mode,
-    )
-    .map_err(|message| BedrockFailure {
-        message,
-        code: None,
-        status: None,
-        request_id: None,
-    })?;
+    let mut disable_preferred_strict_tools =
+        have_strict_tools_been_rejected(options.session_id.as_deref());
 
     let mut inference_config = Map::new();
     if let Some(max_tokens) = inference_max_tokens {
@@ -1204,7 +1241,7 @@ async fn drive(
 
     let mut command_input = Map::new();
     command_input.insert("modelId".into(), Value::from(model.id.clone()));
-    command_input.insert("messages".into(), Value::Array(messages));
+    command_input.insert("messages".into(), Value::Array(messages.clone()));
     if let Some(system) = build_system_prompt(
         context.system_prompt.as_deref(),
         model,
@@ -1214,9 +1251,6 @@ async fn drive(
         command_input.insert("system".into(), Value::Array(system));
     }
     command_input.insert("inferenceConfig".into(), Value::Object(inference_config));
-    if let Some(tool_config) = tool_config {
-        command_input.insert("toolConfig".into(), tool_config);
-    }
     if let Some(fields) = build_additional_model_request_fields(model, options) {
         command_input.insert("additionalModelRequestFields".into(), fields);
     }
@@ -1226,156 +1260,193 @@ async fn drive(
         command_input.insert("requestMetadata".into(), metadata.clone());
     }
 
-    let mut command_input = Value::Object(command_input);
-    if let Some(object) = command_input.as_object_mut() {
-        apply_extra_body(
-            object,
-            options.extra_body.as_ref(),
-            &BEDROCK_RESERVED_BODY_KEYS,
-        );
-    }
-    if let Some(next) = options
-        .request
-        .apply_payload_hook(&command_input, model, None)
-        .await
-        .map_err(failure_from)?
-    {
-        command_input = next;
-    }
-
-    let payload = command_input.to_string().into_bytes();
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    if let Some(custom) =
-        crate::utils::headers::provider_headers_to_record(options.request.headers.as_ref())
-    {
-        for (name, value) in custom {
-            if is_reserved_header(&name) {
-                continue;
-            }
-            if let (Ok(name), Ok(value)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(&value),
-            ) {
-                headers.insert(name, value);
-            }
+    let mut sent_preferred_strict_tools;
+    let response = loop {
+        let (tool_config, has_preferred_strict_tools) = convert_tool_config(
+            context.tools.as_deref(),
+            options.extra.get("toolChoice"),
+            supports_strict_mode,
+            disable_preferred_strict_tools,
+        )
+        .map_err(|message| BedrockFailure {
+            message,
+            code: None,
+            status: None,
+            request_id: None,
+        })?;
+        let mut command_input = command_input.clone();
+        if let Some(tool_config) = tool_config {
+            command_input.insert("toolConfig".into(), tool_config);
         }
-    }
-
-    let amz_date = amz_datetime();
-    if use_bearer_token {
-        if let Some(token) = &bearer_token {
-            headers.insert(
-                reqwest::header::AUTHORIZATION,
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|error| failure_from(error.to_string()))?,
+        sent_preferred_strict_tools = has_preferred_strict_tools;
+        let mut command_input = Value::Object(command_input);
+        if let Some(object) = command_input.as_object_mut() {
+            apply_extra_body(
+                object,
+                options.extra_body.as_ref(),
+                &BEDROCK_RESERVED_BODY_KEYS,
             );
         }
-    } else if let Some((access_key_id, secret_access_key, session_token)) = &credentials {
-        let authorization = sigv4_authorization(&SigV4Request {
-            access_key_id,
-            secret_access_key,
-            session_token: session_token.as_deref(),
-            region: &region,
-            host: &host,
-            canonical_path,
-            payload: &payload,
-            amz_date: &amz_date,
-        });
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            reqwest::header::HeaderValue::from_str(&authorization)
-                .map_err(|error| failure_from(error.to_string()))?,
-        );
-    }
-    headers.insert(
-        reqwest::header::HeaderName::from_static("x-amz-date"),
-        reqwest::header::HeaderValue::from_str(&amz_date)
-            .map_err(|error| failure_from(error.to_string()))?,
-    );
-    headers.insert(
-        reqwest::header::HeaderName::from_static("x-amz-content-sha256"),
-        reqwest::header::HeaderValue::from_str(&sha256_hex(&payload))
-            .map_err(|error| failure_from(error.to_string()))?,
-    );
-    if let Some((_, _, Some(session_token))) = &credentials
-        && let Ok(value) = reqwest::header::HeaderValue::from_str(session_token)
-    {
-        headers.insert(
-            reqwest::header::HeaderName::from_static("x-amz-security-token"),
-            value,
-        );
-    }
+        if let Some(next) = options
+            .request
+            .apply_payload_hook(&command_input, model, None)
+            .await
+            .map_err(failure_from)?
+        {
+            command_input = next;
+        }
 
-    let client = match &options.request.fetch {
-        Some(client) => client.clone(),
-        None => {
-            let proxy = crate::utils::node_http_proxy::resolve_http_proxy_url_for_target(
-                &model.base_url,
-                env,
-            )
-            .map_err(|error| failure_from(error.to_string()))?;
-            let force_http1 = proxy.is_some()
-                || crate::utils::provider_env::get_provider_env_value(
-                    "AWS_BEDROCK_FORCE_HTTP1",
-                    env,
-                )
-                .as_deref()
-                    == Some("1");
-            let mut builder = reqwest::Client::builder().no_proxy();
-            if let Some(proxy) = proxy {
-                builder = builder.proxy(
-                    reqwest::Proxy::all(proxy.as_str())
+        let payload = command_input.to_string().into_bytes();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        if let Some(custom) =
+            crate::utils::headers::provider_headers_to_record(options.request.headers.as_ref())
+        {
+            for (name, value) in custom {
+                if is_reserved_header(&name) {
+                    continue;
+                }
+                if let (Ok(name), Ok(value)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+        }
+
+        let amz_date = amz_datetime();
+        if use_bearer_token {
+            if let Some(token) = &bearer_token {
+                headers.insert(
+                    reqwest::header::AUTHORIZATION,
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
                         .map_err(|error| failure_from(error.to_string()))?,
                 );
             }
-            if force_http1 {
-                builder = builder.http1_only();
-            }
-            builder
-                .build()
-                .map_err(|error| failure_from(error.to_string()))?
+        } else if let Some((access_key_id, secret_access_key, session_token)) = &credentials {
+            let authorization = sigv4_authorization(&SigV4Request {
+                access_key_id,
+                secret_access_key,
+                session_token: session_token.as_deref(),
+                region: &region,
+                host: &host,
+                canonical_path,
+                payload: &payload,
+                amz_date: &amz_date,
+            });
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                reqwest::header::HeaderValue::from_str(&authorization)
+                    .map_err(|error| failure_from(error.to_string()))?,
+            );
         }
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-amz-date"),
+            reqwest::header::HeaderValue::from_str(&amz_date)
+                .map_err(|error| failure_from(error.to_string()))?,
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-amz-content-sha256"),
+            reqwest::header::HeaderValue::from_str(&sha256_hex(&payload))
+                .map_err(|error| failure_from(error.to_string()))?,
+        );
+        if let Some((_, _, Some(session_token))) = &credentials
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(session_token)
+        {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("x-amz-security-token"),
+                value,
+            );
+        }
+
+        let client = match &options.request.fetch {
+            Some(client) => client.clone(),
+            None => {
+                let proxy = crate::utils::node_http_proxy::resolve_http_proxy_url_for_target(
+                    &model.base_url,
+                    env,
+                )
+                .map_err(|error| failure_from(error.to_string()))?;
+                let force_http1 = proxy.is_some()
+                    || crate::utils::provider_env::get_provider_env_value(
+                        "AWS_BEDROCK_FORCE_HTTP1",
+                        env,
+                    )
+                    .as_deref()
+                        == Some("1");
+                let mut builder = reqwest::Client::builder().no_proxy();
+                if let Some(proxy) = proxy {
+                    builder = builder.proxy(
+                        reqwest::Proxy::all(proxy.as_str())
+                            .map_err(|error| failure_from(error.to_string()))?,
+                    );
+                }
+                if force_http1 {
+                    builder = builder.http1_only();
+                }
+                builder
+                    .build()
+                    .map_err(|error| failure_from(error.to_string()))?
+            }
+        };
+        let response = client
+            .post(&url)
+            .headers(headers)
+            .body(payload)
+            .send()
+            .await
+            .map_err(|error| failure_from(error.to_string()))?;
+
+        let status = response.status().as_u16();
+        let request_id = response
+            .headers()
+            .get("x-amzn-requestid")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        options
+            .request
+            .apply_response_hook(
+                &crate::types::ProviderResponse {
+                    status,
+                    headers: crate::utils::headers::headers_to_record(response.headers()),
+                },
+                model,
+            )
+            .await
+            .map_err(failure_from)?;
+
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let message = format_body_failure(status, &body);
+            if !disable_preferred_strict_tools
+                && sent_preferred_strict_tools
+                && status == 400
+                && let Some(reason) = bedrock_strict_tool_rejection(&message)
+            {
+                disable_preferred_strict_tools = true;
+                mark_strict_tools_rejected(options.session_id.as_deref());
+                append_assistant_message_diagnostic(
+                    &mut output.diagnostics,
+                    bedrock_strict_tools_fallback_diagnostic(reason, &message),
+                );
+                continue;
+            }
+            return Err(BedrockFailure {
+                message,
+                code: None,
+                status: Some(status),
+                request_id: request_id.clone(),
+            });
+        }
+
+        break (response, request_id);
     };
-    let response = client
-        .post(&url)
-        .headers(headers)
-        .body(payload)
-        .send()
-        .await
-        .map_err(|error| failure_from(error.to_string()))?;
-
+    let (response, request_id) = response;
     let status = response.status().as_u16();
-    let request_id = response
-        .headers()
-        .get("x-amzn-requestid")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    options
-        .request
-        .apply_response_hook(
-            &crate::types::ProviderResponse {
-                status,
-                headers: crate::utils::headers::headers_to_record(response.headers()),
-            },
-            model,
-        )
-        .await
-        .map_err(failure_from)?;
-
-    if !response.status().is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(BedrockFailure {
-            message: format_body_failure(status, &body),
-            code: None,
-            status: Some(status),
-            request_id,
-        });
-    }
-
     let mut blocks: Vec<BlockMeta> = Vec::new();
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
@@ -1991,8 +2062,9 @@ mod tests {
             freeform: None,
             constrained_sampling: None,
         };
-        let config = convert_tool_config(Some(std::slice::from_ref(&tool)), None, false)
+        let config = convert_tool_config(Some(std::slice::from_ref(&tool)), None, false, false)
             .expect("config")
+            .0
             .expect("tools");
         let schema = &config["tools"][0]["toolSpec"]["inputSchema"]["json"];
         assert_eq!(schema["type"], "object");
@@ -2272,8 +2344,9 @@ mod tests {
             freeform: None,
             constrained_sampling: None,
         };
-        let config = convert_tool_config(Some(std::slice::from_ref(&tool)), None, false)
+        let config = convert_tool_config(Some(std::slice::from_ref(&tool)), None, false, false)
             .expect("config")
+            .0
             .expect("some");
         assert_eq!(config["tools"][0]["toolSpec"]["name"], json!("t"));
         assert!(config.get("toolChoice").is_none());
@@ -2282,8 +2355,10 @@ mod tests {
             Some(std::slice::from_ref(&tool)),
             Some(&json!("auto")),
             false,
+            false,
         )
         .expect("config")
+        .0
         .expect("some");
         assert_eq!(auto["toolChoice"], json!({ "auto": {} }));
 
@@ -2291,12 +2366,16 @@ mod tests {
             Some(&[tool]),
             Some(&json!({ "type": "tool", "name": "t" })),
             true,
+            false,
         )
         .expect("config")
+        .0
         .expect("some");
         assert_eq!(forced["toolChoice"], json!({ "tool": { "name": "t" } }));
         assert_eq!(
-            convert_tool_config(None, Some(&json!("none")), false).expect("config"),
+            convert_tool_config(None, Some(&json!("none")), false, false)
+                .expect("config")
+                .0,
             None
         );
     }
@@ -2333,6 +2412,8 @@ mod tests {
             "anthropic.claude-3-5-sonnet"
         )));
         assert!(rejects_disabled_thinking(&bedrock_model("fable-5-preview")));
+        assert!(rejects_disabled_thinking(&bedrock_model("opus-5-6")));
+        assert!(rejects_disabled_thinking(&bedrock_model("sonnet-5-6")));
         assert!(!rejects_disabled_thinking(&bedrock_model(
             "anthropic.claude-3-5-sonnet"
         )));
