@@ -34,9 +34,15 @@ pub fn create_private_dir(dir: &Path) -> Option<()> {
 fn private_dir_of_this_user(metadata: &std::fs::Metadata) -> Option<()> {
     use std::os::unix::fs::MetadataExt;
     let trusted = metadata.file_type().is_dir()
-        && metadata.uid() == effective_uid()
+        && is_owned_by_this_user(metadata)
         && metadata.mode() & 0o022 == 0;
     trusted.then_some(())
+}
+
+/// Whether this process's user owns what `metadata` describes.
+#[cfg(unix)]
+pub fn is_owned_by_this_user(metadata: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::uid(metadata) == effective_uid()
 }
 
 /// Unix ownership and mode are checked; other platforms keep the historical behaviour.

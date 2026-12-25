@@ -5,10 +5,12 @@ use crate::{
     accounts::{AccountSlot, AccountSource, SignInRequiredReason},
     affinity::PinSource,
     provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
+    sign_in_end::sign_in_ends_soon,
 };
 use chrono::{DateTime, Local, TimeZone};
 use maho_ai::auth::pool::slots::account_label;
 use maho_core::subscription_limits::limit_store::{AccountLimits, subscription_limits};
+use std::collections::BTreeMap;
 
 pub struct ClaudeAccountListInput<'a> {
     pub accounts: &'a [AccountSlot],
@@ -19,6 +21,8 @@ pub struct ClaudeAccountListInput<'a> {
     pub now: f64,
     /// Why there is nothing to show yet, where the caller knows more than "not reported yet".
     pub blank_limits: Option<&'a str>,
+    /// When each account's sign-in ends, where its store says (senpi#5350).
+    pub sign_in_ends: &'a BTreeMap<String, u64>,
 }
 
 const TITLE: &str = "Anthropic Subscription accounts";
@@ -78,12 +82,32 @@ fn reading_age(now: f64, reported_at: &str) -> String {
     }
 }
 
-fn slot_status(slot: &AccountSlot, now: f64, when: &impl Fn(f64) -> String) -> Vec<String> {
+fn sign_in_end_status(ends_at: u64, now: f64, when: &impl Fn(f64) -> String) -> Option<String> {
+    let at = ends_at as f64;
+    if at <= now {
+        return Some("sign-in ended; run /login anthropic-subscription".into());
+    }
+    if sign_in_ends_soon(ends_at, now as u64) {
+        return Some(format!(
+            "sign-in ends {}; run /login anthropic-subscription before then",
+            when(at)
+        ));
+    }
+    let date = DateTime::from_timestamp_millis(i64::try_from(ends_at).ok()?)?;
+    Some(format!("sign-in valid until {}", date.format("%Y-%m-%d")))
+}
+
+fn slot_status(
+    slot: &AccountSlot,
+    now: f64,
+    when: &impl Fn(f64) -> String,
+    sign_in_end: Option<u64>,
+) -> Vec<String> {
     let (blocked, reason, until) =
         timed_block(slot.blocked_until, slot.block_reason.as_deref(), now);
-    let account = if slot.is_claude_cli()
-        && slot.sign_in_required == Some(SignInRequiredReason::LoginExpired)
-    {
+    let expired =
+        slot.is_claude_cli() && slot.sign_in_required == Some(SignInRequiredReason::LoginExpired);
+    let account = if expired {
         Some("sign-in expired; run /login anthropic-subscription".into())
     } else if blocked {
         Some(match (reason, until.map(when)) {
@@ -110,11 +134,16 @@ fn slot_status(slot: &AccountSlot, now: f64, when: &impl Fn(f64) -> String) -> V
                 }),
         )
         .collect();
-    if states.is_empty() {
+    let expiry = sign_in_end
+        .filter(|_| !expired)
+        .and_then(|ends_at| sign_in_end_status(ends_at, now, when));
+    let mut states = if states.is_empty() {
         vec!["available".into()]
     } else {
         states
-    }
+    };
+    states.extend(expiry);
+    states
 }
 
 fn limit_rows<'a>(
@@ -186,6 +215,7 @@ fn render(
         affinity_error,
         now,
         blank_limits,
+        sign_in_ends,
     } = input;
     let (pin_label, pin_tag) = match pin_source {
         PinSource::Cli => ("cli", "pinned for this session"),
@@ -221,17 +251,22 @@ fn render(
                 limit.provider == ANTHROPIC_SUBSCRIPTION_PROVIDER_ID
                     && limit.account == account.name
             });
-            let rows = slot_status(account, now, &when)
-                .into_iter()
-                .enumerate()
-                .map(|(i, status)| (if i == 0 { "status" } else { "" }, status))
-                .chain(limit_rows(
-                    limits,
-                    now,
-                    &when,
-                    blank_limits.unwrap_or("not reported yet"),
-                ))
-                .collect::<Vec<_>>();
+            let rows = slot_status(
+                account,
+                now,
+                &when,
+                sign_in_ends.get(&account.name).copied(),
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(i, status)| (if i == 0 { "status" } else { "" }, status))
+            .chain(limit_rows(
+                limits,
+                now,
+                &when,
+                blank_limits.unwrap_or("not reported yet"),
+            ))
+            .collect::<Vec<_>>();
             (label, rows)
         })
         .collect();
@@ -338,6 +373,7 @@ mod tests {
                 affinity_error: None,
                 now,
                 blank_limits: None,
+                sign_in_ends: &BTreeMap::new(),
             },
             &limits,
             |at| format_when(at, now, &chrono::Utc),
@@ -395,6 +431,7 @@ mod tests {
                 affinity_error: None,
                 now,
                 blank_limits: None,
+                sign_in_ends: &BTreeMap::new(),
             },
             &limits,
             |at| format_when(at, now, &chrono::Utc),
@@ -454,6 +491,7 @@ mod tests {
                 affinity_error: None,
                 now: 0.0,
                 blank_limits: None,
+                sign_in_ends: &BTreeMap::new(),
             },
             &limits,
             |_| "later".to_owned(),
@@ -481,7 +519,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            slot_status(&slot, 0.0, &|_| panic!("must not format reprobe time")),
+            slot_status(
+                &slot,
+                0.0,
+                &|_| panic!("must not format reprobe time"),
+                Some(1),
+            ),
             ["sign-in expired; run /login anthropic-subscription"]
         );
     }
@@ -502,6 +545,7 @@ mod tests {
                     affinity_error: None,
                     now: 0.0,
                     blank_limits,
+                    sign_in_ends: &BTreeMap::new(),
                 },
                 &[],
                 |_| "later".to_owned(),
@@ -511,5 +555,45 @@ mod tests {
         assert!(checking.contains("checking now; run /claude-account again shortly"));
         assert!(!checking.contains("not reported yet"));
         assert!(render_with(None).contains("not reported yet"));
+    }
+
+    #[test]
+    fn a_known_sign_in_end_is_listed_and_asks_for_a_new_sign_in_when_near() {
+        let now = DateTime::parse_from_rfc3339("2026-12-18T00:00:00Z")
+            .expect("fixture clock")
+            .timestamp_millis();
+        let day = 86_400_000;
+        let accounts = [AccountSlot {
+            name: "work".into(),
+            store: Some(AccountStore::ClaudeCli),
+            ..Default::default()
+        }];
+        let list = |ends: &[(&str, i64)]| {
+            let sign_in_ends: BTreeMap<String, u64> = ends
+                .iter()
+                .map(|(name, at)| ((*name).to_owned(), u64::try_from(*at).expect("epoch")))
+                .collect();
+            render(
+                ClaudeAccountListInput {
+                    accounts: &accounts,
+                    pinned: None,
+                    pin_source: PinSource::Stored,
+                    affinity_pick: None,
+                    affinity_error: None,
+                    now: now as f64,
+                    blank_limits: None,
+                    sign_in_ends: &sign_in_ends,
+                },
+                &[],
+                |_| "soon".to_owned(),
+            )
+        };
+        assert!(list(&[("work", now + 20 * day)]).contains("sign-in valid until 2027-01-07"));
+        assert!(
+            list(&[("work", now + 2 * day)])
+                .contains("sign-in ends soon; run /login anthropic-subscription before then")
+        );
+        assert!(list(&[("work", now - 1)]).contains("sign-in ended;"));
+        assert!(!list(&[("other", now - 1)]).contains("sign-in"));
     }
 }

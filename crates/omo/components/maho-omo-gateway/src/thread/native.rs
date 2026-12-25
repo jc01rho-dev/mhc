@@ -36,6 +36,7 @@ use super::store::{GatewayStoreOptions, create_gateway_store};
 use super::store_api::GatewayStoreApi;
 use super::tui_turn::TuiTurnSession;
 use super::types::{AdmissionLedger, Provenance};
+use super::wake::registration::process_registrations;
 use super::wake_wiring::{WakeStartAtSessionArgs, start_wake_at_session_wired};
 
 /// How a thread tool reaches this device's session hosts: the shared host's socket, which `thread_create` opens on
@@ -208,6 +209,14 @@ impl Extension for NativeThreadComponent {
                 let questions = start_questions.clone();
                 let reachable = control_endpoint_reachable(ctx.mode, host_socket.as_deref());
                 Box::pin(async move {
+                    let caller = ctx.session_manager.session_id().to_owned();
+                    let control = host
+                        .session_control
+                        .as_ref()
+                        .and_then(|provider| provider());
+                    // Before the wake below can see a delivery queued for this session.
+                    let registration = (control.is_some() && reachable)
+                        .then(|| process_registrations().begin(&caller));
                     // The process's wake starts at the session start (upstream `pi.on("session_start", () =>
                     // startWake(eventCtx))`), before the component's own store: one carrier per agent directory, and
                     // with it the delivery consumer. Every other session of the process joins the same wake; a mode
@@ -227,7 +236,6 @@ impl Extension for NativeThreadComponent {
                         ctx.agent_dir.to_string_lossy(),
                     ))
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                    let caller = ctx.session_manager.session_id().to_owned();
                     let session_file = ctx
                         .session_manager
                         .session_file()
@@ -270,10 +278,6 @@ impl Extension for NativeThreadComponent {
                         }
                         None => (None, GatewayEndpointPort::inert(), unconnected_resolve()),
                     };
-                    let control = host
-                        .session_control
-                        .as_ref()
-                        .and_then(|provider| provider());
                     let runtime_port = match &control {
                         Some(control) => session_runtime_port(
                             control.clone(),
@@ -371,6 +375,7 @@ impl Extension for NativeThreadComponent {
                         // Off the session_start path, as upstream registers: the engine may run a pass while it
                         // registers, and that pass must not wait on this handler.
                         let registering = async move {
+                            let _registration = registration;
                             let Some(endpoint) = register_control_endpoint_with_turn(
                                 control,
                                 component.clone(),

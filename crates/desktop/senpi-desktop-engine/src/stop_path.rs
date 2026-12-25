@@ -102,7 +102,7 @@ impl StopReport {
     pub fn stamp(self, capabilities: DesktopCapabilities) -> DesktopCapabilities {
         DesktopCapabilities {
             stop_path: self.stop_path,
-            stop_reason: self.stop_reason,
+            stop_reason: self.stop_reason.or(capabilities.stop_reason),
             ..capabilities
         }
     }
@@ -270,23 +270,30 @@ impl StopPaths {
         }
     }
 
-    /// `capabilities().stopPath` and `stopReason` (why it is not `global`).
+    /// `capabilities().stopPath` and `stopReason` (why it is not `global`, or
+    /// `heartbeat-stale` when the active authorized path stopped beating).
     pub fn report(&self) -> StopReport {
         let status = self.supervisor.status();
-        let stop_reason = match status.stop_path {
-            ActiveStopPath::Global => None,
-            ActiveStopPath::HostRelay | ActiveStopPath::None
-                if status.global_failure == Some(StopPathFailure::SecureInput) =>
-            {
-                Some(StopPathReason::SecureInputActive.as_str().to_owned())
+        let stale = status.stop_path_unavailable(&self.policy.lock())
+            == Some(StopPathReason::HeartbeatStale);
+        let stop_reason = if stale {
+            Some(StopPathReason::HeartbeatStale.as_str().to_owned())
+        } else {
+            match status.stop_path {
+                ActiveStopPath::Global => None,
+                ActiveStopPath::HostRelay | ActiveStopPath::None
+                    if status.global_failure == Some(StopPathFailure::SecureInput) =>
+                {
+                    Some(StopPathReason::SecureInputActive.as_str().to_owned())
+                }
+                ActiveStopPath::HostRelay | ActiveStopPath::None => Some(
+                    self.state
+                        .lock()
+                        .global_failure_reason
+                        .clone()
+                        .unwrap_or_else(|| NO_GLOBAL_LISTENER.to_owned()),
+                ),
             }
-            ActiveStopPath::HostRelay | ActiveStopPath::None => Some(
-                self.state
-                    .lock()
-                    .global_failure_reason
-                    .clone()
-                    .unwrap_or_else(|| NO_GLOBAL_LISTENER.to_owned()),
-            ),
         };
         StopReport {
             stop_path: status.stop_path.as_str().to_owned(),

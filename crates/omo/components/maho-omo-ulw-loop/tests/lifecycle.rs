@@ -113,7 +113,9 @@ async fn changing_status_is_capped_and_user_input_resets() -> Result<(), Box<dyn
         };
         api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &support::context()).await?;
         api.registered.handlers[&EventKind::AgentSettled][0](
-            &mut ExtensionEvent::AgentSettled,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
             &support::context(),
         )
         .await?;
@@ -136,7 +138,9 @@ async fn changing_status_is_capped_and_user_input_resets() -> Result<(), Box<dyn
     };
     api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &support::context()).await?;
     api.registered.handlers[&EventKind::AgentSettled][0](
-        &mut ExtensionEvent::AgentSettled,
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
         &support::context(),
     )
     .await?;
@@ -245,7 +249,9 @@ async fn active_run_continues_once_per_status() -> Result<(), Box<dyn std::error
         };
         api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &ctx).await?;
         api.registered.handlers[&EventKind::AgentSettled][0](
-            &mut ExtensionEvent::AgentSettled,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
             &ctx,
         )
         .await?;
@@ -345,7 +351,9 @@ async fn end(api: &ExtensionApi) {
         .await
         .expect("dispatch");
     api.registered.handlers[&EventKind::AgentSettled][0](
-        &mut ExtensionEvent::AgentSettled,
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
         &support::context(),
     )
     .await
@@ -366,7 +374,9 @@ async fn continuation_waits_for_settlement_and_rejects_aborted_outcome() {
         .expect("agent end");
     assert!(actions.0.lock().expect("messages").is_empty());
     api.registered.handlers[&EventKind::AgentSettled][0](
-        &mut ExtensionEvent::AgentSettled,
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
         &support::context(),
     )
     .await
@@ -388,7 +398,9 @@ async fn eligible_continuation_is_not_delivered_before_settlement() {
         .expect("agent end");
     assert!(actions.0.lock().expect("messages").is_empty());
     api.registered.handlers[&EventKind::AgentSettled][0](
-        &mut ExtensionEvent::AgentSettled,
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
         &support::context(),
     )
     .await
@@ -613,7 +625,10 @@ async fn leaving_a_session_forgets_its_cached_status_and_pending_continuation() 
 
         dispatch(&mut leave).await;
 
-        dispatch(&mut ExtensionEvent::AgentSettled).await;
+        dispatch(&mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        })
+        .await;
         assert!(actions.0.lock().expect("messages").is_empty(), "{leave:?}");
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         dispatch(&mut tool).await;
@@ -771,9 +786,14 @@ async fn coordinator_routes_the_continuation_instead_of_a_direct_message() {
             .expect("dispatch"),
         EventResult::None
     ));
-    api.registered.handlers[&EventKind::AgentSettled][0](&mut ExtensionEvent::AgentSettled, &ctx)
-        .await
-        .expect("settled");
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("settled");
     let enqueued = coordinator.enqueued.lock().expect("enqueued");
     assert_eq!(enqueued.len(), 1);
     assert_eq!(enqueued[0].key, "omo-senpi-ulw-loop-continuation");
@@ -824,9 +844,14 @@ async fn queued_completion_and_continuation_share_one_coordinator_queue() {
             .expect("dispatch"),
         EventResult::None
     ));
-    api.registered.handlers[&EventKind::AgentSettled][0](&mut ExtensionEvent::AgentSettled, &ctx)
-        .await
-        .expect("settled");
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("settled");
     let enqueued = coordinator.enqueued.lock().expect("enqueued");
     assert_eq!(enqueued.len(), 2);
     assert_eq!(enqueued[0].key, "st_done");
@@ -876,9 +901,14 @@ async fn a_retired_coordinator_falls_back_to_a_direct_continuation() {
             .expect("dispatch"),
         EventResult::None
     ));
-    api.registered.handlers[&EventKind::AgentSettled][0](&mut ExtensionEvent::AgentSettled, &ctx)
-        .await
-        .expect("settled");
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("settled");
     assert_eq!(
         coordinator
             .scheduled
@@ -941,8 +971,13 @@ async fn active_boulder_defers_without_enqueuing_a_continuation()
         api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &ctx).await?,
         EventResult::None
     ));
-    api.registered.handlers[&EventKind::AgentSettled][0](&mut ExtensionEvent::AgentSettled, &ctx)
-        .await?;
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &ctx,
+    )
+    .await?;
     assert_eq!(coordinator.pending_count(), 0);
     assert!(actions.0.lock().expect("messages").is_empty());
     Ok(())
@@ -1064,7 +1099,9 @@ async fn stale_status_logs_skipped_through_the_context_logger() {
             .await
             .expect("dispatch");
         api.registered.handlers[&EventKind::AgentSettled][0](
-            &mut ExtensionEvent::AgentSettled,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
             &ctx,
         )
         .await
@@ -1112,7 +1149,9 @@ async fn cap_reached_logs_skipped_through_the_context_logger() {
             .await
             .expect("dispatch");
         api.registered.handlers[&EventKind::AgentSettled][0](
-            &mut ExtensionEvent::AgentSettled,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
             &ctx,
         )
         .await
@@ -1398,9 +1437,14 @@ async fn a_queued_continuation_failed_by_retire_reports_through_its_delivery_fai
     api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &ctx)
         .await
         .expect("agent end");
-    api.registered.handlers[&EventKind::AgentSettled][0](&mut ExtensionEvent::AgentSettled, &ctx)
-        .await
-        .expect("settled");
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("settled");
     // The continuation was accepted into the queue, so nothing went out directly.
     assert_eq!(coordinator.pending_count(), 1);
     assert!(actions.0.lock().expect("messages").is_empty());

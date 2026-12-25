@@ -354,6 +354,10 @@ pub trait Backend: Send {
     fn epoch_source(&self) -> Option<std::sync::Arc<dyn EpochSource>> {
         None
     }
+
+    /// Re-arms a failed receipt canary on `/computer resume`. Backends
+    /// without a canary keep this no-op.
+    fn resume_canary(&mut self) {}
 }
 
 /// Host events that invalidate every frame and ref (display reconfiguration,
