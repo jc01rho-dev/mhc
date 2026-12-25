@@ -382,7 +382,7 @@ const home=process.env.HOME||process.env.USERPROFILE||homedir();
 const expandTilde=path=>path==='~'?home:path.startsWith('~/')||(process.platform==='win32'&&path.startsWith('~\\'))?join(home,path.slice(2)):path;
 // As the native `--omo-home` handling: the child gets an absolute OMO_HOME; a blank one counts as unset.
 const omoHome=process.env.OMO_HOME?.trim()?resolve(process.env.OMO_HOME.trim()):'';
-if(omoHome)process.env.OMO_HOME=omoHome;
+if(omoHome)process.env.OMO_HOME=omoHome;else delete process.env.OMO_HOME;
 const agentDir=pin?resolve(expandTilde(pin)):join(omoHome||join(home,'.omo'),'agent');
 "#;
 const LAUNCHER_CMD_SHIM: &str = "@echo off\r\nnode \"%~dp0omo\" %*\r\n";
@@ -793,10 +793,13 @@ mod tests {
             serde_json::json!(cwd.join("from-env/agent"))
         );
         assert_eq!(from_env["omoHome"], serde_json::json!(cwd.join("from-env")));
-        assert_eq!(
-            seen(&[], &[])["dir"],
-            serde_json::json!(home.join(".omo/agent"))
-        );
+        // The child sees no `OMO_HOME` where this launcher counted it as unset.
+        let blanks: [&[(&str, &str)]; 3] = [&[], &[("OMO_HOME", "")], &[("OMO_HOME", "   ")]];
+        for unset in blanks {
+            let default = seen(&[], unset);
+            assert_eq!(default["dir"], serde_json::json!(home.join(".omo/agent")));
+            assert_eq!(default.get("omoHome"), None, "{unset:?}");
+        }
         // As `mhc --omo-home`: a `~` the shell left in an omo home is a directory name.
         assert_eq!(
             seen(&["--omo-home=~/picked"], &[])["dir"],
