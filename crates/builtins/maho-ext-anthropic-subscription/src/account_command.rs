@@ -329,6 +329,51 @@ pub fn register(
 mod tests {
     use super::*;
 
+    /// senpi#5350: `/claude-account` reads each claude CLI account's sign-in end from its own store; an account
+    /// without one is left out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_account_list_reads_each_cli_accounts_sign_in_end() {
+        let temp = tempfile::tempdir().expect("temp");
+        let agent_dir = std::fs::canonicalize(temp.path()).expect("agent dir");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let seat =
+            crate::claude_cli_account_dir::account_dir_for(&agent_dir, dir_id).expect("seat");
+        let now = 1_800_000_000_000_u64;
+        let ends_at = now + 86_400_000;
+        std::fs::create_dir_all(&seat).expect("seat dir");
+        std::fs::write(
+            seat.join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "access",
+                "expiresAt": now + 3_600_000,
+                "refreshTokenExpiresAt": ends_at,
+            }})
+            .to_string(),
+        )
+        .expect("credentials");
+        let accounts = [
+            crate::accounts::AccountSlot {
+                name: "cli".into(),
+                store: Some(crate::accounts::AccountStore::ClaudeCli),
+                dir_id: Some(dir_id.into()),
+                ..Default::default()
+            },
+            crate::accounts::AccountSlot {
+                name: "oauth".into(),
+                ..Default::default()
+            },
+        ];
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            now: Arc::new(move || now),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_sign_in_ends(&agent_dir, &accounts, &boundary).await,
+            BTreeMap::from([("cli".to_owned(), ends_at)])
+        );
+    }
+
     #[test]
     fn configured_pin_missing_from_the_pool_is_reported_even_when_empty() {
         let mut settings = crate::settings::ProviderSettings::default();

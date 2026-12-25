@@ -833,13 +833,13 @@ mod tests {
         };
         // The file store answers; no Keychain is consulted and no renewal may run.
         let boundary = crate::claude_cli_linked_login::LinkedBoundary {
-            read_keychain: Arc::new(
+            read_keychain_login: Arc::new(
                 |_config_dir: &Path,
                  _now: u64|
                  -> std::pin::Pin<
                     Box<
                         dyn std::future::Future<
-                                Output = Option<crate::claude_cli_login::ClaudeCliLoginRead>,
+                                Output = Option<crate::claude_cli_keychain::KeychainLogin>,
                             > + Send,
                     >,
                 > { Box::pin(async { None }) },
@@ -1378,6 +1378,66 @@ mod tests {
         )
         .expect("write credentials");
         std::fs::rename(&tmp, dir.join(".credentials.json")).expect("rename credentials");
+    }
+
+    /// senpi#5350: preparing a turn on a login whose sign-in ends soon announces it for that account.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preparing_a_turn_announces_a_sign_in_that_ends_soon() {
+        use crate::account_events::{ProviderAccountEvent, provider_account_events};
+        let temp = tempfile::tempdir().expect("temp");
+        let agent_dir = std::fs::canonicalize(temp.path()).expect("agent dir");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let seat =
+            crate::claude_cli_account_dir::account_dir_for(&agent_dir, dir_id).expect("seat");
+        let now = 1_800_000_000_000_u64;
+        let ends_at = now + 24 * 60 * 60 * 1000_u64;
+        std::fs::create_dir_all(&seat).expect("seat dir");
+        std::fs::write(
+            seat.join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "access",
+                "expiresAt": now + 3_600_000,
+                "refreshTokenExpiresAt": ends_at,
+            }})
+            .to_string(),
+        )
+        .expect("credentials");
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            now: Arc::new(move || now),
+            ..Default::default()
+        };
+        let slot = AccountSlot {
+            name: "ending-soon-535".into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        };
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        let unsubscribe = provider_account_events().subscribe(Arc::new(move |event| {
+            if let ProviderAccountEvent::SignInEnding {
+                account, ends_at, ..
+            } = event
+                && account == "ending-soon-535"
+            {
+                sink.lock().expect("observed").push(*ends_at);
+            }
+        }));
+        let environment: BTreeMap<String, String> = [("PATH".into(), "/bin".into())].into();
+        prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &agent_dir,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("prepare");
+        unsubscribe();
+        assert_eq!(*observed.lock().expect("observed"), [ends_at]);
     }
 
     #[cfg(unix)]

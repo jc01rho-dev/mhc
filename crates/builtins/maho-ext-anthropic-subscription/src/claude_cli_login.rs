@@ -107,16 +107,22 @@ fn read_unlinked(file: &Path, checked: &std::fs::Metadata) -> Option<String> {
 /// reads as `Missing` here. Like `removeAccountDir`, it follows no link: a linked account dir or credential file
 /// (say, to the user's own `~/.claude`) is `Unreadable`, including one swapped in after the check.
 pub fn read_claude_cli_login(account_dir: impl AsRef<Path>, now: u64) -> ClaudeCliLoginRead {
-    match read_login_record(account_dir.as_ref()) {
-        Ok(parsed) => parse_claude_cli_login(Some(&parsed), now),
-        Err(read) => read,
-    }
+    read_claude_cli_login_with_sign_in_end(account_dir, now).0
 }
 
-/// The file store's sign-in end; `None` when the store says nothing.
-pub fn read_claude_cli_sign_in_end(account_dir: impl AsRef<Path>, now: u64) -> Option<u64> {
-    let parsed = read_login_record(account_dir.as_ref()).ok()?;
-    claude_cli_sign_in_end(Some(&parsed), now)
+/// [`read_claude_cli_login`] plus the sign-in end of the very record it read, so a caller never reads the store
+/// a second time for it. The end is `None` when the store says nothing.
+pub fn read_claude_cli_login_with_sign_in_end(
+    account_dir: impl AsRef<Path>,
+    now: u64,
+) -> (ClaudeCliLoginRead, Option<u64>) {
+    match read_login_record(account_dir.as_ref()) {
+        Ok(parsed) => (
+            parse_claude_cli_login(Some(&parsed), now),
+            claude_cli_sign_in_end(Some(&parsed), now),
+        ),
+        Err(read) => (read, None),
+    }
 }
 
 /// The parsed credential file, or the login read that says why there is none.

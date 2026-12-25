@@ -450,6 +450,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_item_reports_when_its_sign_in_ends_from_the_same_secret_read() {
+        let dir = Path::new("/tmp/accounts/0123456789abcdef0123456789abcdef");
+        let ends_at = NOW + 86_400_000;
+        let record = format!(
+            "{{\"claudeAiOauth\":{{\"accessToken\":\"owner-token\",\"expiresAt\":{},\"refreshTokenExpiresAt\":{ends_at}}}}}",
+            NOW + 60_000
+        );
+        let deps = KeychainReaderDeps {
+            enabled: true,
+            user: Some("owner".into()),
+            run: answers(vec![Ok(String::new()), Ok(record)]),
+        };
+        let login = read_claude_cli_keychain(dir, NOW, &deps)
+            .await
+            .expect("a keychain read");
+        assert_eq!(login.read, ClaudeCliLoginRead::Token("owner-token".into()));
+        assert_eq!(login.sign_in_ends_at, Some(ends_at));
+    }
+
     fn mdat_line(date: &str) -> (String, String) {
         let hex: String = (date.to_owned() + "\0")
             .bytes()
