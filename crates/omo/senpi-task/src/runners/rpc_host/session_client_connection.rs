@@ -107,7 +107,7 @@ impl super::handle_port::HostSessionPort for SessionClientConnection {
     /// `closeConfirmed`: only a live post-close host listing releases ownership.
     fn close_confirmed(&self) -> Option<Result<(), HostError>> {
         Some(super::session_close_proof::confirm_host_session_absent(
-            self.client.as_ref(),
+            &self.client,
             &self.routing_id,
             &|| true,
         ))

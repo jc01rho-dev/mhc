@@ -225,6 +225,7 @@ fn ask_user_component_empty_questions_does_not_panic() {
         questions: vec![],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let captured = Rc::new(RefCell::new(None));
     let sink = Rc::clone(&captured);

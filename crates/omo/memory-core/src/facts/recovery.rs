@@ -10,7 +10,9 @@ use super::mutation_plan::FactsApplyRecovery;
 use super::recovery_mutation::{
     FactsMutationError, FactsMutationTransaction, FactsOwnershipLostError,
 };
-use super::recovery_ownership::{capture_owned_facts_state, same_facts_owned_state};
+use super::recovery_ownership::{
+    FactsOwnedState, capture_owned_facts_state, same_facts_owned_state,
+};
 
 /// Result of applying a facts recovery plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +138,23 @@ pub fn apply_facts_recovery(
     apply_facts_recovery_with_input(repo, recovery, record_count, author, None)
 }
 
+/// The owned state, or the refusal when the repository is not this recovery's to change.
+fn owned_state_or_dirty(
+    repo: &GitMemoryRepo,
+    recovery: &FactsApplyRecovery,
+) -> Result<Result<FactsOwnedState, FactsRecoveryResult>, FactsRecoveryError> {
+    match capture_owned_facts_state(repo, recovery) {
+        Ok(Some(state)) => Ok(Ok(state)),
+        Ok(None) => Ok(Err(FactsRecoveryResult::ParentDirty { detail: None })),
+        Err(GitError::StrandedWorktreeSwap(stranded)) => {
+            Ok(Err(FactsRecoveryResult::ParentDirty {
+                detail: Some(stranded.to_string()),
+            }))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn apply_facts_recovery_with_input(
     repo: &GitMemoryRepo,
     recovery: &FactsApplyRecovery,
@@ -143,11 +162,13 @@ pub fn apply_facts_recovery_with_input(
     author: &GitCommitAuthor,
     mut input: Option<super::agreement_recovery::AgreementRecoveryInput<'_>>,
 ) -> Result<FactsRecoveryResult, FactsRecoveryError> {
-    let Some(observed) = capture_owned_facts_state(repo, recovery)? else {
-        return Ok(FactsRecoveryResult::ParentDirty { detail: None });
+    let observed = match owned_state_or_dirty(repo, recovery)? {
+        Ok(observed) => observed,
+        Err(dirty) => return Ok(dirty),
     };
-    let Some(boundary) = capture_owned_facts_state(repo, recovery)? else {
-        return Ok(FactsRecoveryResult::ParentDirty { detail: None });
+    let boundary = match owned_state_or_dirty(repo, recovery)? {
+        Ok(boundary) => boundary,
+        Err(dirty) => return Ok(dirty),
     };
     if !same_facts_owned_state(&observed, &boundary) {
         return Ok(FactsRecoveryResult::ParentDirty { detail: None });

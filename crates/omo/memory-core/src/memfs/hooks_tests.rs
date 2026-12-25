@@ -167,6 +167,96 @@ fn test_install_hooks_when_linked_worktree_then_land_in_shared_hooks_directory()
     assert!(!worktree_dir.join(".git").join("hooks").exists());
 }
 
+/// Runs one hook script in `cwd` and returns (exit code, combined output).
+#[cfg(unix)]
+fn run_script(script: &str, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (i32, String) {
+    let holder = tempdir().unwrap();
+    let hook = holder.path().join("hook");
+    std::fs::write(&hook, script).unwrap();
+    let output = std::process::Command::new("sh")
+        .arg(&hook)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CEILING_DIRECTORIES", cwd.parent().unwrap())
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code().unwrap_or(-1), combined)
+}
+
+#[cfg(unix)]
+fn assert_refused((code, output): (i32, String), hook: &str) {
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains(hook), "{output}");
+    assert!(output.contains("refusing commit"), "{output}");
+    assert!(!output.contains("usage: git diff"), "{output}");
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_refuse_when_there_is_no_repository_to_scan() {
+    let dir = tempdir().unwrap();
+    let message = dir.path().join("COMMIT_EDITMSG");
+    std::fs::write(&message, "manual edit\n").unwrap();
+
+    assert_refused(
+        run_script(PRE_COMMIT_HOOK_SCRIPT, &[], dir.path(), &[]),
+        "memory pre-commit:",
+    );
+    assert_refused(
+        run_script(
+            COMMIT_MSG_HOOK_SCRIPT,
+            &[message.to_str().unwrap()],
+            dir.path(),
+            &[],
+        ),
+        "memory commit-msg:",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_refuse_when_the_index_cannot_be_read() {
+    let dir = tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let index = dir.path().join("corrupt-index");
+    std::fs::write(&index, "not a valid git index").unwrap();
+
+    assert_refused(
+        run_script(
+            PRE_COMMIT_HOOK_SCRIPT,
+            &[],
+            dir.path(),
+            &[("GIT_INDEX_FILE", index.to_str().unwrap())],
+        ),
+        "memory pre-commit:",
+    );
+    let message = dir.path().join("COMMIT_EDITMSG");
+    std::fs::write(&message, "manual edit\n").unwrap();
+    assert_refused(
+        run_script(
+            COMMIT_MSG_HOOK_SCRIPT,
+            &[message.to_str().unwrap()],
+            dir.path(),
+            &[("GIT_INDEX_FILE", index.to_str().unwrap())],
+        ),
+        "memory commit-msg:",
+    );
+}
+
 // --- Real-git ports of the pre-commit, commit-msg, and post-commit hook behaviour tests.
 
 mod hook_behaviour {

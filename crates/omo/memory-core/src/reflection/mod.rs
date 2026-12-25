@@ -7,6 +7,7 @@ pub mod completion_repair;
 pub mod completion_secret_scan;
 pub mod completion_validation;
 pub mod description_preflight;
+pub mod dirty_recovery;
 pub mod host_sweep;
 pub mod identity_orphan_sweep;
 pub mod launcher_host;
