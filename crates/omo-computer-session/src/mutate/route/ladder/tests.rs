@@ -149,3 +149,32 @@ fn only_automatic_delivery_with_authority_can_escalate_a_pre_send_refusal() {
         assert_eq!(step.reason, reason.wire());
     }
 }
+
+#[test]
+fn an_accessibility_verb_without_the_provider_refuses_instead_of_escalating() {
+    let mut fake = Run::new().fake();
+    let mut caps = fake.capabilities();
+    caps.input_modes.retain(|mode| *mode != InputMode::Ax);
+    let info = fake
+        .windows(&WindowFilter::default())
+        .unwrap()
+        .windows
+        .remove(0);
+    let target = Window {
+        info: &info,
+        facts: WindowRouteFacts::default(),
+        toolkit: None,
+        user_in_sibling: false,
+    };
+    for method in [Method::AxPerform, Method::AxSetValue, Method::MenuSelect] {
+        for delivery in [None, Some(Delivery::Background)] {
+            assert_eq!(
+                decide(method, delivery, &target, &caps, true),
+                Err(Refusal::new(
+                    EngineCode::BackgroundUnavailable,
+                    Reason::Toolkit
+                ))
+            );
+        }
+    }
+}

@@ -8,6 +8,8 @@ use omo_computer_core::params::Delivery;
 use omo_computer_core::report::{self, Escalation};
 use omo_computer_core::settings::ToolkitClass;
 
+use super::is_ax_semantic;
+
 pub(super) struct Window<'a> {
     pub info: &'a WindowInfo,
     pub facts: WindowRouteFacts,
@@ -18,10 +20,7 @@ pub(super) struct Window<'a> {
 impl Window<'_> {
     fn background(&self, method: Method, caps: &Capabilities) -> Result<Route, Reason> {
         // A semantic operation needs neither a visible point nor the key window.
-        if matches!(
-            method,
-            Method::AxPerform | Method::AxSetValue | Method::MenuSelect
-        ) {
+        if is_ax_semantic(method) {
             return caps
                 .input_modes
                 .contains(&InputMode::Ax)
@@ -102,7 +101,8 @@ pub(super) fn decide(
     }
     match window.background(method, caps) {
         Ok(route) => Ok((route, None)),
-        Err(reason) if delivery.is_none() && authorized => Ok((
+        // An accessibility verb has no hardware form for the foreground to carry.
+        Err(reason) if delivery.is_none() && authorized && !is_ax_semantic(method) => Ok((
             Route::ForegroundHid,
             Some(Escalation {
                 from: report::Route::BackgroundWindow,

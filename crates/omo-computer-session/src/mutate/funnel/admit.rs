@@ -145,7 +145,7 @@ impl Session {
             .funnel
             .control
             .consent_plan(self.backend.as_mut(), &mutation.call.target);
-        let acquirable = mutation.delivery.is_none() && unrouted.may_acquire();
+        let acquirable = mutation.delivery.is_none() && unrouted.may_acquire(mutation.method);
         if acquirable {
             let call = (mutation.method, &mutation.call.target, Route::ForegroundHid);
             let foreground = self.funnel.control.plan(self.backend.as_mut(), call, epoch);

@@ -9,6 +9,7 @@ use crate::Session;
 
 use omo_computer_core::backend::{InputEvent, Refusal, Route, WindowFilter};
 use omo_computer_core::error::{EngineCode, Reason};
+use omo_computer_core::methods::Method;
 use omo_computer_core::params::{Delivery, ReportMode};
 use omo_computer_core::report::Escalation;
 use omo_computer_safety::Gate;
@@ -46,6 +47,14 @@ pub(crate) fn route_for(
 pub(crate) const UNADDRESSED_BACKGROUND: Refusal =
     Refusal::new(EngineCode::BackgroundUnavailable, Reason::TargetUnknown);
 
+/// The verbs that act through the accessibility provider instead of synthesized input.
+const fn is_ax_semantic(method: Method) -> bool {
+    matches!(
+        method,
+        Method::AxPerform | Method::AxSetValue | Method::MenuSelect
+    )
+}
+
 /// A call no route serves, with the gate that refused it. The gate's fixed order decides which
 /// refusal answers: only a gate before this one may outrank it.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +66,8 @@ pub(super) struct Unrouted {
 impl Unrouted {
     /// A route refusal the caller's own `control.acquire` could serve: a foreground plan outranks
     /// it, so the answer names that call and carries no hint when the foreground would refuse too.
-    pub(super) const fn may_acquire(&self) -> bool {
-        !matches!(self.gate, Gate::Target)
+    pub(super) const fn may_acquire(&self, method: Method) -> bool {
+        !matches!(self.gate, Gate::Target) && !is_ax_semantic(method)
     }
 
     /// The refusal of a call whose route was not even chosen: the session is not open, or a
