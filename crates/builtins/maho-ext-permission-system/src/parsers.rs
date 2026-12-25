@@ -337,10 +337,6 @@ fn fallback_for_tool(
     request.wider_always = crate::always_scope::wider_always_scope(name, key, arg);
     if matches!(key, "path" | "file_path" | "filePath") {
         request.executed = executed_paths(&request.patterns, location, TargetResolver::UnknownTool);
-        if arg.starts_with('~') {
-            // A stored `~` is the home directory; its reading as a name in the project is remembered beside it.
-            request.always.push(format!("./{arg}"));
-        }
     }
     vec![request]
 }

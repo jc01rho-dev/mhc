@@ -370,7 +370,7 @@ fn a_tool_without_a_parser_is_judged_on_every_reading_of_a_home_path() {
     assert_eq!(decided(&rules, &[], "~/mhc-other/key"), Action::Allow);
     std::os::unix::fs::symlink("secret", project.join("~")).expect("link");
     assert_eq!(decided(&rules, &[], "~/mhc-other/key"), Action::Deny);
-    // "Allow always" remembers both, so the same call is not asked about again.
+    // "Allow always" remembers the home directory only: the file the project's `~` link leads to is asked about.
     let remembered: Vec<Rule> = create_builtin_parser_registry()
         .parse(
             "look_at",
@@ -383,7 +383,8 @@ fn a_tool_without_a_parser_is_judged_on_every_reading_of_a_home_path() {
         .collect();
     let ask = [rule("*", "*", Action::Ask)];
     assert_eq!(decided(&ask, &[], "~/key"), Action::Ask);
-    assert_eq!(decided(&ask, &remembered, "~/key"), Action::Allow);
+    assert_eq!(decided(&ask, &remembered, "~/key"), Action::Ask);
+    assert_eq!(decided(&ask, &remembered, "secret/key"), Action::Ask);
 }
 
 /// Links named like the home spellings must not lead the tool to another file than the one the rules judged.
