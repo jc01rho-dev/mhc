@@ -1137,7 +1137,14 @@ mod tests {
 
     #[test]
     fn a_rewrite_that_cannot_be_undone_says_so() {
-        let cases: [(&str, &[u8], &'static [usize], &'static [usize], bool); 4] = [
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static [usize],
+            &'static [usize],
+            bool,
+        );
+        let cases: [Case; 4] = [
             ("tail cannot be cut off", LONGER, &[1], &[1], true),
             ("old bytes cannot be written", LONGER, &[2, 3], &[], true),
             ("old length cannot be restored", SHORTER, &[], &[1, 2], true),
