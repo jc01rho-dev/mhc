@@ -1,6 +1,9 @@
-use crate::{
-    todo_operations::TodoApplyResult, todo_query::normalize_in_progress_task, todo_types::*,
-};
+use crate::{todo_query::normalize_in_progress_task, todo_types::*};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoApplyResult {
+    pub phases: Vec<TodoPhase>,
+    pub errors: Vec<String>,
+}
 use regex::Regex;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;

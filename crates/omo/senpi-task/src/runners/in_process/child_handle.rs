@@ -216,6 +216,9 @@ pub trait ChildSession: Send + Sync {
     fn is_idle(&self) -> Option<bool> {
         None
     }
+    /// Blocks until the turn that just ended has settled, a turn its end queued (an open-todo reminder)
+    /// included. Called only from the reply thread.
+    fn wait_until_settled(&self) {}
     fn async_work_hold_timing(&self) -> crate::runners::async_work_hold::HoldTiming {
         crate::runners::async_work_hold::HoldTiming::default()
     }
@@ -286,6 +289,9 @@ struct TrackedState {
     woken: bool,
     woken_done: bool,
     phase: TurnPhase,
+    /// The prompted turn ended with no work pending and the engine started another one, which has not ended:
+    /// an open-todo reminder continues it (omo#17785). Its last answer is the prompt's outcome.
+    continuing: bool,
     /// upstream `answerWindow`/`latched`: from a turn's `agent_end` until the next `agent_start`, work
     /// seen pending at that end stays evidence even if it drains before the turn is settled.
     answer_window: bool,
@@ -308,12 +314,19 @@ impl TrackedState {
         }
     }
 
-    /// An `agent_start`. While a hold is armed (or the prompted turn has ended and is not settled
-    /// yet) the first one is the work's engine turn: its observation starts clean. It always closes
-    /// the answer window.
+    /// An `agent_start`. While a hold is armed (or the prompted turn has ended with its own work pending and is
+    /// not settled yet) the first one is the work's engine turn: its observation starts clean. A turn that
+    /// follows an end with no work pending continues that turn, so its observation goes on (upstream resets it
+    /// only for a prompt and for the work's turn). It always closes the answer window.
     fn turn_started(&mut self, current: Option<PendingAsyncWork>) {
         let ended = matches!(self.phase, TurnPhase::Ended);
-        if (self.holding || ended) && !self.woken {
+        let answered = (ended || self.woken_done) && self.answer_work(current.clone()).is_none();
+        if answered && ended {
+            self.phase = TurnPhase::Prompting;
+            self.continuing = true;
+        } else if answered {
+            self.woken_done = false;
+        } else if self.woken_done || ((self.holding || ended) && !self.woken) {
             // The session's last assistant text when this turn starts (upstream `resetObservation`).
             let baseline = self
                 .observation
@@ -344,6 +357,7 @@ impl TrackedState {
         if matches!(self.phase, TurnPhase::Prompting) {
             self.phase = TurnPhase::Ended;
         }
+        self.continuing = false;
         self.answer_window = true;
         self.latched = current;
     }
@@ -357,6 +371,17 @@ struct Tracked {
 impl Tracked {
     fn lock(&self) -> MutexGuard<'_, TrackedState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits while `turn` is being continued; a cancel, a dispose or a newer turn ends the wait.
+    fn wait_for_continuation(&self, turn: u64) {
+        let state = self
+            .settled
+            .wait_while(self.lock(), |state| {
+                state.turn == turn && state.continuing && !state.aborted && !state.disposed
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(state);
     }
 }
 
@@ -414,7 +439,7 @@ fn hold_for_async_work(
 ) -> RunnerOutcome {
     let mut outcome = completed;
     loop {
-        match hold_once(session, tracked, turn, completion, work) {
+        match hold_once(session, tracked, turn, completion, work.clone()) {
             Held::Gone => return outcome,
             Held::Failed(failure) => return failure,
             // upstream `settle(next)`: the woken turn's answer is held again while work is pending.
@@ -424,9 +449,15 @@ fn hold_for_async_work(
                 }
                 outcome = woken;
                 let current = session.pending_async_work();
-                match tracked.lock().answer_work(current) {
-                    Some(next) => work = next,
-                    None => return outcome,
+                let next = tracked.lock().answer_work(current);
+                if let Some(next) = next {
+                    work = next;
+                    continue;
+                }
+                // The woken turn's own end may have queued an open-todo reminder: its turn answers instead.
+                session.wait_until_settled();
+                if !tracked.lock().woken {
+                    return outcome;
                 }
             }
         }
@@ -550,6 +581,7 @@ impl InProcessChildHandle {
                 woken: false,
                 woken_done: false,
                 phase: TurnPhase::Settled,
+                continuing: false,
                 answer_window: false,
                 latched: None,
                 activity: 0,
@@ -778,6 +810,7 @@ impl InProcessChildHandle {
             state.woken = false;
             state.woken_done = false;
             state.phase = TurnPhase::Prompting;
+            state.continuing = false;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {
@@ -796,6 +829,7 @@ impl InProcessChildHandle {
                 Some(identity) => session.prompt_with_identity(&text, identity),
                 None => session.prompt(&text),
             };
+            tracked.wait_for_continuation(turn);
             let current = session.pending_async_work();
             let (outcome, work) = {
                 let mut state = tracked.lock();

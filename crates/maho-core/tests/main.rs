@@ -7,6 +7,8 @@ mod compaction_estimate;
 mod compaction_suite;
 #[path = "context_selection.rs"]
 mod context_selection;
+#[path = "error_settle_wake_hold.rs"]
+mod error_settle_wake_hold;
 #[path = "extension_lock_release.rs"]
 mod extension_lock_release;
 #[path = "keyword_paint_arm_parity.rs"]
