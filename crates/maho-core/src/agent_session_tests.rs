@@ -38439,7 +38439,7 @@ async fn a_continuation_start_consumes_the_held_resume_notice() {
         .with_work_obligations(|registry| registry.admit_external("continuation", payload))
         .expect("queued continuation custody");
     {
-        let mut hold = lock(&session.engine_turn_hold);
+        let mut hold = session.engine_turn_hold.lock();
         hold.add_hold(
             crate::engine_turn_hold::HoldKind::SessionHold,
             Some("drain"),
@@ -38476,7 +38476,7 @@ async fn a_continuation_start_consumes_the_held_resume_notice() {
         )
         .await;
     {
-        let hold = lock(&session.engine_turn_hold);
+        let hold = session.engine_turn_hold.lock();
         assert!(
             !hold
                 .sources()
@@ -38529,6 +38529,7 @@ async fn a_deferred_continuation_does_not_start_after_the_person_ended_the_run()
                 deliver_as: None,
             },
             Some(receipt.clone()),
+            None,
         )
         .expect("deferred");
     assert!(receipt.outcome().is_none());
