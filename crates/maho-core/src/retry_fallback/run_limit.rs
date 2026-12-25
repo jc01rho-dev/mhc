@@ -2,6 +2,7 @@
 //! (`_runLimitResets`, `_runLimitFailure`, `_runFallbackExhausted`, `_takeRunFallbackExhaustion`).
 
 use maho_ai::types::{AssistantMessage, ProviderDiagnosticCategory};
+use maho_ext_api::FallbackExhausted;
 
 use super::limit_reset::limit_reset_at;
 use super::usage_limit::usage_limit_scope;
@@ -12,11 +13,6 @@ pub struct RunLimit {
     pub resets: Vec<i64>,
     pub failure: bool,
     pub fallback_exhausted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunFallbackExhaustion {
-    pub resume_at: Option<i64>,
 }
 
 impl RunLimit {
@@ -42,13 +38,13 @@ impl RunLimit {
 
     /// `_takeRunFallbackExhaustion` (senpi#3709): a run whose fallback ladder ran out on a limit
     /// failure reports the soonest upcoming reset, else the latest known one. Consumed once.
-    pub fn take_fallback_exhaustion(&mut self, now: i64) -> Option<RunFallbackExhaustion> {
+    pub fn take_fallback_exhaustion(&mut self, now: i64) -> Option<FallbackExhausted> {
         let run = std::mem::take(self);
         if !run.fallback_exhausted || !run.failure {
             return None;
         }
         let upcoming = run.resets.iter().copied().filter(|at| *at > now).min();
-        Some(RunFallbackExhaustion {
+        Some(FallbackExhausted {
             resume_at: upcoming.or_else(|| run.resets.iter().copied().max()),
         })
     }
@@ -128,7 +124,7 @@ mod tests {
         };
         assert_eq!(
             run.take_fallback_exhaustion(1_000),
-            Some(RunFallbackExhaustion {
+            Some(FallbackExhausted {
                 resume_at: Some(2_000)
             })
         );
@@ -141,7 +137,7 @@ mod tests {
         };
         assert_eq!(
             passed.take_fallback_exhaustion(1_000),
-            Some(RunFallbackExhaustion {
+            Some(FallbackExhausted {
                 resume_at: Some(700)
             })
         );

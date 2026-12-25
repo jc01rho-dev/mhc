@@ -1274,8 +1274,8 @@ pub struct InteractiveMode {
     local_mcp_presenter: Option<LocalMcpPresenterFactory>,
     resolve_account_pin: Option<AccountPinResolver>,
     account_dirty: Arc<std::sync::atomic::AtomicBool>,
-    /// Failover notices the provider account event subscription queued for the next frame.
-    account_notices: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Notices the provider account event subscription queued for the next frame; `true` marks a warning.
+    account_notices: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
     unsubscribe_provider_account_events: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// The private form whose selector is mounted but not yet painted; marked presented at the next render.
     pending_mcp_form_presented: Option<maho_ext_api::DialogPresentedKey>,
@@ -1655,14 +1655,18 @@ impl InteractiveMode {
                 footer.invalidate();
             }
         }
-        let account_notices: Vec<String> = std::mem::take(
+        let account_notices: Vec<(bool, String)> = std::mem::take(
             &mut *self
                 .account_notices
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for notice in account_notices {
-            self.show_status(notice);
+        for (warning, notice) in account_notices {
+            if warning {
+                self.show_warning(&notice);
+            } else {
+                self.show_status(notice);
+            }
         }
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
@@ -3580,30 +3584,44 @@ impl InteractiveMode {
         })));
         let account_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let account_flag = Arc::clone(&account_dirty);
-        let account_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let account_notices = Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
         let account_notice_sink = Arc::clone(&account_notices);
         let unsubscribe_provider_account_events = Some(
             maho_core::subscribe_provider_account_events(Arc::new(move |event| {
-                if let maho_core::ProviderAccountEvent::Failover {
-                    provider,
-                    from,
-                    to,
-                    reason,
-                    background,
-                } = &event
-                {
+                let notice = match &event {
+                    maho_core::ProviderAccountEvent::Failover {
+                        provider,
+                        from,
+                        to,
+                        reason,
+                        background,
+                    } => Some((
+                        false,
+                        crate::account_failover_notice::format_account_failover_notice(
+                            provider,
+                            from,
+                            to,
+                            reason,
+                            *background,
+                        ),
+                    )),
+                    maho_core::ProviderAccountEvent::SignInEnding {
+                        provider,
+                        account,
+                        ends_at,
+                    } => Some((
+                        true,
+                        crate::account_failover_notice::format_sign_in_ending_notice(
+                            provider, account, *ends_at,
+                        ),
+                    )),
+                    maho_core::ProviderAccountEvent::AccountsChanged { .. } => None,
+                };
+                if let Some(notice) = notice {
                     account_notice_sink
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(
-                            crate::account_failover_notice::format_account_failover_notice(
-                                provider,
-                                from,
-                                to,
-                                reason,
-                                *background,
-                            ),
-                        );
+                        .push(notice);
                 }
                 account_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             })),
@@ -15567,6 +15585,10 @@ impl InteractiveMode {
                         } else {
                             maho_ext_api::StreamingBehavior::FollowUp
                         }),
+                        // The dismissal is an engine answer frame too (senpi#3888 review): same marker as the builtin's frames.
+                        details: Some(maho_ext_ask_user::format::ask_user_answer_details(
+                            &request_id,
+                        )),
                         ..Default::default()
                     };
                     let _ = session.prompt(&frame, options).await;

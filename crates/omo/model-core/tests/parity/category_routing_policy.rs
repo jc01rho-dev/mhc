@@ -19,6 +19,11 @@ fn visual_engineering_prioritizes_fable_opus_then_kimi_k3_1_pro_and_kimi_k3() {
             ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
+                Some("max")
+            ),
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-opus-5-5",
                 Some("max")
             ),
@@ -131,6 +136,7 @@ fn high_artistry_and_writing_follow_selected_chains() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["unspecified-high"].fallback_chain,
         vec![
+            entry(providers, "claude-opus-5-6", Some("medium")),
             entry(providers, "claude-opus-5-5", Some("medium")),
             entry(&["zai-coding-plan", "opencode-go"], "glm-5.3", Some("max")),
             entry(kimi, "kimi-k3.1-pro", Some("max")),

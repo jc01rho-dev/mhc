@@ -152,7 +152,9 @@ fn register_with(
 async fn end(api: &ExtensionApi, ctx: &ExtensionContext) -> Result<(), ExtensionFailure> {
     let mut event = clean_agent_end();
     api.registered.handlers[&EventKind::AgentEnd][0](&mut event, ctx).await?;
-    let mut settled = ExtensionEvent::AgentSettled;
+    let mut settled = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     api.registered.handlers[&EventKind::AgentSettled][0](&mut settled, ctx).await?;
     Ok(())
 }

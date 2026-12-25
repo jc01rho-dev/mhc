@@ -50,7 +50,16 @@ fn fallback_selects_the_newest_available_ga_and_preserves_its_variant() {
 #[test]
 fn cold_registry_uses_the_shipped_literal() {
     let result = resolve_sisyphus(&[], Some(&["anthropic"])).expect("resolved");
-    assert_eq!(result.model, "anthropic/claude-opus-5-5");
+    assert_eq!(result.model, "anthropic/claude-opus-5-6");
+}
+
+#[test]
+fn opus_lead_is_5_6_with_5_5_directly_behind() {
+    let chain = &AGENT_MODEL_REQUIREMENTS["sisyphus"].fallback_chain;
+    assert_eq!(chain[0].model, "claude-opus-5-6");
+    assert_eq!(chain[0].variant.as_deref(), Some("max"));
+    assert_eq!(chain[1].model, "claude-opus-5-5");
+    assert_eq!(chain[1].variant.as_deref(), Some("max"));
 }
 
 #[test]
@@ -130,7 +139,7 @@ fn family_versions_sort_numerically_and_never_cross_providers() {
         "other/claude-opus-9-0",
     ]);
     assert_eq!(
-        newest_family_model_on_provider("claude-opus-5-5", "anthropic", &available).as_deref(),
+        newest_family_model_on_provider("claude-opus-5-6", "anthropic", &available).as_deref(),
         Some("anthropic/claude-opus-5-10")
     );
 }
@@ -138,11 +147,11 @@ fn family_versions_sort_numerically_and_never_cross_providers() {
 #[test]
 fn family_selection_accepts_a_btree_set_from_external_callers() {
     let available = BTreeSet::from([
-        "anthropic/claude-opus-5-5".to_string(),
         "anthropic/claude-opus-5-6".to_string(),
+        "anthropic/claude-opus-5-7".to_string(),
     ]);
     assert_eq!(
-        newest_family_model_on_provider("claude-opus-5-5", "anthropic", &available).as_deref(),
-        Some("anthropic/claude-opus-5-6")
+        newest_family_model_on_provider("claude-opus-5-6", "anthropic", &available).as_deref(),
+        Some("anthropic/claude-opus-5-7")
     );
 }
