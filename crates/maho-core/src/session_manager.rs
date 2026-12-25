@@ -2081,15 +2081,15 @@ impl SessionManager {
     // values.
     fn pack_superseded_entries(&mut self) {
         let context = context_entry_refs(self.resident_path_refs(self.leaf_id.as_deref()));
-        let Some((compaction, kept)) = context.split_first() else {
-            return;
-        };
-        if entry_type(compaction) != "compaction" {
+        if context
+            .first()
+            .is_none_or(|entry| entry_type(entry) != "compaction")
+        {
             return;
         }
-        // The earliest entry of the window, so a file that lists a child before its parent never has
-        // a context entry packed.
-        let Some(kept_from) = kept
+        // The earliest context entry, which is the compaction itself when it keeps none, so a file
+        // that lists a child before its parent never has a context entry packed.
+        let Some(kept_from) = context
             .iter()
             .filter_map(|entry| entry.get("id").and_then(Value::as_str))
             .filter_map(|id| self.by_id.get(id).copied())
@@ -9075,6 +9075,28 @@ mod tests {
         reopened.build_index();
         assert_eq!(reopened.usage_totals().input, 3);
         assert_eq!(reopened.entries(), *history);
+    }
+
+    #[test]
+    fn a_compaction_that_keeps_no_entry_packs_every_entry_before_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [{ "type": "text", "text": "reply" }],
+            "provider": "p", "model": "m"
+        }));
+        manager.append_custom("note", Some(json!({ "n": 1 })));
+        manager.append_compaction("digest", "gone", 10, None, None, None);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(reopened.current_context_entries().len(), 1);
+        assert_eq!(packed_roles(&reopened), ["assistant", "custom"]);
+        assert_eq!(reopened.entries(), persisted_entries(&path));
     }
 
     #[test]
