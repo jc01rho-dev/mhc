@@ -82,12 +82,23 @@ pub fn adopt_legacy_flat_state(
 pub fn report_legacy_flat_adoption(env: &HashMap<String, String>, home: &Path, agent: &Path) {
     match adopt_legacy_flat_state(env, home, agent) {
         Ok(result) if result.adopted() => {
-            let moved = [result.copied, result.backfilled].concat().join(", ");
-            eprintln!("omo: carried forward settings from the legacy ~/.omo layout ({moved})");
+            let flat = maho_core::config::omo_home_dir_in(&home.to_string_lossy(), env);
+            eprintln!("{}", adoption_notice(&flat, &result));
         }
         Ok(_) => {}
         Err(error) => eprintln!("omo: could not adopt legacy state: {error}"),
     }
+}
+
+/// Copied files and the keys added to `settings.json` are named apart.
+fn adoption_notice(flat: &str, result: &AdoptionResult) -> String {
+    let mut changes = result.copied.clone();
+    if !result.backfilled.is_empty() {
+        let keys = result.backfilled.join(", ");
+        changes.push(format!("settings.json keys: {keys}"));
+    }
+    let changes = changes.join("; ");
+    format!("omo: carried forward settings from the legacy layout in {flat} ({changes})")
 }
 
 fn read_object(path: &Path) -> Option<Map<String, Value>> {
@@ -348,6 +359,22 @@ mod tests {
 
         assert!(result.copied.is_empty());
         assert!(!elsewhere.exists());
+    }
+
+    #[test]
+    fn the_notice_names_the_adopted_home_and_sets_settings_keys_apart() {
+        let result = AdoptionResult {
+            copied: vec!["auth.json".to_owned()],
+            backfilled: vec!["retry".to_owned(), "theme".to_owned()],
+        };
+
+        let notice = adoption_notice("/srv/profile", &result);
+
+        assert!(notice.contains("/srv/profile"), "{notice}");
+        assert!(
+            notice.contains("(auth.json; settings.json keys: retry, theme)"),
+            "{notice}"
+        );
     }
 
     #[test]
