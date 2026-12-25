@@ -143,6 +143,7 @@ fn question_list_emits_cursor_marker_on_own_answer_row_when_focused() {
         }],
         wait_for_answer: true,
         timeout_ms: 0,
+        required: false,
     });
     let focused_lines = render_question_list(&theme, &state, true);
     assert!(

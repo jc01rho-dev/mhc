@@ -713,6 +713,16 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.for_each_entry(visit)
     }
+    // PERF-DIVERGENCE(runner.ts): the host's filtered scan decides which entries it materializes; the
+    // trait default would copy the whole `get_entries()` first (ttsr's correction-loop scan does this).
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        self.active();
+        self.session.for_each_entry_where(keep, visit)
+    }
     fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
         self.active();
         self.session.build_context_messages()
@@ -4830,6 +4840,64 @@ mod stop_session_tests {
         assert_eq!(
             err.message,
             "This session cannot be stopped from an extension"
+        );
+    }
+
+    #[test]
+    fn for_each_entry_where_is_forwarded_to_the_host_session() {
+        // A filtered scan must reach the host's override; the trait default would call `get_entries`,
+        // which this fixture refuses.
+        struct FilteredScanSession {
+            filtered_scans: std::sync::atomic::AtomicUsize,
+        }
+        impl ToolSessionManager for FilteredScanSession {
+            fn session_id(&self) -> &str {
+                "s"
+            }
+            fn session_file(&self) -> Option<&Path> {
+                None
+            }
+        }
+        impl SessionManager for FilteredScanSession {
+            fn get_entries(&self) -> Vec<SessionEntry> {
+                panic!("a filtered scan must not materialize the whole history")
+            }
+            fn get_branch(&self) -> Vec<SessionEntry> {
+                Vec::new()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+            fn for_each_entry_where(
+                &self,
+                _keep: &SessionEntryFilter<'_>,
+                _visit: &mut dyn FnMut(SessionEntry),
+            ) {
+                self.filtered_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let session = Arc::new(FilteredScanSession {
+            filtered_scans: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let manager = ContextSessionManager {
+            session: session.clone(),
+            actions: Arc::new(NoopActions),
+            runtime: ExtensionRuntime::default(),
+            reload: ReloadState::default(),
+            models_reload: ReloadState::<bool>::default(),
+            provider_runner: None,
+            errors: Arc::new(|_| {}),
+        };
+        manager.for_each_entry_where(&|_| true, &mut |_: SessionEntry| {});
+        assert_eq!(
+            session
+                .filtered_scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 }

@@ -56,7 +56,7 @@ pub fn supports_anthropic_cache_warming(model: &Model) -> bool {
 }
 
 static FORCED_TOOL_CHOICE_REJECTING_MODEL_ID: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"^claude-(?:(?:fable|mythos)(?:-|$)|opus-5[.-]5(?:[.-]|$))")
+    RegexBuilder::new(r"^claude-(?:(?:fable|mythos)(?:-|$)|(?:opus|sonnet)-5[.-][56](?:[.-]|$))")
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|e| panic!("{e}"))
@@ -1235,5 +1235,25 @@ mod tests {
             get_bedrock_model_match_candidates("A.B:c", Some("X y")),
             ["a.b:c", "a-b-c", "x y", "x-y"]
         );
+    }
+
+    #[test]
+    fn rejects_forced_tool_choice_for_claude_5_5_and_5_6_opus_and_sonnet_only() {
+        for id in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5.6-20261201",
+        ] {
+            assert!(FORCED_TOOL_CHOICE_REJECTING_MODEL_ID.is_match(id), "{id}");
+        }
+        for id in [
+            "claude-opus-5-4",
+            "claude-sonnet-5-4",
+            "claude-haiku-5-6",
+            "claude-opus-4-6",
+        ] {
+            assert!(!FORCED_TOOL_CHOICE_REJECTING_MODEL_ID.is_match(id), "{id}");
+        }
     }
 }

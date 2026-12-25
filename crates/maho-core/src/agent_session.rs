@@ -2329,6 +2329,20 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
     > {
         Ok(self.registry.stream_simple(model, context, options))
     }
+    fn stream_simple_with_transforms(
+        &self,
+        model: &Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+        transforms: maho_ai::models::ModelsRequestTransforms,
+    ) -> Result<
+        maho_ai::utils::event_stream::AssistantMessageEventStream,
+        maho_ext_api::ExtensionFailure,
+    > {
+        Ok(self
+            .registry
+            .stream_simple_with_transforms(model, context, options, transforms))
+    }
     fn stream(
         &self,
         model: &Model,

@@ -239,6 +239,7 @@ mod tests {
                 ],
                 multi_select: false,
             }],
+            required: false,
         }
     }
 

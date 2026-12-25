@@ -15,6 +15,8 @@ pub fn rejects_sampling_params(model_id: &str) -> bool {
         "opus.5",
         "sonnet-5-5",
         "sonnet-5.5",
+        "sonnet-5-6",
+        "sonnet-5.6",
         "haiku-5-5",
         "haiku-5.5",
     ]
@@ -34,6 +36,8 @@ mod tests {
             "claude-opus-5-5",
             "anthropic/claude-sonnet-5.5",
             "claude-haiku-5-5",
+            "claude-sonnet-5-6",
+            "anthropic/claude-sonnet-5.6",
         ] {
             assert!(rejects_sampling_params(id), "{id}");
         }
