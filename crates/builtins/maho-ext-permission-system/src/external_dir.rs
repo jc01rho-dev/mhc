@@ -1,3 +1,8 @@
+use crate::{
+    external_pattern::stat_identity,
+    path_facts::{canonical_path, is_worker_unavailable},
+    path_identity::{fold_case, opened_names, windows_file_name},
+};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -51,8 +56,14 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
     if input == "~" || input == "$HOME" {
         return format!("{input}/*");
     }
-    let trailing_separator = input.ends_with('/') || input.ends_with('\\');
-    if directory || original.ends_with('/') || original.ends_with('\\') {
+    // In a path rooted at `/` a backslash is part of a name.
+    let separators: &[char] = if input.starts_with('/') {
+        &['/']
+    } else {
+        &['/', '\\']
+    };
+    let trailing_separator = input.ends_with(separators);
+    if directory || original.ends_with(separators) {
         return if trailing_separator {
             format!("{input}*")
         } else {
@@ -63,7 +74,7 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
         return format!("{input}*");
     }
     // `inputPath.replace(/[\\/][^\\/]+$/, "/*")`; a parent that is the filesystem root keeps the input.
-    match input.rfind(['/', '\\']) {
+    match input.rfind(separators) {
         Some(index) if index + 1 < input.len() => {
             let parent = format!("{}/*", &input[..index]);
             let root = crate::external_pattern::root_of(input).replace('\\', "/");
@@ -76,13 +87,16 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
         _ => input.into(),
     }
 }
-/// `path.resolve(cwd, path)`: join and normalize `.`/`..` without touching the filesystem.
+/// `path.resolve(cwd, path)`: join and normalize `.`/`..` without touching the filesystem. The join is the one the tools
+/// make themselves (`resolve_to_cwd`), so on Windows a path rooted without a drive (`/x`, `\x`) is on the drive of `cwd`,
+/// never on the one this process is on.
 pub fn lexical_resolve(cwd: &Path, path: &Path) -> PathBuf {
     let (root, separator, parts) = split_root(&cwd.join(path));
     join_root(&root, separator, &normalize_parts(parts))
 }
 /// The root of `path` exactly as written (`/`, `C:\`, `\\?\C:\`), the separator to join its
-/// components with, and its components split on either separator. A drive-less rooted path keeps
+/// components with, and its components (on Windows split on either separator, elsewhere a backslash is
+/// part of a name). A path that is still without a drive after the join (its folder has none either) keeps
 /// the separator it was written with, so `/Users/x` stays `/Users/x` on Windows.
 fn split_root(path: &Path) -> (String, char, Vec<String>) {
     let text = path.to_string_lossy();
@@ -108,8 +122,9 @@ fn split_root(path: &Path) -> (String, char, Vec<String>) {
     } else {
         std::path::MAIN_SEPARATOR
     };
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     let parts = text[root_len..]
-        .split(['/', '\\'])
+        .split(separators)
         .filter(|part| !part.is_empty())
         .map(str::to_owned)
         .collect();
@@ -205,6 +220,12 @@ fn walk_without_open(absolute: &Path) -> PathBuf {
                 match std::fs::read_link(&candidate) {
                     Ok(link) => {
                         resolved.pop();
+                        // On Windows a rooted target without a drive is on the drive of its link.
+                        let link = if link.has_root() {
+                            Path::new(&root).join(link)
+                        } else {
+                            link
+                        };
                         let (link_root, link_separator, parts) = split_root(&link);
                         if link.has_root() {
                             root = link_root;
@@ -246,11 +267,8 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
         return (folded != base && !folded.starts_with(&prefix)).then_some(target);
     }
     let cwd = resolve_without_open(cwd);
-    let target = resolve_without_open(&if expanded.has_root() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    });
+    // A join keeps an absolute path, and puts a Windows path without a drive on the drive of `cwd`.
+    let target = resolve_without_open(&cwd.join(expanded));
     if target.starts_with(&cwd) {
         return None;
     }
@@ -259,13 +277,12 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
     // compares filesystem identity without opening a directory. Walk through missing descendants to
     // their existing ancestor; never lowercase names, since two differently cased directories can be
     // distinct on a case-sensitive volume (senpi#4351).
-    let Ok(cwd_identity) = crate::external_pattern::stat_identity(&cwd.to_string_lossy()) else {
+    let Ok(cwd_identity) = stat_identity(&cwd.to_string_lossy()) else {
         return Some(target_text);
     };
     let mut ancestor = target.as_path();
     loop {
-        if crate::external_pattern::stat_identity(&ancestor.to_string_lossy())
-            .is_ok_and(|identity| identity == cwd_identity)
+        if stat_identity(&ancestor.to_string_lossy()).is_ok_and(|identity| identity == cwd_identity)
         {
             return None;
         }
@@ -278,25 +295,59 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
 pub fn is_external_path(input: &str, cwd: &Path, home: &Path) -> bool {
     resolve_external_path(input, cwd, home).is_some()
 }
-/// True when `input` resolves to one of mhc's credential files (`auth.json`, `auth.json.lock`) in `agent_dir`,
-/// independent of whether the path is inside the working directory.
+const CREDENTIAL_FILES: [&str; 2] = ["auth.json", "auth.json.lock"];
+/// True when `input` opens one of mhc's credential files (`auth.json`, `auth.json.lock`) in `agent_dir`, under any
+/// name, independent of whether the path is inside the working directory.
 pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path) -> bool {
     let cwd = resolve_without_open(cwd);
-    let expanded = expand_home(input, home);
-    let target = resolve_without_open(&if expanded.has_root() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    });
+    let expanded = opened_names(expand_home(input, home));
+    // A join keeps an absolute path, and puts a Windows path without a drive on the drive of `cwd`.
+    let target = resolve_without_open(&cwd.join(expanded));
     let agent_dir = resolve_without_open(agent_dir);
-    ["auth.json", "auth.json.lock"]
+    CREDENTIAL_FILES
         .iter()
-        .any(|name| target == agent_dir.join(name))
+        .any(|name| is_same_file(&target, &agent_dir.join(name)))
+}
+/// The same file on disk (a hard link, another case), or the same name for one that does not exist yet. A path nothing
+/// can answer for is taken as the credential file.
+fn is_same_file(target: &Path, file: &Path) -> bool {
+    if target == file {
+        return true;
+    }
+    let target_identity = stat_identity(&target.to_string_lossy());
+    let file_identity = stat_identity(&file.to_string_lossy());
+    if let (Ok(target), Ok(file)) = (&target_identity, &file_identity) {
+        return target == file;
+    }
+    if [target_identity.err(), file_identity.err()]
+        .iter()
+        .flatten()
+        .any(is_worker_unavailable)
+    {
+        return true;
+    }
+    let name = |path: &Path| {
+        opened_names(path.to_path_buf())
+            .file_name()
+            .map(|name| fold_case(&name.to_string_lossy()))
+    };
+    if name(target) != name(file) {
+        return false;
+    }
+    match (canonical_path(target), canonical_path(file)) {
+        (Ok(target), Ok(file)) => target.is_same_file(&file),
+        _ => true,
+    }
 }
 pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<String> {
     extract_command_paths(command)
         .into_iter()
-        .filter(|token| is_external_path(token, cwd, home))
+        .filter(|token| {
+            // Git Bash opens `/tmp/x` and `/c/x` as native paths, cmd.exe does not.
+            let native = maho_tools::path_utils::native_shell_path(token);
+            is_external_path(token, cwd, home)
+                || (native != token.as_str() && is_external_path(&native, cwd, home))
+        })
         .collect()
 }
 const NETWORK_URL_SCHEMES: [&str; 12] = [
@@ -477,7 +528,10 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
                 || token.starts_with("..\\")
                 || token.contains('/')
                 || token.contains('\\');
-            let credential_name = index > 0 && (token == "auth.json" || token == "auth.json.lock");
+            let credential_name = index > 0
+                && CREDENTIAL_FILES
+                    .iter()
+                    .any(|name| windows_file_name(&token).eq_ignore_ascii_case(name));
             if index == 0 && !pathlike {
                 return None;
             }

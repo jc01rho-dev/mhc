@@ -231,6 +231,7 @@ impl ExtensionContextActions for TestSession {
         ImageSettings {
             auto_resize: false,
             block_images: false,
+            max_historical_images: None,
         }
     }
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {
@@ -536,7 +537,9 @@ impl Harness {
             .and_then(|handlers| handlers.first())
             .cloned()
             .expect("AgentSettled handler registered");
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         handler(&mut event, context)
             .await
             .expect("AgentSettled handler succeeds");

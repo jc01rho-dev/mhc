@@ -20,6 +20,13 @@ impl Backend for FakeBackend {
         self.capabilities.clone()
     }
 
+    /// Clears a scripted failed canary, as a backend re-arming it would.
+    fn resume_canary(&mut self) {
+        if self.capabilities.stop_reason.as_deref() == Some("skylight-canary-failed") {
+            self.capabilities.stop_reason = None;
+        }
+    }
+
     fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
         self.begin(FakeMethod::Displays)?;
         Ok(self.displays.clone())

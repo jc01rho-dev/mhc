@@ -996,6 +996,8 @@ fn setup_parked_resume(parked_id: &str, hand_back_snapshot: Value) -> ParkedResu
                 minimum_engine: None,
                 chain_count_limit: None,
                 memory_headroom: Some(no_memory),
+                registration_pending: None,
+                wait_for_registration: None,
                 schedule: Some(schedule.schedule()),
                 on_wake: Some(on_wake),
             },

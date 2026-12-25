@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+use tokio::sync::OnceCell;
 
 /// SHA-256 of the exact bytes [`run_checker`] writes to the checker's stdin.
 fn payload_digest(input: &crate::checker::HookInput) -> Option<String> {
@@ -124,31 +125,103 @@ pub fn create_comment_checker_tool_result_handler(runner: CheckerRunner) -> Exte
     })
 }
 
+/// Finds the checker program; it stats files along `PATH`, so it runs on a blocking thread.
+pub type CheckerLookup = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// The session's one checker lookup, shared by the background prefetch and every edit result.
+#[derive(Clone)]
+struct LocatedChecker {
+    lookup: CheckerLookup,
+    found: Arc<OnceCell<Option<PathBuf>>>,
+}
+
+impl LocatedChecker {
+    /// `None` also when a closing runtime cancelled the lookup; that attempt is not cached, so a later call
+    /// looks again.
+    async fn get(&self) -> Option<PathBuf> {
+        self.found
+            .get_or_try_init(|| async {
+                let lookup = Arc::clone(&self.lookup);
+                tokio::task::spawn_blocking(move || lookup())
+                    .await
+                    .map_err(|error| match error.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(cancelled) => cancelled,
+                    })
+            })
+            .await
+            .ok()
+            .cloned()
+            .flatten()
+    }
+
+    /// Starts the lookup in the background unless it already ran; an edit result that needs the
+    /// program meanwhile awaits that same attempt.
+    fn prefetch(&self) {
+        // Outside a runtime nothing starts here; the first edit result then looks it up.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.found.initialized() {
+            return;
+        }
+        let checker = self.clone();
+        drop(runtime.spawn(async move {
+            checker.get().await;
+        }));
+    }
+}
+
+/// Wires the checker to the session: the program is located in the background at session start
+/// (not for `sizes_only` starts) and at each turn start until it ran, once per registration.
+pub fn register_checker(api: &mut ExtensionApi, lookup: CheckerLookup) {
+    let checker = LocatedChecker {
+        lookup,
+        found: Arc::new(OnceCell::new()),
+    };
+    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream looks the program up when an edit
+    // result arrives; here the one lookup starts earlier so the first edit result usually finds it
+    // done. An edit result that arrives first awaits the same attempt.
+    let start_checker = checker.clone();
+    api.on(
+        EventKind::SessionStart,
+        Arc::new(move |event, ctx| {
+            if !matches!(&*event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
+                start_checker.prefetch();
+            }
+            Box::pin(async move {
+                crate::ui::sync_comment_checker_widget(ctx.ui.as_ref());
+                Ok(EventResult::None)
+            })
+        }),
+    );
+    let turn_checker = checker.clone();
+    api.on(
+        EventKind::TurnStart,
+        Arc::new(move |_, _| {
+            turn_checker.prefetch();
+            Box::pin(async { Ok(EventResult::None) })
+        }),
+    );
+    api.on(
+        EventKind::ToolResult,
+        create_comment_checker_tool_result_handler(Arc::new(move |input| {
+            let checker = checker.clone();
+            Box::pin(async move {
+                let binary = checker.get().await;
+                run_checker(&input, binary.as_deref()).await
+            })
+        })),
+    );
+}
+
 pub struct CommentChecker {
     pub source_path: PathBuf,
 }
 impl Extension for CommentChecker {
     fn register(&self, api: &mut ExtensionApi) {
-        api.on(
-            EventKind::SessionStart,
-            Arc::new(|_, ctx| {
-                Box::pin(async move {
-                    crate::ui::sync_comment_checker_widget(ctx.ui.as_ref());
-                    Ok(EventResult::None)
-                })
-            }),
-        );
         let source = self.source_path.clone();
-        api.on(
-            EventKind::ToolResult,
-            create_comment_checker_tool_result_handler(Arc::new(move |input| {
-                let source = source.clone();
-                Box::pin(async move {
-                    let binary = resolve_binary(&source);
-                    run_checker(&input, binary.as_deref()).await
-                })
-            })),
-        );
+        register_checker(api, Arc::new(move || resolve_binary(&source)));
         let source = self.source_path.clone();
         api.register_command("comment-checker", Some("Show comment-checker extension status and setup guidance.".into()), None, Arc::new(move |_, ctx| {
             let available = resolve_binary(&source).is_some();
@@ -159,5 +232,45 @@ impl Extension for CommentChecker {
                 Ok(())
             })
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_a_closing_runtime_cancelled_reads_as_absent_and_is_looked_up_again() {
+        let checker = LocatedChecker {
+            lookup: Arc::new(|| Some(PathBuf::from("/checker"))),
+            found: Arc::new(OnceCell::new()),
+        };
+        let closing = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let closed = closing.handle().clone();
+        drop(closing);
+        // A blocking task spawned on a runtime that shut down ends as cancelled, not as a panic.
+        let (done, finished) = std::sync::mpsc::channel();
+        let probe = checker.clone();
+        std::thread::spawn(move || {
+            let _closed = closed.enter();
+            done.send(futures::executor::block_on(probe.get()))
+                .expect("the test is still waiting");
+        });
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the cancelled lookup resolves"),
+            None
+        );
+        assert!(!checker.found.initialized());
+        let live = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        assert_eq!(
+            live.block_on(checker.get()),
+            Some(PathBuf::from("/checker"))
+        );
     }
 }

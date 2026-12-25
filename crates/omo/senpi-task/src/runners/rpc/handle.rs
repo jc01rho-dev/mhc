@@ -36,6 +36,9 @@ use crate::runners::rpc::turn_outcome::{
     TurnLimitTracker, agent_end_outcome, exit_turn_outcome, extract_assistant_text,
     prompt_failure_outcome,
 };
+use crate::runners::rpc_host::session_wire::{
+    is_session_held_elsewhere_code, is_session_held_elsewhere_message, session_held_elsewhere_error,
+};
 use crate::runners::task_parent_control::{
     TaskParentControlError, TaskParentWire, create_task_parent_control,
 };
@@ -978,6 +981,12 @@ fn is_busy_child_rejection(error: &RpcClientError) -> bool {
 }
 
 fn host_error(error: RpcClientError) -> HostError {
+    if let RpcClientError::Command(command) = &error
+        && (is_session_held_elsewhere_code(command.error_code.as_deref())
+            || is_session_held_elsewhere_message(&command.detail))
+    {
+        return session_held_elsewhere_error(&error.to_string());
+    }
     HostError {
         message: error.to_string(),
     }
@@ -1360,5 +1369,25 @@ impl crate::pause::native_child_pause::NativeRunPause for RpcChildHandle {
             .map_err(|error| {
                 crate::pause::native_child_pause::NativePauseError::Engine(error.to_string())
             })
+    }
+}
+
+#[cfg(test)]
+mod host_error_tests {
+    use super::*;
+    use crate::runners::rpc_host::session_wire::is_session_held_elsewhere;
+
+    #[test]
+    fn a_session_held_command_refusal_keeps_its_type_across_the_wire() {
+        let refused = |code: &str| {
+            host_error(RpcClientError::Command(RpcCommandError::with_refusal(
+                "steer",
+                "the session is in use",
+                &json!({"success": false, "errorCode": code}),
+            )))
+        };
+        assert!(is_session_held_elsewhere(&refused("session_held")));
+        assert!(is_session_held_elsewhere(&refused("session_path_in_use")));
+        assert!(!is_session_held_elsewhere(&refused("unknown_session")));
     }
 }

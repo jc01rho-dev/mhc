@@ -1047,6 +1047,10 @@ pub struct TuiBaseState {
     last_render_at_ms: u64,
     min_render_interval_ms: u64,
     input_render_pending: bool,
+    /// senpi `cancelWriteDrainWait !== undefined` (senpi#9405): write backpressure held the
+    /// requested frame back. It belongs to the frame, so it stays set when the terminal drains
+    /// before anything looks again.
+    render_awaits_write_drain: bool,
     pub cursor_row: usize,
     pub hardware_cursor_row: usize,
     show_hardware_cursor: bool,
@@ -1093,6 +1097,8 @@ pub struct TuiBaseState {
     held_stable_rows: Vec<HeldStableRows>,
     /// senpi `#scrollbackCatchUpPending`: the next render performs one catch-up replay.
     scrollback_catchup_pending: bool,
+    /// senpi `mainScreenKittyCache` (senpi#9404): uploaded Kitty images reusable on replay.
+    main_screen_kitty_cache: crate::main_screen_kitty_cache::MainScreenKittyCache,
 }
 
 /// senpi `setScrollbackReplayHold(true | false | "until-input")` (#2836).
@@ -1111,6 +1117,16 @@ pub enum ScrollbackStale {
     None,
     Live,
     Settled,
+}
+
+/// Where a viewport repaint starts (senpi `renderMuxViewportRepaint`'s `home`).
+#[derive(Clone, Copy)]
+enum RepaintHome {
+    /// Relative to the row the last frame left the cursor on.
+    Relative,
+    /// The top of the screen: a pane that re-wrapped its rows for a new width moved the cursor off
+    /// the row the last frame left it on.
+    Absolute,
 }
 
 #[derive(Clone)]
@@ -1407,6 +1423,7 @@ impl Default for TuiBaseState {
             last_render_at_ms: 0,
             min_render_interval_ms: 16,
             input_render_pending: false,
+            render_awaits_write_drain: false,
             cursor_row: 0,
             hardware_cursor_row: 0,
             show_hardware_cursor: crate::process_env::var("PI_HARDWARE_CURSOR").as_deref()
@@ -1442,6 +1459,8 @@ impl Default for TuiBaseState {
             scrollback_stale: ScrollbackStale::None,
             held_stable_rows: Vec::new(),
             scrollback_catchup_pending: false,
+            main_screen_kitty_cache: crate::main_screen_kitty_cache::MainScreenKittyCache::default(
+            ),
         }
     }
 }
@@ -1952,6 +1971,7 @@ impl TuiBase {
         state.stopped = false;
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
         state.last_cursor_visibility = None;
         state.hardware_cursor_col = None;
     }
@@ -2113,6 +2133,7 @@ impl TuiBase {
             state.held_stable_rows.clear();
             state.render_requested = false;
             state.input_render_pending = false;
+            state.render_awaits_write_drain = false;
             state.render_due_at_ms = None;
         }
         // Clears the probe timer without resolving the latch.
@@ -3063,9 +3084,42 @@ impl TuiBase {
         let mut state = self.state.borrow_mut();
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
         state.render_due_at_ms = None;
         state.last_render_at_ms = now_ms;
         true
+    }
+
+    /// Whether a frame is requested and still waiting to be painted.
+    pub fn render_requested(&self) -> bool {
+        self.state.borrow().render_requested
+    }
+
+    /// senpi#9405: while the terminal refuses output, a due frame is coalesced with every later
+    /// request instead of piling frames up in the terminal queue. The request stays pending and
+    /// the next call after the drain paints only the latest frame.
+    pub fn take_due_render_for_terminal(&mut self, now_ms: u64, terminal: &dyn Terminal) -> bool {
+        if terminal.is_write_backpressured() {
+            let mut state = self.state.borrow_mut();
+            state.render_awaits_write_drain = state.render_requested;
+            return false;
+        }
+        self.take_due_render(now_ms)
+    }
+
+    /// senpi `stop()`'s `hadDeferredBackpressuredFrame` (senpi#9405): a frame backpressure held
+    /// back still goes out before the screen is torn down, whether or not the terminal has
+    /// drained since; the stop sequences then queue behind it. A frame that is only throttled is
+    /// dropped, as in senpi.
+    pub fn take_deferred_render_for_stop(&mut self, now_ms: u64) -> bool {
+        {
+            let mut state = self.state.borrow_mut();
+            if !(state.render_requested && state.render_awaits_write_drain) {
+                return false;
+            }
+            state.render_due_at_ms = Some(now_ms);
+        }
+        self.take_due_render(now_ms)
     }
 
     /// The current throttle interval (16ms unless [`TuiBase::set_max_render_fps`] changed it).
@@ -3127,6 +3181,7 @@ impl TuiBase {
         state.previous_lines_bytes = 0;
         state.previous_raw_lines.clear();
         state.previous_kitty_image_ids.clear();
+        state.main_screen_kitty_cache.clear();
         state.previous_width = 0;
         state.previous_height = 0;
         state.cursor_row = 0;
@@ -3137,6 +3192,7 @@ impl TuiBase {
         state.last_cursor_visibility = None;
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
     }
 
     /// While a reply streams, a frame that changes rows above the viewport would replay the whole
@@ -3208,6 +3264,7 @@ impl TuiBase {
             state.scrollback_stale = ScrollbackStale::Settled;
         }
         state.scrollback_catchup_pending = false;
+        state.main_screen_kitty_cache.clear();
         state.held_stable_rows.clear();
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
@@ -3232,6 +3289,7 @@ impl TuiBase {
             let focus = crate::tmux_focus::consume_tmux_focus_event(&data);
             if focus.event.is_some() {
                 crate::terminal_image::reset_capabilities_cache();
+                self.state.borrow_mut().main_screen_kitty_cache.clear();
                 self.invalidate();
                 self.request_render(true, 0);
                 if focus.data.is_empty() {
@@ -3246,10 +3304,24 @@ impl TuiBase {
         if self.consume_terminal_color_scheme_report(&data) {
             return None;
         }
+        if self.consume_kitty_graphics_probe_response(&data) {
+            return None;
+        }
+        let kitty_error = self
+            .state
+            .borrow_mut()
+            .main_screen_kitty_cache
+            .consume_error_response(&data);
+        if kitty_error.consumed {
+            let stopped = self.state.borrow().stopped;
+            if kitty_error.needs_recovery && !stopped {
+                self.state.borrow_mut().scrollback_catchup_pending = true;
+                self.request_render(false, 0);
+            }
+            return None;
+        }
         self.note_input_for_scrollback_hold(&data);
-        if self.consume_kitty_graphics_probe_response(&data)
-            || self.consume_cell_size_response(&data)
-        {
+        if self.consume_cell_size_response(&data) {
             return None;
         }
         Some(data)
@@ -3887,7 +3959,14 @@ impl TuiBase {
         ids
     }
 
-    fn delete_kitty_images(ids: impl IntoIterator<Item = u32>) -> String {
+    fn delete_kitty_images_in_state(
+        state: &mut TuiBaseState,
+        ids: impl IntoIterator<Item = u32>,
+    ) -> String {
+        let ids: Vec<u32> = ids.into_iter().collect();
+        state
+            .main_screen_kitty_cache
+            .forget_ids(ids.iter().copied());
         let mut buffer = String::new();
         for id in ids {
             buffer.push_str(&delete_kitty_image(id));
@@ -4057,12 +4136,45 @@ impl TuiBase {
             return;
         }
 
+        let preserve_scrollback_on_resize = crate::mux::should_preserve_scrollback_on_resize(
+            preserve_mux_scrollback,
+            crate::native_platform::node_platform(),
+        );
+
         if width_changed {
             self.log_redraw(
                 &format!("terminal width changed ({previous_width} -> {width})"),
                 new_lines.len(),
                 height,
             );
+            // In a multiplexer (or native Windows Terminal, senpi#9402) only the re-wrapped viewport
+            // is repainted: re-emitting every line scrolls a copy of the whole transcript into the
+            // pane's history on each width change (senpi#1704). The pane re-wrapped the screen
+            // itself, so the repaint homes there.
+            if preserve_scrollback_on_resize && previous_width > 0 {
+                if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
+                    terminal,
+                    new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    None,
+                    RepaintHome::Absolute,
+                ) {
+                    self.full_render(
+                        terminal,
+                        new_lines,
+                        raw_lines,
+                        cursor_pos,
+                        width,
+                        height,
+                        true,
+                        !preserve_mux_scrollback,
+                    );
+                }
+                return;
+            }
             self.full_render(
                 terminal,
                 new_lines,
@@ -4085,9 +4197,16 @@ impl TuiBase {
                 new_lines.len(),
                 height,
             );
-            if preserve_mux_scrollback {
+            if preserve_scrollback_on_resize {
                 if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
-                    terminal, new_lines, raw_lines, cursor_pos, width, height, None,
+                    terminal,
+                    new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    None,
+                    RepaintHome::Relative,
                 ) {
                     self.full_render(
                         terminal, new_lines, raw_lines, cursor_pos, width, height, true, false,
@@ -4298,6 +4417,7 @@ impl TuiBase {
                             width,
                             height,
                             Some(viewport_top),
+                            RepaintHome::Relative,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -4369,6 +4489,7 @@ impl TuiBase {
                             width,
                             height,
                             Some(viewport_top),
+                            RepaintHome::Relative,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -4534,21 +4655,24 @@ impl TuiBase {
         (expanded_first, expanded_last)
     }
 
-    fn delete_changed_kitty_images(&self, first_changed: usize, last_changed: usize) -> String {
-        let state = self.state.borrow();
-        if last_changed < first_changed {
-            return String::new();
-        }
+    fn delete_changed_kitty_images(&mut self, first_changed: usize, last_changed: usize) -> String {
         let mut ids = HashSet::new();
-        let max_line = last_changed.min(state.previous_lines.len().saturating_sub(1));
-        for i in first_changed..=max_line {
-            if let Some(line) = state.previous_lines.get(i) {
-                for id in extract_kitty_image_ids(line) {
-                    ids.insert(id);
+        {
+            let state = self.state.borrow();
+            if last_changed < first_changed {
+                return String::new();
+            }
+            let max_line = last_changed.min(state.previous_lines.len().saturating_sub(1));
+            for i in first_changed..=max_line {
+                if let Some(line) = state.previous_lines.get(i) {
+                    for id in extract_kitty_image_ids(line) {
+                        ids.insert(id);
+                    }
                 }
             }
         }
-        Self::delete_kitty_images(ids)
+        let mut state = self.state.borrow_mut();
+        Self::delete_kitty_images_in_state(&mut state, ids)
     }
 
     fn get_viewport_rows(lines: &[String], viewport_top: usize, height: usize) -> Vec<String> {
@@ -4717,7 +4841,16 @@ impl TuiBase {
         self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
         let mut buffer = FRAME_BEGIN.to_string();
         let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
-        buffer += &Self::delete_kitty_images(previous_kitty_ids);
+        let kitty_replay = self
+            .state
+            .borrow_mut()
+            .main_screen_kitty_cache
+            .prepare_scrollback_replay(
+                &new_lines,
+                &previous_kitty_ids,
+                crate::main_screen_kitty_cache::MainScreenKittyCache::allow_placement_reuse(),
+            );
+        buffer += &kitty_replay.deletion_sequence;
         if !self.should_preserve_mux_scrollback()
             && crate::native_platform::node_platform() != "win32"
         {
@@ -4731,13 +4864,17 @@ impl TuiBase {
             buffer += &format!("\x1b[{current_screen_row}A");
         }
 
-        let buffer_length = height.max(new_lines.len());
+        let buffer_length = height.max(kitty_replay.lines.len());
         for row in 0..buffer_length {
             if row > 0 {
                 buffer += "\r\n";
             }
             buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
-            buffer += new_lines.get(row).map(String::as_str).unwrap_or("");
+            buffer += kitty_replay
+                .lines
+                .get(row)
+                .map(String::as_str)
+                .unwrap_or("");
         }
 
         buffer = self.finish_frame(
@@ -4874,6 +5011,7 @@ impl TuiBase {
         width: usize,
         height: usize,
         viewport_top: Option<usize>,
+        home: RepaintHome,
     ) -> Result<(), (Vec<String>, Vec<String>)> {
         let viewport_top = viewport_top.unwrap_or_else(|| new_lines.len().saturating_sub(height));
         let (previous_viewport_top, hardware_cursor_row) = {
@@ -4890,11 +5028,16 @@ impl TuiBase {
         };
 
         let mut buffer = FRAME_BEGIN.to_string();
-        let current_screen_row = hardware_cursor_row
-            .saturating_sub(previous_viewport_top)
-            .min(height.saturating_sub(1));
-        if current_screen_row > 0 {
-            buffer += &format!("\x1b[{current_screen_row}A");
+        match home {
+            RepaintHome::Absolute => buffer += "\x1b[H",
+            RepaintHome::Relative => {
+                let current_screen_row = hardware_cursor_row
+                    .saturating_sub(previous_viewport_top)
+                    .min(height.saturating_sub(1));
+                if current_screen_row > 0 {
+                    buffer += &format!("\x1b[{current_screen_row}A");
+                }
+            }
         }
 
         for row in 0..height {
@@ -5332,7 +5475,10 @@ impl TuiBase {
                 self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
             }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
-            buffer += &Self::delete_kitty_images(previous_kitty_ids);
+            {
+                let mut state = self.state.borrow_mut();
+                buffer += &Self::delete_kitty_images_in_state(&mut state, previous_kitty_ids);
+            }
             buffer += "\x1b[2J\x1b[H";
             if clear_scrollback
                 && !self.should_preserve_mux_scrollback()
@@ -5381,7 +5527,11 @@ impl TuiBase {
         }
         let buffer_length = height.max(new_lines.len());
         state.previous_viewport_top = buffer_length.saturating_sub(height);
-        state.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
+        let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
+        if !kitty_image_ids.is_empty() {
+            state.main_screen_kitty_cache.note_lines(&new_lines);
+        }
+        state.previous_kitty_image_ids = kitty_image_ids;
         Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_width = width as i64;
