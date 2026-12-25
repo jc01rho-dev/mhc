@@ -257,6 +257,7 @@ fn candidate_paths(
 
 fn changed_since(repo: &GitMemoryRepo, from: &str, to: &str) -> Option<Vec<String>> {
     let mut cmd = std::process::Command::new("git");
+    maho_support::clear_repository_env(&mut cmd);
     cmd.args([
         "diff",
         "--name-only",

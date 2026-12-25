@@ -360,6 +360,18 @@ fn infer_grammar_input_property(tool: &Tool) -> Result<String, String> {
     Ok(input_property.to_owned())
 }
 
+/// Returns true for a tool that asks for strict JSON-schema sampling only when possible (`strict: "prefer"`).
+pub fn prefers_json_schema_strict_sampling(tool: &Tool) -> bool {
+    matches!(
+        tool.constrained_sampling.as_ref(),
+        Some(ConstrainedSampling::Config(
+            ConstrainedSamplingConfig::JsonSchema {
+                strict: JsonSchemaStrictness::Prefer
+            }
+        ))
+    )
+}
+
 pub fn resolve_json_schema_strict_sampling(
     tool: &Tool,
     supports_strict_mode: bool,

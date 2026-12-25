@@ -41,10 +41,11 @@ pub use errors::{AgentLimitReached, LifecycleError, ResidentSummary};
 pub use host_session::{
     DEFAULT_HOST_SESSION_RETRY_POLICY, HostDrainingHold, HostEndpointEnsure, HostEndpointNotice,
     HostEndpointPort, HostGenerationView, HostSessionCancelPort, HostSessionCancelSink,
-    HostSessionEnd, HostSessionEndVia, HostSessionLiveness, HostSessionProbe,
-    HostSessionProbePorts, HostSessionRetryPolicy, NoHostEndpoint, canonical_session_path,
-    create_host_session_probe, default_host_session_retry_policy, host_session_identity,
-    host_session_resume_path, is_host_session_record, read_host_draining_hold,
+    HostSessionEnd, HostSessionEndVia, HostSessionLiveness, HostSessionLivenessReport,
+    HostSessionProbe, HostSessionProbePorts, HostSessionRetryPolicy, LiveSessionListing,
+    NoHostEndpoint, canonical_session_path, create_host_session_probe,
+    default_host_session_retry_policy, host_session_identity, host_session_resume_path,
+    is_host_session_record, read_host_draining_hold,
 };
 pub use host_session_close::{
     HostSessionCloseError, HostSessionCloseOutcome, HostSessionCloseRequest, HostSessionCloser,

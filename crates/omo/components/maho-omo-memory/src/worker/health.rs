@@ -1,5 +1,9 @@
 use memory_core::reflection::machine::ReflectionOutcome;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 pub const REFLECTION_HEALTH_STALE_MS: i64 = 7 * 24 * 60 * 60_000;
 #[derive(Clone, Debug)]
@@ -37,6 +41,7 @@ pub struct ReflectionHealth {
     pub recent_failure_fingerprints: Vec<String>,
     pub streak_since_iso: Option<String>,
 }
+#[derive(Clone)]
 struct HealthRecord {
     run_id: Option<String>,
     outcome: ReflectionOutcome,
@@ -97,21 +102,122 @@ pub fn reflection_failure_fingerprint(reason: Option<&str>, detail: Option<&str>
     );
     format!("{}:{excerpt}", reason.unwrap_or("failed"))
 }
-pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) -> ReflectionHealth {
-    let Ok(names) = std::fs::read_dir(completions_dir) else {
-        return ReflectionHealth::default();
+#[cfg(test)]
+thread_local! {
+    static FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_file_read() {
+    #[cfg(test)]
+    FILE_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
+/// The stat that identifies one version of a completion file. Writers replace the file, which changes it.
+#[derive(Clone, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+#[derive(Clone)]
+struct CachedRecord {
+    version: FileVersion,
+    record: Arc<HealthRecord>,
+}
+
+/// Parsed records per completions directory, by file name. Retention keeps 30 days of them and every answer reads
+/// them, so a file is parsed again only when it is new or its stat changed.
+static RECORDS_BY_DIR: Mutex<BTreeMap<PathBuf, BTreeMap<String, CachedRecord>>> =
+    Mutex::new(BTreeMap::new());
+
+fn file_version(path: &Path) -> Option<FileVersion> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (ino, ctime) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.ino(), (metadata.ctime(), metadata.ctime_nsec()))
     };
-    let mut records: Vec<HealthRecord> = names
+    Some(FileVersion {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime,
+    })
+}
+
+/// Every readable completion record in `completions_dir`, unordered; none when the directory cannot be listed.
+fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
+    let cache = || {
+        RECORDS_BY_DIR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let Ok(entries) = std::fs::read_dir(completions_dir) else {
+        cache().remove(completions_dir);
+        return Vec::new();
+    };
+    let paths: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
                 .is_some_and(|extension| extension == "json")
         })
-        .filter_map(|entry| std::fs::read(entry.path()).ok())
-        .filter_map(|bytes| read_health_record(&bytes))
+        .filter_map(|path| Some((path.file_name()?.to_string_lossy().into_owned(), path)))
         .collect();
+    let known = cache().get(completions_dir).cloned().unwrap_or_default();
+    let mut current = BTreeMap::new();
+    let mut read_any = false;
+    for (name, path) in paths {
+        // The stat is taken before the read: a record replaced in between is kept under the old version and read again.
+        let Some(version) = file_version(&path) else {
+            continue;
+        };
+        if let Some(cached) = known.get(&name).filter(|cached| cached.version == version) {
+            current.insert(name, cached.clone());
+            continue;
+        }
+        read_any = true;
+        note_file_read();
+        // A record that could not be read is not kept, so a transient read error does not hide it for good.
+        if let Some(record) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| read_health_record(&bytes))
+        {
+            let record = Arc::new(record);
+            current.insert(name, CachedRecord { version, record });
+        }
+    }
+    let records: Vec<Arc<HealthRecord>> = current
+        .values()
+        .map(|cached| cached.record.clone())
+        .collect();
+    if current.is_empty() {
+        cache().remove(completions_dir);
+    } else if read_any || current.len() != known.len() {
+        cache().insert(completions_dir.to_path_buf(), current);
+    }
+    records
+}
+
+/// The `finishedAt` of the newest `merged` completion, read through the same cache.
+pub fn last_merged_finished_at(completions_dir: &Path) -> Option<String> {
+    cached_records(completions_dir)
+        .into_iter()
+        .filter(|record| record.outcome == ReflectionOutcome::Merged)
+        .filter_map(|record| Some((timestamp(&record.finished_at)?, record.finished_at.clone())))
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, finished_at)| finished_at)
+}
+
+pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) -> ReflectionHealth {
+    let mut records = cached_records(completions_dir);
     records.sort_by(|left, right| {
         match (timestamp(&right.finished_at), timestamp(&left.finished_at)) {
             (Some(right), Some(left)) => right.cmp(&left),
@@ -142,6 +248,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
     }
     let failures: Vec<&HealthRecord> = records
         .iter()
+        .map(Arc::as_ref)
         .take_while(|record| !is_success(record))
         .filter(|record| record.outcome == ReflectionOutcome::Failed)
         .collect();
@@ -183,6 +290,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
     {
         let all_dropped: Vec<&HealthRecord> = records
             .iter()
+            .map(Arc::as_ref)
             .take_while(|record| is_all_dropped(record))
             .collect();
         health.all_dropped_streak = all_dropped.len();
@@ -348,6 +456,89 @@ mod tests {
         let health = read_reflection_health(root.path(), 100, 0);
         assert_eq!(health.streak, 0);
         assert_eq!(health.last_outcome.unwrap().run_id, "new");
+    }
+    #[test]
+    fn unchanged_records_are_not_read_again_on_each_answer() {
+        let root = tempfile::tempdir().unwrap();
+        for hour in 0..5 {
+            write(
+                root.path(),
+                &format!("run-{hour}"),
+                &format!("2026-08-12T0{hour}:00:00.000Z"),
+                "merged",
+                "",
+                false,
+            );
+        }
+        let reads = || FILE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        read_reflection_health(root.path(), 100, 0);
+        assert_eq!(
+            reads() - before,
+            5,
+            "the first answer parses each record once"
+        );
+        let before = reads();
+        let health = read_reflection_health(root.path(), 100, 0);
+        assert_eq!(reads(), before, "a later answer reads no completion record");
+        assert_eq!(health.counts.merged, 5);
+        // A record that a writer replaces is read again, once, and the new content is what counts.
+        write(
+            root.path(),
+            "replacement",
+            "2026-08-12T09:00:00.000Z",
+            "failed",
+            "boom",
+            false,
+        );
+        std::fs::rename(
+            root.path().join("replacement.json"),
+            root.path().join("run-0.json"),
+        )
+        .unwrap();
+        let before = reads();
+        let health = read_reflection_health(root.path(), 100, 0);
+        assert_eq!(reads() - before, 1);
+        assert_eq!(health.counts.failed, 1);
+        assert_eq!(health.counts.merged, 4);
+    }
+    #[test]
+    fn the_newest_merge_is_answered_from_the_same_cache_and_deleted_records_leave_it() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, finished, outcome) in [
+            ("old-merge", "2026-08-12T01:00:00.000Z", "merged"),
+            ("new-merge", "2026-08-12T02:00:00.000Z", "merged"),
+            ("newer-failure", "2026-08-12T03:00:00.000Z", "failed"),
+        ] {
+            write(root.path(), id, finished, outcome, "", false);
+        }
+        read_reflection_health(root.path(), 100, 0);
+        let reads = || FILE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        assert_eq!(
+            last_merged_finished_at(root.path()).as_deref(),
+            Some("2026-08-12T02:00:00.000Z")
+        );
+        std::fs::remove_file(root.path().join("new-merge.json")).unwrap();
+        assert_eq!(
+            last_merged_finished_at(root.path()).as_deref(),
+            Some("2026-08-12T01:00:00.000Z")
+        );
+        assert_eq!(read_reflection_health(root.path(), 100, 0).counts.merged, 1);
+        assert_eq!(reads(), before, "nothing unchanged is read again");
+        let cached = || {
+            RECORDS_BY_DIR
+                .lock()
+                .unwrap()
+                .get(root.path())
+                .map(BTreeMap::len)
+        };
+        assert_eq!(cached(), Some(2));
+        for id in ["old-merge", "newer-failure"] {
+            std::fs::remove_file(root.path().join(format!("{id}.json"))).unwrap();
+        }
+        assert_eq!(last_merged_finished_at(root.path()), None);
+        assert_eq!(cached(), None);
     }
     #[test]
     fn missing_directory_zeroes_health() {
