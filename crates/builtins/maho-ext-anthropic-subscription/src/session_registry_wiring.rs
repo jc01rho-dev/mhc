@@ -107,7 +107,7 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         }
                         closed.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
-                    ExtensionEvent::AgentSettled if ctx.session_manager.is_spawned_child() => {
+                    ExtensionEvent::AgentSettled { .. } if ctx.session_manager.is_spawned_child() => {
                         // A task/delegate child is done once its run settles, so its resident process must not sit out
                         // the 30-minute TTL meant for interactive sessions (senpi#5689). The binding stays, so a
                         // revived child reattaches with resume instead of flattening.

@@ -7,4 +7,7 @@ pub mod cli;
 pub mod core;
 mod index;
 pub mod ui;
-pub use index::{CheckerRunner, CommentChecker, create_comment_checker_tool_result_handler};
+pub use index::{
+    CheckerLookup, CheckerRunner, CommentChecker, create_comment_checker_tool_result_handler,
+    register_checker,
+};

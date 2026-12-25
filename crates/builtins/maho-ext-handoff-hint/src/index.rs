@@ -275,7 +275,7 @@ impl State {
                 true
             }
             ExtensionEvent::AgentEnd { .. }
-            | ExtensionEvent::AgentSettled
+            | ExtensionEvent::AgentSettled { .. }
             | ExtensionEvent::ModelSelect(_) => self.lifetime == Lifetime::Live,
             _ => true,
         }
@@ -680,7 +680,7 @@ impl Extension for HandoffHint {
                             state.ctx = Some(ctx.clone());
                             state.last_request_at_ms = Some((shared.deps.now)());
                         }
-                        ExtensionEvent::AgentSettled => {
+                        ExtensionEvent::AgentSettled { .. } => {
                             lock(&shared.state).ctx = Some(ctx.clone());
                             arm(&shared);
                         }
@@ -774,16 +774,24 @@ mod tests {
 
         let mut reloading = State::default();
         assert!(reloading.admits(&start(SessionReason::Startup)));
-        assert!(reloading.admits(&ExtensionEvent::AgentSettled));
+        assert!(reloading.admits(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None
+        }));
         assert!(reloading.admits(&shutdown(SessionReason::Reload)));
-        assert!(!reloading.admits(&ExtensionEvent::AgentSettled));
+        assert!(!reloading.admits(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None
+        }));
         assert!(!reloading.admits(&start(SessionReason::New)));
         assert!(reloading.admits(&start(SessionReason::Reload)));
-        assert!(reloading.admits(&ExtensionEvent::AgentSettled));
+        assert!(reloading.admits(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None
+        }));
 
         let mut closed = State::default();
         assert!(closed.admits(&shutdown(SessionReason::Quit)));
-        assert!(!closed.admits(&ExtensionEvent::AgentSettled));
+        assert!(!closed.admits(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None
+        }));
         assert!(!closed.admits(&start(SessionReason::Reload)));
     }
 
@@ -907,7 +915,9 @@ mod tests {
         assert_eq!(second, branch.uncached());
         assert_eq!(branch.reads(), 1);
 
-        state.forget_first_reply_on(&ExtensionEvent::AgentSettled);
+        state.forget_first_reply_on(&ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        });
         assert_eq!(
             first_reply_tokens(&mut state.first_reply, &branch),
             Some(60)

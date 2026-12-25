@@ -14,6 +14,7 @@ use crate::rpc::{Connection, read_frame, write_frame};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +39,7 @@ pub const BINARY_NAME: &str = "mhc-lsp";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
 
 /// Banner printed once the socket accepts connections.
 pub fn ready_banner(socket: &Path) -> String {
@@ -621,8 +623,55 @@ fn reap(registry: &Registry, options: &DaemonOptions) -> bool {
     quiet && now.duration_since(last) > options.daemon_idle
 }
 
-/// Binds `socket` (replacing a stale socket file, refusing when a daemon already answers) and
-/// serves links until idle. Calls `on_ready` once listening.
+fn already_served() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "an mhc-lsp daemon already serves this socket",
+    )
+}
+
+/// Makes the caller the only owner of `socket` through an OS advisory lock on `<socket>.lock`.
+/// A daemon keeps the returned file for as long as it serves, so only the owner replaces or removes
+/// the socket file, and the kernel releases the lock when the owner dies. The lock file is never
+/// removed: a starter that opened it before an unlink would lock a file nobody else sees.
+///
+/// While another process holds the lock, a daemon that answers ends the wait (`AddrInUse`); one
+/// that is still starting or stopping is waited for at most `wait` (`TimedOut`).
+async fn own_socket(socket: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    let acquired = async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            if ping(socket).await {
+                return Err(already_served());
+            }
+            tokio::time::sleep(LOCK_RETRY).await;
+        }
+    };
+    tokio::time::timeout(wait, acquired).await.map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("another mhc-lsp process still holds {}", path.display()),
+        )
+    })??;
+    Ok(file)
+}
+
+/// Binds `socket` and serves links until idle. Calls `on_ready` once listening. A stale socket
+/// file is replaced; a socket that a daemon still listens on is refused (`AddrInUse`).
 pub async fn serve(
     socket: &Path,
     options: DaemonOptions,
@@ -633,14 +682,17 @@ pub async fn serve(
         use std::os::unix::fs::PermissionsExt;
         let _restricted = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    if socket.exists() {
-        if ping(socket).await {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "an mhc-lsp daemon already serves this socket",
-            ));
+    // Held until this function returns, so it also covers the removal of the socket on exit.
+    let _ownership = own_socket(socket, READY_TIMEOUT).await?;
+    // A daemon from before the lock may still listen, answering or not: only a refused connection
+    // proves the file stale.
+    match UnixStream::connect(socket).await {
+        Ok(_) => return Err(already_served()),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(socket)?;
         }
-        std::fs::remove_file(socket)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(socket)?;
     on_ready();
@@ -728,5 +780,104 @@ mod tests {
             socket_from_args(&["--socket=/y.sock".into()]),
             PathBuf::from("/y.sock")
         );
+    }
+
+    /// The socket file a dead daemon leaves: nothing listens on it.
+    fn stale_socket(dir: &Path) -> PathBuf {
+        let socket = dir.join("lsp.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("stale socket"));
+        socket
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_starters_replace_a_stale_socket_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let socket = stale_socket(root.path());
+        let (ready, mut readiness) = mpsc::unbounded_channel();
+        let mut starters = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let (socket, ready) = (socket.clone(), ready.clone());
+            starters.spawn(async move {
+                serve(&socket, DaemonOptions::default(), move || {
+                    let _sent = ready.send(());
+                })
+                .await
+            });
+        }
+
+        for _ in 0..3 {
+            let loser = tokio::time::timeout(Duration::from_secs(10), starters.join_next())
+                .await
+                .expect("a loser gives up")
+                .expect("a starter")
+                .expect("join");
+            assert_eq!(
+                loser.expect_err("second owner").kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+        }
+
+        readiness.try_recv().expect("the winner listens");
+        assert!(readiness.try_recv().is_err(), "only one starter binds");
+        assert!(ping(&socket).await);
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_never_answers_keeps_its_socket() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let socket = root.path().join("lsp.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("listener");
+        let inode = std::fs::metadata(&socket).expect("socket").ino();
+
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve(&socket, DaemonOptions::default(), || {}),
+        )
+        .await
+        .expect("no handshake is awaited")
+        .expect_err("a live socket");
+
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::metadata(&socket).expect("socket").ino(), inode);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_owner_is_bounded_and_leaves_its_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let socket = stale_socket(root.path());
+        let lock_file = root.path().join("lsp.sock.lock");
+        let holder = std::fs::File::create(&lock_file).expect("lock file");
+        holder.try_lock().expect("held");
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            own_socket(&socket, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the wait ends")
+        .expect_err("held elsewhere");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(socket.exists() && lock_file.exists());
+    }
+
+    #[tokio::test]
+    async fn an_idle_daemon_removes_its_socket_and_keeps_the_lock_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let socket = root.path().join("lsp.sock");
+        let options = DaemonOptions {
+            server_idle: Duration::ZERO,
+            daemon_idle: Duration::ZERO,
+            reap_interval: Duration::from_millis(10),
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), serve(&socket, options, || {}))
+            .await
+            .expect("idle exit")
+            .expect("serve");
+
+        assert!(!socket.exists());
+        assert!(root.path().join("lsp.sock.lock").exists());
     }
 }
