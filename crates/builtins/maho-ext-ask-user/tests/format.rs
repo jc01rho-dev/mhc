@@ -1,6 +1,11 @@
-use maho_ext_api::{Question, QuestionAnswer, QuestionResponse, QuestionStatus};
+use maho_ext_api::{
+    Question, QuestionAnswer, QuestionResolvedBy, QuestionResponse, QuestionStatus,
+};
 use maho_ext_ask_user::{
-    format::{format_required_no_answer, format_result_details, parse_ask_user_answer_frame},
+    format::{
+        format_required_no_answer, format_result_details, format_result_text, format_user_message,
+        parse_ask_user_answer_frame,
+    },
     schema::AskUserVariant,
 };
 use serde_json::json;
@@ -123,7 +128,7 @@ fn partial_answers_delivered_only_for_user_or_ui_failure_cancel() {
     // Lifecycle cancel (no cancel_origin) stays silent
     assert!(!maho_ext_api::shows_partial_answers(&response));
     assert_eq!(
-        maho_ext_ask_user::format::format_result_text(&response, &[]),
+        maho_ext_ask_user::format::format_result_text(&response, &[], false),
         "The user dismissed the question."
     );
 
@@ -141,7 +146,218 @@ fn partial_answers_delivered_only_for_user_or_ui_failure_cancel() {
         options: vec![],
         multi_select: false,
     }];
-    let text = maho_ext_ask_user::format::format_result_text(&response, &questions);
+    let text = maho_ext_ask_user::format::format_result_text(&response, &questions, false);
     assert!(text.contains(maho_ext_api::CANCELLED_BY_USER));
     assert!(text.contains("Choice: A"));
+}
+
+// senpi#2966 / senpi#6283: a required multi-question call answered only in part refuses the gated action,
+// names the unanswered question, and keeps a comment that came with the answer.
+fn gate_questions() -> Vec<Question> {
+    let question = |id: &str, header: &str, question: &str| Question {
+        id: id.into(),
+        header: header.into(),
+        question: question.into(),
+        options: vec![
+            maho_ext_api::QuestionOption {
+                label: "Yes".into(),
+                description: None,
+            },
+            maho_ext_api::QuestionOption {
+                label: "No".into(),
+                description: None,
+            },
+        ],
+        multi_select: false,
+    };
+    vec![
+        question("q1", "Approve", "Write the plan now?"),
+        question("q2", "Deploy", "Deploy it now?"),
+    ]
+}
+fn answered(label: &str) -> QuestionAnswer {
+    QuestionAnswer {
+        selected: vec![label.into()],
+        text: None,
+    }
+}
+fn response(
+    status: QuestionStatus,
+    answers: BTreeMap<String, QuestionAnswer>,
+    comment: Option<&str>,
+    unanswered: &[&str],
+    resolved_by: Option<QuestionResolvedBy>,
+) -> QuestionResponse {
+    QuestionResponse {
+        status,
+        answers,
+        comment: comment.map(str::to_owned),
+        unanswered: unanswered.iter().map(|id| (*id).to_owned()).collect(),
+        auto_resolved_after_ms: None,
+        cancel_origin: None,
+        resolved_by,
+    }
+}
+fn partial_answered() -> QuestionResponse {
+    response(
+        QuestionStatus::Answered,
+        BTreeMap::from([("q2".to_owned(), answered("Yes"))]),
+        None,
+        &["q1"],
+        None,
+    )
+}
+fn partial_comment() -> QuestionResponse {
+    response(
+        QuestionStatus::CommentSubmitted,
+        BTreeMap::from([("q2".to_owned(), answered("Yes"))]),
+        Some("go ahead with the second one"),
+        &["q1"],
+        None,
+    )
+}
+fn comment_only() -> QuestionResponse {
+    response(
+        QuestionStatus::CommentSubmitted,
+        BTreeMap::new(),
+        Some("hold on, checking with the team"),
+        &["q1"],
+        None,
+    )
+}
+fn renderings(response: QuestionResponse, required: bool) -> [String; 2] {
+    let questions = gate_questions();
+    [
+        format_result_text(&response, &questions, required),
+        format_user_message(&response, "req-1", &questions, required),
+    ]
+}
+#[test]
+fn a_required_call_with_an_unanswered_question_gates_its_partial_answer() {
+    for (label, response) in [
+        ("answered", partial_answered()),
+        ("comment-submitted", partial_comment()),
+    ] {
+        for rendered in renderings(response, true) {
+            assert!(
+                rendered.contains("do not take the action it gates"),
+                "{label}: {rendered}"
+            );
+            assert!(rendered.contains("Approve"), "{label}: {rendered}");
+            assert!(
+                !rendered.to_lowercase().contains("best judgment"),
+                "{label}: {rendered}"
+            );
+            assert!(
+                !rendered.to_lowercase().contains("continue the work"),
+                "{label}: {rendered}"
+            );
+        }
+    }
+}
+#[test]
+fn a_fully_answered_required_call_is_unchanged() {
+    let response = response(
+        QuestionStatus::Answered,
+        BTreeMap::from([
+            ("q1".to_owned(), answered("Yes")),
+            ("q2".to_owned(), answered("No")),
+        ]),
+        None,
+        &[],
+        None,
+    );
+    for rendered in renderings(response, true) {
+        assert!(rendered.contains("Approve: Yes"), "{rendered}");
+        assert!(rendered.contains("Deploy: No"), "{rendered}");
+        assert!(
+            !rendered.contains("do not take the action it gates"),
+            "{rendered}"
+        );
+    }
+}
+#[test]
+fn a_partial_answer_that_is_not_required_keeps_its_text() {
+    let questions = gate_questions();
+    assert_eq!(
+        format_result_text(&partial_answered(), &questions, false),
+        "Deploy: Yes\nUnanswered: Approve"
+    );
+    assert_eq!(
+        format_result_text(&partial_comment(), &questions, false),
+        "The user responded: go ahead with the second one\nDeploy: Yes\nUnanswered: Approve"
+    );
+}
+#[test]
+fn a_comment_only_reply_to_a_required_call_stays_gated_with_its_comment() {
+    for rendered in renderings(comment_only(), true) {
+        assert!(
+            rendered.contains("The user left a comment without answering the question."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("do not take the action it gates"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("The user answered only part of the question."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("No answer:"), "{rendered}");
+        assert!(
+            !rendered.to_lowercase().contains("best judgment"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("hold on, checking with the team"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Unanswered: Approve"), "{rendered}");
+    }
+}
+#[test]
+fn a_comment_on_a_partial_required_answer_survives() {
+    for rendered in renderings(partial_comment(), true) {
+        assert!(
+            rendered.contains("The user answered only part of the question."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("until it is answered"), "{rendered}");
+        assert!(!rendered.contains("No answer:"), "{rendered}");
+        assert!(
+            rendered.contains("The user responded: go ahead with the second one"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Deploy: Yes"), "{rendered}");
+        assert!(rendered.contains("Unanswered: Approve"), "{rendered}");
+    }
+}
+#[test]
+fn a_partial_gate_ends_with_its_own_line_not_no_answer() {
+    for rendered in renderings(partial_answered(), true) {
+        assert!(rendered.contains("until it is answered"), "{rendered}");
+        assert!(!rendered.contains("No answer:"), "{rendered}");
+    }
+}
+#[test]
+fn a_typed_message_never_gates_a_required_call() {
+    // senpi#3774: a typed message answers the whole question even though the offered options stay unanswered.
+    let typed = response(
+        QuestionStatus::CommentSubmitted,
+        BTreeMap::new(),
+        Some("ship it"),
+        &["q1", "q2"],
+        Some(QuestionResolvedBy::TypedMessage),
+    );
+    for rendered in renderings(typed, true) {
+        assert!(
+            rendered.contains("The user answered with a message: ship it"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Unanswered:"), "{rendered}");
+        assert!(
+            !rendered.contains("do not take the action it gates"),
+            "{rendered}"
+        );
+    }
 }

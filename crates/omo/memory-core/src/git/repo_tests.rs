@@ -407,7 +407,11 @@ fn line_ending_repair_restores_only_index_equivalent_copies() {
     repo.config_set("core.autocrlf", "true").unwrap();
     fs::write(repo.dir.join("one.md"), "one\r\ntwo\r\n").unwrap();
     fs::write(repo.dir.join("edited.md"), "real edit\r\n").unwrap();
+    // Another writer's temporary file: a restore must neither overwrite nor rename it.
+    let foreign = repo.dir.join("one.md.omo-eol.tmp");
+    fs::write(&foreign, "theirs").unwrap();
     repo.init(None).unwrap();
+    assert_eq!(fs::read(&foreign).unwrap(), b"theirs");
     assert_eq!(fs::read(repo.dir.join("one.md")).unwrap(), b"one\ntwo\n");
     assert_eq!(
         fs::read(repo.dir.join("edited.md")).unwrap(),
@@ -417,6 +421,47 @@ fn line_ending_repair_restores_only_index_equivalent_copies() {
         repo.config_get("core.autocrlf").unwrap().as_deref(),
         Some("false")
     );
+}
+
+#[test]
+fn memory_git_ignores_an_inherited_repository_and_pins_line_endings() {
+    const STORE: &str = "MAHO_TEST_INHERITED_GIT_STORE";
+    let author = GitCommitAuthor {
+        agent_id: "agent-one".into(),
+        author_name: "Author".into(),
+        author_email: None,
+    };
+    if let Some(dir) = std::env::var_os(STORE) {
+        let repo = GitMemoryRepo::open(std::path::PathBuf::from(dir), "agent-one").unwrap();
+        repo.init(None).unwrap();
+        fs::write(repo.dir.join("one.md"), "one\n").unwrap();
+        repo.commit_write(&["one.md"], "note", &author).unwrap();
+        // The file itself: the pin has to be persisted, whatever memory git passes with `-c`.
+        let config = fs::read_to_string(repo.dir.join(".git/config")).unwrap();
+        assert!(config.contains("eol = lf"), "{config}");
+        return;
+    }
+    // The inherited variables are set on a child process: this process's environment is shared.
+    let (_temp, decoy) = create_repo();
+    decoy.init(None).unwrap();
+    let before = decoy.head().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path().join("repo");
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "git::repo_tests::memory_git_ignores_an_inherited_repository_and_pins_line_endings",
+        ])
+        .env(STORE, &dir)
+        .env("GIT_DIR", decoy.dir.join(".git"))
+        .env("GIT_INDEX_FILE", decoy.dir.join(".git/index"))
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(decoy.head().unwrap(), before);
+    assert!(dir.join(".git").is_dir());
 }
 
 #[test]

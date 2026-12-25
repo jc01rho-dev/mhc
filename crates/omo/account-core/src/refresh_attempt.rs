@@ -17,6 +17,9 @@ use crate::recovery_clock::{MAX_SAFE_INTEGER, RecoveryClockReading};
 /// `requestApi` allows 30 seconds for transport; another 5 seconds are reserved for
 /// arrival/clock error.
 pub const REFRESH_SEND_BUDGET_MS: i64 = 60_000 - 30_000 - 5_000;
+/// A lookup never rotates: its shorter transport bound leaves time after a full rotation timeout.
+pub const LOOKUP_TIMEOUT_MS: i64 = 10_000;
+pub const LOOKUP_BUDGET_MS: i64 = 60_000 - LOOKUP_TIMEOUT_MS - 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +93,21 @@ pub fn new_refresh_attempt(
     }
 }
 
+fn within_budget(
+    current: &RecoveryClockReading,
+    first_send: &RecoveryClockReading,
+    budget: i64,
+) -> bool {
+    let wall_elapsed = (current.wall_time_ms - first_send.wall_time_ms) as f64;
+    let continuous_elapsed = current.continuous_time_ms - first_send.continuous_time_ms;
+    // The continuous clock is the authority (desktop#8613) and a wall step forward never ends
+    // recovery by itself, but a wall clock that went backwards cannot be proof of elapsed time:
+    // within one boot wall time is monotonic, so a rollback fails closed.
+    continuous_elapsed >= 0.0
+        && wall_elapsed >= 0.0
+        && wall_elapsed.max(continuous_elapsed) < budget as f64
+}
+
 /// The journaled attempt when it may still be resent under the same idempotency key: same
 /// origin, owner (generation included) and token, same boot, an untampered deadline, and still
 /// inside the send budget. Within one boot the continuous clock is the authority (desktop#8613):
@@ -117,16 +135,52 @@ pub fn eligible_attempt(
     {
         return None;
     }
-    let wall_elapsed = (current.wall_time_ms - attempt.first_send.wall_time_ms) as f64;
-    let continuous_elapsed = current.continuous_time_ms - attempt.first_send.continuous_time_ms;
-    // The continuous clock is the authority (desktop#8613) and a wall step forward never ends
-    // recovery by itself, but a wall clock that went backwards cannot be proof of elapsed time:
-    // within one boot wall time is monotonic, so a rollback fails closed.
-    if continuous_elapsed < 0.0 || wall_elapsed < 0.0 {
-        return None;
-    }
-    if wall_elapsed.max(continuous_elapsed) >= REFRESH_SEND_BUDGET_MS as f64 {
+    if !within_budget(current, &attempt.first_send, REFRESH_SEND_BUDGET_MS) {
         return None;
     }
     Some(attempt)
+}
+
+/// The writer-protocol-1 journal of a credential that has a device but no owner yet.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyAttempt {
+    writer_protocol: u8,
+    state: RefreshAttemptState,
+    device_id: String,
+    origin: String,
+    refresh_token_hash: String,
+    idempotency_key: String,
+    first_send: RecoveryClockReading,
+    deadline: i64,
+}
+
+/// Whether a journaled writer-protocol-1 attempt may still be looked up.
+pub fn eligible_legacy_attempt(
+    raw: &serde_json::Value,
+    origin: &str,
+    device_id: &str,
+    token: &str,
+    reading: Option<&RecoveryClockReading>,
+) -> bool {
+    let Ok(attempt) = serde_json::from_value::<LegacyAttempt>(raw.clone()) else {
+        return false;
+    };
+    let Some(current) = reading.filter(|r| r.is_valid()) else {
+        return false;
+    };
+    attempt.writer_protocol == 1
+        && attempt.state == RefreshAttemptState::SentUnknown
+        && attempt.device_id == device_id
+        && attempt.idempotency_key.len() == 43
+        && attempt
+            .idempotency_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        && attempt.first_send.is_valid()
+        && attempt.origin == origin
+        && attempt.refresh_token_hash == refresh_token_hash(token)
+        && attempt.first_send.boot_id == current.boot_id
+        && attempt.deadline == attempt.first_send.wall_time_ms + LOOKUP_BUDGET_MS
+        && within_budget(current, &attempt.first_send, LOOKUP_BUDGET_MS)
 }

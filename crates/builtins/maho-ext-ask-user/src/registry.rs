@@ -131,6 +131,7 @@ mod tests {
                     questions: vec![],
                     wait_for_answer: false,
                     timeout_ms: 100,
+                    required: false,
                 },
                 completion,
                 cancel: Arc::new(|_, _, _| {}),
