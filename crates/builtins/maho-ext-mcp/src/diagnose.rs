@@ -6,6 +6,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -158,6 +159,12 @@ async fn kill_tree(child: &mut Child) {
         tokio::time::timeout(Duration::from_secs(1), child.wait()),
     );
 }
+/// The `PATH` the program was looked up on, under whichever case Windows has it.
+fn searched_path(env: &BTreeMap<String, OsString>, windows: bool) -> String {
+    env.iter()
+        .find(|(key, _)| *key == "PATH" || (windows && key.eq_ignore_ascii_case("PATH")))
+        .map_or_else(String::new, |(_, path)| path.to_string_lossy().into_owned())
+}
 pub async fn diagnose_mcp_connect_failure(
     server: &str,
     config: &McpServerConfig,
@@ -202,7 +209,7 @@ pub async fn diagnose_mcp_connect_failure(
                 std::env::current_dir()
                     .map_or_else(|_| String::new(), |path| path.display().to_string())
             });
-            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",merged.get("PATH").map_or_else(Default::default,|path|path.to_string_lossy()))).join("\n"))
+            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",searched_path(&merged, cfg!(windows)))).join("\n"))
         }
         Err(_) => None,
         Ok(child) => diagnostic_output(child).await,
@@ -212,6 +219,12 @@ pub async fn diagnose_mcp_connect_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_reported_path_follows_the_platforms_name_rules() {
+        let env = BTreeMap::from([("Path".to_owned(), OsString::from("tools"))]);
+        assert_eq!(searched_path(&env, true), "tools");
+        assert_eq!(searched_path(&env, false), "");
+    }
     #[tokio::test]
     async fn non_stdio_failures_are_wrapped_and_redact_resolved_reference_values() {
         maho_core::config_reference_redaction::remember_resolved_reference_value(

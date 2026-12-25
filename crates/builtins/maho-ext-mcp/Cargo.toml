@@ -23,7 +23,6 @@ maho-agent = { path = "../../maho-agent" }
 maho-core = { path = "../../maho-core" }
 maho-process-env = { path = "../../maho-process-env" }
 maho-support = { path = "../../maho-support" }
-maho-tools = { path = "../../maho-tools" }
 serde_path_to_error = "=0.1.20"
 tempfile = "=3.27.0"
 getrandom = "=0.4.2"
@@ -43,6 +42,9 @@ maho-interactive = { path = "../../maho-interactive" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["process", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+maho-tools = { path = "../../maho-tools" }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

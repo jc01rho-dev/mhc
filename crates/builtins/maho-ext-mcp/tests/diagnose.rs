@@ -53,9 +53,9 @@ async fn diagnostic_overflow_kills_the_child_even_when_the_other_stream_stays_op
     }
 }
 /// Diagnoses a server that a wrapper starts and returns the message, once the server is gone. The
-/// server connects to the test and then runs `connected`.
+/// server connects to the test and, once the test accepted it, runs `connected`.
 async fn diagnose_wrapped_server(connected: &str) -> String {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = tempfile::tempdir().unwrap();
@@ -64,23 +64,26 @@ async fn diagnose_wrapped_server(connected: &str) -> String {
         "-e".into(),
         "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'inherit'});"
             .into(),
-        format!("require('node:net').connect({port},'127.0.0.1',()=>{{{connected}}});"),
+        format!("require('node:net').connect({port},'127.0.0.1').once('data',()=>{{{connected}}});"),
     ]);
     let logger = Arc::new(Mutex::new(
         McpLogger::new("wrapped", root.path(), None).unwrap(),
     ));
-    let error = maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
-        "wrapped",
-        &config,
-        None,
-        &McpError::new(McpErrorKind::Connect, "failed"),
-        logger,
-    )
-    .await;
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let cause = McpError::new(McpErrorKind::Connect, "failed");
+    let diagnosis = maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
+        "wrapped", &config, None, &cause, logger,
+    );
+    // Accepted while the run is going: Windows and BSD may drop or fail a queued connection whose
+    // peer was killed.
+    let accepted = async {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .expect("the server never connected")
+            .unwrap();
+        socket.write_all(b"g").await.unwrap();
+        socket
+    };
+    let (error, mut socket) = tokio::join!(diagnosis, accepted);
     // The server never writes to or closes its socket: that ends (EOF or reset) only with the server.
     let mut byte = [0; 1];
     let ended = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
