@@ -115,7 +115,7 @@ fn walk_entries_skips_a_root_inside_an_excluded_directory() {
     fs::create_dir_all(svc.join("nested")).unwrap();
     fs::write(svc.join("inner.txt"), "").unwrap();
     let mut seen = 0;
-    walk_entries(&svc, &[svc.clone()], true, |_, _| {
+    walk_entries(&svc, std::slice::from_ref(&svc), true, |_, _| {
         seen += 1;
         ControlFlow::Continue(())
     })
