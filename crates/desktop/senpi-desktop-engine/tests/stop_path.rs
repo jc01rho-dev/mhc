@@ -119,6 +119,10 @@ fn a_silent_host_disables_input_after_the_freshness_window() {
         stop_path_unavailable(&refused),
         (&json!("StopPathUnavailable"), &json!("heartbeat-stale"))
     );
+    let status = engine.call(12, "stopPath.status", json!({}));
+    let caps = engine.call(13, "capabilities", json!({}));
+    assert_eq!(status["result"]["reason"], json!("heartbeat-stale"));
+    assert_eq!(caps["result"]["stopReason"], json!("heartbeat-stale"));
 }
 
 #[test]
@@ -165,6 +169,39 @@ fn the_token_of_another_engine_process_cannot_resume() {
     let resumed = host.call(11, "stopPath.resume", json!({"token": foreign_token}));
     // Then
     assert_eq!(error_code(&resumed), &json!("PermissionDenied"));
+}
+
+#[test]
+fn resume_re_arms_a_failed_canary_before_it_replies_only_for_the_resume_token() {
+    // Given: a failed receipt canary under a live Global path, which leaves
+    // the canary as the reported stopReason, and a latched stop
+    let scenario = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/failed-canary.json"
+    );
+    let mut engine = Engine::spawn(&[
+        fake_backend(scenario),
+        ("SENPI_DESKTOP_FAKE_CLOCK", "1".to_owned()),
+        ("SENPI_DESKTOP_FAKE_STOP_PATH", "live".to_owned()),
+    ]);
+    let token = open(&mut engine, false);
+    engine.call(2, "stopPath.start", json!({"chord": CHORD}));
+    engine.call(3, "stopPath.stop", json!({"source": "host-relay"}));
+    // When: resume with a token that is not this session's
+    let refused = engine.call(4, "stopPath.resume", json!({"token": "not-the-token"}));
+    let kept = engine.call(5, "capabilities", json!({}));
+    // Then
+    assert_eq!(error_code(&refused), &json!("PermissionDenied"));
+    assert_eq!(
+        kept["result"]["stopReason"],
+        json!("skylight-canary-failed")
+    );
+    // When: resume with the token, and capabilities right after its reply
+    let resumed = engine.call(6, "stopPath.resume", json!({"token": token}));
+    let cleared = engine.call(7, "capabilities", json!({}));
+    // Then
+    assert_eq!(resumed["result"]["suspended"], json!(false));
+    assert_eq!(cleared["result"]["stopReason"], Value::Null);
 }
 
 #[test]
