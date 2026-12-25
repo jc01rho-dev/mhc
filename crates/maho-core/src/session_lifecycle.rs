@@ -1337,8 +1337,8 @@ mod tests {
         })
     }
 
-    /// #645 review (M7): the controller reads the restored run end, and a person's end stops a run that was waiting
-    /// to continue after the restart.
+    /// senpi#9537: the restored transcript decides whether the last run waits for a person, and a person's end takes back
+    /// a run that was on its way to its continuation.
     #[test]
     fn a_restored_run_end_and_a_person_end_decide_the_waiting_run() {
         let records = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1396,8 +1396,8 @@ mod tests {
         assert_eq!(latest["interrupted"], false);
     }
 
-    /// #645 review (M7): the continuation a compacted run never got drops its paused marker and recomputes the
-    /// controller's state.
+    /// senpi#9537: a compacted run whose continuation never started ends there: its marker is dropped and the state is
+    /// computed again.
     #[test]
     fn a_compaction_that_never_continues_drops_its_paused_marker_and_recomputes() {
         let records = Arc::new(std::sync::Mutex::new(Vec::new()));

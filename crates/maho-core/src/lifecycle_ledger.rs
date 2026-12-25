@@ -780,8 +780,8 @@ mod compacting_and_person_tests {
         assert!(!ledger.drop_compacting(CompactingKind::Retry, |_| Ok(())));
     }
 
-    /// #645 review (DIVERGENCE from senpi): the compacting marker of a run this host cut outlives the cut, so the
-    /// next host does not read an answer the output limit cut as final and resume it as if it were answered.
+    /// The compacting marker of a run this host cut outlives its settle: without it the next host reads an answer the
+    /// output limit cut as final and does not go on with the run.
     #[test]
     fn a_cut_run_keeps_its_compacting_marker() {
         let mut ledger = started();

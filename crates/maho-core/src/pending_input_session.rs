@@ -1974,8 +1974,8 @@ mod tests {
         );
     }
 
-    /// #645 review (M7): a fork's journal starts as a copy, so another session's TUI input that failed before it was
-    /// sent is removed too, not only one still queued.
+    /// A fork's journal starts as a copy: another session's typed input is removed on reopen when it failed before it was
+    /// sent, as one still queued is.
     #[tokio::test]
     async fn reopening_removes_another_sessions_failed_tui_input() {
         let journal = Arc::new(MemoryJournal::default());
@@ -1995,7 +1995,12 @@ mod tests {
                 .is_ok()
         );
         before
-            .reject_before_dispatch(&[foreign.clone()], "refused before dispatch", None, || {})
+            .reject_before_dispatch(
+                std::slice::from_ref(&foreign),
+                "refused before dispatch",
+                None,
+                || {},
+            )
             .await
             .expect("the refusal is recorded");
         assert_eq!(
