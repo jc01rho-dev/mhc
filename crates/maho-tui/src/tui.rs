@@ -1034,11 +1034,16 @@ pub trait ViewportTui {
 /// live directly on the `TuiBase` class; here they are split into a `Rc<RefCell<_>>` so
 /// [`OverlayHandle`] closures - which in JS just close over `this` - can reach the same state).
 pub struct TuiBaseState {
-    pub previous_lines: Vec<String>,
+    /// The committed frame. Private so every change goes through a method that keeps the per-row
+    /// caches below and `lines_generation` in step.
+    previous_lines: Vec<String>,
     previous_lines_bytes: usize,
     previous_raw_lines: Vec<String>,
     normalize_memo: std::collections::HashMap<String, String>,
     pub previous_kitty_image_ids: HashSet<u32>,
+    previous_image_rows: Vec<usize>,
+    previous_kitty_rows: Vec<(usize, Vec<u32>)>,
+    lines_generation: u64,
     pub previous_width: i64,
     pub previous_height: i64,
     focused_component: Option<Rc<RefCell<dyn Component>>>,
@@ -1066,6 +1071,9 @@ pub struct TuiBaseState {
     /// senpi `#paintedLines`: `previous_lines` is the frame this TUI painted, not one restored
     /// from another renderer.
     pub(crate) previous_lines_painted: bool,
+    /// `previous_lines` was committed while overlays were composited into it, so its rows above
+    /// the dock may differ from what the root renders.
+    previous_lines_overlaid: bool,
     /// senpi `#hardwareCursorCol`: the column the cursor sequence last moved the terminal cursor
     /// to; `None` once anything else may have moved it.
     hardware_cursor_col: Option<usize>,
@@ -1415,6 +1423,9 @@ impl Default for TuiBaseState {
             previous_raw_lines: Vec::new(),
             normalize_memo: std::collections::HashMap::new(),
             previous_kitty_image_ids: HashSet::new(),
+            previous_image_rows: Vec::new(),
+            previous_kitty_rows: Vec::new(),
+            lines_generation: 0,
             previous_width: 0,
             previous_height: 0,
             focused_component: None,
@@ -1438,6 +1449,7 @@ impl Default for TuiBaseState {
             stopped: false,
             last_cursor_visibility: None,
             previous_lines_painted: false,
+            previous_lines_overlaid: false,
             hardware_cursor_col: None,
             title: None,
             pending_title: None,
@@ -1466,6 +1478,64 @@ impl Default for TuiBaseState {
 }
 
 impl TuiBaseState {
+    /// The rows of the committed frame.
+    pub fn previous_lines(&self) -> &[String] {
+        &self.previous_lines
+    }
+
+    /// Replaces the whole committed frame.
+    pub fn replace_previous_lines(&mut self, lines: Vec<String>) {
+        self.previous_lines = lines;
+        self.previous_lines_bytes = 0;
+        self.index_rows_from(0);
+    }
+
+    /// Replaces one committed row in place. Panics if `row` is out of range.
+    pub fn replace_previous_line(&mut self, row: usize, line: String) {
+        self.release_line_bytes_from(row);
+        self.previous_lines[row] = line;
+        self.index_rows_from(row);
+    }
+
+    /// Drops the committed frame.
+    pub fn clear_previous_lines(&mut self) {
+        self.previous_lines.clear();
+        self.previous_lines_bytes = 0;
+        self.index_rows_from(0);
+    }
+
+    /// Takes rows `prefix..` out of the byte total before they are replaced.
+    fn release_line_bytes_from(&mut self, prefix: usize) {
+        let tail_bytes: usize = self.previous_lines[prefix..]
+            .iter()
+            .map(|line| frame_line_bytes(line))
+            .sum();
+        self.previous_lines_bytes = self.previous_lines_bytes.saturating_sub(tail_bytes);
+    }
+
+    /// Re-indexes rows `prefix..` of `previous_lines` after the cached rows before `prefix` were
+    /// kept; `previous_lines_bytes` must already exclude the replaced tail.
+    fn index_rows_from(&mut self, prefix: usize) {
+        self.previous_image_rows.retain(|&row| row < prefix);
+        self.previous_kitty_rows.retain(|(row, _)| *row < prefix);
+        for (offset, line) in self.previous_lines[prefix..].iter().enumerate() {
+            let row = prefix + offset;
+            self.previous_lines_bytes += frame_line_bytes(line);
+            if is_image_line(line) {
+                self.previous_image_rows.push(row);
+            }
+            let ids = extract_kitty_image_ids(line);
+            if !ids.is_empty() {
+                self.previous_kitty_rows.push((row, ids));
+            }
+        }
+        self.lines_generation = self.lines_generation.wrapping_add(1);
+    }
+
+    fn has_any_image_line(&self) -> bool {
+        !self.previous_image_rows.is_empty()
+    }
+
     fn is_overlay_visible(entry: &OverlayStackEntry, columns: u16, rows: u16) -> bool {
         if entry.hidden {
             return false;
@@ -1759,6 +1829,7 @@ pub struct TuiBase {
     /// senpi `logDirectory`: directory for debug/crash logs (`PI_DEBUG_REDRAW`, render errors),
     /// defaulting to `~/.senpi/agent`.
     log_directory: std::path::PathBuf,
+    staged_raw_tail: Option<(usize, Vec<String>)>,
     program_status: Option<ProgramStatusRecord>,
 }
 
@@ -1842,25 +1913,40 @@ impl TuiBase {
     ) {
         let prev_len = state.previous_lines.len();
         let prefix = unchanged_prefix.min(prev_len).min(lines.len());
-        let bytes = if prefix > 0 && prev_len < 2 * prefix {
-            let mut total = state.previous_lines_bytes;
-            for line in &state.previous_lines[prefix..] {
-                total = total.saturating_sub(frame_line_bytes(line));
-            }
-            for line in &lines[prefix..] {
-                total += frame_line_bytes(line);
-            }
-            total
+        if prefix == 0 {
+            state.previous_lines_bytes = 0;
         } else {
-            lines.iter().map(|line| frame_line_bytes(line)).sum()
-        };
-        state.previous_lines_bytes = bytes;
+            state.release_line_bytes_from(prefix);
+        }
         state.previous_lines = lines;
+        state.index_rows_from(prefix);
         state.previous_lines_painted = true;
+        state.previous_lines_overlaid = !state.overlay_stack.is_empty();
     }
 
     pub fn previous_lines_bytes(&self) -> usize {
         self.state.borrow().previous_lines_bytes
+    }
+
+    /// UTF-16 byte estimate of the committed frame (see `frame_line_bytes`), kept incrementally.
+    pub fn previous_lines_utf16_bytes(&self) -> usize {
+        self.previous_lines_bytes()
+    }
+
+    /// Advances whenever the committed frame's lines change.
+    pub fn lines_generation(&self) -> u64 {
+        self.state.borrow().lines_generation
+    }
+
+    /// Announces that the root's next render equals the committed frame's first `prefix_len`
+    /// rows followed by `tail_raw`, so the next regular-mode frame can diff only that tail
+    /// instead of re-rendering and rescanning the whole history.
+    pub fn stage_raw_tail_update(&mut self, prefix_len: usize, tail_raw: Vec<String>) {
+        self.staged_raw_tail = Some((prefix_len, tail_raw));
+    }
+
+    pub fn clear_staged_raw_tail(&mut self) {
+        self.staged_raw_tail = None;
     }
 
     pub fn new() -> Self {
@@ -1881,6 +1967,7 @@ impl TuiBase {
             cell_size_query_pending: false,
             mux_detector: Box::new(crate::mux::is_multiplexer_session),
             log_directory: default_diagnostic_log_directory(),
+            staged_raw_tail: None,
             program_status: None,
         }
     }
@@ -2757,11 +2844,7 @@ impl TuiBase {
             state.placement_epoch += 1;
         }
         state.mouse_committed_line_count = state.previous_lines.len();
-        if state
-            .previous_lines
-            .iter()
-            .any(|line| crate::image_stub::is_image_line(line))
-        {
+        if state.has_any_image_line() {
             state.placement_epoch += 1;
             state.anchor.kind = MouseAnchorKind::Unknown;
             return;
@@ -2796,6 +2879,7 @@ impl TuiBase {
     /// `calibrateMouseAnchor`). Issues a [`crate::terminal::CursorQueryTicket`] and polls it
     /// from [`TuiBase::poll_mouse_anchor_query`] on the next tick instead of awaiting a promise.
     pub fn calibrate_mouse_anchor(&mut self, terminal: &mut dyn Terminal) {
+        let has_image_line = self.state.borrow().has_any_image_line();
         let ticket_context = {
             let state = self.state.borrow();
             if !self.mouse_capture_enabled()
@@ -2803,10 +2887,7 @@ impl TuiBase {
                 || state.mouse_anchor_pending
                 || state.mouse_external_write_pending
                 || state.previous_lines.is_empty()
-                || state
-                    .previous_lines
-                    .iter()
-                    .any(|line| crate::image_stub::is_image_line(line))
+                || has_image_line
             {
                 return;
             }
@@ -3000,6 +3081,7 @@ impl TuiBase {
     }
 
     pub fn invalidate(&mut self) {
+        self.staged_raw_tail = None;
         for root in self.mounted_roots() {
             root.borrow_mut().invalidate();
         }
@@ -3171,14 +3253,14 @@ impl TuiBase {
     /// Reset renderer-side state for the next `start()`; mirrors senpi's `stop()` clearing the
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
+        self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         // The hold itself belongs to the turn; a stop()/start() handover for an external editor
         // or a suspend mid-turn must not drop it (#2836 review).
         state.scrollback_stale = ScrollbackStale::None;
         state.held_stable_rows.clear();
         state.scrollback_catchup_pending = false;
-        state.previous_lines.clear();
-        state.previous_lines_bytes = 0;
+        state.clear_previous_lines();
         state.previous_raw_lines.clear();
         state.previous_kitty_image_ids.clear();
         state.main_screen_kitty_cache.clear();
@@ -3258,6 +3340,7 @@ impl TuiBase {
     /// `reset_render_state_pending`: there is no virtual dispatch from `TuiBase` back onto
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
+        self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         if state.scrollback_catchup_pending {
             // The pending catch-up is dropped, but its rows are still stale (#2836).
@@ -3267,8 +3350,7 @@ impl TuiBase {
         state.main_screen_kitty_cache.clear();
         state.held_stable_rows.clear();
         state.reset_render_state_pending = true;
-        state.previous_lines.clear();
-        state.previous_lines_bytes = 0;
+        state.clear_previous_lines();
         state.previous_raw_lines.clear();
         state.previous_width = -1;
         state.previous_height = -1;
@@ -3806,20 +3888,21 @@ impl TuiBase {
         }
     }
 
+    /// The raw row kept for change detection, with image payloads left out: an image row becomes
+    /// [`IMAGE_RAW_MARKER`], and `raw_line_matches` compares it through `previous_lines`.
+    fn stored_raw_line(line: String) -> String {
+        if is_image_line(&line) {
+            IMAGE_RAW_MARKER.to_owned()
+        } else {
+            line
+        }
+    }
+
     /// Store the raw frame for change detection while keeping image payloads out of it: an image
     /// row becomes [`IMAGE_RAW_MARKER`], and `raw_line_matches` compares it through
     /// `previous_lines`.
     fn store_previous_raw_lines(state: &mut TuiBaseState, raw_lines: Vec<String>) {
-        state.previous_raw_lines = raw_lines
-            .into_iter()
-            .map(|line| {
-                if is_image_line(&line) {
-                    IMAGE_RAW_MARKER.to_owned()
-                } else {
-                    line
-                }
-            })
-            .collect();
+        state.previous_raw_lines = raw_lines.into_iter().map(Self::stored_raw_line).collect();
     }
 
     /// Whether `raw` equals the previously stored raw row at `index`, resolving an image row's
@@ -4044,6 +4127,23 @@ impl TuiBase {
         };
         let mut viewport_top = prev_viewport_top;
         let mut hardware_cursor_row = self.state.borrow().hardware_cursor_row;
+
+        if let Some((doc_len, mut tail_raw)) = self.staged_raw_tail.take()
+            && !width_changed
+            && !height_changed
+            && self.try_render_staged_tail(
+                terminal,
+                doc_len,
+                &mut tail_raw,
+                width,
+                height,
+                prev_viewport_top,
+                viewport_top,
+                hardware_cursor_row,
+            )
+        {
+            return;
+        }
 
         let RenderedFrame {
             lines: mut new_lines,
@@ -5268,6 +5368,264 @@ impl TuiBase {
         write_render_diagnostic_best_effort(&debug_path, &debug_data);
     }
 
+    /// Replaces the committed rows from `prefix` on with `tail_norm`/`tail_raw` in place.
+    fn commit_tail_in_place(
+        state: &mut TuiBaseState,
+        prefix: usize,
+        tail_norm: Vec<String>,
+        tail_raw: Vec<String>,
+    ) {
+        let prefix = prefix.min(state.previous_lines.len());
+        state.release_line_bytes_from(prefix);
+        state.previous_lines.truncate(prefix);
+        state.previous_lines.extend(tail_norm);
+        state.previous_raw_lines.truncate(prefix);
+        state
+            .previous_raw_lines
+            .extend(tail_raw.into_iter().map(Self::stored_raw_line));
+        state.index_rows_from(prefix);
+        state.previous_kitty_image_ids = state
+            .previous_kitty_rows
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        state.previous_lines_painted = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_staged_tail(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        doc_len: usize,
+        tail_raw: &mut Vec<String>,
+        width: usize,
+        height: usize,
+        mut prev_viewport_top: usize,
+        mut viewport_top: usize,
+        mut hardware_cursor_row: usize,
+    ) -> bool {
+        if !crate::mux::viewport_render_enabled()
+            || crate::process_env::var("PI_TUI_DEBUG").as_deref() == Some("1")
+        {
+            return false;
+        }
+        {
+            let state = self.state.borrow();
+            if !state.overlay_stack.is_empty()
+                || state.previous_lines_overlaid
+                || state.previous_lines.is_empty()
+                || state.previous_lines.len() < doc_len
+                || state.previous_raw_lines.len() != state.previous_lines.len()
+            {
+                return false;
+            }
+            let new_total_len = doc_len + tail_raw.len();
+            if state.clear_on_shrink && new_total_len < state.max_lines_rendered {
+                return false;
+            }
+        }
+
+        let cursor_pos = self
+            .extract_cursor_position(tail_raw, height)
+            .map(|(row, col)| (doc_len + row, col));
+
+        let (mut tail_norm, previous_lines_len, first_changed, last_changed, pass_unchanged) = {
+            let mut state = self.state.borrow_mut();
+            let previous_lines_len = state.previous_lines.len();
+            let new_total_len = doc_len + tail_raw.len();
+            if new_total_len > previous_lines_len
+                || previous_lines_len.saturating_sub(new_total_len) > height
+            {
+                return false;
+            }
+            let mut tail_norm = Vec::with_capacity(tail_raw.len());
+            for (offset, raw_line) in tail_raw.iter().enumerate() {
+                let idx = doc_len + offset;
+                if idx < previous_lines_len && Self::raw_line_matches(&state, idx, raw_line) {
+                    tail_norm.push(state.previous_lines[idx].clone());
+                } else {
+                    state.normalize_memo.remove(raw_line.as_str());
+                    let (norm, _) = Self::normalize_line(&mut state, raw_line);
+                    tail_norm.push(norm);
+                }
+            }
+            if tail_norm
+                .iter()
+                .any(|line| is_image_line(line) || !extract_kitty_image_ids(line).is_empty())
+            {
+                return false;
+            }
+            for (row, _) in &state.previous_kitty_rows {
+                let row = *row;
+                if row >= doc_len {
+                    return false;
+                }
+                let reserved = Self::get_kitty_image_reserved_rows(
+                    &state.previous_lines,
+                    row,
+                    previous_lines_len - 1,
+                );
+                if row + reserved > doc_len {
+                    return false;
+                }
+            }
+            let pass_unchanged = state.previous_lines_painted
+                && state.previous_image_rows.is_empty()
+                && state.previous_kitty_image_ids.is_empty();
+            let mut first_changed = None;
+            let mut last_changed = 0usize;
+            for idx in doc_len..previous_lines_len.max(new_total_len) {
+                // A removed row is a change even when it was empty.
+                let old_line = state.previous_lines.get(idx).map(String::as_str);
+                let new_line = tail_norm.get(idx - doc_len).map(String::as_str);
+                if old_line != new_line {
+                    if first_changed.is_none() {
+                        first_changed = Some(idx);
+                    }
+                    last_changed = idx;
+                }
+            }
+            (
+                tail_norm,
+                previous_lines_len,
+                first_changed,
+                last_changed,
+                pass_unchanged,
+            )
+        };
+
+        let new_total_len = doc_len + tail_norm.len();
+        let Some(first_changed) = first_changed else {
+            // Nothing is committed here, so the held frame must already have the new length.
+            if previous_lines_len != new_total_len {
+                return false;
+            }
+            self.position_hardware_cursor(terminal, cursor_pos, new_total_len);
+            let mut state = self.state.borrow_mut();
+            state.previous_viewport_top = prev_viewport_top;
+            state.previous_height = height as i64;
+            return true;
+        };
+        if first_changed < prev_viewport_top || first_changed >= new_total_len {
+            return false;
+        }
+
+        let mut buffer = FRAME_BEGIN.to_string();
+        let prev_viewport_bottom = prev_viewport_top + height - 1;
+        let move_target_row = first_changed;
+        if move_target_row > prev_viewport_bottom {
+            let current_screen_row = (hardware_cursor_row as i64 - prev_viewport_top as i64)
+                .clamp(0, height as i64 - 1) as usize;
+            let move_to_bottom = height - 1 - current_screen_row;
+            if move_to_bottom > 0 {
+                buffer += &format!("\x1b[{move_to_bottom}B");
+            }
+            let scroll = move_target_row - prev_viewport_bottom;
+            buffer += &"\r\n".repeat(scroll);
+            prev_viewport_top += scroll;
+            viewport_top += scroll;
+            hardware_cursor_row = move_target_row;
+        }
+
+        let current_screen_row = hardware_cursor_row as i64 - prev_viewport_top as i64;
+        let target_screen_row = move_target_row as i64 - viewport_top as i64;
+        let line_diff = target_screen_row - current_screen_row;
+        if line_diff > 0 {
+            buffer += &format!("\x1b[{line_diff}B");
+        } else if line_diff < 0 {
+            buffer += &format!("\x1b[{}A", -line_diff);
+        }
+        buffer += "\r";
+
+        let render_end = last_changed.min(new_total_len.saturating_sub(1));
+        let screen_bottom = viewport_top + height - 1;
+        let mut passed_rows = 0usize;
+        let mut default_state = false;
+        let mut i = first_changed;
+        while i <= render_end {
+            if pass_unchanged && i > first_changed && i < render_end && i <= screen_bottom {
+                let tail_idx = i - doc_len;
+                let same = {
+                    let state = self.state.borrow();
+                    state.previous_lines.get(i).map(String::as_str)
+                        == Some(tail_norm[tail_idx].as_str())
+                };
+                if same {
+                    passed_rows += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            if i > first_changed {
+                if passed_rows > 0 {
+                    buffer += &format!("\x1b[{passed_rows}B");
+                    passed_rows = 0;
+                }
+                buffer += "\r\n";
+            }
+            let tail_idx = i - doc_len;
+            buffer += "\x1b[2K";
+            if !default_state {
+                buffer += SEGMENT_RESET;
+            }
+            let line_width = visible_width(&tail_norm[tail_idx]);
+            if line_width > width {
+                self.log_over_wide_render(&tail_norm, width, tail_idx, line_width);
+                let truncated_line = format!(
+                    "{}{}",
+                    slice_by_column(&tail_norm[tail_idx], 0, width, true),
+                    SEGMENT_RESET
+                );
+                buffer += &row_from_default_state(&truncated_line);
+                tail_norm[tail_idx] = truncated_line;
+                default_state = true;
+            } else {
+                buffer += &row_from_default_state(&tail_norm[tail_idx]);
+                default_state = leaves_default_state(&tail_norm[tail_idx], true);
+            }
+            i += 1;
+        }
+
+        let mut final_cursor_row = render_end;
+        if previous_lines_len > new_total_len {
+            if render_end < new_total_len.saturating_sub(1) {
+                let move_down = new_total_len - 1 - render_end;
+                buffer += &format!("\x1b[{move_down}B");
+                final_cursor_row = new_total_len.saturating_sub(1);
+            }
+            let extra_lines = previous_lines_len - new_total_len;
+            for _ in new_total_len..previous_lines_len {
+                buffer += "\r\n\x1b[2K";
+                if !default_state {
+                    buffer += SEGMENT_RESET;
+                }
+                default_state = true;
+            }
+            buffer += &format!("\x1b[{extra_lines}A");
+        }
+
+        buffer = self.finish_frame(buffer, cursor_pos, new_total_len, final_cursor_row);
+        write_bounded(terminal, &buffer);
+
+        let raw_taken = std::mem::take(tail_raw);
+        let mut state = self.state.borrow_mut();
+        state.cursor_row = new_total_len.saturating_sub(1);
+        state.max_lines_rendered = state.max_lines_rendered.max(new_total_len);
+        // Erasing removed rows goes down to the previous frame's last row before moving back up,
+        // which scrolls the terminal when that row was below the viewport.
+        let lowest_row = if previous_lines_len > new_total_len {
+            previous_lines_len - 1
+        } else {
+            final_cursor_row
+        };
+        let scroll_top = (lowest_row as i64 - height as i64 + 1).max(0) as usize;
+        state.previous_viewport_top = prev_viewport_top.max(scroll_top);
+        Self::commit_tail_in_place(&mut state, doc_len, tail_norm, raw_taken);
+        state.previous_width = width as i64;
+        state.previous_height = height as i64;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_changed_range(
         &mut self,
@@ -5720,10 +6078,8 @@ mod tests {
     }
 
     fn stored_state(previous_lines: Vec<String>, raw_lines: Vec<String>) -> TuiBaseState {
-        let mut state = TuiBaseState {
-            previous_lines,
-            ..TuiBaseState::default()
-        };
+        let mut state = TuiBaseState::default();
+        state.replace_previous_lines(previous_lines);
         TuiBase::store_previous_raw_lines(&mut state, raw_lines);
         state
     }
@@ -5789,8 +6145,19 @@ mod tests {
 
         assert!(TuiBase::raw_line_matches(&state, 0, &image));
         // The bounded path stores the normalized form, i.e. the raw row plus `SEGMENT_RESET`.
-        state.previous_lines[0] = format!("{image}{SEGMENT_RESET}");
+        state.replace_previous_line(0, format!("{image}{SEGMENT_RESET}"));
         assert!(TuiBase::raw_line_matches(&state, 0, &image));
+    }
+
+    #[test]
+    fn replacing_one_row_in_place_reindexes_image_rows() {
+        let mut state = stored_state(vec!["a".to_owned(), "b".to_owned()], Vec::new());
+
+        state.replace_previous_line(1, big_image_line());
+        assert_eq!(state.previous_image_rows, [1]);
+
+        state.replace_previous_line(1, "b".to_owned());
+        assert!(state.previous_image_rows.is_empty());
     }
 
     #[test]
