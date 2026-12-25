@@ -223,7 +223,6 @@ fn append_compacted_history_with_an_abandoned_branch(manager: &mut SessionManage
 #[tokio::test]
 async fn extension_session_views_read_the_full_branch_across_a_compaction() {
     // Given
-    use maho_ext_api::SessionManager as _;
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().to_str().expect("utf8 dir");
     let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
