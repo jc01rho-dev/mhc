@@ -149,9 +149,7 @@ impl Lookups {
                 drop(send.send(work()));
             });
         // A thread that did not start dropped its closure, and with it the record.
-        if let Err(error) = spawned {
-            return Err(error.into());
-        }
+        spawned?;
         match tokio::time::timeout(self.deadline, receive).await {
             Ok(Ok(answer)) => answer.map_err(MachineOpError::from),
             Ok(Err(_)) => Err(MachineOpError::policy_denied(format!(
