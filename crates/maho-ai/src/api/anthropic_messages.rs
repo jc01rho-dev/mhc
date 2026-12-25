@@ -4584,8 +4584,10 @@ mod cache_checkpoint_tests {
     // senpi test/anthropic-cache-checkpoint-stability.test.ts, senpi#3242.
     #[test]
     fn stable_prefix_boundaries_share_the_four_checkpoint_budget() {
-        for (marked, system, expected_ids, tools_marked, expected_count) in [
+        // `sealed` marks the opening user message, as an append-only compaction summary does (senpi#9268).
+        for (sealed, marked, system, expected_ids, tools_marked, expected_count) in [
             (
+                false,
                 vec!["toolu_b"],
                 Some("You are concise."),
                 vec!["toolu_b"],
@@ -4593,14 +4595,31 @@ mod cache_checkpoint_tests {
                 4,
             ),
             (
+                false,
                 vec!["toolu_a", "toolu_c"],
                 Some("You are concise."),
                 vec!["toolu_a", "toolu_c"],
                 false,
                 4,
             ),
-            (vec!["toolu_a", "toolu_c"], None, vec!["toolu_a"], true, 3),
-            (vec![], Some("You are concise."), vec![], true, 4),
+            (
+                false,
+                vec!["toolu_a", "toolu_c"],
+                None,
+                vec!["toolu_a"],
+                true,
+                3,
+            ),
+            (false, vec![], Some("You are concise."), vec![], true, 4),
+            (true, vec![], Some("You are concise."), vec![], true, 4),
+            (
+                true,
+                vec!["toolu_a", "toolu_c"],
+                Some("You are concise."),
+                vec!["toolu_a"],
+                false,
+                4,
+            ),
         ] {
             let model = model();
             let mut context = Context {
@@ -4615,7 +4634,7 @@ mod cache_checkpoint_tests {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
-                    prompt_cache_breakpoint: None,
+                    prompt_cache_breakpoint: sealed.then_some(true),
                 }));
             for id in ["toolu_a", "toolu_b", "toolu_c", "toolu_d"] {
                 let mut assistant = create_output(&model, &StreamOptions::default());
@@ -4678,7 +4697,7 @@ mod cache_checkpoint_tests {
                 .collect();
             assert_eq!(
                 result_ids,
-                if marked.is_empty() {
+                if marked.is_empty() && !sealed {
                     vec!["toolu_c", "toolu_d"]
                 } else {
                     vec!["toolu_d"]
@@ -4711,26 +4730,57 @@ mod cache_checkpoint_tests {
     }
 
     #[test]
-    fn user_prompt_cache_breakpoint_marks_the_last_user_turn_block() {
+    fn a_sealed_user_message_keeps_its_own_checkpoint_before_the_last_turn() {
         let model = model();
-        let context = Context {
-            messages: vec![Message::User(crate::types::UserMessage {
-                content: UserContent::Text("sealed summary".into()),
+        let user = |content: UserContent, hint: Option<bool>| {
+            Message::User(crate::types::UserMessage {
+                content,
                 timestamp: 1,
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
-                prompt_cache_breakpoint: Some(true),
-            })],
-            ..Context::default()
+                prompt_cache_breakpoint: hint,
+            })
         };
-        let params = build_anthropic_warm_prompt_cache_params(&model, &context, None);
-        let message = &params["messages"][0];
-        assert_eq!(message["role"], "user");
-        let blocks = message["content"].as_array().expect("content blocks");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["type"], "text");
-        assert!(blocks[0].get("cache_control").is_some());
+        let mut answer = create_output(&model, &StreamOptions::default());
+        answer.content = vec![ContentBlock::text("answer")];
+        answer.stop_reason = StopReason::Stop;
+        let answer = Message::Assistant(std::sync::Arc::new(answer));
+        for hint in [None, Some(true)] {
+            for content in [
+                UserContent::Blocks(vec![ContentBlock::text("sealed summary")]),
+                UserContent::Text("sealed summary".into()),
+            ] {
+                let sealed = user(content, hint);
+                let next = user(UserContent::Text("next prompt".into()), None);
+                // The answer separates the two user messages; without it they share one wire message.
+                for messages in [
+                    vec![sealed.clone(), answer.clone(), next.clone()],
+                    vec![sealed.clone(), next.clone()],
+                ] {
+                    let context = Context {
+                        messages,
+                        ..Context::default()
+                    };
+                    let params = build_anthropic_warm_prompt_cache_params(&model, &context, None);
+                    let marked: Vec<&str> = params["messages"]
+                        .as_array()
+                        .expect("messages")
+                        .iter()
+                        .filter_map(|message| message["content"].as_array())
+                        .flatten()
+                        .filter(|block| block.get("cache_control").is_some())
+                        .filter_map(|block| block["text"].as_str())
+                        .collect();
+                    let expected = if hint == Some(true) {
+                        vec!["sealed summary", "next prompt"]
+                    } else {
+                        vec!["next prompt"]
+                    };
+                    assert_eq!(marked, expected);
+                }
+            }
+        }
     }
 
     #[test]
