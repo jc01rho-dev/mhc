@@ -1374,6 +1374,14 @@ struct HandlerEntries {
     index: usize,
 }
 
+enum PreflightHandlerOutcome<T> {
+    Settled(T),
+    Stopped(
+        handler_budget::HandlerStopVerdict,
+        handler_budget::ExtensionHandlerBudget,
+    ),
+}
+
 impl Iterator for HandlerEntries {
     type Item = (String, ExtensionHandler);
 
@@ -1430,6 +1438,8 @@ pub struct ExtensionRunner {
     handler_turn_scope: Option<handler_budget::HandlerTurnScope>,
     reported_invalid_handler_budget: Arc<std::sync::atomic::AtomicBool>,
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
+    /// Waits of the handlers that decide whether and how a prompt starts; no turn owns them yet (senpi#9470).
+    preflight_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
     settled_window: Option<u64>,
     /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
     pub tool_call_work: crate::tool_call_work::ToolCallWork,
@@ -1583,6 +1593,7 @@ impl ExtensionRunner {
             handler_turn_scope: None,
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
+            preflight_handler_waits: Arc::default(),
             settled_window: None,
             tool_call_work: crate::tool_call_work::ToolCallWork::default(),
             shared_login,
@@ -2292,6 +2303,41 @@ impl ExtensionRunner {
     pub fn yield_settled_handlers(&self, window: u64) -> usize {
         self.held_handler_waits.yield_settled(window)
     }
+    /// Stops waiting on the prompt preflight handlers already reported as stalled, so their prompts go on
+    /// without them (senpi#9470).
+    pub fn release_stalled_preflight_handlers(&self) -> usize {
+        self.preflight_handler_waits
+            .release_stalled(handler_budget::HandlerStopVerdict::Yielded)
+    }
+    /// Runs one prompt preflight handler (`input` / `before_agent_start`) under the host budget and the
+    /// preflight wait registry. A stopped handler is reported here unless it yielded to a person.
+    async fn run_preflight_handler<T>(
+        &self,
+        path: &str,
+        kind: EventKind,
+        handler: impl std::future::Future<Output = T>,
+    ) -> Result<PreflightHandlerOutcome<T>, ExtensionFailure> {
+        let budget = self.resolve_event_handler_budget();
+        let scope = self.handler_turn_scope.as_ref().map_or(0, |scope| scope());
+        let outcome = handler_budget::run_budgeted_handler(
+            path,
+            kind.as_str(),
+            budget,
+            Some((self.preflight_handler_waits.as_ref(), scope, None)),
+            self.handler_stall_listener.as_ref(),
+            handler,
+        )
+        .await;
+        match outcome {
+            handler_budget::BudgetedHandlerOutcome::Settled(value) => {
+                Ok(PreflightHandlerOutcome::Settled(value))
+            }
+            handler_budget::BudgetedHandlerOutcome::Stopped(verdict) => {
+                self.runtime.assert_active()?;
+                Ok(PreflightHandlerOutcome::Stopped(verdict, budget))
+            }
+        }
+    }
     /// Resolved once per emission, before any handler starts. An invalid setting is reported once and the
     /// shipped defaults apply.
     fn resolve_event_handler_budget(&self) -> handler_budget::ExtensionHandlerBudget {
@@ -2341,6 +2387,10 @@ impl ExtensionRunner {
         verdict: handler_budget::HandlerStopVerdict,
         budget: handler_budget::ExtensionHandlerBudget,
     ) {
+        // A person moving on from a prompt is not a failure: session.log records the warn, nothing else.
+        if verdict == handler_budget::HandlerStopVerdict::Yielded {
+            return;
+        }
         self.emit_error(ExtensionError {
             extension_path: path.into(),
             event: kind.as_str().into(),
@@ -3462,7 +3512,26 @@ impl ExtensionRunner {
             };
             let mut parts = None;
             let mut placed = None;
-            let outcome = handler(&mut event, &context).await;
+            let outcome = match self
+                .run_preflight_handler(
+                    &path,
+                    EventKind::BeforeAgentStart,
+                    handler(&mut event, &context),
+                )
+                .await?
+            {
+                PreflightHandlerOutcome::Settled(result) => result,
+                PreflightHandlerOutcome::Stopped(verdict, budget) => {
+                    self.report_stopped_handler(
+                        &path,
+                        EventKind::BeforeAgentStart,
+                        verdict,
+                        budget,
+                    );
+                    self.runtime.assert_active()?;
+                    continue;
+                }
+            };
             if let Ok(EventResult::BeforeAgentStartPlaced(_, placement)) = &outcome {
                 placed = Some(*placement);
             }
@@ -3520,7 +3589,17 @@ impl ExtensionRunner {
         let mut event = ExtensionEvent::Input(input);
         for (path, handler) in self.handlers(EventKind::Input) {
             let context = self.create_context_for_extension(Some(&path))?;
-            let result = handler(&mut event, &context).await;
+            let result = match self
+                .run_preflight_handler(&path, EventKind::Input, handler(&mut event, &context))
+                .await?
+            {
+                PreflightHandlerOutcome::Settled(result) => result,
+                PreflightHandlerOutcome::Stopped(verdict, budget) => {
+                    self.report_stopped_handler(&path, EventKind::Input, verdict, budget);
+                    self.runtime.assert_active()?;
+                    continue;
+                }
+            };
             self.runtime.assert_active()?;
             match result {
                 Ok(EventResult::Input(InputEventResult::Handled)) => {
