@@ -7728,6 +7728,8 @@ async fn releasing_settled_session_memory_spills_an_idle_session_and_leaves_a_bu
         );
     });
     let written = session.with_session_manager(|manager| manager.entries());
+    // A tree read builds the shared materialized view, as a client's `get_tree` does.
+    session.with_session_manager(|manager| drop(manager.get_tree()));
     let resident =
         || session.with_session_manager(|manager| manager.resident_store_stats().blob_count);
     assert_eq!(resident(), 1);

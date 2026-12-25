@@ -113,7 +113,10 @@ impl InputHold {
                 }
             }
             if changed && s.holds.is_empty() {
-                s.listeners.iter().map(|(_, l)| l.clone()).collect()
+                s.listeners
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .collect::<Vec<_>>()
             } else {
                 vec![]
             }
