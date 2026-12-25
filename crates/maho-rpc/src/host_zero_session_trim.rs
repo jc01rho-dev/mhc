@@ -60,6 +60,8 @@ pub struct ZeroSessionTrimmer {
     /// The footprint a busy-host trim is measured against: the last collection's result, or the host's at start.
     baseline_bytes: u64,
     started: bool,
+    /// senpi `onBeforeTrim`: the host sheds settled session memory right before a collection (senpi#7966).
+    before_trim: Option<Box<dyn FnMut() + Send>>,
 }
 impl ZeroSessionTrimmer {
     pub fn new(mut options: ZeroSessionTrimmerOptions) -> Self {
@@ -75,7 +77,12 @@ impl ZeroSessionTrimmer {
             last_pause_ms: 0,
             baseline_bytes,
             started: false,
+            before_trim: None,
         }
+    }
+    /// Installs the hook run right before each collection; it runs under the trimmer lock, so it must not block.
+    pub fn set_before_trim(&mut self, hook: Box<dyn FnMut() + Send>) {
+        self.before_trim = Some(hook);
     }
     pub fn start(&mut self) {
         self.started = true;
@@ -167,6 +174,9 @@ impl ZeroSessionTrimmer {
         self.interval_elapsed(minimum)
     }
     fn trim(&mut self, sessions: usize) {
+        if let Some(hook) = &mut self.before_trim {
+            hook();
+        }
         let before_bytes = (self.options.read_footprint)().bytes;
         let started_at = (self.options.monotonic_now)();
         let collected = (self.options.collect)();
@@ -278,6 +288,29 @@ mod tests {
             footprint,
             pause,
         }
+    }
+    #[test]
+    fn the_before_trim_hook_runs_ahead_of_each_collection() {
+        let mut h = harness();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (record, collected) = (seen.clone(), h.collected.clone());
+        h.trimmer.set_before_trim(Box::new(move || {
+            record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(collected.load(Ordering::SeqCst));
+        }));
+        h.trimmer.start();
+        h.sessions.store(1, Ordering::SeqCst);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [0]
+        );
     }
     #[test]
     fn idle_host_that_never_held_a_session_owes_no_tick() {

@@ -7160,9 +7160,21 @@ impl HostCore {
             }
         }
     }
+    /// senpi `router.releaseSettledMemory()` (senpi#7966): each open in-process session that is settled sheds
+    /// its cached and resident history; a busy one is left alone. A session worker is its own process, and
+    /// as upstream (whose worker registry has no such call) it releases when its runs settle. Returns how
+    /// many sessions were asked.
+    pub async fn release_settled_memory(&self) -> usize {
+        let sessions = self.registry.lock().await.open_sessions();
+        for session in &sessions {
+            session.release_settled_session_memory().await;
+        }
+        sessions.len()
+    }
     /// Arms the host's self-observation (senpi `startHostObservers`): loop-stall records blame the
-    /// attributed session, RSS pressure halves idle parking, and above the refuse watermark the
-    /// registry declines NEW worker sessions until a later sample clears it.
+    /// attributed session, RSS pressure halves idle parking and releases settled session memory, as does
+    /// each trim, and above the refuse watermark the registry declines NEW worker sessions until a later
+    /// sample clears it.
     pub fn start_host_observers(
         self: &std::sync::Arc<Self>,
         stopped: tokio::sync::watch::Receiver<bool>,
@@ -7221,10 +7233,18 @@ impl HostCore {
                     move || count.load(std::sync::atomic::Ordering::SeqCst)
                 },
             )));
-            trimmer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .start();
+            // senpi `trim.setBeforeTrim` and `onPressure` both call `releaseSettledMemory`. Both callers are
+            // synchronous, so they ask here and the release runs on this task.
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            {
+                let release = std::sync::Arc::clone(&release);
+                let mut trimmer = trimmer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                trimmer.set_before_trim(Box::new(move || release.notify_one()));
+                trimmer.start();
+            }
+            let pressure_release = std::sync::Arc::clone(&release);
             let trim_wake = std::sync::Arc::new(tokio::sync::Notify::new());
             let hook: crate::session_registry::SizeChangeHook = {
                 let (count, trimmer, wake) = (
@@ -7271,6 +7291,9 @@ impl HostCore {
                         publisher
                             .memory_pressure
                             .store(pressure, std::sync::atomic::Ordering::SeqCst);
+                        if pressure {
+                            pressure_release.notify_one();
+                        }
                     }
                     if let Some(rss_mb) = sample.idle_pressure {
                         eprintln!(
@@ -7306,6 +7329,21 @@ impl HostCore {
                     }
                 }
             };
+            let mut release_stopped = stopped.clone();
+            let releaser = async {
+                while !*release_stopped.borrow() {
+                    tokio::select! {
+                        changed = release_stopped.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        () = release.notified() => {
+                            core.release_settled_memory().await;
+                        }
+                    }
+                }
+            };
             let monitors = run_host_monitors(
                 &env,
                 &core.activity,
@@ -7315,7 +7353,7 @@ impl HostCore {
                 publish,
                 stopped,
             );
-            tokio::join!(monitors, trim, broadcast);
+            tokio::join!(monitors, trim, broadcast, releaser);
             trimmer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10836,6 +10874,39 @@ mod handoff_tests {
                 .iter()
                 .any(|capability| capability == "unload_session")
         );
+    }
+    // senpi#7966: a host under memory pressure sheds what its settled in-process sessions hold.
+    #[tokio::test]
+    async fn releasing_settled_memory_reaches_an_open_in_process_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        core.handle(
+            Some("c"),
+            &serde_json::json!({
+                "id": "o",
+                "type": "open_session",
+                "cwd": temp.path().to_string_lossy(),
+                "sessionPath": temp.path().join("shed.jsonl").to_string_lossy()
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_to(&mut client, "o").await["success"], true);
+        let session = core.registry.lock().await.open_sessions().remove(0);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":"x".repeat(40 * 1024),"timestamp":1}),
+            );
+        });
+        let resident =
+            || session.with_session_manager(|manager| manager.resident_store_stats().blob_count);
+        assert_eq!(resident(), 1);
+
+        assert_eq!(core.release_settled_memory().await, 1);
+
+        assert_eq!(resident(), 0);
     }
     // senpi session-router-close.ts `tearDownUnloaded`: an idle session with a file unloads, its attached client
     // receives `session_parked { reason: "unloaded" }` naming the file, and the handle is gone.

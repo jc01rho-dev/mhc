@@ -21163,6 +21163,10 @@ impl AgentSession {
     /// park generation and the session the release is checked against.
     fn begin_idle_release(&self) -> IdleReleaseStart {
         self.state().abort_provenance = Default::default();
+        self.idle_release_start()
+    }
+
+    fn idle_release_start(&self) -> IdleReleaseStart {
         let park_generation = *lock(&self.idle_park_generation);
         IdleReleaseStart {
             park_generation,
@@ -21354,6 +21358,22 @@ impl AgentSession {
         {
             key.last_fingerprint = release.fingerprint_after;
         }
+    }
+
+    /// senpi `releaseSettledSessionMemory()` for a host shedding memory (senpi#7966, senpi#9312): the views a
+    /// reader built since the last run settled go, and the settled history moves to its blobs again. A session
+    /// with a run or other work in flight is left alone, and one that starts meanwhile discards the release.
+    pub async fn release_settled_session_memory(&self) {
+        let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
+        let epoch = self.settlement_epoch.load(Ordering::SeqCst);
+        if !self.settled_idle(runtime_generation, epoch) {
+            return;
+        }
+        self.with_session_manager(|manager| manager.drop_materialized_cache());
+        self.release_idle_runtime_messages_offloaded(self.idle_release_start(), || {
+            self.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
     }
 
     pub fn park_idle_child_memory(&self) {
