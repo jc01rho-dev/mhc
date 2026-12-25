@@ -28126,6 +28126,10 @@ impl AgentSession {
         state: &mut AgentSessionState,
         custom_type: &str,
     ) -> Option<WakeTurnGuard> {
+        // A held session's next prompt must release the hold, not queue behind a wake the hold keeps back.
+        if self.engine_turn_hold.lock().held() {
+            return None;
+        }
         if crate::input_origin::custom_turn_origin(custom_type) != InputOrigin::Engine
             || custom_type == "ttsr-injection"
         {
