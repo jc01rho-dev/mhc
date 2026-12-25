@@ -183,7 +183,7 @@ fn orders_daily_normal_opus_medium_then_fable_5_2_medium_then_kimi_max_and_nothi
     assert_eq!(
         chain_of("daily-normal"),
         [
-            "claude-opus-5-5 medium",
+            "claude-opus-5-6 medium",
             "claude-fable-5-2 medium",
             "kimi-k3.1-pro max"
         ]
@@ -191,7 +191,7 @@ fn orders_daily_normal_opus_medium_then_fable_5_2_medium_then_kimi_max_and_nothi
 }
 
 #[test]
-fn runs_daily_heavy_as_fable_5_2_at_high_then_fable_5_1_at_xhigh() {
+fn runs_daily_heavy_as_opus_5_6_at_xhigh_then_fable_5_2_at_high_then_fable_5_1_at_xhigh() {
     let models: Vec<(Vec<&str>, &str, Option<&str>)> = profiles()["daily-heavy"]
         .models
         .iter()
@@ -200,6 +200,17 @@ fn runs_daily_heavy_as_fable_5_2_at_high_then_fable_5_1_at_xhigh() {
     assert_eq!(
         models,
         [
+            (
+                vec![
+                    "anthropic-subscription",
+                    "anthropic",
+                    "anthropic-api",
+                    "github-copilot",
+                    "opencode"
+                ],
+                "claude-opus-5-6",
+                Some("xhigh")
+            ),
             (
                 vec![
                     "anthropic-subscription",

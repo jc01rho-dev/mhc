@@ -128,6 +128,15 @@ pub fn expand_submitted_text(editor: &dyn EditorComponent, text: &str) -> String
         })
 }
 
+/// senpi `isWindowsTerminalNativeSession()` over the process environment (senpi#8493).
+pub fn is_windows_terminal_native_paste_session() -> bool {
+    let env = maho_tui::process_env::current();
+    maho_tui::terminal::is_windows_terminal_native_session(
+        &env,
+        maho_tui::native_platform::node_platform(),
+    )
+}
+
 #[cfg(test)]
 mod capability_tests {
     use super::*;

@@ -201,6 +201,63 @@ async fn extension_shortcuts_skip_reserved_builtins_and_keep_free_keys() {
     assert!(session.extension_shortcut_context().await.is_some());
 }
 
+/// Appends a history whose compaction trims the resident mirror after the session navigated away from a branch, and
+/// returns the root-to-leaf entry ids of the branch it stayed on.
+fn append_compacted_history_with_an_abandoned_branch(manager: &mut SessionManager) -> Vec<String> {
+    fn append(manager: &mut SessionManager, role: &str) -> String {
+        let entry = manager
+            .append_message(serde_json::json!({ "role": role, "content": [], "timestamp": 1 }));
+        entry["id"].as_str().expect("entry id").to_owned()
+    }
+    let before = append(manager, "user");
+    let reply = append(manager, "assistant");
+    append(manager, "user");
+    manager.set_leaf(Some(&reply)).expect("rewind");
+    let kept = append(manager, "user");
+    let answer = append(manager, "assistant");
+    let compaction = manager.append_compaction("digest", &kept, 10, None, None, None);
+    let compaction = compaction["id"].as_str().expect("compaction id").to_owned();
+    vec![before, reply, kept, answer, compaction]
+}
+
+#[tokio::test]
+async fn extension_session_views_read_the_full_branch_across_a_compaction() {
+    // Given
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir");
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    let expected =
+        session.with_session_manager_mut(append_compacted_history_with_an_abandoned_branch);
+    let bound = SessionContextManager::new(&session);
+    let weak = ExtensionSessionManagerView {
+        session: Arc::downgrade(&session.inner),
+        id: session.session_id(),
+        file: None,
+    };
+    let sdk = crate::sdk::extension_context::create(&session);
+    let views: [(&str, &dyn maho_ext_api::SessionManager); 3] = [
+        ("bound", &bound),
+        ("weak", &weak),
+        ("sdk", sdk.session_manager.as_ref()),
+    ];
+    for (name, view) in views {
+        // When
+        let trimmed = view.get_branch();
+        let full: Vec<String> = view
+            .get_full_branch()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        // Then
+        assert!(
+            !trimmed.iter().any(|entry| entry.id == expected[0]),
+            "{name}: the compaction trimmed the resident branch"
+        );
+        assert_eq!(full, expected, "{name}");
+    }
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn extension_session_views_project_cached_usage_totals() {
     // Given
@@ -3756,6 +3813,107 @@ async fn delivered_held_input_keeps_its_own_details() {
     assert_eq!(value["details"]["origin"], "ask-user-answer");
     assert_eq!(value["details"]["requestId"], "req-held");
     assert_eq!(value["details"]["heldInputId"], "held-answer");
+}
+
+/// senpi#3888 review (c73a100549): an answer the engine sends while a Stop holds the session is kept as a wake and
+/// reaches the turn Resume starts with its origin marker.
+#[tokio::test]
+async fn an_answer_held_by_a_stop_reaches_the_resumed_turn_with_its_origin() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("continued", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut model_rt = session.model_runtime().clone();
+    model_rt.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::SessionHold,
+        Some("session_hold:1"),
+        None,
+    );
+    let origin = json!({"origin": "ask-user-answer", "requestId": "req-held"});
+    maho_ext_api::ExtensionActions::send_user_message_with_origin(
+        &SessionExtensionActions(Arc::downgrade(&session.inner)),
+        maho_ext_api::UserMessageContent::Text("[Answer to question req-held]".into()),
+        maho_ext_api::SendUserMessageOptions {
+            deliver_as: Some(StreamingBehavior::FollowUp),
+            details: Some(origin.clone()),
+            ..Default::default()
+        },
+        maho_ext_api::InputOrigin::Extension,
+    )
+    .expect("held answer");
+    assert_eq!(session.paused_notice_count(), 1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.resume_session())
+        .await
+        .expect("bounded resume")
+        .expect("resume");
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+
+    let delivered = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom_message"])
+            .into_iter()
+            .find(|entry| entry["customType"] == "extension-user-message")
+    });
+    assert_eq!(delivered.expect("delivered answer")["details"], origin);
+    session.dispose().await;
+}
+
+/// senpi#3888 review: a person's answer (`/answer skip`) kept as held input keeps its marker up to the delivered turn.
+#[tokio::test]
+async fn a_persons_answer_kept_as_held_input_keeps_its_origin() {
+    let session = test_session();
+    session
+        .pause_for_run(
+            "parent",
+            1,
+            crate::run_holds::RunRef {
+                kind: "task".into(),
+                id: "child".into(),
+            },
+        )
+        .await
+        .expect("inherit");
+    session
+        .prompt(
+            "[Answer to question req-held]",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Person),
+                details: Some(json!({"origin": "ask-user-answer", "requestId": "req-held"})),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("held");
+    let (messages, _) = session.take_held_input_messages().await.expect("prepare");
+    let value = session_message_to_value(&messages[0]).expect("value");
+    assert_eq!(value["details"]["origin"], "ask-user-answer");
+    assert_eq!(value["details"]["requestId"], "req-held");
 }
 
 #[tokio::test]
@@ -35362,4 +35520,73 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
         session.state().run_limit,
         crate::retry_fallback::run_limit::RunLimit::default()
     );
+}
+
+// senpi#3709/#8758: a run that ran out of ways forward on a limit hands `agent_settled` handlers the soonest reset
+// once; an exhaustion that is only an outage keeps ordinary provider recovery.
+#[tokio::test]
+async fn a_limit_spent_run_settles_with_fallback_exhausted_once() {
+    let session = test_session();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settled-recorder>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted } = event {
+                lock(&captured).push(*fallback_exhausted);
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let reset_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+    {
+        let mut state = session.state();
+        state.run_limit.failure = true;
+        state.run_limit.resets.push(reset_at);
+    }
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "429 usage limit reached".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    // Nothing limit-shaped failed in the next run, and the first report was consumed.
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "HTTP 503".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    // A usage limit no chain governs is limit-shaped by itself, with no reset collected.
+    session.emit(AgentSessionEvent::RetryFallbackUnavailable {
+        model: "faux/faux-1".to_owned(),
+        error: "usage limit reached".to_owned(),
+        reset_at: None,
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    assert_eq!(
+        *lock(&seen),
+        [
+            Some(maho_ext_api::FallbackExhausted {
+                resume_at: Some(reset_at)
+            }),
+            None,
+            Some(maho_ext_api::FallbackExhausted { resume_at: None }),
+        ]
+    );
+    session.dispose().await;
 }
