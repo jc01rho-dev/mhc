@@ -6,10 +6,10 @@ use maho_omo_model_profile::resolve::{
 };
 use serde_json::json;
 
-const OPUS: &str = "anthropic/claude-opus-5-5";
-const OPUS_SUBSCRIPTION: &str = "anthropic-subscription/claude-opus-5-5";
-const OPUS_ZEN: &str = "opencode/claude-opus-5-5";
-const OPUS_API: &str = "anthropic-api/claude-opus-5-5";
+const OPUS: &str = "anthropic/claude-opus-5-6";
+const OPUS_SUBSCRIPTION: &str = "anthropic-subscription/claude-opus-5-6";
+const OPUS_ZEN: &str = "opencode/claude-opus-5-6";
+const OPUS_API: &str = "anthropic-api/claude-opus-5-6";
 const FABLE: &str = "anthropic-subscription/claude-fable-5-1";
 const FABLE_ZEN: &str = "opencode/claude-fable-5-1";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
@@ -149,7 +149,7 @@ fn resolves_a_rung_through_its_second_provider_when_the_first_is_absent() {
     let result = resolve("daily-normal", &[OPUS_API], None);
     let resolved = resolved(&result);
     assert_eq!(resolved.provider, "anthropic-api");
-    assert_eq!(resolved.model_id, "claude-opus-5-5");
+    assert_eq!(resolved.model_id, "claude-opus-5-6");
     assert!(resolved.skipped.is_empty());
 }
 
@@ -163,7 +163,7 @@ fn treats_a_value_carrying_a_slash_as_a_literal_pin() {
             OPUS,
             ModelProfileSource::Pin,
             "anthropic",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             None,
             &[]
         )
@@ -251,7 +251,7 @@ fn carries_a_reasoning_suffix_written_on_a_user_chain_entry() {
     );
     let resolved = resolved(&result);
     assert_eq!(resolved.provider, "anthropic");
-    assert_eq!(resolved.model_id, "claude-opus-5-5");
+    assert_eq!(resolved.model_id, "claude-opus-5-6");
     assert_eq!(resolved.reasoning, Some("high"));
 }
 
@@ -344,7 +344,7 @@ fn keeps_daily_normal_on_the_claude_subscription_when_zen_also_serves_opus() {
     let result = resolve("daily-normal", &[OPUS_ZEN, OPUS_SUBSCRIPTION], None);
     let resolved = resolved(&result);
     assert_eq!(resolved.provider, "anthropic-subscription");
-    assert_eq!(resolved.model_id, "claude-opus-5-5");
+    assert_eq!(resolved.model_id, "claude-opus-5-6");
     assert_eq!(resolved.reasoning, Some("medium"));
 }
 
@@ -433,7 +433,7 @@ fn never_serves_a_builtin_lane_from_a_gateways_copy_of_its_models() {
         let result = resolve(
             active,
             &[
-                "openrouter/anthropic/claude-opus-5-5",
+                "openrouter/anthropic/claude-opus-5-6",
                 "opengateway/anthropic/claude-fable-5-1",
                 "opengateway/anthropic/claude-fable-5-2",
                 "openrouter/moonshotai/kimi-k3",
@@ -593,7 +593,7 @@ fn recommended_is_no_longer_a_builtin_but_can_be_user_defined() {
         &[OPUS],
         Some(json!({"recommended": {"models": [OPUS]}})),
     );
-    assert_eq!(resolved(&result).model_id, "claude-opus-5-5");
+    assert_eq!(resolved(&result).model_id, "claude-opus-5-6");
     assert_eq!(profile_of(&result).source, ModelProfileSource::User);
 }
 

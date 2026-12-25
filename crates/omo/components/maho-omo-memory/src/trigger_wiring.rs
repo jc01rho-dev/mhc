@@ -136,7 +136,7 @@ impl ReflectionTriggerWiring {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .pending_compaction = true;
             }
-            ExtensionEvent::AgentSettled => {
+            ExtensionEvent::AgentSettled { .. } => {
                 let outcome = self
                     .outcomes
                     .lock()
@@ -195,7 +195,7 @@ impl ReflectionTriggerWiring {
                 event,
                 Arc::new(move |event, context| {
                     // `SettleObservers::wrap` invokes the handler inside the observer scope.
-                    let observer = matches!(event, ExtensionEvent::AgentSettled)
+                    let observer = matches!(event, ExtensionEvent::AgentSettled { .. })
                         .then(maho_ext_api::current_settle_observer)
                         .flatten();
                     let signal = observer
@@ -396,7 +396,12 @@ mod tests {
         });
         for _ in 0..3 {
             wiring.handle_event(&end(false, false), "session");
-            wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+            wiring.handle_event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                "session",
+            );
         }
         assert_eq!(launches.lock().unwrap().len(), 1);
         assert_eq!(
@@ -447,9 +452,14 @@ mod tests {
         let settled = api.registered.handlers[&EventKind::AgentSettled][0].clone();
         end_handler(&mut end(false, false), &context).await.unwrap();
         maho_ext_api::with_settle_observer(observer, async {
-            settled(&mut ExtensionEvent::AgentSettled, &context)
-                .await
-                .unwrap();
+            settled(
+                &mut ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+            )
+            .await
+            .unwrap();
         })
         .await;
     }
@@ -488,7 +498,12 @@ mod tests {
         let (wiring, events, ledger) = fixture(true);
         ledger.lock().unwrap().pending_compaction = true;
         wiring.handle_event(&end(false, false), "session");
-        wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+        wiring.handle_event(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+        );
         assert_eq!(
             *events.lock().unwrap(),
             [
@@ -497,7 +512,12 @@ mod tests {
             ]
         );
         assert!(!ledger.lock().unwrap().pending_compaction);
-        wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+        wiring.handle_event(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+        );
         assert_eq!(events.lock().unwrap().len(), 2);
     }
     #[test]
@@ -506,12 +526,22 @@ mod tests {
             let (wiring, events, ledger) = fixture(true);
             ledger.lock().unwrap().pending_compaction = true;
             wiring.handle_event(&end(aborted, retry), "session");
-            wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+            wiring.handle_event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                "session",
+            );
             assert!(events.lock().unwrap().is_empty());
             assert!(ledger.lock().unwrap().pending_compaction);
         }
         let (wiring, events, _) = fixture(true);
-        wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+        wiring.handle_event(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+        );
         assert!(events.lock().unwrap().is_empty());
     }
     #[test]
@@ -519,7 +549,12 @@ mod tests {
         let (wiring, events, ledger) = fixture(false);
         ledger.lock().unwrap().pending_compaction = true;
         wiring.handle_event(&end(false, false), "session");
-        wiring.handle_event(&ExtensionEvent::AgentSettled, "session");
+        wiring.handle_event(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+        );
         wiring.request_manual_reflection(None, None, None);
         assert!(events.lock().unwrap().is_empty());
         assert!(!ledger.lock().unwrap().pending_compaction);
@@ -601,7 +636,13 @@ mod tests {
             warn: Arc::new(|error| panic!("{error}")),
         });
         wiring.handle_event(&end(false, false), "session");
-        wiring.handle_event_with_signal(&ExtensionEvent::AgentSettled, "session", Some(&signal));
+        wiring.handle_event_with_signal(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+            Some(&signal),
+        );
         assert!(signal.is_aborted());
         assert_eq!(launches.lock().unwrap().len(), 1);
     }
@@ -612,7 +653,13 @@ mod tests {
         let signal = maho_ext_api::AbortSignal::default();
         signal.abort();
         wiring.handle_event(&end(false, false), "session");
-        wiring.handle_event_with_signal(&ExtensionEvent::AgentSettled, "session", Some(&signal));
+        wiring.handle_event_with_signal(
+            &ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            "session",
+            Some(&signal),
+        );
         assert!(events.lock().unwrap().is_empty());
         assert!(ledger.lock().unwrap().pending_compaction);
     }

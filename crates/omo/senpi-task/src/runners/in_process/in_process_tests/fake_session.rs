@@ -36,6 +36,10 @@ struct FakeState {
     model: Option<crate::runners::pinned_model_equivalence::ModelIdentity>,
     pairing: Option<Arc<dyn crate::runners::pinned_model_equivalence::PriorityPairingRegistry>>,
     dispose_fails: bool,
+    /// While set, `wait_until_settled` blocks.
+    settling: bool,
+    /// How many `wait_until_settled` calls have been entered.
+    settle_waits: usize,
 }
 
 pub(super) type OnPrompt = Box<dyn Fn() + Send + Sync>;
@@ -103,6 +107,22 @@ impl FakeSession {
 
     pub(super) fn set_pending_work(&self, work: Option<PendingAsyncWork>) {
         self.lock().pending_work = work;
+    }
+
+    pub(super) fn set_settling(&self, settling: bool) {
+        self.lock().settling = settling;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `wait_until_settled` has been entered `count` times.
+    pub(super) fn wait_settle_waits(&self, count: usize) {
+        let (_state, timeout) = self
+            .changed
+            .wait_timeout_while(self.lock(), Duration::from_secs(5), |state| {
+                state.settle_waits < count
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "settle wait #{count} never started");
     }
 
     /// How often the hold asked the session for its pending work.
@@ -266,6 +286,17 @@ impl ChildSession for FakeSession {
 
     fn is_idle(&self) -> Option<bool> {
         self.lock().idle
+    }
+
+    fn wait_until_settled(&self) {
+        let mut state = self.lock();
+        state.settle_waits += 1;
+        self.changed.notify_all();
+        drop(
+            self.changed
+                .wait_while(state, |state| state.settling)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     fn async_work_hold_timing(&self) -> HoldTiming {

@@ -134,6 +134,7 @@ pub mod engine_turn_input;
 pub mod engine_turn_limit;
 pub mod engine_turn_release;
 pub mod entry_id_set;
+pub mod error_settle_wake_hold;
 pub mod experimental;
 pub mod export_html;
 pub mod footer_data_provider;
@@ -343,7 +344,8 @@ pub use prompt_templates::{
 };
 pub use provider_account_events::{
     ProviderAccountEvent, ProviderAccountEvents, emit_provider_account_failover,
-    emit_provider_accounts_changed, provider_account_events, subscribe_provider_account_events,
+    emit_provider_account_sign_in_ending, emit_provider_accounts_changed, provider_account_events,
+    subscribe_provider_account_events,
 };
 pub use resolve_config_value::{
     clear_config_value_cache, is_command_config_value, resolve_config_value,

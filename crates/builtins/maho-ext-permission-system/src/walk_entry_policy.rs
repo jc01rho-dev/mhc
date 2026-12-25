@@ -4,9 +4,9 @@
 //! grep, find, glob or ls rooted above a denied path leaves out each denied file and directory, so it
 //! is not listed and no line of it is returned. An entry is judged by the same decision a direct call
 //! on it gets, under every spelling that decision would see: as walked, as resolved through symlinks,
-//! relative to the working directory, and by its canonical identity (the volume's case folding), so
-//! a rule written for another spelling of the same directory still holds. Until the service is
-//! attached nothing can be cleared, so every entry is left out.
+//! relative to the working directory, and by its canonical identity (the volume's case folding and the
+//! file the entry leads to), so a rule written for another spelling of the same directory still holds.
+//! Until the service is attached nothing can be cleared, so every entry is left out.
 //!
 //! DIVERGENCE: the native grep engine is vendored unchanged, so grep applies the judgement to the
 //! files and rows the engine returns (an excluded directory still takes everything below it) instead
@@ -16,11 +16,16 @@
 //! volume is compared case-folded on both sides, which names the same entries without a directory
 //! listing per component per walked entry.
 
-use crate::{external_pattern::lstat_identity, service::PermissionService, types::Action};
+use crate::{
+    external_pattern::lstat_identity,
+    path_identity::{CanonicalPath, RuleIdentities},
+    service::PermissionService,
+    types::Action,
+};
 use maho_ext_api::{FilesystemPolicy, FilesystemPolicyDecision, WalkEntryCheck, WalkPruneCheck};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 /// TS `WalkEntryPolicySource`: runs `judge` against the attached service and the session's working
@@ -28,6 +33,14 @@ use std::{
 pub type WalkEntrySource = Arc<
     dyn Fn(&mut dyn FnMut(&PermissionService, Option<&Path>) -> bool) -> Option<bool> + Send + Sync,
 >;
+
+/// Where the path rules of the current walk lead. Many entries are judged against the same rules, so a rule's folder is
+/// looked up once per walk, and again in the next one, since a link on it may lead elsewhere by then.
+pub type WalkRules = Mutex<Option<RuleIdentities>>;
+
+fn lock_rules(rules: &WalkRules) -> MutexGuard<'_, Option<RuleIdentities>> {
+    rules.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The entry's canonical identity: its resolved path, and whether its volume folds case (so a rule
 /// spelled in another case than the entry on disk names the same entry).
@@ -42,7 +55,11 @@ pub struct CanonicalIdentity {
 /// while no service is attached.
 pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
     let prune_source = Arc::clone(&source);
+    let rules = Arc::new(WalkRules::default());
+    let previous_rules = Arc::clone(&rules);
     let prunes_below: WalkPruneCheck = Arc::new(move |_root: &Path, tool: &str| {
+        // Every walk begins with this question.
+        *lock_rules(&previous_rules) = None;
         prune_source(
             &mut |service: &PermissionService, _cwd: Option<&Path>| -> bool {
                 service.has_deny_rule(walk_permissions(tool))
@@ -53,7 +70,7 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
     let excludes_entry: WalkEntryCheck = Arc::new(move |walked: &Path, tool: &str| {
         source(
             &mut |service: &PermissionService, cwd: Option<&Path>| -> bool {
-                excludes(service, walked, cwd, tool)
+                excludes(service, walked, cwd, tool, &rules)
             },
         )
         .unwrap_or(true)
@@ -72,12 +89,13 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 /// call for a path a tool call supplied touches the thread the host decides on. A probe the worker could not
 /// answer (it never started, or the path's identity is unknown) fails closed, so a link into a denied
 /// directory is refused instead of matching by spelling (senpi#7796). A merely missing path stays judged by
-/// spelling, which keeps row 153's boundary.
+/// its name, which keeps row 153's boundary.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
+    rules: &WalkRules,
 ) -> bool {
     let Some(facts) = crate::path_facts::path_facts(walked) else {
         return true;
@@ -93,8 +111,24 @@ pub fn excludes(
             path: resolved.to_string_lossy().into_owned(),
             folds_case: facts.folds_case,
         });
+    // The file a direct call on the entry opens. A link to a missing file is followed by name.
+    let target = match facts.canonical.as_deref() {
+        Some(resolved) => CanonicalPath::of_resolved(resolved, facts.folds_case),
+        None => match crate::path_facts::canonical_path(walked) {
+            Ok(target) => target,
+            Err(_) => return true,
+        },
+    };
+    let mut rules = lock_rules(rules);
+    if let Some(cwd) = cwd
+        && rules.is_none()
+    {
+        let home = maho_core::config::home_dir_path();
+        *rules = Some(RuleIdentities::new(cwd, &home));
+    }
+    let opened = rules.as_ref().map(|rules| (rules, &target));
     walk_permissions(tool).iter().any(|permission| {
-        service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
+        service.decide_walked(permission, &spellings, canonical.as_ref(), opened) == Action::Deny
     })
 }
 
@@ -241,7 +275,13 @@ mod row153_tests {
         let impossible = file.join("child");
         let allow_all = service_with(Action::Allow, "*");
         assert!(
-            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
+            excludes(
+                &allow_all,
+                &impossible,
+                Some(dir.path()),
+                "grep",
+                &WalkRules::default()
+            ),
             "unresolvable identity must fail closed"
         );
     }
@@ -252,10 +292,22 @@ mod row153_tests {
         let dir = tempfile::tempdir().expect("dir");
         let missing = dir.path().join("nope.txt");
         let deny = service_with(Action::Deny, &missing.to_string_lossy());
-        assert!(excludes(&deny, &missing, Some(dir.path()), "grep"));
+        assert!(excludes(
+            &deny,
+            &missing,
+            Some(dir.path()),
+            "grep",
+            &WalkRules::default()
+        ));
         let allow = service_with(Action::Allow, "*");
         assert!(
-            !excludes(&allow, &missing, Some(dir.path()), "grep"),
+            !excludes(
+                &allow,
+                &missing,
+                Some(dir.path()),
+                "grep",
+                &WalkRules::default()
+            ),
             "a missing path under an allow rule is not excluded"
         );
     }
@@ -281,7 +333,13 @@ mod fail_closed_tests {
         std::fs::write(&file, "x").expect("write");
         let through_a_file = file.join("child");
         assert!(
-            excludes(&service, &through_a_file, None, "read"),
+            excludes(
+                &service,
+                &through_a_file,
+                None,
+                "read",
+                &WalkRules::default()
+            ),
             "an identity that cannot be proven is excluded"
         );
     }

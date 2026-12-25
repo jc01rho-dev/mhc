@@ -40,7 +40,7 @@ use maho_ultrawork::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 /// Telemetry wire view of the MIT classifier result (counts and flags read before arming mutates).
@@ -102,7 +102,6 @@ struct PendingPrompt {
 #[derive(Default)]
 struct PromptState {
     pending: indexmap::IndexMap<String, PendingPrompt>,
-    completed: HashSet<String>,
     ordinals: HashMap<String, u64>,
 }
 fn properties(prompt: PendingPrompt, disposition: Option<InputDisposition>) -> Value {
@@ -156,9 +155,7 @@ pub fn register_omo_native_prompt_telemetry(
                 let mut state = inputs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state.completed.contains(&input.input_id)
-                    && !state.pending.contains_key(&input.input_id)
-                {
+                if !state.pending.contains_key(&input.input_id) {
                     let id = ctx.session_manager.session_id();
                     let id = if id.is_empty() { "anonymous" } else { id };
                     let ordinal = state.ordinals.entry(id.into()).or_default();
@@ -201,11 +198,7 @@ pub fn register_omo_native_prompt_telemetry(
                     let mut state = dispositions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let prompt = state.pending.shift_remove(input_id);
-                    if prompt.is_some() {
-                        state.completed.insert(input_id.clone());
-                    }
-                    prompt
+                    state.pending.shift_remove(input_id)
                 };
                 if let Some(prompt) = prompt {
                     captured("prompt_submitted", properties(prompt, Some(*disposition)));
@@ -221,11 +214,7 @@ pub fn register_omo_native_prompt_telemetry(
                 let mut state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let pending = state.pending.drain(..).collect::<Vec<_>>();
-                for (id, _) in &pending {
-                    state.completed.insert(id.clone());
-                }
-                pending
+                state.pending.drain(..).collect::<Vec<_>>()
             };
             for (_, prompt) in pending {
                 capture("prompt_submitted", properties(prompt, None));
@@ -404,6 +393,41 @@ mod tests {
         assert_eq!(captures[0]["queue_mode"], "steer");
         assert_eq!(captures[0]["is_turn_start"], false);
     }
+    #[tokio::test]
+    async fn an_emitted_input_id_does_not_outlive_its_first_disposition() {
+        let t = tempfile::tempdir().unwrap();
+        let (api, captures) = harness();
+        input(
+            &api,
+            t.path(),
+            "reused",
+            "x",
+            "reuse-46",
+            InputSource::Interactive,
+            None,
+        )
+        .await;
+        disposition(&api, t.path(), "reused", InputDisposition::Started).await;
+        let second = "x".repeat(120);
+        input(
+            &api,
+            t.path(),
+            "reused",
+            &second,
+            "reuse-46",
+            InputSource::Interactive,
+            None,
+        )
+        .await;
+        disposition(&api, t.path(), "reused", InputDisposition::Started).await;
+        disposition(&api, t.path(), "reused", InputDisposition::Started).await;
+        let captures = captures.lock().unwrap();
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[0]["prompt_length_bucket"], "lt_100");
+        assert_eq!(captures[1]["prompt_length_bucket"], "100_500");
+        assert_eq!(captures[1]["real_prompt_ordinal_bucket"], "2_3");
+    }
+
     #[tokio::test]
     async fn snapshot_precedes_mutating_handler() {
         let t = tempfile::tempdir().unwrap();

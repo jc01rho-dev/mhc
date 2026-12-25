@@ -1034,6 +1034,8 @@ struct AgentSessionState {
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
     extension_mode: ExtensionMode,
+    /// The mode the bound extensions see from the next run's `agent_start` on.
+    extension_mode_on_next_run: Option<ExtensionMode>,
     extension_ui_context: Option<Arc<dyn ExtensionUi>>,
     extension_bound_ui: Option<(Arc<dyn ExtensionUi>, Arc<dyn ExtensionUi>)>,
     extension_abort_handler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1130,6 +1132,8 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
+    /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
+    last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
     hint_deadline_ms: Option<f64>,
     cumulative_hinted_wait_ms: f64,
@@ -1811,6 +1815,8 @@ pub struct AgentSessionInner {
     /// senpi `_pendingInputs`: identified queued input in durable custody (senpi#3549). Set once the session exists.
     pending_inputs: std::sync::OnceLock<Arc<crate::pending_input_session::SessionPendingInputs>>,
     delivered_held_inputs: Mutex<Vec<(String, u64)>>,
+    /// senpi `_admissionIdleWaiters`: woken when a pending prompt start ends.
+    prompt_start_settled: tokio::sync::Notify,
     held_preparation: tokio::sync::Mutex<()>,
     reserved_held_inputs: Mutex<BTreeSet<String>>,
     observed_held_inputs: Mutex<BTreeSet<String>>,
@@ -1928,6 +1934,8 @@ pub struct AgentSessionInner {
     settled_observer_windows: Arc<AtomicU64>,
     /// senpi `_isAgentRunActive`: set right before the agent run starts, cleared when it settles.
     agent_run_active: std::sync::atomic::AtomicBool,
+    /// When the unsettled turn started (epoch ms), `0` once it settled.
+    turn_started_at_ms: AtomicU64,
     /// One delivery is offered to input handlers at a time, so the one out of its place is always the only one and
     /// an unhandled one goes back to exactly the index it left.
     delivery_offer_turn: tokio::sync::Mutex<()>,
@@ -1959,6 +1967,7 @@ pub struct AgentSessionInner {
     /// The in-place replacements (new, switch, import, fork) this session went through.
     session_replacements: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
+    error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
     monitor_generation: AtomicU64,
     settlement_epoch: AtomicU64,
@@ -2660,6 +2669,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session.upgrade().map_or_else(Vec::new, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(session_entry_from_value)
+                    .collect()
+            })
+        })
+    }
     fn get_branch_tail(
         &self,
         min_entries: usize,
@@ -3044,11 +3066,15 @@ impl SessionExtensionActions {
 
 impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
     fn get_retry_fallback_settings(&self) -> maho_ext_api::RetryFallbackSettings {
-        let raw = self.session().ok().and_then(|session| {
-            session.with_settings_manager(|manager| manager.get_value("retry").cloned())
-        });
-        let settings =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(raw.as_ref());
+        let settings = self
+            .session()
+            .ok()
+            .map(|session| {
+                session.with_settings_manager(|manager| manager.get_retry_fallback_settings())
+            })
+            .unwrap_or_else(|| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(None)
+            });
         maho_ext_api::RetryFallbackSettings {
             model_fallback: settings.model_fallback,
             chains: settings.chains.into_iter().collect(),
@@ -3708,9 +3734,18 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         }
     }
     fn get_image_settings(&self) -> maho_ext_api::ImageSettings {
-        let configured = self.session().ok().and_then(|session| {
-            session.with_settings_manager(|manager| manager.get_value("images").cloned())
-        });
+        let (configured, max_historical_images) = self
+            .session()
+            .ok()
+            .map(|session| {
+                session.with_settings_manager(|manager| {
+                    (
+                        manager.get_value("images").cloned(),
+                        manager.get_max_historical_images(),
+                    )
+                })
+            })
+            .unwrap_or((None, None));
         maho_ext_api::ImageSettings {
             auto_resize: configured
                 .as_ref()
@@ -3722,6 +3757,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .and_then(|value| value.get("blockImages"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            max_historical_images,
         }
     }
     fn session_settings(&self) -> &dyn maho_ext_api::ExtensionSessionSettings {
@@ -4629,7 +4665,8 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
                     custom_type: "extension-user-message".to_owned(),
                     content,
                     display: true,
-                    details: None,
+                    // A held ask-user answer keeps its origin marker (senpi#3888 review).
+                    details: options.details,
                 },
                 maho_ext_api::SendMessageOptions {
                     trigger_turn: true,
@@ -5156,6 +5193,18 @@ impl maho_ext_api::SessionManager for SessionContextManager {
             .map(session_entry_from_value)
             .collect()
     }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+            })
+            .into_iter()
+            .map(session_entry_from_value)
+            .collect()
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
         self.session
             .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
@@ -5197,14 +5246,15 @@ impl maho_ext_api::SessionManager for SessionContextManager {
 
 impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDeps {
     fn settings(&self) -> crate::retry_fallback::settings::ResolvedRetryFallbackSettings {
-        let settings = self
-            .0
+        self.0
             .upgrade()
-            .map(|inner| AgentSession { inner })
-            .and_then(|session| {
-                session.with_settings_manager(|manager| manager.get_value("retry").cloned())
-            });
-        crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
+            .map(|inner| {
+                AgentSession { inner }
+                    .with_settings_manager(|manager| manager.get_retry_fallback_settings())
+            })
+            .unwrap_or_else(|| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(None)
+            })
     }
     fn models(&self) -> Vec<Model> {
         self.0
@@ -6116,6 +6166,7 @@ impl AgentSession {
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
             extension_mode: ExtensionMode::Print,
+            extension_mode_on_next_run: None,
             extension_ui_context: None,
             extension_bound_ui: None,
             extension_abort_handler: None,
@@ -6171,6 +6222,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
+            last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
             cumulative_hinted_wait_ms: 0.0,
@@ -6275,6 +6327,7 @@ impl AgentSession {
                 held_inputs: Mutex::new(held_inputs),
                 pending_inputs: std::sync::OnceLock::new(),
                 delivered_held_inputs: Mutex::new(Vec::new()),
+                prompt_start_settled: tokio::sync::Notify::new(),
                 held_preparation: tokio::sync::Mutex::new(()),
                 reserved_held_inputs: Mutex::new(BTreeSet::new()),
                 observed_held_inputs: Mutex::new(BTreeSet::new()),
@@ -6369,6 +6422,7 @@ impl AgentSession {
                 settling_with_background_work: std::sync::atomic::AtomicBool::new(false),
                 settled_observer_windows: Arc::new(AtomicU64::new(0)),
                 agent_run_active: std::sync::atomic::AtomicBool::new(false),
+                turn_started_at_ms: AtomicU64::new(0),
                 delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
                 runtime_messages_tokenized: std::sync::atomic::AtomicBool::new(false),
@@ -6384,6 +6438,11 @@ impl AgentSession {
                 session_replacements: AtomicU64::new(0),
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
+                ),
+                // Standalone SDK/TUI sessions have no external controller reacting to `agent_settled`
+                // with `set_model`; RPC handlers enable `DEFAULT_ERROR_SETTLE_WAKE_HOLD` while attached.
+                error_settle_wake_hold: Mutex::new(
+                    crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
                 monitor_generation: AtomicU64::new(0),
@@ -6690,14 +6749,32 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    // A retry continues its turn, so the tasks the failed attempt started stay this turn's.
+                    let retry = state
+                        .pending_agent_end
+                        .as_ref()
+                        .is_some_and(|end| end.retry);
+                    if !retry || self.turn_started_at_ms.load(Ordering::SeqCst) == 0 {
+                        self.turn_started_at_ms.store(
+                            maho_ai::utils::diagnostics::now_ms() as u64,
+                            Ordering::SeqCst,
+                        );
+                    }
                     if let Some(pending) = state.pending_agent_end.take() {
                         // senpi `_emitExtensionEvent`: a retry continuation reads `retry`, any other start
                         // `queued` (senpi#3900).
                         state.agent_end_continuation =
                             Some(if pending.retry { "retry" } else { "queued" });
                     }
+                    // Before any handler or listener of this event runs, as upstream's own subscriber does it.
+                    if let Some(mode) = state.extension_mode_on_next_run.take()
+                        && let Some(runner) = state.extension_runner_snapshot.as_ref()
+                    {
+                        runner.switch_live_mode(mode);
+                    }
                     // The new run is not the aborted one's kept queue.
                     state.resume_queue_after_abort = false;
+                    state.last_turn_ended_with_error = false;
                     // core-c (main): reset run_limit on a new run.
                     state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
@@ -6905,6 +6982,9 @@ impl AgentSession {
                 }
                 self.emit_queue_update();
             }
+        }
+        if matches!(event, AgentEvent::AgentStart) {
+            lock(&self.error_settle_wake_hold).release();
         }
         // senpi `_endSelectedModels`: frozen when the end arrives, before any await lets a queued run or a
         // fallback switch replace the selection the failing request was dispatched under.
@@ -7175,6 +7255,13 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            self.state().last_turn_ended_with_error = !boundary.will_retry
+                && boundary
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(AgentMessage::as_assistant)
+                    .is_some_and(|message| message.stop_reason == StopReason::Error);
             // A turn that was served (or one that ended without an account refusal) is not that refusal: the
             // recorded episode must not answer the next failure (senpi#7870).
             if !boundary
@@ -7979,6 +8066,11 @@ impl AgentSession {
         turn_id: &str,
     ) -> maho_ext_api::RunBackgroundStopOutcome {
         self.run_background_jobs.stop(turn_id).await
+    }
+
+    /// When the unsettled turn started (epoch ms); `0` when no turn has started since the last one settled.
+    pub fn turn_started_at_ms(&self) -> u64 {
+        self.turn_started_at_ms.load(Ordering::SeqCst)
     }
 
     /// The provider failure of the last agent_end (senpi agent_end `failure`). The maho-ext-api agent_end
@@ -9590,6 +9682,9 @@ impl AgentSession {
             if !options.media.is_empty() {
                 input["media"] = serde_json::to_value(&options.media).map_err(|e| e.to_string())?;
             }
+            if let Some(details) = &options.details {
+                input["details"] = details.clone();
+            }
             if options.expand_prompt_templates.unwrap_or(true) {
                 input["prepare"] = json!(true);
             }
@@ -9846,6 +9941,7 @@ impl AgentSession {
             state.prompt_start_pending = false;
         }
         self.end_prompt_start_hold(id);
+        self.prompt_start_settled.notify_waiters();
         true
     }
 
@@ -11352,6 +11448,9 @@ impl AgentSession {
             if !prepared_media.is_empty() {
                 held["media"] = serde_json::to_value(prepared_media).map_err(|e| e.to_string())?;
             }
+            if let Some(details) = &options.details {
+                held["details"] = details.clone();
+            }
             self.hold_input(held)?;
             self.state()
                 .pending_next_turn_messages
@@ -12838,6 +12937,7 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         if !system {
             self.state().user_aborted = true;
         }
@@ -13714,18 +13814,35 @@ impl AgentSession {
                         {
                             return Err("Compaction cancelled".to_owned());
                         }
-                        let auth = self.get_compaction_request_auth(&model).await?;
-                        (
-                            self.run_default_compaction(
-                                &preparation,
-                                auth,
-                                instructions,
-                                signal.clone(),
-                                compact_reason,
+                        let compaction_signal = signal.clone();
+                        let fallback_signal = &compaction_signal;
+                        let preparation = &preparation;
+                        let result = self
+                            .with_fallback_models(
+                                &model,
+                                &compaction_signal,
+                                true,
+                                move |candidate| {
+                                    let signal = (*fallback_signal).clone();
+                                    async move {
+                                        if signal.aborted() {
+                                            return Err("Compaction cancelled".to_owned());
+                                        }
+                                        let auth =
+                                            self.get_compaction_request_auth(&candidate).await?;
+                                        self.run_default_compaction(
+                                            preparation,
+                                            auth,
+                                            instructions,
+                                            signal,
+                                            compact_reason,
+                                        )
+                                        .await
+                                    }
+                                },
                             )
-                            .await?,
-                            false,
-                        )
+                            .await?;
+                        (result, false)
                     }
                 }
             };
@@ -15949,6 +16066,10 @@ impl AgentSession {
                 && !quota_exhausted
                 && !maho_ai::utils::retry::is_provider_timeout_error(&message)
                 && RATE_LIMIT_PATTERN.is_match(&error);
+            // senpi `is429Class`: a rate-limit-shaped failure marks the run limited (senpi#3709).
+            if rate_limited {
+                self.state().run_limit.failure = true;
+            }
             let tier_routed = rate_limited
                 && profile.fallback.rate_limited
                     == maho_ai::utils::retry_profile::types::FallbackRateLimited::Tiered;
@@ -16323,13 +16444,17 @@ impl AgentSession {
     /// Resolved without the controller lock because fallback switches call
     /// `switch_model_with_thinking` while the controller is held.
     fn abort_server_side_fallback_enabled(&self) -> bool {
-        let settings = self.with_settings_manager(|manager| manager.get_value("retry").cloned());
-        if !crate::retry_fallback::settings::resolve_abort_server_side_fallback(settings.as_ref()) {
+        let (abort_enabled, chains) = self.with_settings_manager(|manager| {
+            (
+                crate::retry_fallback::settings::resolve_abort_server_side_fallback(
+                    manager.get_value("retry"),
+                ),
+                manager.get_retry_fallback_settings().chains,
+            )
+        });
+        if !abort_enabled {
             return false;
         }
-        let chains =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
-                .chains;
         let models = self.model_registry.get_all();
         let oauth = |model: &Model| self.model_registry.is_using_oauth(model);
         let eligible = |model: &Model| self.model_registry.is_fallback_eligible(model);
@@ -17158,6 +17283,7 @@ impl AgentSession {
                 budget,
                 notice,
             });
+            lock(&self.error_settle_wake_hold).release();
             return Ok(None);
         }
         if context_changed {
@@ -17294,6 +17420,7 @@ impl AgentSession {
                         budget: post_hook_budget,
                         notice,
                     });
+                    lock(&self.error_settle_wake_hold).release();
                     return Ok(None);
                 }
                 let admitted = if matches!(
@@ -17384,6 +17511,7 @@ impl AgentSession {
             source,
             effect_id: effect_id.map(str::to_owned),
         });
+        lock(&self.error_settle_wake_hold).release();
         if old_tier != self.service_tier() {
             self.emit(AgentSessionEvent::ServiceTierChanged {
                 tier: self.service_tier(),
@@ -18949,78 +19077,92 @@ impl AgentSession {
             preparation.messages.to_vec(),
         ));
         let prompt = format!("<conversation>\n{transcript}\n</conversation>\n\n{instructions}");
-        let auth = self.get_summarization_request_auth(&model).await?;
-        let AgentMessage::Llm(message) = make_user_message(&prompt, None, None, None) else {
-            return Err("Invalid branch summary prompt".to_owned());
-        };
-        let callbacks = self.summarization_retry_callbacks("branchSummary", None);
-        let response = self
-            .complete_summary_stream(
-                &auth.model,
-                &maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(utils::SUMMARIZATION_SYSTEM_PROMPT.to_owned()),
-                    messages: vec![message],
-                    tools: None,
-                },
-                Some(maho_ai::types::StreamOptions {
-                    request: maho_ai::types::ProviderRequestOptions {
-                        api_key: auth.api_key,
-                        env: auth.env,
-                        signal: Some(signal),
-                        headers: auth.headers.map(|headers| {
-                            headers
-                                .into_iter()
-                                .map(|(key, value)| (key, Some(value)))
-                                .collect()
+        // senpi#9308: the branch summary walks the session's fallback chain like a turn does.
+        let request_signal = &signal;
+        let prompt_ref = &prompt;
+        let preparation_ref = &preparation;
+        self.with_fallback_models(&model, &signal, false, move |candidate| {
+            let stream_signal = (*request_signal).clone();
+            async move {
+                let auth = self.get_summarization_request_auth(&candidate).await?;
+                let AgentMessage::Llm(message) =
+                    make_user_message(prompt_ref, None, None, None)
+                else {
+                    return Err("Invalid branch summary prompt".to_owned());
+                };
+                let callbacks = self.summarization_retry_callbacks("branchSummary", None);
+                let response = self
+                    .complete_summary_stream(
+                        &auth.model,
+                        &maho_ai::types::Context {
+                            active_tool_names: None,
+                            system_prompt: Some(utils::SUMMARIZATION_SYSTEM_PROMPT.to_owned()),
+                            messages: vec![message],
+                            tools: None,
+                        },
+                        Some(maho_ai::types::StreamOptions {
+                            request: maho_ai::types::ProviderRequestOptions {
+                                api_key: auth.api_key,
+                                env: auth.env,
+                                signal: Some(stream_signal),
+                                headers: auth.headers.map(|headers| {
+                                    headers
+                                        .into_iter()
+                                        .map(|(key, value)| (key, Some(value)))
+                                        .collect()
+                                }),
+                                ..Default::default()
+                            },
+                            extra_body: self
+                                .model_runtime()
+                                .get_compatibility_request_config(&candidate)
+                                .extra_body,
+                            max_tokens: Some(if candidate.max_tokens == 0 {
+                                4096
+                            } else {
+                                candidate.max_tokens.min(4096)
+                            }),
+                            ..Default::default()
                         }),
-                        ..Default::default()
-                    },
-                    extra_body: self
-                        .model_runtime()
-                        .get_compatibility_request_config(&model)
-                        .extra_body,
-                    max_tokens: Some(if model.max_tokens == 0 {
-                        4096
-                    } else {
-                        model.max_tokens.min(4096)
-                    }),
-                    ..Default::default()
-                }),
-                Some(&callbacks),
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.stop_reason == maho_ai::types::StopReason::Aborted {
-            return Ok(serde_json::json!({"aborted":true}));
-        }
-        if let Some(error) = crate::compaction::compaction::get_summarization_failure(
-            &response,
-            "Branch summarization",
-        ) {
-            return Err(error);
-        }
-        if response
-            .content
-            .iter()
-            .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
-        {
-            return Err("Branch summarization attempted to call a tool".to_owned());
-        }
-        let (read_files, modified_files) = utils::compute_file_lists(&preparation.file_ops);
-        let summary = format!(
-            "{}{}{}",
-            branch_summarization::BRANCH_SUMMARY_PREAMBLE,
-            utils::content_text_for_summary(
-                &serde_json::to_value(&response.content).map_err(|error| error.to_string())?,
-                "\n"
-            ),
-            utils::format_file_operations(&read_files, &modified_files)
-        );
-        Ok(
-            serde_json::json!({"summary":summary,"usage":response.usage,"details":{"readFiles":read_files,"modifiedFiles":modified_files}}),
-        )
+                        Some(&callbacks),
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if response.stop_reason == maho_ai::types::StopReason::Aborted {
+                    return Ok(serde_json::json!({"aborted":true}));
+                }
+                if let Some(error) = crate::compaction::compaction::get_summarization_failure(
+                    &response,
+                    "Branch summarization",
+                ) {
+                    return Err(error);
+                }
+                if response
+                    .content
+                    .iter()
+                    .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
+                {
+                    return Err("Branch summarization attempted to call a tool".to_owned());
+                }
+                let (read_files, modified_files) =
+                    utils::compute_file_lists(&preparation_ref.file_ops);
+                let summary = format!(
+                    "{}{}{}",
+                    branch_summarization::BRANCH_SUMMARY_PREAMBLE,
+                    utils::content_text_for_summary(
+                        &serde_json::to_value(&response.content)
+                            .map_err(|error| error.to_string())?,
+                        "\n"
+                    ),
+                    utils::format_file_operations(&read_files, &modified_files)
+                );
+                Ok(
+                    serde_json::json!({"summary":summary,"usage":response.usage,"details":{"readFiles":read_files,"modifiedFiles":modified_files}}),
+                )
+            }
+        })
+        .await
     }
 
     pub fn set_prompt_resources(
@@ -19272,9 +19414,6 @@ impl AgentSession {
         let request_session_id = session_id.clone();
         let generation = tokio::spawn(async move {
             let model = session.model();
-            // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
-            // wrapper — the title request carries no compatibility `extraBody`.
-            let auth = session.get_summarization_request_auth(&model).await?;
             // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
             // Going through it keeps the runtime's consent gate, request transforms, and retry
             // settings instead of calling a provider directly.
@@ -19293,27 +19432,45 @@ impl AgentSession {
                     )
                 },
             );
-            let options = crate::session_title_generator::GenerateSessionTitleOptions {
-                first_prompt,
-                model: auth.model.clone(),
-                auth: crate::session_title_generator::SessionTitleAuth {
-                    api_key: auth.api_key,
-                    headers: auth.headers.map(|headers| {
-                        headers
-                            .into_iter()
-                            .map(|(key, value)| (key, Some(value)))
-                            .collect()
-                    }),
-                    extra_body: None,
-                    env: auth.env,
-                },
-                session_id: request_session_id,
-                base_options: Some(session.session_title_base_options()),
-                retry: Some(session.session_title_retry_policy()),
-                signal: Some(signal),
-                stream_fn,
-            };
-            crate::session_title_generator::generate_session_title(&options).await
+            // senpi#9308: the title walks the session's fallback chain like a turn does.
+            let title_signal = signal;
+            session
+                .with_fallback_models(&model, &title_signal, false, |candidate| {
+                    let signal = title_signal.clone();
+                    let stream_fn = stream_fn.clone();
+                    let first_prompt = first_prompt.clone();
+                    let request_session_id = request_session_id.clone();
+                    let request_session = session.clone();
+                    async move {
+                        // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
+                        // wrapper - the title request carries no compatibility `extraBody`.
+                        let auth = request_session
+                            .get_summarization_request_auth(&candidate)
+                            .await?;
+                        let options = crate::session_title_generator::GenerateSessionTitleOptions {
+                            first_prompt,
+                            model: auth.model.clone(),
+                            auth: crate::session_title_generator::SessionTitleAuth {
+                                api_key: auth.api_key,
+                                headers: auth.headers.map(|headers| {
+                                    headers
+                                        .into_iter()
+                                        .map(|(key, value)| (key, Some(value)))
+                                        .collect()
+                                }),
+                                extra_body: None,
+                                env: auth.env,
+                            },
+                            session_id: request_session_id,
+                            base_options: Some(request_session.session_title_base_options()),
+                            retry: Some(request_session.session_title_retry_policy()),
+                            signal: Some(signal),
+                            stream_fn,
+                        };
+                        crate::session_title_generator::generate_session_title(&options).await
+                    }
+                })
+                .await
         });
         Some(SessionTitleJob {
             controller,
@@ -20774,6 +20931,70 @@ impl AgentSession {
             on_retry_finished: Some(Box::new(move |_, _, _| {
                 finished.emit(AgentSessionEvent::SummarizationRetryFinished)
             })),
+        }
+    }
+
+    /// senpi `_withFallbackModels` (senpi#9308): runs a request outside the session's turns - a compaction, a
+    /// branch summary or a session title - on `model`, then on its fallback models while it fails. An abort
+    /// and an exhausted overflow never move on. The last model's error is the one returned. senpi's
+    /// `permitsFallback` is not here: this port has no session `retryReasons` for it to judge by.
+    /// Unlike senpi, which counts a failure only when another rung remains, the last (or only) model's
+    /// health failure is counted too, so an account it spent is not asked again.
+    async fn with_fallback_models<T, F, Fut>(
+        &self,
+        model: &Model,
+        signal: &maho_ai::utils::abort::AbortSignal,
+        health: bool,
+        request: F,
+    ) -> Result<T, String>
+    where
+        F: Fn(Model) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let mut fallbacks = {
+            let mut guard = self.retry_fallback.lock().await;
+            guard.as_mut().map_or_else(Vec::new, |controller| {
+                controller.compaction_fallback_candidates(model, Some(self.thinking_level()), 4)
+            })
+        };
+        let mut candidate = model.clone();
+        loop {
+            match request(candidate.clone()).await {
+                Ok(value) => {
+                    if health
+                        && !signal.aborted()
+                        && (candidate.provider != model.provider || candidate.id != model.id)
+                    {
+                        let mut guard = self.retry_fallback.lock().await;
+                        if let Some(controller) = guard.as_mut() {
+                            controller.note_served(&candidate);
+                            self.state().spent_accounts = controller.spent_accounts();
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(error) => {
+                    if signal.aborted()
+                        || is_compaction_execution_aborted(&error)
+                        || crate::compaction::overflow_retry::is_summarization_overflow_exhausted(
+                            &error,
+                        )
+                    {
+                        return Err(error);
+                    }
+                    if health {
+                        let mut guard = self.retry_fallback.lock().await;
+                        if let Some(controller) = guard.as_mut() {
+                            controller.note_health_failure(&candidate, Some(&error));
+                            self.state().spent_accounts = controller.spent_accounts();
+                        }
+                    }
+                    if fallbacks.is_empty() {
+                        return Err(error);
+                    }
+                    candidate = fallbacks.remove(0);
+                }
+            }
         }
     }
 
@@ -22884,6 +23105,15 @@ impl AgentSession {
     ) {
         {
             let mut state = self.state();
+            // senpi `buildToolRegistry` lists the SDK's `customTools` after the extensions' tools, so a caller's
+            // own definition of a name wins (a curated child's read-only `bash` over the terminal's).
+            if state
+                .custom_tools
+                .iter()
+                .any(|custom| custom.name == definition.name)
+            {
+                return;
+            }
             if (source_info.source == "builtin" || source_info.path.starts_with("<builtin:"))
                 && state
                     .default_tool_names
@@ -23458,6 +23688,20 @@ impl AgentSession {
     /// read live through the shared runtime), for UI paths that cannot await the runner lock.
     fn extension_runner_snapshot(&self) -> Option<ExtensionRunner> {
         self.state().extension_runner_snapshot.clone()
+    }
+
+    /// Upstream `session.extensionRunner.setUIContext(uiContext, mode)`: the bound extensions see `mode` from here
+    /// on, while the session's own bound mode stays. It replaces a switch still due at the next run.
+    pub fn switch_extension_mode(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = None;
+        if let Some(runner) = self.extension_runner_snapshot() {
+            runner.switch_live_mode(mode);
+        }
+    }
+
+    /// [`Self::switch_extension_mode`] at the next run's `agent_start`, before that event reaches an extension.
+    pub fn switch_extension_mode_on_next_run(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = Some(mode);
     }
 
     /// The extension runner currently bound to the session, if any.
@@ -24035,6 +24279,7 @@ impl AgentSession {
         }
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.audit_queued_custom_receipts("session invalidated before custom message delivery");
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
             runner.invalidate("This extension ctx is stale after session replacement or reload.");
@@ -25073,6 +25318,7 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        self.turn_started_at_ms.store(0, Ordering::SeqCst);
         self.idle_holds.run_settled();
         // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
         // run, so this end resolves as `queued`; a required-compaction refusal still holds it.
@@ -25090,8 +25336,8 @@ impl AgentSession {
                 });
             }
         }
-        // core-c (main): take the run's fallback-exhausted report.
-        let _ = self
+        // senpi `_takeRunFallbackExhaustion()`: consumed once per settle, whether or not a handler reads it.
+        let fallback_exhausted = self
             .state()
             .run_limit
             .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
@@ -25131,6 +25377,12 @@ impl AgentSession {
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
+        let ended_with_error = std::mem::take(&mut self.state().last_turn_ended_with_error);
+        if ended_with_error && !kept {
+            lock(&self.error_settle_wake_hold).arm();
+        } else {
+            lock(&self.error_settle_wake_hold).release();
+        }
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
@@ -25146,8 +25398,10 @@ impl AgentSession {
         let handler_session = self.clone();
         let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
             if let Some(mut runner) = runner
-                && let Err(error) =
-                    Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
+                && let Err(error) = Box::pin(
+                    runner.emit(maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted }),
+                )
+                .await
             {
                 handler_session.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
@@ -26698,6 +26952,18 @@ impl AgentSession {
         Ok(crate::itemized_send::delivered_receipts(&items, &entry_id))
     }
 
+    /// Returns the configured hold window applied to background engine wakes after an unretried
+    /// error settlement (`Duration::ZERO` when disabled).
+    pub fn error_settle_wake_hold_duration(&self) -> std::time::Duration {
+        lock(&self.error_settle_wake_hold).duration()
+    }
+
+    /// Configures the bounded hold window applied to background engine wakes after an unretried
+    /// error settlement. Setting `Duration::ZERO` disables the hold.
+    pub fn set_error_settle_wake_hold_duration(&self, duration: std::time::Duration) {
+        lock(&self.error_settle_wake_hold).set_duration(duration);
+    }
+
     pub async fn send_custom_message(
         &self,
         message: maho_ext_api::CustomMessage,
@@ -26950,6 +27216,61 @@ impl AgentSession {
             }
             self.state().pending_custom_messages.push(message);
         } else if options.trigger_turn {
+            let is_engine_wake = crate::input_origin::custom_turn_origin(&message.custom_type)
+                == InputOrigin::Engine
+                && message.custom_type
+                    != crate::host_restart_continuation::SESSION_CONTROL_DELIVERY_TYPE;
+            if is_engine_wake && let Some(waiter) = lock(&self.error_settle_wake_hold).waiter() {
+                let hold_id = waiter.id();
+                let mut delivery_guard = receipt.clone().map(|receipt| {
+                    maho_ext_api::MessageDeliveryGuard::new(
+                        receipt,
+                        "held engine wake dropped before release",
+                    )
+                });
+                let generation = self.user_abort_generation.load(Ordering::SeqCst);
+                let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
+                let session = self.clone();
+                let turn_flight = flight_guard.take();
+                self.spawn_session_task(async move {
+                    let _ = waiter.wait().await;
+                    lock(&session.error_settle_wake_hold).clear_if_id(hold_id);
+                    if session.state().disposed
+                        || session.monitor_generation.load(Ordering::SeqCst) != runtime_generation
+                        || session.user_abort_generation.load(Ordering::SeqCst) != generation
+                    {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(
+                                "held engine wake cancelled before turn started".to_owned(),
+                            );
+                        }
+                        if let Some(guard) = &mut delivery_guard {
+                            guard.disarm();
+                        }
+                        if let Some(flight) = turn_flight {
+                            flight.finish().await;
+                        }
+                        return;
+                    }
+                    if let Some(guard) = &mut delivery_guard {
+                        guard.disarm();
+                    }
+                    if let Err(error) = session.send_custom_message_content_with_receipt_and_flight(
+                        message,
+                        options,
+                        receipt.clone(),
+                        turn_flight,
+                    ) {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(error.message.clone());
+                        }
+                        session.emit(AgentSessionEvent::ContinuationError {
+                            error_message: error.message,
+                        });
+                    }
+                });
+                return Ok(());
+            }
             if let Some(receipt) = receipt.clone() {
                 self.track_queued_custom_receipt(message.clone(), receipt);
             }
@@ -27581,7 +27902,13 @@ impl AgentSession {
             AgentSessionEvent::RetryFallbackExhausted { .. }
                 | AgentSessionEvent::RetryFallbackUnavailable { .. }
         ) {
-            self.state().run_fallback_exhausted = true;
+            let mut state = self.state();
+            state.run_fallback_exhausted = true;
+            state.run_limit.fallback_exhausted = true;
+            // senpi#8758: a usage limit no chain governs is exhausted on a limit by definition.
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                state.run_limit.failure = true;
+            }
         }
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.
         let listeners = Arc::clone(&lock(&self.event_listeners));
@@ -27606,6 +27933,8 @@ impl AgentSession {
         self.structured_lane.subscribe(listener)
     }
 
+    /// senpi#9349: the persisted compaction log counts every message's own estimate instead of trusting the
+    /// last assistant turn's usage, which can be stale or carry a different window than the log describes.
     fn estimate_compaction_log_tokens(&self, source: &str) -> Option<u64> {
         let values: Vec<Value> = if source == "active" {
             self.messages()
@@ -27616,8 +27945,12 @@ impl AgentSession {
             self.with_session_manager(|manager| manager.current_context().messages)
         };
         let filtered = crate::messages::filter_context_excluded_messages(values);
-        let estimate = crate::compaction::estimate_context_tokens(&filtered);
-        Some(estimate.tokens)
+        Some(
+            filtered
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum(),
+        )
     }
 
     /// Mirror stuck-prone lifecycle transitions into logs/session.log (content-free).
@@ -27976,6 +28309,7 @@ impl AgentSession {
             tracker.disarm();
         }
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
         // senpi `dispose`: nothing may title a session that no longer exists.
         self.state().pending_session_title_prompt = None;
@@ -29120,10 +29454,8 @@ impl AgentSession {
         {
             return controller.has_configured_chain();
         }
-        let settings = self.with_settings_manager(|manager| manager.get_value("retry").cloned());
         let chains =
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(settings.as_ref())
-                .chains;
+            self.with_settings_manager(|manager| manager.get_retry_fallback_settings().chains);
         crate::retry_fallback::chains::resolve_chain_key(
             &self.model(),
             Some(self.agent.thinking_level()),
@@ -29557,6 +29889,23 @@ impl AgentSession {
         self.wait_for_settled_work().await;
     }
 
+    /// senpi `waitForSessionWork` (senpi#3931): resolves once in-flight session work (compaction,
+    /// admission barriers, continuations) and a pending prompt start settle.
+    pub async fn wait_for_session_work(&self) {
+        self.wait_for_settled_work().await;
+        loop {
+            // Registered before the flag is read, so a start that ends in between still wakes this wait.
+            let start_settled = self.prompt_start_settled.notified();
+            tokio::pin!(start_settled);
+            start_settled.as_mut().enable();
+            if !self.state().prompt_start_pending {
+                return;
+            }
+            start_settled.await;
+            self.wait_for_settled_work().await;
+        }
+    }
+
     /// The barrier half of `wait_for_idle`, without completing a retained off-runtime abort.
     /// `emit_agent_settled`'s idle task uses it: completing the retained abort there would run
     /// `continue_session` -> `emit_agent_settled` inside its own spawned future, a cycle whose
@@ -29897,7 +30246,9 @@ impl AgentSession {
     /// override ("provider/model") serves healthy sessions; unset, malformed, unknown, spent, or
     /// credential-less overrides keep a usable session model, and a set override that cannot serve logs why.
     /// A spent account instead uses the held target, the override, or another authenticated model whose
-    /// window fits the live context, and otherwise fails with the account usage-limit advice.
+    /// window fits the live context, and otherwise fails with the account usage-limit advice. A session with
+    /// its own retry-fallback profile (senpi#4673) compacts only on its session model or a designated chain
+    /// rung and fails typed when none can serve (senpi#6175).
     fn resolve_compaction_model(&self, session_model: &Model) -> Result<Model, String> {
         // senpi `!override`: an empty `compaction.model` is unset, not a malformed override.
         let override_selector = self.with_settings_manager(|manager| {
@@ -29920,6 +30271,64 @@ impl AgentSession {
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
         let usable = |model: &Model| !spent.is_model_spent(model, now);
+        let retry_fallback_settings =
+            self.with_settings_manager(|manager| manager.get_retry_fallback_settings());
+        let designated_policy = retry_fallback_settings.session_policy;
+        // senpi `compactionFallbackCandidates` gives the rungs that can serve now. An override's membership is
+        // judged on every rung the chain names instead, so one that is only cooling down or unauthenticated is
+        // not reported as outside the chain (senpi `inDesignatedChain` reads the servable rungs for both).
+        let (designated_candidates, designated_members): (Vec<Model>, Vec<Model>) =
+            if designated_policy {
+                let level = Some(self.thinking_level());
+                let mut guard = self.retry_fallback.try_lock().ok();
+                match guard.as_mut().and_then(|guard| guard.as_mut()) {
+                    Some(controller) => (
+                        controller.compaction_fallback_candidates(session_model, level, usize::MAX),
+                        controller.compaction_chain_members(session_model, level),
+                    ),
+                    // The controller is busy or not installed: answer from the settings' chains as written.
+                    None => {
+                        let registry = self.model_registry();
+                        let models = registry.get_all();
+                        let oauth = |model: &Model| registry.is_using_oauth(model);
+                        let eligible = |model: &Model| registry.is_fallback_eligible(model);
+                        let configured = |model: &Model| registry.has_configured_auth(model);
+                        let tiers = crate::retry_fallback::expansion::FallbackAuthTiers {
+                            is_using_oauth: &oauth,
+                            has_configured_auth: Some(&configured),
+                            is_fallback_eligible: Some(&eligible),
+                        };
+                        let chain = |servable: bool| {
+                            crate::retry_fallback::controller::compaction_fallback_candidates_without_controller(
+                                &retry_fallback_settings,
+                                &models,
+                                &tiers,
+                                session_model,
+                                level,
+                                usize::MAX,
+                                &|provider| {
+                                    !servable
+                                        || models.iter().any(|model| {
+                                            model.provider == provider
+                                                && registry.has_configured_auth(model)
+                                        })
+                                },
+                                &mut |model| servable && spent.is_model_spent(model, now),
+                            )
+                        };
+                        (chain(true), chain(false))
+                    }
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let in_chain = |chain: &[Model], model: &Model| {
+            !designated_policy
+                || (model.provider == session_model.provider && model.id == session_model.id)
+                || chain.iter().any(|candidate| {
+                    candidate.provider == model.provider && candidate.id == model.id
+                })
+        };
         // Preserve the explicit override and original-model geometry on healthy sessions.
         // A held downswitch uses its target only when the original account cannot serve.
         if usable(session_model) {
@@ -29930,6 +30339,9 @@ impl AgentSession {
                 None if has_provider => Some("unknown_model"),
                 None => Some("malformed"),
                 Some(configured) if !usable(configured) => Some("provider_spent"),
+                Some(configured) if !in_chain(&designated_members, configured) => {
+                    Some("outside_designated_chain")
+                }
                 // Only a published availability pass can say "no credentials": before it (or after a busy
                 // store read) the answer is unknown, the override is kept, and request-time auth decides.
                 Some(configured)
@@ -29966,7 +30378,9 @@ impl AgentSession {
         {
             return Ok(pending);
         }
-        if let Some(configured) = configured.filter(|configured| usable(configured)) {
+        if let Some(configured) = configured
+            .filter(|configured| usable(configured) && in_chain(&designated_candidates, configured))
+        {
             return Ok(configured);
         }
         let reserve_tokens = self
@@ -29982,11 +30396,19 @@ impl AgentSession {
         let required_context_window =
             estimate_messages_tokens(&crate::messages::filter_context_excluded_messages(live))
                 + reserve_tokens;
-        if let Some(available) = runtime.get_models(None).into_iter().find(|model| {
-            model.context_window >= required_context_window
-                && runtime.has_configured_auth(&model.provider)
-                && usable(model)
-        }) {
+        let available = if designated_policy {
+            designated_candidates
+                .iter()
+                .find(|model| model.context_window >= required_context_window && usable(model))
+                .cloned()
+        } else {
+            runtime.get_models(None).into_iter().find(|model| {
+                model.context_window >= required_context_window
+                    && runtime.has_configured_auth(&model.provider)
+                    && usable(model)
+            })
+        };
+        if let Some(available) = available {
             return Ok(available);
         }
         // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
@@ -31421,6 +31843,15 @@ fn branch_compacted_without_post_compaction_usage_materialized(manager: &Session
             .any(is_usable_usage_assistant_entry);
     }
     false
+}
+
+/// senpi `isCompactionExecutionAborted`: fork compaction errors are plain strings, so the abort class is the
+/// cancelled marker and the DOM abort reason names their streams surface.
+fn is_compaction_execution_aborted(error: &str) -> bool {
+    matches!(
+        error,
+        "Compaction cancelled" | "The operation was aborted" | "This operation was aborted"
+    )
 }
 
 #[cfg(test)]

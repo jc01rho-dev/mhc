@@ -726,6 +726,10 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch()
     }
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_full_branch()
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         self.active();
         self.session.get_latest_branch_entry_of_kind(kind)
@@ -1855,6 +1859,16 @@ impl ExtensionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode = Some((mode, has_ui));
         Ok(())
+    }
+    /// The mode half of upstream `setUIContext(uiContext, mode)` for a holder of a clone: every clone of this
+    /// runner shows `mode` in the contexts it creates from here on. The bound UI and its presence stay.
+    pub fn switch_live_mode(&self, mode: ExtensionMode) {
+        let mut live = self
+            .live_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_ui = live.mode.map_or(self.context.has_ui, |(_, has_ui)| has_ui);
+        live.mode = Some((mode, has_ui));
     }
     pub fn bind_session_actions(
         &self,
@@ -4809,6 +4823,7 @@ mod stop_session_tests {
             ImageSettings {
                 auto_resize: false,
                 block_images: false,
+                max_historical_images: None,
             }
         }
         fn session_settings(&self) -> &dyn ExtensionSessionSettings {

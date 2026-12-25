@@ -656,7 +656,7 @@ fn register_onboarding(
                         release=!outcome.will_retry && outcome.blocked_by.is_some();
                         run.end=Some(payload);
                     }
-                    (EventKind::AgentSettled,ExtensionEvent::AgentSettled) if run.active=>{
+                    (EventKind::AgentSettled,ExtensionEvent::AgentSettled { .. }) if run.active=>{
                         release=read_agent_end_outcome(run.end.as_ref().unwrap_or(&JsonValue::Null)).blocked_by.is_some();
                         settled_success = !release;
                     }
@@ -1005,7 +1005,14 @@ mod tests {
             &ctx,
         )
         .await;
-        dispatch(&api, &mut ExtensionEvent::AgentSettled, &ctx).await;
+        dispatch(
+            &api,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            &ctx,
+        )
+        .await;
         let text = std::fs::read_to_string(session.path().join("logs").join("session.log"))
             .expect("the session's own agent dir receives the record");
         let record: JsonValue = serde_json::from_str(text.lines().next().expect("one line"))
@@ -1249,7 +1256,14 @@ mod tests {
             assert!(outcome.blocked_by.is_some());
             dispatch(&api, &mut end(payload), &ctx).await;
             assert_eq!(is_onboarding_complete(root.path()), outcome.will_retry);
-            dispatch(&api, &mut ExtensionEvent::AgentSettled, &ctx).await;
+            dispatch(
+                &api,
+                &mut ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &ctx,
+            )
+            .await;
             assert!(!is_onboarding_complete(root.path()));
         }
     }
@@ -1267,7 +1281,14 @@ mod tests {
             &ctx,
         )
         .await;
-        dispatch(&api, &mut ExtensionEvent::AgentSettled, &ctx).await;
+        dispatch(
+            &api,
+            &mut ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            &ctx,
+        )
+        .await;
         release_onboarding(root.path()).expect("remove claim marker");
         assert!(matches!(
             dispatch(&api, &mut prompt("prompt", false), &ctx).await,

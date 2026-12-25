@@ -75,6 +75,8 @@ fn abandoned_opening(error_code: Option<&'static str>) -> Abandoned {
         admit_intake: None,
         memory_headroom: None,
         memory_floor: None,
+        registration_pending: None,
+        wait_for_registration: None,
         schedule: inert_schedule(),
         on_event: None,
         on_error: None,

@@ -182,6 +182,8 @@ struct Launch<'a> {
     has_ui: bool,
     mode: ExtensionMode,
     desktop: bool,
+    response: Option<(u16, String)>,
+    extra_env: BTreeMap<String, String>,
 }
 
 impl<'a> Launch<'a> {
@@ -194,6 +196,8 @@ impl<'a> Launch<'a> {
             has_ui: true,
             mode: ExtensionMode::Tui,
             desktop: false,
+            response: None,
+            extra_env: BTreeMap::new(),
         }
     }
 
@@ -202,9 +206,23 @@ impl<'a> Launch<'a> {
         self
     }
 
+    fn response(mut self, status: u16, body: &str) -> Self {
+        self.response = Some((status, body.to_string()));
+        self
+    }
+
+    fn env(mut self, key: &str, value: &str) -> Self {
+        self.extra_env.insert(key.to_string(), value.to_string());
+        self
+    }
+
     async fn start(self) -> Launched {
-        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
-        let transport_sent = Arc::clone(&sent);
+        let requests: Arc<Mutex<Vec<TransportRequest>>> = Arc::default();
+        let transport_requests = Arc::clone(&requests);
+        let (status, body) = self
+            .response
+            .clone()
+            .unwrap_or_else(|| (201, r#"{"id":"rpt_9"}"#.to_string()));
         let home = self.state_dir.join("home");
         let mut env = BTreeMap::from([
             ("HOME".to_string(), home.to_string_lossy().into_owned()),
@@ -226,6 +244,7 @@ impl<'a> Launch<'a> {
         if self.desktop {
             env.insert("OMO_NATIVE_SURFACE".to_string(), "desktop".to_string());
         }
+        env.extend(self.extra_env.clone());
         let component = FeedbackComponent::new(FeedbackComponentOptions {
             env: Some(env),
             state_dir: Some(self.state_dir.to_path_buf()),
@@ -235,13 +254,9 @@ impl<'a> Launch<'a> {
             channel: Some("beta".into()),
             transport: Some(Arc::new(
                 move |request: TransportRequest| -> TransportFuture {
-                    lock(&transport_sent).push(request.body);
-                    Box::pin(async {
-                        Ok(TransportResponse {
-                            status: 201,
-                            body: r#"{"id":"rpt_9"}"#.into(),
-                        })
-                    })
+                    lock(&transport_requests).push(request);
+                    let body = body.clone();
+                    Box::pin(async move { Ok(TransportResponse { status, body }) })
                 },
             )),
             redact_for_upload: Some(Arc::new(|text: &str| Redaction {
@@ -285,7 +300,7 @@ impl<'a> Launch<'a> {
             ctx,
             ui,
             deferred,
-            sent,
+            requests,
         };
         launched
             .dispatch(
@@ -308,7 +323,7 @@ struct Launched {
     ctx: ExtensionContext,
     ui: Arc<RecordingUi>,
     deferred: Deferred,
-    sent: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<TransportRequest>>>,
 }
 
 impl Launched {
@@ -371,10 +386,14 @@ impl Launched {
     }
 
     fn sent(&self) -> Vec<Value> {
-        lock(&self.sent)
+        lock(&self.requests)
             .iter()
-            .map(|body| serde_json::from_str(body).expect("json body"))
+            .map(|request| serde_json::from_str(&request.body).expect("json body"))
             .collect()
+    }
+
+    fn requests(&self) -> Vec<TransportRequest> {
+        lock(&self.requests).clone()
     }
 }
 
@@ -533,8 +552,8 @@ async fn an_earlier_dont_ask_again_answer_still_suppresses_the_offer() {
     assert_eq!(later.deferred_count(), 0);
 }
 
-// Upstream also stops the run through a SIGHUP/SIGTERM watch; the native host turns those signals into a
-// `quit` shutdown, which the quit case below covers.
+// Upstream keeps one stop-signal listener pair per feedback generation; natively the component registers
+// none, and the host turns SIGHUP/SIGTERM into a `quit` shutdown, which the quit case below covers.
 #[tokio::test]
 async fn a_quit_removes_this_run_marker_while_a_reload_keeps_it() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -591,6 +610,101 @@ async fn a_session_without_an_interactive_ui_or_inside_the_desktop_app_neither_r
     let interactive = Launch::new(dir.path(), 8003).start().await;
     assert_eq!(interactive.deferred_count(), 1);
     assert_eq!(markers(dir.path()), ["8003.json"]);
+}
+
+// Upstream `index.test.ts` "given disabled intake when retrying a crash": a failed crash report stays
+// saved, opt-out blocks the replay without deleting it, and the retry sends the original body and key.
+#[tokio::test]
+async fn a_failed_crash_report_stays_saved_and_an_explicit_retry_replays_the_original_crash() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    Launch::new(dir.path(), 1100).start().await;
+    leave_marker(dir.path(), 4242, STARTED_AT);
+    let failed = Launch {
+        choices: &["Send report"],
+        ..Launch::new(dir.path(), 1101).response(503, r#"{"error":{"code":"reports_disabled"}}"#)
+    }
+    .start()
+    .await;
+    failed.run_deferred();
+    failed.bug("").await;
+    let sent = failed.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        crash_sections(&sent[0])[0]["text"]
+            .as_str()
+            .expect("crash text")
+            .contains(STARTED_AT)
+    );
+    let requests = failed.requests();
+    let key = requests[0]
+        .headers
+        .iter()
+        .find(|(name, _)| name == "idempotency-key")
+        .expect("idempotency key")
+        .1
+        .clone();
+    let path = dir.path().join("feedback").join(format!("{key}.json"));
+    assert!(path.exists());
+    let notice = failed.notices().last().expect("notice").clone();
+    assert!(notice.starts_with("Anonymous reports are temporarily disabled. Try again later."));
+    assert!(notice.contains(&format!("/bug retry {key}")));
+
+    let args = format!("retry {key}");
+    let off = Launch {
+        choices: &["Send report"],
+        ..Launch::new(dir.path(), 1102).env("OMO_DISABLE_FEEDBACK", "1")
+    }
+    .start()
+    .await;
+    off.bug(&args).await;
+    assert_eq!(off.sent().len(), 0);
+    assert!(path.exists());
+    assert!(
+        off.notices()
+            .last()
+            .is_some_and(|notice| { notice.contains("Uploads are off. Your report stays local.") })
+    );
+
+    let next = Launch {
+        choices: &["Send report"],
+        ..Launch::new(dir.path(), 1103)
+    }
+    .start()
+    .await;
+    next.bug(&args).await;
+    let sent = next.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent, failed.sent());
+    let requests = next.requests();
+    assert!(
+        requests[0]
+            .headers
+            .contains(&("idempotency-key".to_string(), key.clone()))
+    );
+    assert!(!path.exists());
+}
+
+// A retry replays a saved report, so the stopped run the notice named stays for the next new report.
+#[tokio::test]
+async fn a_retry_leaves_the_crash_section_for_the_next_new_bug_report() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    Launch::new(dir.path(), 1200).start().await;
+    leave_marker(dir.path(), 4343, STARTED_AT);
+    let next = Launch {
+        choices: &["Send report"],
+        ..Launch::new(dir.path(), 1201)
+    }
+    .start()
+    .await;
+    next.run_deferred();
+
+    next.bug("retry feedback-drf_unknown").await;
+    assert_eq!(next.sent().len(), 0);
+    next.bug("").await;
+
+    let sent = next.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(crash_sections(&sent[0]).len(), 1);
 }
 
 // Review 4874601407: RPC mode binds a real UI context (has_ui) with no person to answer it.

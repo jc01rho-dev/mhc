@@ -326,7 +326,7 @@ pub async fn run(
         .clone()
         .or_else(|| session.with_settings_manager(|settings| settings.get_string("tuiMode")))
         .as_deref()
-        == Some("fullscreen");
+        != Some("regular");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
@@ -403,6 +403,7 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
+        screen.base_mut().clear_staged_raw_tail();
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
@@ -458,12 +459,16 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
+                screen.base_mut().clear_staged_raw_tail();
                 rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
             }
-            if screen.base_mut().take_due_render(now) {
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
             }
             // The binding's session_start handlers progress during the input wait and end it.
@@ -534,9 +539,9 @@ pub async fn run(
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0)
             },
-            |sequence| {
-                maho_tui::process_stdio::stdout_write(sequence);
-            },
+            // senpi writes the record with `ui.terminal.write`: clearing it on quit must not block
+            // on a terminal that stopped reading.
+            maho_tui::write_backpressure::write_terminal_sequence,
         )
     });
     let mut last_resume_session_file: Option<String> = None;
@@ -565,6 +570,8 @@ pub async fn run(
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
+    // Shared with the stop path below, which stamps the last deferred frame with the same clock.
+    let clock = std::time::Instant::now();
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -582,7 +589,6 @@ pub async fn run(
         maho_interactive::theme::highlight::warm_syntax_set();
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images, initial.initial_content); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
-        let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let mut installed_native_renderers = Vec::new();
@@ -807,7 +813,8 @@ pub async fn run(
                     } else if !fullscreen && rendered.borrow().0.lines().len() >= doc_len {
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines()[doc_len..] != dock[..] {
-                            rendered.0.replace_rows_from(doc_len, dock);
+                            rendered.0.replace_rows_from(doc_len, dock.clone());
+                            screen.base_mut().stage_raw_tail_update(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -815,6 +822,7 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
+                        screen.base_mut().clear_staged_raw_tail();
                         let frame = mode.render_frame(width);
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -825,6 +833,7 @@ pub async fn run(
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
+                    screen.base_mut().clear_staged_raw_tail();
                     let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -839,7 +848,10 @@ pub async fn run(
             screen.set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
             screen.base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
             if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
-            if screen.base_mut().take_due_render(now) {
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
@@ -887,7 +899,12 @@ pub async fn run(
                 frame_ms,
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
-            let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
+            let wait_ms = if terminal.is_write_backpressured() {
+                // Coalesced frame: wake promptly to notice the drain (senpi#9405).
+                wait_ms.min(WRITE_BACKPRESSURE_POLL_MS)
+            } else {
+                screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms))
+            };
             // A widget request raised off the render loop ends the wait like the parked waker:
             // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
             #[cfg(unix)]
@@ -983,18 +1000,15 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
-    // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse
-    // leases, disable color-scheme notifications, hand terminal modes back, park the cursor below
-    // the last frame, show it.
+    // senpi `stopInteractiveTui`: release mouse leases, then `ui.stop({ preserveScreen: fullscreen })`.
     mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-    screen.base_mut().begin_stop(&mut terminal);
-    screen.before_terminal_stop(&mut terminal, mouse_enabled);
-    screen
-        .base_mut()
-        .finish_stop_output(&mut terminal, fullscreen);
-    let stopped = terminal.stop().map_err(|error| error.to_string());
-    screen.after_terminal_stop(&mut terminal, fullscreen);
-    screen.base_mut().reset_for_stop();
+    let (stopped, last_write_ok) = stop_terminal_for_exit(
+        &mut screen,
+        &mut terminal,
+        mouse_enabled,
+        fullscreen,
+        u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
     if startup_benchmark {
         // senpi: `interactiveMode.stop(); stopThemeWatcher(); printTimings(); process.exit(0)`.
         maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
@@ -1009,18 +1023,60 @@ pub async fn run(
         std::process::exit(1);
     }
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
-    let resume_command = session.with_session_manager(|manager| {
-        maho_interactive::interactive_mode::format_resume_command(
-            manager,
-            std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        )
-    });
+    // A terminal nobody reads gets no further line (senpi#9545).
+    let resume_command = if last_write_ok {
+        session.with_session_manager(|manager| {
+            maho_interactive::interactive_mode::format_resume_command(
+                manager,
+                std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            )
+        })
+    } else {
+        None
+    };
+    // Through the terminal's non-blocking writer: a terminal that stopped reading before its buffer
+    // filled still reports the last write as taken, and a blocking write here would hold the exit.
     if let Some(command) = resume_command {
-        maho_core::output_guard::maho_write_stdout(&format!(
+        terminal.write(&format!(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
+        terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     }
     result.and(stopped)
+}
+
+/// How long a coalesced frame waits for a backpressured terminal to drain before checking again.
+const WRITE_BACKPRESSURE_POLL_MS: u64 = 10;
+/// How long an exit waits for the terminal to take the last output (senpi's `LAST_WRITE_WAIT_MS`).
+const LAST_WRITE_WAIT_MS: u64 = 1_000;
+
+/// senpi `TuiBase.stop({ preserveScreen: fullscreen })`, then `waitForLastWrite`: paint the frame
+/// write backpressure held back (senpi#9405), disable color-scheme notifications, hand terminal
+/// modes back, park the cursor below the last frame and show it.
+///
+/// A process exit drops what the terminal has not taken yet, those sequences included
+/// (senpi#9545), so the wait is part of the stop: every way out of [`run`] comes after it. A
+/// terminal nobody reads holds the exit up for [`LAST_WRITE_WAIT_MS`] at most.
+///
+/// Returns what `Terminal::stop` returned and whether the terminal took the last write.
+fn stop_terminal_for_exit(
+    screen: &mut maho_interactive::tui_renderer::InteractiveTui,
+    terminal: &mut dyn Terminal,
+    mouse_enabled: bool,
+    fullscreen: bool,
+    now_ms: u64,
+) -> (Result<(), String>, bool) {
+    if !fullscreen && screen.base_mut().take_deferred_render_for_stop(now_ms) {
+        screen.do_render(terminal);
+    }
+    screen.base_mut().begin_stop(terminal);
+    screen.before_terminal_stop(terminal, mouse_enabled);
+    screen.base_mut().finish_stop_output(terminal, fullscreen);
+    let stopped = terminal.stop().map_err(|error| error.to_string());
+    screen.after_terminal_stop(terminal, fullscreen);
+    screen.base_mut().reset_for_stop();
+    let last_write_ok = terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
+    (stopped, last_write_ok)
 }
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
@@ -1681,6 +1737,132 @@ mod tests {
         let mut released = Some(reporter);
         clear_resume_record_on_exit(false, &mut released);
         assert!(!released.as_ref().expect("reporter").is_reporting());
+    }
+
+    /// What an exit sends to the terminal, in order, with its stop and its last wait.
+    #[derive(Default)]
+    struct ExitTerminal {
+        log: String,
+        backpressured: bool,
+    }
+
+    impl Terminal for ExitTerminal {
+        fn start(
+            &mut self,
+            _on_input: maho_tui::terminal::InputHandler,
+            _on_resize: maho_tui::terminal::ResizeHandler,
+        ) {
+        }
+        fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+            self.log.push_str("<stop>");
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, data: &str) {
+            self.log.push_str(data);
+        }
+        fn columns(&self) -> u16 {
+            40
+        }
+        fn rows(&self) -> u16 {
+            10
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {
+            self.log.push_str("<show cursor>");
+        }
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+        fn is_write_backpressured(&self) -> bool {
+            self.backpressured
+        }
+        fn wait_for_last_write(&mut self, _timeout_ms: u64) -> bool {
+            self.log.push_str("<wait>");
+            true
+        }
+    }
+
+    fn started_screen(
+        mut screen: maho_interactive::tui_renderer::InteractiveTui,
+        lines: &Rc<RefCell<Vec<String>>>,
+        terminal: &mut ExitTerminal,
+    ) -> maho_interactive::tui_renderer::InteractiveTui {
+        screen.set_render_root(Rc::new(RefCell::new(LinesBuffer(Rc::clone(lines)))));
+        screen.base_mut().prepare_start();
+        screen.before_terminal_start(terminal, true, false);
+        screen.base_mut().after_terminal_start(terminal);
+        screen.do_render(terminal);
+        terminal.log.clear();
+        screen
+    }
+
+    /// senpi#9545: an exit drops what the terminal has not taken yet. The wait therefore follows the
+    /// very last restore sequence, and the fullscreen renderer writes its own after the stop.
+    #[test]
+    fn an_exit_waits_for_the_terminal_after_the_last_restore_sequence() {
+        use maho_interactive::tui_renderer::InteractiveTui;
+        for (screen, fullscreen) in [
+            (InteractiveTui::Regular(Box::default()), false),
+            (
+                InteractiveTui::Fullscreen(Box::new(maho_tui::tui_alt_screen::TuiAltScreen::new())),
+                true,
+            ),
+        ] {
+            let lines = Rc::new(RefCell::new(vec!["frame".to_owned()]));
+            let mut terminal = ExitTerminal::default();
+            let mut screen = started_screen(screen, &lines, &mut terminal);
+
+            let (stopped, last_write_ok) =
+                stop_terminal_for_exit(&mut screen, &mut terminal, true, fullscreen, 0);
+
+            assert_eq!(stopped, Ok(()));
+            assert!(last_write_ok);
+            let log = &terminal.log;
+            let (output, after_stop) = log.split_once("<stop>").expect("the terminal stopped");
+            assert!(output.contains("<show cursor>"), "{log:?}");
+            assert_eq!(after_stop.contains("\x1b[?1049l"), fullscreen, "{log:?}");
+            assert!(after_stop.ends_with("<wait>"), "{log:?}");
+            assert_eq!(log.matches("<wait>").count(), 1, "{log:?}");
+        }
+    }
+
+    /// senpi#9405: the writer thread can drain the terminal between the loop's last look and the
+    /// stop. The frame that waited for it still goes out, ahead of the stop sequences.
+    #[test]
+    fn a_frame_held_back_by_backpressure_survives_a_drain_right_before_the_stop() {
+        let lines = Rc::new(RefCell::new(vec!["first frame".to_owned()]));
+        let mut terminal = ExitTerminal::default();
+        let mut screen = started_screen(
+            maho_interactive::tui_renderer::InteractiveTui::Regular(Box::default()),
+            &lines,
+            &mut terminal,
+        );
+
+        *lines.borrow_mut() = vec!["held frame".to_owned()];
+        screen.base_mut().request_render(false, 100);
+        terminal.backpressured = true;
+        assert!(
+            !screen
+                .base_mut()
+                .take_due_render_for_terminal(100, &terminal)
+        );
+        terminal.backpressured = false;
+        let (stopped, _) = stop_terminal_for_exit(&mut screen, &mut terminal, true, false, 101);
+
+        assert_eq!(stopped, Ok(()));
+        let log = &terminal.log;
+        let frame = log.find("held frame").expect("the held frame is painted");
+        assert!(
+            log.find("<show cursor>").is_some_and(|stop| frame < stop),
+            "{log:?}"
+        );
     }
 
     #[test]

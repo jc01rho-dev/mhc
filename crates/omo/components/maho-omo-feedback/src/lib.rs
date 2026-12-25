@@ -5,6 +5,7 @@
 //! - `collect-host.ts` -> [`collect_host`]
 //! - `crash-marker.ts` -> [`crash_marker`]
 //! - `draft.ts` -> [`draft`]
+//! - `pending.ts` -> [`pending`]
 //! - `submit.ts` -> [`submit`]
 //! - `runtime.ts` -> [`runtime`]
 //! - `index.ts` (+ `runtime-loader.ts`) -> [`index`]
@@ -14,6 +15,7 @@ pub mod collect_host;
 pub mod crash_marker;
 pub mod draft;
 pub mod index;
+pub mod pending;
 pub mod runtime;
 pub mod submit;
 

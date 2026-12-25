@@ -559,6 +559,14 @@ fn client_input_identity(value: &serde_json::Value) -> Option<serde_json::Value>
     }
     (!fields.is_empty()).then_some(serde_json::Value::Object(fields))
 }
+/// senpi `RpcAccountSignInEndingEvent` (senpi#5350): `ends_at` is epoch milliseconds, ISO 8601 on the wire.
+fn sign_in_ending_record(provider: &str, account: &str, ends_at: u64) -> serde_json::Value {
+    let ends_at = i64::try_from(ends_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    serde_json::json!({"type":"account_sign_in_ending","provider":provider,"account":account,"ends_at":ends_at})
+}
 /// senpi `CredentialAccountSummary` on the wire: optional fields only when present.
 fn credential_account_json(
     account: maho_core::credential_accounts::CredentialAccountSummary,
@@ -3343,6 +3351,9 @@ pub struct RpcConnectionHandler {
     dialog_binding: std::sync::Arc<
         std::sync::Mutex<Option<crate::session_extension_ui_requests::DialogBindingRegistration>>,
     >,
+    /// True when this handler enabled `DEFAULT_ERROR_SETTLE_WAKE_HOLD` on the session so `release`
+    /// disables and releases it once the external RPC controller detaches.
+    enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -3441,6 +3452,15 @@ impl RpcConnectionHandler {
                 }),
             ));
         session.set_control_endpoint_host(Some(session_control.clone()));
+        let enabled_error_settle_wake_hold = if session.error_settle_wake_hold_duration().is_zero()
+        {
+            session.set_error_settle_wake_hold_duration(
+                maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD,
+            );
+            true
+        } else {
+            false
+        };
         let pending: std::sync::Arc<
             std::sync::Mutex<crate::session_extension_ui_requests::SessionExtensionUiRequests>,
         > = Default::default();
@@ -3489,6 +3509,11 @@ impl RpcConnectionHandler {
                         }
                         record
                     }
+                    maho_core::ProviderAccountEvent::SignInEnding {
+                        provider,
+                        account,
+                        ends_at,
+                    } => sign_in_ending_record(&provider, &account, ends_at),
                 });
             }),
         );
@@ -3653,6 +3678,9 @@ impl RpcConnectionHandler {
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
             dialog_binding,
+            enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool::new(
+                enabled_error_settle_wake_hold,
+            ),
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -4404,6 +4432,13 @@ impl RpcConnectionHandler {
         }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        if self
+            .enabled_error_settle_wake_hold
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.session
+                .set_error_settle_wake_hold_duration(std::time::Duration::ZERO);
+        }
         self.grant_presentation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6961,6 +6996,11 @@ mod connection_events_tests {
             "rate_limit",
             false,
         );
+        maho_core::emit_provider_account_sign_in_ending(
+            "rpc-account-fixture",
+            "first",
+            1_797_638_400_000,
+        );
         let mine = records
             .lock()
             .expect("records")
@@ -6973,6 +7013,7 @@ mod connection_events_tests {
             vec![
                 serde_json::json!({"type":"auth_accounts_changed","provider":"rpc-account-fixture"}),
                 serde_json::json!({"type":"account_failover","provider":"rpc-account-fixture","from":"first","to":"second","reason":"rate_limit"}),
+                serde_json::json!({"type":"account_sign_in_ending","provider":"rpc-account-fixture","account":"first","ends_at":"2026-12-19T00:00:00.000Z"}),
             ]
         );
         handler.release().await;
@@ -6984,7 +7025,7 @@ mod connection_events_tests {
                 .iter()
                 .filter(|record| record["provider"] == "rpc-account-fixture")
                 .count(),
-            2
+            3
         );
     }
 
@@ -8531,5 +8572,35 @@ mod usage_limit_refusal_tests {
                 "{response}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_enables_error_settle_wake_hold_while_attached_and_releases_on_detach() {
+        let session = new_session_tests::session();
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+        let handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD
+        );
+        handler.release().await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+
+        let custom = std::time::Duration::from_secs(12);
+        session.set_error_settle_wake_hold_duration(custom);
+        let custom_handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
+        custom_handler.release().await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
     }
 }
