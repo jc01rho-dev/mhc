@@ -124,6 +124,14 @@ pub trait EffectSession: Send + Sync {
     fn session_file(&self) -> Option<String>;
     /// `isStreaming`.
     fn is_streaming(&self) -> bool;
+    /// `isCompacting` (senpi#3931).
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    /// `waitForSessionWork()` (senpi#3931): resolves once in-flight compaction and other session work settle.
+    fn wait_for_session_work(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// Whether a model switch is currently held for compaction.
     fn has_pending_model_switch(&self) -> bool {
         false
