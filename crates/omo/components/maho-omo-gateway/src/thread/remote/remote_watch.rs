@@ -216,7 +216,7 @@ impl SessionWatch {
     async fn attach(self: &Arc<Self>) -> Result<(), String> {
         let key = self.core().key.clone();
         let held = (self.link.hold)(self.device.clone(), key).await?;
-        let epoch = {
+        let (epoch, late_end) = {
             let mut c = self.core();
             if c.done {
                 drop(c);
@@ -225,6 +225,7 @@ impl SessionWatch {
             }
             c.attach_epoch += 1;
             c.attach_id = None;
+            let mut late_end = None;
             for event in held.history {
                 match event {
                     WatchAttachEvent::Snapshot {
@@ -244,11 +245,12 @@ impl SessionWatch {
                             c.last_seq = c.last_seq.max(max_seq);
                         }
                     }
+                    WatchAttachEvent::Ended { reason } => late_end = Some(reason),
                     _ => {}
                 }
             }
             c.release_held = Some(Arc::clone(&held.release));
-            c.attach_epoch
+            (c.attach_epoch, late_end)
         };
         let me = Arc::clone(self);
         let unsub = (held.subscribe)(Arc::new(move |event| me.accept_live(epoch, event)));
@@ -256,8 +258,14 @@ impl SessionWatch {
         if c.done || c.attach_epoch != epoch {
             drop(c);
             unsub();
-        } else {
-            c.unsubscribe = Some(unsub);
+            return Ok(());
+        }
+        c.unsubscribe = Some(unsub);
+        drop(c);
+        // A hold on a reused attachment can arrive after that attachment already ended. Deliver
+        // that end through the queue, as a live end would be, instead of leaving the watch stuck.
+        if let Some(reason) = late_end {
+            self.accept_live(epoch, WatchAttachEvent::Ended { reason });
         }
         Ok(())
     }
