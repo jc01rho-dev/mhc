@@ -7158,7 +7158,7 @@ impl AgentSession {
                             .as_str()
                             .is_some_and(crate::host_restart_continuation::is_continuation_type)
                     {
-                        lock(&self.engine_turn_hold).consume(
+                        self.engine_turn_hold.lock().consume(
                             crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
                             None,
                         );
@@ -10739,7 +10739,7 @@ impl AgentSession {
         if ended {
             self.lifecycle_restart_continues
                 .store(false, Ordering::SeqCst);
-            lock(&self.engine_turn_hold).consume(
+            self.engine_turn_hold.lock().consume(
                 crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
                 None,
             );
@@ -13744,7 +13744,7 @@ impl AgentSession {
         if self.lifecycle_disposed.load(Ordering::SeqCst) || self.is_streaming() {
             return;
         }
-        if lock(&self.engine_turn_hold).is_held() {
+        if self.engine_turn_hold.lock().is_held() {
             return;
         }
         let dropped = {
