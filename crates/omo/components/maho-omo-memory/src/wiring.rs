@@ -1674,6 +1674,7 @@ mod tests {
             .bind("session", identity.clone(), &api, 0, None, None)
             .unwrap();
         wiring.reflection_live.rpc.lock().unwrap().attach("session");
+        wiring.reflection_live.rpc.lock().unwrap().subscribe();
         let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = published.clone();
         let subscription = api.events.on(
@@ -1903,7 +1904,13 @@ mod tests {
         ]));
         let handler = api.registered.handlers[&maho_ext_api::EventKind::AgentSettled][0].clone();
         let result = maho_ext_api::with_settle_observer(observer, async {
-            handler(&mut maho_ext_api::ExtensionEvent::AgentSettled, &context).await
+            handler(
+                &mut maho_ext_api::ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+            )
+            .await
         })
         .await;
         (root, paths.transcripts.join("session"), result)
@@ -2024,7 +2031,9 @@ mod tests {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(4),
                 (self.handler)(
-                    &mut maho_ext_api::ExtensionEvent::AgentSettled,
+                    &mut maho_ext_api::ExtensionEvent::AgentSettled {
+                        fallback_exhausted: None,
+                    },
                     &self.context,
                 ),
             )

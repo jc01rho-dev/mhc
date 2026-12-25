@@ -3101,6 +3101,7 @@ async fn extension_question_cancel_releases_composer_and_preserves_unanswered_id
         }],
         wait_for_answer: true,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3132,6 +3133,7 @@ async fn non_wait_question_keeps_composer_until_answer_chord() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3345,6 +3347,7 @@ async fn dropped_async_question_removes_widget_and_keeps_composer() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     assert!(mode.render(80).join("\n").contains("discard-this-question"));
@@ -3374,6 +3377,7 @@ async fn expanded_nonblocking_question_keeps_original_timeout() {
         }],
         wait_for_answer: false,
         timeout_ms: 1000,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3406,6 +3410,7 @@ async fn successive_questions_do_not_replace_an_unanswered_request() {
         }],
         wait_for_answer: true,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3443,6 +3448,7 @@ async fn answer_command_addresses_the_second_pending_question_and_settles_only_i
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3496,6 +3502,7 @@ async fn answer_skip_dismisses_the_shown_question_and_keeps_the_other_pending() 
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3537,6 +3544,7 @@ async fn answer_list_numbering_and_unknown_numbers_reject_cleanly() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3579,6 +3587,7 @@ fn retained_question(id: &str, wait_for_answer: bool) -> maho_ext_api::QuestionR
         }],
         wait_for_answer,
         timeout_ms: 60_000,
+        required: false,
     }
 }
 

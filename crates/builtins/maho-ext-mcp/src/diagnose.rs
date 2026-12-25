@@ -13,6 +13,10 @@ use std::{
 use tokio::io::AsyncReadExt;
 pub const MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS: u64 = 5000;
 const MAX_BYTES: usize = 2048;
+/// The diagnostic reruns of one connection, by failure cause. A rerun starts the server once more, so a failure
+/// that repeats across automatic reconnects reuses the first result.
+pub type McpDiagnosticReruns =
+    Arc<Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>>;
 fn meaningful_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -103,6 +107,7 @@ pub async fn diagnose_mcp_connect_failure(
     env: Option<&BTreeMap<String, String>>,
     cause: &McpError,
     logger: Arc<Mutex<McpLogger>>,
+    reruns: &McpDiagnosticReruns,
 ) -> McpError {
     // maybeDiagnoseStdioFailure returns null for non-stdio servers; the cause is still wrapped and redacted.
     if config.transport != Some(Transport::Stdio) {
@@ -123,6 +128,23 @@ pub async fn diagnose_mcp_connect_failure(
     else {
         return connect_error(server, cause, None);
     };
+    let rerun = reruns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(cause.message.clone())
+        .or_default()
+        .clone();
+    let diagnostic = rerun
+        .get_or_init(|| rerun_for_diagnostic(command, config, env))
+        .await
+        .clone();
+    connect_error(server, cause, diagnostic)
+}
+async fn rerun_for_diagnostic(
+    command: &str,
+    config: &McpServerConfig,
+    env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
     let mut merged = BTreeMap::new();
     for key in [
         "HOME",
@@ -184,7 +206,7 @@ pub async fn diagnose_mcp_connect_failure(
         child.wait().await?;
         Ok::<_, std::io::Error>((stdout, stderr))
     };
-    let diagnostic = match tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_millis(MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS),
         output,
     )
@@ -213,8 +235,7 @@ pub async fn diagnose_mcp_connect_failure(
                 Some(bound(&lines))
             }
         }
-    };
-    connect_error(server, cause, diagnostic)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -237,7 +258,15 @@ mod tests {
             McpErrorKind::Connect,
             "rejected diagnose-resolved-secret-value",
         );
-        let error = diagnose_mcp_connect_failure("remote", &config, None, &cause, logger).await;
+        let error = diagnose_mcp_connect_failure(
+            "remote",
+            &config,
+            None,
+            &cause,
+            logger,
+            &McpDiagnosticReruns::default(),
+        )
+        .await;
         assert_eq!(
             error.message,
             "MCP server remote failed during connect: rejected <redacted>"

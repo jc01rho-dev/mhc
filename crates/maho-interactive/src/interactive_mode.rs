@@ -1272,8 +1272,8 @@ pub struct InteractiveMode {
     local_mcp_presenter: Option<LocalMcpPresenterFactory>,
     resolve_account_pin: Option<AccountPinResolver>,
     account_dirty: Arc<std::sync::atomic::AtomicBool>,
-    /// Failover notices the provider account event subscription queued for the next frame.
-    account_notices: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Notices the provider account event subscription queued for the next frame; `true` marks a warning.
+    account_notices: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
     unsubscribe_provider_account_events: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// The private form whose selector is mounted but not yet painted; marked presented at the next render.
     pending_mcp_form_presented: Option<maho_ext_api::DialogPresentedKey>,
@@ -1611,14 +1611,18 @@ impl InteractiveMode {
                 footer.invalidate();
             }
         }
-        let account_notices: Vec<String> = std::mem::take(
+        let account_notices: Vec<(bool, String)> = std::mem::take(
             &mut *self
                 .account_notices
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for notice in account_notices {
-            self.show_status(notice);
+        for (warning, notice) in account_notices {
+            if warning {
+                self.show_warning(&notice);
+            } else {
+                self.show_status(notice);
+            }
         }
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
@@ -3323,30 +3327,44 @@ impl InteractiveMode {
         })));
         let account_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let account_flag = Arc::clone(&account_dirty);
-        let account_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let account_notices = Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
         let account_notice_sink = Arc::clone(&account_notices);
         let unsubscribe_provider_account_events = Some(
             maho_core::subscribe_provider_account_events(Arc::new(move |event| {
-                if let maho_core::ProviderAccountEvent::Failover {
-                    provider,
-                    from,
-                    to,
-                    reason,
-                    background,
-                } = &event
-                {
+                let notice = match &event {
+                    maho_core::ProviderAccountEvent::Failover {
+                        provider,
+                        from,
+                        to,
+                        reason,
+                        background,
+                    } => Some((
+                        false,
+                        crate::account_failover_notice::format_account_failover_notice(
+                            provider,
+                            from,
+                            to,
+                            reason,
+                            *background,
+                        ),
+                    )),
+                    maho_core::ProviderAccountEvent::SignInEnding {
+                        provider,
+                        account,
+                        ends_at,
+                    } => Some((
+                        true,
+                        crate::account_failover_notice::format_sign_in_ending_notice(
+                            provider, account, *ends_at,
+                        ),
+                    )),
+                    maho_core::ProviderAccountEvent::AccountsChanged { .. } => None,
+                };
+                if let Some(notice) = notice {
                     account_notice_sink
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(
-                            crate::account_failover_notice::format_account_failover_notice(
-                                provider,
-                                from,
-                                to,
-                                reason,
-                                *background,
-                            ),
-                        );
+                        .push(notice);
                 }
                 account_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             })),
@@ -14514,6 +14532,7 @@ impl InteractiveMode {
                                 .collect(),
                         })
                         .collect(),
+                    required: request.required,
                 };
                 if options.deliver == maho_ext_api::QuestionDelivery::UserMessage
                     || !request.wait_for_answer
@@ -15249,7 +15268,10 @@ impl InteractiveMode {
             })
             .collect();
         Some(maho_ext_ask_user::format::format_user_message(
-            response, request_id, &questions,
+            response,
+            request_id,
+            &questions,
+            entry.request.required,
         ))
     }
 
@@ -15282,6 +15304,10 @@ impl InteractiveMode {
                         } else {
                             maho_ext_api::StreamingBehavior::FollowUp
                         }),
+                        // The dismissal is an engine answer frame too (senpi#3888 review): same marker as the builtin's frames.
+                        details: Some(maho_ext_ask_user::format::ask_user_answer_details(
+                            &request_id,
+                        )),
                         ..Default::default()
                     };
                     let _ = session.prompt(&frame, options).await;
@@ -17764,6 +17790,69 @@ fn project_trust_lapse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// senpi#2949: dismissing a required question tells the model to leave the gated action alone.
+    #[tokio::test]
+    async fn a_dismissed_required_question_keeps_its_action_gated() {
+        use maho_test_support::{faux::FauxScript, faux_session::FauxSession};
+        struct Host;
+        impl maho_tui::components::editor::EditorTuiHost for Host {
+            fn request_render(&self) {}
+            fn terminal_rows(&self) -> usize {
+                32
+            }
+        }
+        let handle = FauxSession::new(FauxScript {
+            name: "required-question".into(),
+            prompt: String::new(),
+            responses: vec![],
+        })
+        .run_native_handle()
+        .await
+        .expect("private session");
+        let mut mode = InteractiveMode::new(
+            std::sync::Arc::new(handle.agent_session().clone()),
+            crate::theme::Theme::builtin("dark", crate::theme::ColorMode::Truecolor)
+                .expect("theme"),
+            std::rc::Rc::new(Host),
+        );
+        for required in [true, false] {
+            let id = format!("required-{required}");
+            let (reply, _answer) = tokio::sync::oneshot::channel();
+            mode.handle_ui_request(crate::interactive_extension_ui::UiRequest::Question {
+                request: maho_ext_api::QuestionRequest {
+                    request_id: id.clone(),
+                    wait_for_answer: false,
+                    timeout_ms: 0,
+                    required,
+                    questions: vec![maho_ext_api::Question {
+                        id: "q".into(),
+                        header: "Deploy".into(),
+                        question: "Deploy now?".into(),
+                        multi_select: false,
+                        options: vec![],
+                    }],
+                },
+                options: Box::default(),
+                reply,
+            });
+            let dismissed = maho_ext_api::QuestionResponse {
+                status: maho_ext_api::QuestionStatus::Cancelled,
+                answers: Default::default(),
+                comment: None,
+                unanswered: vec!["q".into()],
+                auto_resolved_after_ms: None,
+                cancel_origin: Some(maho_ext_api::QuestionCancelOrigin::User),
+                resolved_by: None,
+            };
+            let frame = mode.question_frame(&id, &dismissed).expect("pending");
+            assert_eq!(
+                frame.contains("do not take the action it gates"),
+                required,
+                "{frame}"
+            );
+        }
+    }
 
     #[test]
     fn an_implicit_trust_lapses_only_when_the_folder_needs_an_undecided_decision() {

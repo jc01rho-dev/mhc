@@ -10,7 +10,8 @@ use crate::lifecycle::host_session_cancel_driver::drive_host_session_cancel;
 use crate::lifecycle::{
     HostGenerationView, HostSessionCancelSink, HostSessionCloseError, HostSessionCloseRequest,
     HostSessionCloser, HostSessionEnd, HostSessionEndVia, HostSessionLiveness, HostSessionProbe,
-    HostSessionRetryPolicy, LifecycleContext, LifecycleDeps, clear_host_session_end,
+    HostSessionProbePorts, HostSessionRetryPolicy, LifecycleContext, LifecycleDeps,
+    LiveSessionListing, clear_host_session_end, create_host_session_probe,
     default_host_session_retry_policy, end_host_session_child, resolve_context,
 };
 use crate::state::{HostSessionIdentity, ResidencyState::*, RunnerKind, TaskStatus::*};
@@ -194,6 +195,94 @@ fn not_listed_is_not_an_end_while_the_records_generation_still_runs() {
         HostSessionEnd::NotEnded("generation_cannot_cancel")
     );
     assert_eq!(opens(&fixture), 0);
+}
+
+/// One listing per pass answers both the liveness and who served it.
+#[test]
+fn a_cached_probe_reports_the_listing_and_its_server_until_it_is_refreshed() {
+    let identity = identity();
+    let listings = Arc::new(Mutex::new(vec![
+        Err("cannot list".to_string()),
+        Ok(LiveSessionListing {
+            paths: vec![identity.session_path.clone()],
+            instance_id: Some("inst-2".to_string()),
+        }),
+        Ok(LiveSessionListing {
+            paths: Vec::new(),
+            instance_id: Some("inst-1".to_string()),
+        }),
+    ]));
+    let scripted = Arc::clone(&listings);
+    let probe = create_host_session_probe(HostSessionProbePorts {
+        daemon_reachable: Arc::new(|_| true),
+        live_session_listing: Arc::new(move |_| {
+            lock(&scripted).pop().expect("one listing per pass")
+        }),
+    });
+    for (liveness, server) in [
+        (HostSessionLiveness::Gone, Some("inst-1")),
+        (HostSessionLiveness::Live, Some("inst-2")),
+        (HostSessionLiveness::Unknown, None),
+    ] {
+        let before = lock(&listings).len();
+        for _ in 0..2 {
+            let report = probe.session_liveness_with_host(&identity);
+            assert_eq!(report.liveness, liveness);
+            assert_eq!(report.serving_instance_id.as_deref(), server);
+        }
+        assert_eq!(lock(&listings).len(), before - 1);
+        probe.refresh(Some(&identity.socket));
+    }
+}
+
+struct Serving(&'static str);
+
+impl HostSessionProbe for Serving {
+    fn daemon_alive(&self, _host_session: &HostSessionIdentity) -> bool {
+        true
+    }
+    fn session_live(&self, _host_session: &HostSessionIdentity) -> bool {
+        false
+    }
+    fn session_liveness(&self, _host_session: &HostSessionIdentity) -> HostSessionLiveness {
+        HostSessionLiveness::Gone
+    }
+    fn session_liveness_with_host(
+        &self,
+        host_session: &HostSessionIdentity,
+    ) -> crate::lifecycle::HostSessionLivenessReport {
+        crate::lifecycle::HostSessionLivenessReport {
+            liveness: self.session_liveness(host_session),
+            serving_instance_id: Some(self.0.to_string()),
+        }
+    }
+    fn refresh(&self, _socket: Option<&str>) {}
+}
+
+#[test]
+fn a_listing_answered_by_the_records_own_generation_proves_the_session_absent() {
+    for (serving, expected) in [
+        (
+            "inst-1",
+            HostSessionEnd::Ended(HostSessionEndVia::NotListed),
+        ),
+        (
+            "inst-2",
+            HostSessionEnd::NotEnded("generation_cannot_cancel"),
+        ),
+    ] {
+        let view = View {
+            generation: true,
+            parked: false,
+        };
+        let fixture = fixture(HostSessionLiveness::Gone, Some(view), &[], |deps| {
+            deps.host_session_probe = Some(Arc::new(Serving(serving)));
+        });
+        let record = seed(&fixture, "st_0000e00a");
+
+        assert_eq!(end_host_session_child(&fixture.context, &record), expected);
+        assert_eq!(opens(&fixture), 0);
+    }
 }
 
 #[test]

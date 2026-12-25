@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(agent.config.prompt.as_deref(), Some("Prompt."));
         assert_eq!(
             agent.config.model,
-            Some(AgentModel::String("kiro/claude-opus-5-5".into()))
+            Some(AgentModel::String("kiro/claude-opus-5-6".into()))
         );
         assert_eq!(
             agent.config.tools,
