@@ -12964,16 +12964,11 @@ impl AgentSession {
                 abort_cause,
             });
         }
-        // The sender of a queued cross-session delivery was told it is kept, so a host shutdown leaves its custody for
-        // the next host to replay (senpi#7513).
-        let released: Vec<String> = self
-            .agent
-            .peek_queued_messages(true)
-            .iter()
-            .filter(|message| cause.is_none() || queued_delivery_id(message).is_none())
-            .filter_map(message_ticket)
-            .collect();
-        self.release_queued_deliveries(&released, "aborted");
+        if cause.is_some() {
+            self.leave_queued_deliveries_to_the_next_host();
+        } else {
+            self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
+        }
         self.note_stopped_run_ended();
     }
 
@@ -28262,6 +28257,35 @@ impl AgentSession {
             for ticket in tickets {
                 let _ = registry.cancel(ticket);
                 registry.end_delivery(ticket);
+            }
+        });
+    }
+
+    /// senpi `_releaseQueuedDeliveries(.., "aborted")`, for a host shutdown: queued custody stays for the next host, which
+    /// replays the cross-session delivery its sender was told is kept (senpi#7513). Only an engine delivery closes
+    /// here: one an abort left queued waits for a person's turn, so its ticket turns passive.
+    fn leave_queued_deliveries_to_the_next_host(&self) {
+        let tickets: Vec<String> = self
+            .agent
+            .peek_queued_messages(true)
+            .iter()
+            .filter(|message| queued_delivery_id(message).is_none())
+            .filter_map(message_ticket)
+            .collect();
+        if tickets.is_empty() {
+            return;
+        }
+        self.with_work_obligations(|registry| {
+            for ticket in &tickets {
+                let engine_owned = registry.active().iter().any(|record| {
+                    record.ticket_id.as_ref() == Some(ticket)
+                        && record
+                            .key
+                            .starts_with(maho_ext_api::ENGINE_DELIVERY_KEY_PREFIX)
+                });
+                if engine_owned {
+                    let _ = registry.passive(ticket);
+                }
             }
         });
     }
