@@ -2,19 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maho_ai::providers::faux::{
-    FauxAssistantMessageOptions, FauxModelDefinition, FauxProviderRegistration,
+    FauxAssistantMessageOptions, FauxModelDefinition, FauxProviderHandle,
     RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
 };
 use maho_ai::types::StopReason;
-use maho_core::agent_session::{AgentSession, AgentSessionEvent};
-use maho_ext_api::{CustomMessage, DeliverAs, SendMessageOptions, ToolContent};
+use maho_core::agent_session::AgentSession;
+use maho_ext_api::{AgentSessionEvent, CustomMessage, DeliverAs, SendMessageOptions, ToolContent};
 use tokio::sync::mpsc;
 
 const NO_RETRY_SETTINGS: &str = r#"{"retry":{"enabled":false}}"#;
 
 struct WakeHarness {
     session: AgentSession,
-    provider: FauxProviderRegistration,
+    provider: FauxProviderHandle,
     settled_rx: mpsc::UnboundedReceiver<()>,
     _subscription: maho_core::agent_session::AgentSessionSubscription,
     _dir: tempfile::TempDir,
@@ -112,6 +112,7 @@ fn wake_message() -> CustomMessage {
         custom_type: "omo-senpi:wake".to_owned(),
         content: vec![ToolContent::Text {
             text: "child completed".to_owned(),
+            audience: None,
         }],
         display: false,
         details: None,
