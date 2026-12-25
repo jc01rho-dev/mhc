@@ -1,7 +1,7 @@
 //! The breadcrumb the OmO desktop leaves at a data root it moved, and the ownership marker of the home it
 //! moved to (senpi `breadcrumb.ts`, `home-marker.ts`, `path-match.ts`).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde_json::Value;
 
@@ -79,8 +79,25 @@ impl Breadcrumb {
     }
 }
 
+/// One name for both spellings of a Windows drive or share: `C:` is `\\?\C:`.
+fn prefix_name(prefix: Prefix<'_>) -> String {
+    let name = match prefix {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => format!("{}:", char::from(drive)),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+            r"\\{}\{}",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        ),
+        other => format!("{other:?}"),
+    };
+    name.to_lowercase()
+}
+
 /// Darwin and Windows compare names without case.
 fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+    if let (Component::Prefix(left), Component::Prefix(right)) = (left, right) {
+        return prefix_name(left.kind()) == prefix_name(right.kind());
+    }
     if cfg!(any(windows, target_os = "macos")) {
         left.as_os_str().to_string_lossy().to_lowercase()
             == right.as_os_str().to_string_lossy().to_lowercase()
@@ -107,4 +124,29 @@ pub(crate) fn is_legacy_root(path: &Path, homes: &[PathBuf]) -> bool {
             below(path, &home.join(name)).is_some_and(|tail| tail.as_os_str().is_empty())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Prefix;
+
+    use super::prefix_name;
+
+    #[test]
+    fn a_verbatim_prefix_names_the_same_drive_or_share() {
+        assert_eq!(
+            prefix_name(Prefix::VerbatimDisk(b'C')),
+            prefix_name(Prefix::Disk(b'c'))
+        );
+        let (server, share) = (OsStr::new("Server"), OsStr::new("share"));
+        assert_eq!(
+            prefix_name(Prefix::VerbatimUNC(server, share)),
+            prefix_name(Prefix::UNC(OsStr::new("server"), share))
+        );
+        assert_ne!(
+            prefix_name(Prefix::Disk(b'C')),
+            prefix_name(Prefix::Disk(b'D'))
+        );
+    }
 }
