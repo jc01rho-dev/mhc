@@ -20551,6 +20551,8 @@ impl AgentSession {
     /// branch summary or a session title - on `model`, then on its fallback models while it fails. An abort
     /// and an exhausted overflow never move on. The last model's error is the one returned. senpi's
     /// `permitsFallback` is not here: this port has no session `retryReasons` for it to judge by.
+    /// Unlike senpi, which counts a failure only when another rung remains, the last (or only) model's
+    /// health failure is counted too, so an account it spent is not asked again.
     async fn with_fallback_models<T, F, Fut>(
         &self,
         model: &Model,
@@ -20585,9 +20587,6 @@ impl AgentSession {
                     return Ok(value);
                 }
                 Err(error) => {
-                    let Some(next) = fallbacks.first().cloned() else {
-                        return Err(error);
-                    };
                     if signal.aborted()
                         || is_compaction_execution_aborted(&error)
                         || crate::compaction::overflow_retry::is_summarization_overflow_exhausted(
@@ -20603,8 +20602,10 @@ impl AgentSession {
                             self.state().spent_accounts = controller.spent_accounts();
                         }
                     }
-                    fallbacks.remove(0);
-                    candidate = next;
+                    if fallbacks.is_empty() {
+                        return Err(error);
+                    }
+                    candidate = fallbacks.remove(0);
                 }
             }
         }
@@ -29767,50 +29768,58 @@ impl AgentSession {
         let retry_fallback_settings =
             self.with_settings_manager(|manager| manager.get_retry_fallback_settings());
         let designated_policy = retry_fallback_settings.session_policy;
-        let designated_candidates: Vec<Model> = if designated_policy {
-            match self.retry_fallback.try_lock() {
-                Ok(mut guard) => guard.as_mut().map_or_else(Vec::new, |controller| {
-                    controller.compaction_fallback_candidates(
-                        session_model,
-                        Some(self.thinking_level()),
-                        usize::MAX,
-                    )
-                }),
-                Err(_) => {
-                    let registry = self.model_registry();
-                    let models = registry.get_all();
-                    let oauth = |model: &Model| registry.is_using_oauth(model);
-                    let eligible = |model: &Model| registry.is_fallback_eligible(model);
-                    let configured = |model: &Model| registry.has_configured_auth(model);
-                    let tiers = crate::retry_fallback::expansion::FallbackAuthTiers {
-                        is_using_oauth: &oauth,
-                        has_configured_auth: Some(&configured),
-                        is_fallback_eligible: Some(&eligible),
-                    };
-                    let mut unusable = |model: &Model| spent.is_model_spent(model, now);
-                    crate::retry_fallback::controller::compaction_fallback_candidates_without_controller(
-                        &retry_fallback_settings,
-                        &models,
-                        &tiers,
-                        session_model,
-                        Some(self.thinking_level()),
-                        usize::MAX,
-                        &|provider| {
-                            models.iter().any(|model| {
-                                model.provider == provider && registry.has_configured_auth(model)
-                            })
-                        },
-                        &mut unusable,
-                    )
+        // senpi `compactionFallbackCandidates` gives the rungs that can serve now. An override's membership is
+        // judged on every rung the chain names instead, so one that is only cooling down or unauthenticated is
+        // not reported as outside the chain (senpi `inDesignatedChain` reads the servable rungs for both).
+        let (designated_candidates, designated_members): (Vec<Model>, Vec<Model>) =
+            if designated_policy {
+                let level = Some(self.thinking_level());
+                let mut guard = self.retry_fallback.try_lock().ok();
+                match guard.as_mut().and_then(|guard| guard.as_mut()) {
+                    Some(controller) => (
+                        controller.compaction_fallback_candidates(session_model, level, usize::MAX),
+                        controller.compaction_chain_members(session_model, level),
+                    ),
+                    // The controller is busy or not installed: answer from the settings' chains as written.
+                    None => {
+                        let registry = self.model_registry();
+                        let models = registry.get_all();
+                        let oauth = |model: &Model| registry.is_using_oauth(model);
+                        let eligible = |model: &Model| registry.is_fallback_eligible(model);
+                        let configured = |model: &Model| registry.has_configured_auth(model);
+                        let tiers = crate::retry_fallback::expansion::FallbackAuthTiers {
+                            is_using_oauth: &oauth,
+                            has_configured_auth: Some(&configured),
+                            is_fallback_eligible: Some(&eligible),
+                        };
+                        let chain = |servable: bool| {
+                            crate::retry_fallback::controller::compaction_fallback_candidates_without_controller(
+                                &retry_fallback_settings,
+                                &models,
+                                &tiers,
+                                session_model,
+                                level,
+                                usize::MAX,
+                                &|provider| {
+                                    !servable
+                                        || models.iter().any(|model| {
+                                            model.provider == provider
+                                                && registry.has_configured_auth(model)
+                                        })
+                                },
+                                &mut |model| servable && spent.is_model_spent(model, now),
+                            )
+                        };
+                        (chain(true), chain(false))
+                    }
                 }
-            }
-        } else {
-            Vec::new()
-        };
-        let in_designated_chain = |model: &Model| {
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let in_chain = |chain: &[Model], model: &Model| {
             !designated_policy
                 || (model.provider == session_model.provider && model.id == session_model.id)
-                || designated_candidates.iter().any(|candidate| {
+                || chain.iter().any(|candidate| {
                     candidate.provider == model.provider && candidate.id == model.id
                 })
         };
@@ -29824,7 +29833,7 @@ impl AgentSession {
                 None if has_provider => Some("unknown_model"),
                 None => Some("malformed"),
                 Some(configured) if !usable(configured) => Some("provider_spent"),
-                Some(configured) if !in_designated_chain(configured) => {
+                Some(configured) if !in_chain(&designated_members, configured) => {
                     Some("outside_designated_chain")
                 }
                 // Only a published availability pass can say "no credentials": before it (or after a busy
@@ -29863,8 +29872,8 @@ impl AgentSession {
         {
             return Ok(pending);
         }
-        if let Some(configured) =
-            configured.filter(|configured| usable(configured) && in_designated_chain(configured))
+        if let Some(configured) = configured
+            .filter(|configured| usable(configured) && in_chain(&designated_candidates, configured))
         {
             return Ok(configured);
         }
@@ -29884,7 +29893,7 @@ impl AgentSession {
         let available = if designated_policy {
             designated_candidates
                 .iter()
-                .find(|model| model.context_window >= required_context_window)
+                .find(|model| model.context_window >= required_context_window && usable(model))
                 .cloned()
         } else {
             runtime.get_models(None).into_iter().find(|model| {

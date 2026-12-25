@@ -16259,6 +16259,191 @@ async fn with_fallback_models_publishes_the_account_it_spends() {
     assert!(session.state().spent_accounts.is_spent("faux", now));
 }
 
+/// The last rung's failure, or a chain-less model's, is counted like any other: the account it spends stays
+/// spent.
+#[tokio::test]
+async fn with_fallback_models_counts_the_last_and_the_only_models_failure() {
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    for (models, chain, limited) in [
+        (vec!["faux-1"], serde_json::json!({}), "faux-1"),
+        (
+            vec!["faux-1", "faux-2"],
+            serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+            "faux-2",
+        ),
+    ] {
+        let (session, _provider) = designated_fallback_session(&models, Vec::new(), chain);
+        let model = session.model();
+        session
+            .with_fallback_models::<(), _, _>(&model, &signal, true, move |candidate| async move {
+                Err(if candidate.id == limited {
+                    "You've hit your session limit".to_owned()
+                } else {
+                    FALLBACK_OUTAGE.to_owned()
+                })
+            })
+            .await
+            .expect_err("every model fails");
+        let now = session.fallback_now();
+        assert!(
+            session.state().spent_accounts.is_spent("faux", now),
+            "{limited}'s account limit is recorded"
+        );
+    }
+}
+
+fn designate_chain(session: &AgentSession, key: &str, rungs: &[&str]) {
+    let chains = Map::from_iter([(key.to_owned(), serde_json::json!(rungs))]);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"fallbackChains": chains}),
+        )]))
+    });
+}
+
+fn registry_model(session: &AgentSession, id: &str) -> Model {
+    session
+        .model_registry()
+        .get_all()
+        .into_iter()
+        .find(|model| model.id == id)
+        .expect("registered model")
+}
+
+/// The published spent accounts rule a designated rung out even when the controller no longer holds it.
+#[tokio::test]
+async fn spent_session_skips_a_designated_rung_its_published_accounts_name_spent() {
+    let (session, _provider) = spent_account_session(
+        &[("roomy", 128_000), ("spare", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy", "spare/spare"]);
+    let roomy = registry_model(&session, "roomy");
+    {
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        controller.note_health_failure(&roomy, Some(SPENT_ACCOUNT_LIMIT));
+        session.state().spent_accounts = controller.spent_accounts();
+        controller.note_served(&roomy);
+    }
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("unspent rung");
+    assert_eq!(resolved.provider, "spare");
+}
+
+/// Without an installed controller the resolver reads the designated chain from the settings.
+#[tokio::test]
+async fn spent_session_reads_its_designated_chain_without_a_controller() {
+    let (session, _provider) = spent_account_session(
+        &[("other", 128_000), ("roomy", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy"]);
+    *session.retry_fallback.lock().await = None;
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated rung");
+    assert_eq!(resolved.provider, "roomy");
+}
+
+/// A spent session takes a designated `compaction.model` only while that rung can serve.
+#[tokio::test]
+async fn spent_session_skips_a_designated_override_that_is_cooling_down() {
+    let (session, _provider) = spent_account_session(
+        &[("roomy", 128_000), ("spare", 128_000)],
+        serde_json::json!({"keepRecentTokens":1, "model":"roomy/roomy"}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy", "spare/spare"]);
+    let roomy = registry_model(&session, "roomy");
+    session
+        .retry_fallback
+        .lock()
+        .await
+        .as_mut()
+        .expect("controller")
+        .note_health_failure(&roomy, Some("insufficient_quota for this model"));
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("servable rung");
+    assert_eq!(resolved.provider, "spare");
+}
+
+/// A designated override that is only cooling down still belongs to the chain.
+#[tokio::test]
+async fn compaction_override_cooling_down_is_not_outside_the_designated_chain() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"model":"faux/faux-2"}),
+        )]))
+    });
+    let rung = registry_model(&session, "faux-2");
+    {
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        controller.note_health_failure(&rung, Some("insufficient_quota for this model"));
+        assert!(
+            controller
+                .compaction_fallback_candidates(&session.model(), None, usize::MAX)
+                .is_empty(),
+            "the rung is cooling down"
+        );
+    }
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated override");
+    assert_eq!(resolved.id, "faux-2");
+    assert_eq!(session.state().compaction_model_fallback_notice, None);
+}
+
+/// A designated override without credentials keeps the pre-availability-pass answer: unknown, so kept.
+#[tokio::test]
+async fn compaction_override_without_credentials_is_not_outside_the_designated_chain() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["locked/locked"]}),
+    );
+    let locked = faux_provider(RegisterFauxProviderOptions {
+        provider: Some("locked".to_owned()),
+        models: Some(vec![FauxModelDefinition {
+            id: "locked".to_owned(),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    })
+    .expect("valid locked provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(locked.provider.clone());
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"model":"locked/locked"}),
+        )]))
+    });
+    let rung = registry_model(&session, "locked");
+    assert!(!session.model_registry().has_configured_auth(&rung));
+    assert!(!session.model_runtime().has_fresh_availability_snapshot());
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated override");
+    assert_eq!(resolved.provider, "locked");
+    assert_eq!(session.state().compaction_model_fallback_notice, None);
+}
+
 /// senpi `_resolveCompactionModel` (senpi#6175): a spent session with its own fallback profile compacts on a
 /// designated rung that fits, never on another authenticated model.
 #[tokio::test]

@@ -956,6 +956,31 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             &mut |model| self.unusable().is_unusable(model),
         )
     }
+    /// Every model the chain governing `current` names, whether or not it can serve right now: a rung that is
+    /// cooling down or signed out still belongs to the session's designated chain.
+    pub fn compaction_chain_members(
+        &mut self,
+        current: &Model,
+        thinking_level: Option<ModelThinkingLevel>,
+    ) -> Vec<Model> {
+        let Some(chain_key) = self.managed_chain_key(current, thinking_level) else {
+            return Vec::new();
+        };
+        let chains = self.canonical_chains();
+        let Some(entries) = chains.get(&chain_key) else {
+            return Vec::new();
+        };
+        let models = self.deps.models();
+        let every_provider = available_auth_providers(&models, &|_| true);
+        compaction_candidates_from_entries(
+            entries,
+            &models,
+            current,
+            usize::MAX,
+            &every_provider,
+            &mut |_| false,
+        )
+    }
     /// senpi `nextCandidate(reserve, logDecision)`: `canTryFallback` is silent, `tryFallback` logs.
     /// `config_failed_model` is scoped to the current model-config walk so a cancelled async walk can
     /// never leak an exclusion into a later turn.
