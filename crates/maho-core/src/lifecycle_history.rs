@@ -484,12 +484,36 @@ mod last_run_end_tests {
         assert_eq!(failed.end, Some(TranscriptRunEnd::Failed));
         assert!(!failed.overflowed);
 
-        let answered = fold(&[opened("r3"), assistant("stop", None)]);
+        let answered = fold(&[opened("r3"), user(), assistant("stop", None)]);
         assert_eq!(answered.end, Some(TranscriptRunEnd::Answered));
+        assert!(answered.person);
+
+        // senpi#7016: a new run gives up the answered person's origin, and only that one: an answer that was cut,
+        // overflowed, failed or aborted keeps the run the person's.
+        let next = fold(&[opened("r1"), user(), assistant("stop", None), opened("r2")]);
+        assert_eq!(next.run_id.as_deref(), Some("r2"));
+        assert_eq!(next.end, None);
         assert!(
-            !answered.person,
+            !next.person,
             "a new run resets the answered person's origin"
         );
+        for ended in [
+            assistant("length", None),
+            assistant("aborted", None),
+            assistant("error", Some("provider unavailable")),
+            assistant(
+                "error",
+                Some("400 prompt too long; exceeded max context length"),
+            ),
+        ] {
+            let state = fold(&[opened("r1"), user(), ended, opened("r2")]);
+            assert_eq!(state.run_id.as_deref(), Some("r2"));
+            assert_eq!(state.end, None);
+            assert!(
+                state.person,
+                "an unanswered run keeps the next run the person's"
+            );
+        }
     }
 
     #[test]

@@ -1973,4 +1973,65 @@ mod tests {
             "only this session's attachment-free TUI input is requeued"
         );
     }
+
+    /// #645 review (M7): a fork's journal starts as a copy, so another session's TUI input that failed before it was
+    /// sent is removed too, not only one still queued.
+    #[tokio::test]
+    async fn reopening_removes_another_sessions_failed_tui_input() {
+        let journal = Arc::new(MemoryJournal::default());
+        let before = inputs_over(Arc::default(), Some(journal.clone()));
+        let own = "tui:s:own".to_owned();
+        let foreign = "tui:other:failed".to_owned();
+        assert!(
+            before
+                .admit(identified(&own, "own input"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert!(
+            before
+                .admit(identified(&foreign, "failed input"), |_| {})
+                .await
+                .is_ok()
+        );
+        before
+            .reject_before_dispatch(&[foreign.clone()], "refused before dispatch", None, || {})
+            .await
+            .expect("the refusal is recorded");
+        assert_eq!(
+            journal.phases(&foreign).last(),
+            Some(&PendingInputPhase::Failed)
+        );
+
+        let reopened_session = Arc::new(MemorySession::default());
+        for record in journal.records() {
+            reopened_session.append_custom_entry(
+                PENDING_INPUT_TRANSITION,
+                serde_json::to_value(&record).unwrap_or_default(),
+            );
+        }
+        let restored = Arc::new(Mutex::new(Vec::new()));
+        let after = inputs_with_restore(reopened_session, Some(journal.clone()), restored);
+        let snapshot = after.snapshot(&[]).await.expect("snapshot");
+        assert_eq!(
+            snapshot
+                .inputs
+                .iter()
+                .map(|input| input.client_message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![own.as_str()]
+        );
+        assert_eq!(
+            journal.phases(&foreign).last(),
+            Some(&PendingInputPhase::Removed),
+            "another session's failed TUI input is removed"
+        );
+        assert!(
+            after
+                .current()
+                .iter()
+                .all(|input| input.client_message_id != foreign),
+            "the foreign failed input is not current after reopening"
+        );
+    }
 }

@@ -780,6 +780,38 @@ mod compacting_and_person_tests {
         assert!(!ledger.drop_compacting(CompactingKind::Retry, |_| Ok(())));
     }
 
+    /// #645 review (DIVERGENCE from senpi): the compacting marker of a run this host cut outlives the cut, so the
+    /// next host does not read an answer the output limit cut as final and resume it as if it were answered.
+    #[test]
+    fn a_cut_run_keeps_its_compacting_marker() {
+        let mut ledger = started();
+        let mut records = Vec::new();
+        ledger.begin_compacting(CompactingKind::Retry, |record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        ledger.cut_run(|record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        assert!(ledger.cut_by_this_host());
+        assert!(
+            !ledger.drop_compacting(CompactingKind::Retry, |_| {
+                panic!("a run this host cut is the next host's to continue")
+            }),
+            "settling the cut run must not drop the marker"
+        );
+        assert!(ledger.is_compacting(CompactingKind::Retry));
+        ledger.checkpoint(|record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        let latest = records.last().expect("record");
+        assert_eq!(latest["compacting"], true);
+        assert_eq!(latest["interrupted"], true);
+        assert_eq!(latest["runActive"], true);
+    }
+
     /// senpi#9537: a person's end writes runActive false, and a later host cut does not mark it interrupted.
     #[test]
     fn a_person_end_is_written_and_not_cut_by_the_host() {

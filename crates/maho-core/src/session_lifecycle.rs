@@ -1300,4 +1300,132 @@ mod tests {
         c.start_run(Some(EpochOrigin::Automatic));
         assert!(c.obligations.active().is_empty());
     }
+
+    fn restored_controller(
+        entries: Vec<Value>,
+        records: Arc<std::sync::Mutex<Vec<Value>>>,
+        facts: Arc<std::sync::Mutex<LifecycleRuntimeFacts>>,
+        run_end: Option<&crate::lifecycle_history::LatestRunEnd>,
+    ) -> SessionLifecycleController {
+        SessionLifecycleController::new_with_run_end(
+            SessionLifecycleOptions {
+                session_id: "s".into(),
+                spawned_by: None,
+                read_runtime: Arc::new(move || facts.lock().expect("facts").clone()),
+                append_child: None,
+                entries,
+                append: Arc::new(move |r| {
+                    records.lock().expect("records").push(r.clone());
+                    Ok(())
+                }),
+                custody: Box::new(Store),
+            },
+            run_end,
+        )
+    }
+
+    fn active_run_entry() -> Value {
+        json!({
+            "type": "custom",
+            "customType": "session-lifecycle",
+            "data": {
+                "sessionId": "s", "seq": 1, "state": "running", "epoch": 1,
+                "epochOrigin": "human", "humanInputRevision": 0, "selfSettleEligible": false,
+                "runPaused": false, "since": "2026-12-23T00:00:00.000Z", "role": "root",
+                "rootSessionId": "s", "runId": "r", "runActive": true, "interrupted": false
+            }
+        })
+    }
+
+    /// #645 review (M7): the controller reads the restored run end, and a person's end stops a run that was waiting
+    /// to continue after the restart.
+    #[test]
+    fn a_restored_run_end_and_a_person_end_decide_the_waiting_run() {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts = Arc::new(std::sync::Mutex::new(LifecycleRuntimeFacts::default()));
+        let answered = crate::lifecycle_history::LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(crate::lifecycle_history::TranscriptRunEnd::Answered),
+            person: true,
+            overflowed: false,
+        };
+        let mut over = restored_controller(
+            vec![active_run_entry()],
+            records.clone(),
+            facts.clone(),
+            Some(&answered),
+        );
+        over.restore_complete();
+        assert!(!over.ledger.interrupted);
+        assert!(over.ledger.restored_run_over);
+        assert_eq!(over.opening_hold_key(), None);
+        assert!(!over.end_by_person(), "an answered run has nothing to end");
+
+        let overflowed = crate::lifecycle_history::LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(crate::lifecycle_history::TranscriptRunEnd::Overflowed),
+            person: true,
+            overflowed: true,
+        };
+        let mut waiting = restored_controller(
+            vec![active_run_entry()],
+            records.clone(),
+            facts,
+            Some(&overflowed),
+        );
+        waiting.restore_complete();
+        assert!(waiting.ledger.interrupted);
+        assert_eq!(waiting.opening_hold_key(), Some(INTERRUPTED_RUN_HOLD_KEY));
+        waiting.continue_after_restart();
+        assert!(
+            !waiting.requires_human_continuation(),
+            "a run on its way to its continuation is no person's wait"
+        );
+        assert!(waiting.end_by_person());
+        assert!(!waiting.ledger.run_active);
+        assert!(!waiting.ledger.interrupted);
+        assert!(!waiting.requires_human_continuation());
+        assert!(!waiting.end_by_person(), "a person ends a run once");
+        let latest = records
+            .lock()
+            .expect("records")
+            .last()
+            .cloned()
+            .expect("record");
+        assert_eq!(latest["runActive"], false);
+        assert_eq!(latest["interrupted"], false);
+    }
+
+    /// #645 review (M7): the continuation a compacted run never got drops its paused marker and recomputes the
+    /// controller's state.
+    #[test]
+    fn a_compaction_that_never_continues_drops_its_paused_marker_and_recomputes() {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts = Arc::new(std::sync::Mutex::new(LifecycleRuntimeFacts::default()));
+        let mut c = restored_controller(vec![], records.clone(), facts.clone(), None);
+        c.restore_complete();
+        c.start_run(Some(EpochOrigin::Human));
+        let append = c.options.append.clone();
+        c.ledger
+            .begin_compacting(CompactingKind::Paused, |r| append(r));
+        assert!(c.ledger.is_compacting(CompactingKind::Paused));
+        assert_eq!(c.ledger.snapshot()["state"], "running");
+        facts.lock().expect("facts").holds.push(LifecycleHold {
+            kind: LifecycleHoldKind::SessionHold,
+            since: "now".into(),
+        });
+        c.compaction_continuation_missing();
+        assert!(!c.ledger.is_compacting(CompactingKind::Paused));
+        let latest = records
+            .lock()
+            .expect("records")
+            .last()
+            .cloned()
+            .expect("record");
+        assert!(latest.get("compacting").is_none(), "{latest}");
+        assert_eq!(
+            latest["state"], "paused",
+            "the controller's state is recomputed"
+        );
+    }
 }
