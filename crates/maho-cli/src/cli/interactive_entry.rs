@@ -326,7 +326,7 @@ pub async fn run(
         .clone()
         .or_else(|| session.with_settings_manager(|settings| settings.get_string("tuiMode")))
         .as_deref()
-        == Some("fullscreen");
+        != Some("regular");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
@@ -404,6 +404,7 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
+        screen.base_mut().clear_staged_raw_tail();
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
@@ -459,6 +460,7 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
+                screen.base_mut().clear_staged_raw_tail();
                 rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
@@ -839,7 +841,8 @@ pub async fn run(
                     } else if !fullscreen && rendered.borrow().0.lines().len() >= doc_len {
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines()[doc_len..] != dock[..] {
-                            rendered.0.replace_rows_from(doc_len, dock);
+                            rendered.0.replace_rows_from(doc_len, dock.clone());
+                            screen.base_mut().stage_raw_tail_update(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -847,6 +850,7 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
+                        screen.base_mut().clear_staged_raw_tail();
                         let frame = mode.render_frame(width);
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -857,6 +861,7 @@ pub async fn run(
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
+                    screen.base_mut().clear_staged_raw_tail();
                     let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0.lines() != frame.lines() { content_changed = true; }
