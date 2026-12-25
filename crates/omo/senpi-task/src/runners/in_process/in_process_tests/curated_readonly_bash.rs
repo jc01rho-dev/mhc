@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use utils::process_tree::ProcessTreeCancel;
+
 use crate::runners::in_process::curated_readonly_bash::{
     CuratedReadonlyBashInput, CuratedReadonlyBashTool, CuratedReadonlyCommand,
     CuratedReadonlyCommandError, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, ReadonlyProgram,
@@ -13,9 +15,10 @@ fn execute_fake_github(endpoint: &str) -> Result<String, CuratedReadonlyCommandE
     let tool = CuratedReadonlyBashTool::new(
         "/fixture",
         Some(Arc::new(
-            move |_command: &CuratedReadonlyCommand, _cwd: &str, _timeout: u64| match endpoint_owned
-                .as_str()
-            {
+            move |_command: &CuratedReadonlyCommand,
+                  _cwd: &str,
+                  _timeout: u64,
+                  _cancel: &ProcessTreeCancel| match endpoint_owned.as_str() {
                 "lines" => Ok((0..2501)
                     .map(|index| format!("row {index}"))
                     .collect::<Vec<_>>()
@@ -130,4 +133,74 @@ fn given_mutation_capable_flags_or_commands_when_planned_then_every_request_is_r
         let error = plan_curated_readonly_command(program, &args).expect_err("must reject");
         assert!(error.0.contains("read-only"), "{args:?}");
     }
+}
+
+/// Cancelling the call ends the client process, as upstream's `execFile(.., { signal })` does.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_running_request_when_its_signal_aborts_then_the_client_process_is_terminated() {
+    use std::collections::HashMap;
+
+    use utils::process_tree::{ProcessTreeRunOptions, run_cancellable_process_with_tree_timeout};
+
+    use crate::runners::in_process::shared_tool_filter::ChildTool;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let started = dir.path().join("started");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&started)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    let script = format!("echo started > '{}'; exec sleep 30", started.display());
+    let tool = CuratedReadonlyBashTool::new(
+        "/fixture",
+        Some(Arc::new(
+            move |_command: &CuratedReadonlyCommand,
+                  _cwd: &str,
+                  _timeout: u64,
+                  cancel: &ProcessTreeCancel| {
+                let result = run_cancellable_process_with_tree_timeout(
+                    &ProcessTreeRunOptions {
+                        command: "/bin/sh".to_string(),
+                        args: vec!["-c".to_string(), script.clone()],
+                        cwd: std::env::temp_dir(),
+                        env: HashMap::from([(
+                            "PATH".to_string(),
+                            std::env::var("PATH").unwrap_or_default(),
+                        )]),
+                        max_buffer: 1024,
+                        timeout_ms: 30_000,
+                        termination_grace_ms: None,
+                        termination_wait_ms: None,
+                        on_termination_report: None,
+                    },
+                    cancel,
+                );
+                if result.termination.is_some() && !result.timed_out {
+                    Err(CuratedReadonlyCommandError("terminated".to_string()))
+                } else {
+                    Ok("ran to its end".to_string())
+                }
+            },
+        )),
+    );
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let input = serde_json::json!({"program":"gh","args":["api","repos/o/r"]});
+    let call = tool.execute_async("call-1", &input, Some(controller.signal()));
+    // Reading the fifo waits for the process to write it, so the abort reaches a running client.
+    let abort = async {
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(started))
+            .await
+            .expect("reader")
+            .expect("started");
+        controller.abort(None);
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(call, abort)
+    })
+    .await
+    .expect("bounded cancel");
+
+    assert_eq!(result.expect_err("cancelled").message, "terminated");
 }

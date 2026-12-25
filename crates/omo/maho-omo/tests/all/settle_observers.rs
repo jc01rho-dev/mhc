@@ -199,7 +199,9 @@ async fn an_expired_budget_logs_the_stalled_phase_and_aborts_the_signal() {
         }),
     );
     let context = test_context("s-1");
-    let mut event = ExtensionEvent::AgentSettled;
+    let mut event = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     assert!(matches!(
         wrapped(&mut event, &context).await,
         Ok(EventResult::None)
@@ -234,7 +236,9 @@ async fn retiring_a_session_ends_its_observer_and_leaves_other_sessions_running(
         }),
     );
     let context = test_context("a");
-    let mut event = ExtensionEvent::AgentSettled;
+    let mut event = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     let retire = async {
         rx.recv().await.expect("settle observer fixture");
         observers.retire(Some("other"));
@@ -320,7 +324,9 @@ async fn concurrent_settles_sharing_work_when_observer_cancels_absorbs_cancellat
     let task1 = {
         let wrapped1 = wrapped1.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("first");
             wrapped1(&mut event, &context).await
         })
@@ -331,7 +337,9 @@ async fn concurrent_settles_sharing_work_when_observer_cancels_absorbs_cancellat
     let task2 = {
         let wrapped2 = wrapped2.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("second");
             wrapped2(&mut event, &context).await
         })
@@ -373,7 +381,9 @@ async fn concurrent_settles_sharing_work_when_observer_cancels_absorbs_cancellat
             Box::pin(async move { Err(unrelated) })
         }),
     );
-    let mut event = ExtensionEvent::AgentSettled;
+    let mut event = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     let context = test_context("unrelated");
     assert!(matches!(wrapped(&mut event, &context).await, Err(error) if error == expected));
 }
@@ -436,7 +446,9 @@ async fn concurrent_settles_sharing_work_when_unrelated_fails_propagates_error()
     let task1 = {
         let wrapped1 = wrapped1.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("session");
             wrapped1(&mut event, &context).await
         })
@@ -447,7 +459,9 @@ async fn concurrent_settles_sharing_work_when_unrelated_fails_propagates_error()
     let task2 = {
         let wrapped2 = wrapped2.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("session");
             wrapped2(&mut event, &context).await
         })
@@ -520,7 +534,9 @@ async fn named_subscriber_that_never_resolves_aborts_and_next_subscriber_execute
         }),
     );
 
-    let mut event = ExtensionEvent::AgentSettled;
+    let mut event = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     let context = test_context("session");
 
     let res1 = sub1(&mut event, &context).await;
@@ -592,7 +608,9 @@ async fn pending_settle_when_session_retires_releases_immediately_and_handles_la
     );
 
     let dispatch = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let context = test_context("retiring");
         wrapped(&mut event, &context).await
     });
@@ -689,7 +707,9 @@ async fn concurrent_settles_of_one_session_supersede_the_older_and_absorb_cancel
     let task1 = {
         let wrapped = wrapped.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("session");
             wrapped(&mut event, &context).await
         })
@@ -700,7 +720,9 @@ async fn concurrent_settles_of_one_session_supersede_the_older_and_absorb_cancel
     let task2 = {
         let wrapped = wrapped.clone();
         tokio::spawn(async move {
-            let mut event = ExtensionEvent::AgentSettled;
+            let mut event = ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            };
             let context = test_context("session");
             wrapped(&mut event, &context).await
         })
@@ -781,21 +803,27 @@ async fn repeated_settles_of_one_session_only_newest_completes_and_superseded_ar
     let h3 = make_turn(3, tx3);
 
     let t1 = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let ctx = test_context("supersede-session");
         h1(&mut event, &ctx).await
     });
     rx1.await.expect("turn 1 entered");
 
     let t2 = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let ctx = test_context("supersede-session");
         h2(&mut event, &ctx).await
     });
     rx2.await.expect("turn 2 entered");
 
     let t3 = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let ctx = test_context("supersede-session");
         h3(&mut event, &ctx).await
     });
@@ -864,14 +892,18 @@ async fn unnamed_wrappers_of_distinct_slots_do_not_supersede_each_other() {
     let slot_b = wrap_slot(tx_b);
 
     let task_a = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let ctx = test_context("shared-session");
         slot_a(&mut event, &ctx).await
     });
     let sig_a = rx_a.await.expect("slot_a entered");
 
     let task_b = tokio::spawn(async move {
-        let mut event = ExtensionEvent::AgentSettled;
+        let mut event = ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let ctx = test_context("shared-session");
         slot_b(&mut event, &ctx).await
     });

@@ -60,6 +60,10 @@ pub struct ZeroSessionTrimmer {
     /// The footprint a busy-host trim is measured against: the last collection's result, or the host's at start.
     baseline_bytes: u64,
     started: bool,
+    /// senpi `onBeforeTrim`: the host sheds settled session memory right before a collection (senpi#7966).
+    before_trim: Option<Box<dyn FnMut() -> bool + Send>>,
+    /// The session count of a trim whose collection waits for the release its hook handed to another task.
+    deferred: Option<usize>,
 }
 impl ZeroSessionTrimmer {
     pub fn new(mut options: ZeroSessionTrimmerOptions) -> Self {
@@ -75,6 +79,20 @@ impl ZeroSessionTrimmer {
             last_pause_ms: 0,
             baseline_bytes,
             started: false,
+            before_trim: None,
+            deferred: None,
+        }
+    }
+    /// Installs the hook asked right before each collection; it runs under the trimmer lock, so it must not block.
+    /// A hook that hands the release to another task answers `true`, and that task calls
+    /// [`ZeroSessionTrimmer::collect_deferred`] once the release finished.
+    pub fn set_before_trim(&mut self, hook: Box<dyn FnMut() -> bool + Send>) {
+        self.before_trim = Some(hook);
+    }
+    /// Reads the footprint and collects for a trim that waited for its release; nothing without one.
+    pub fn collect_deferred(&mut self) {
+        if let Some(sessions) = self.deferred.take() {
+            self.collect(sessions);
         }
     }
     pub fn start(&mut self) {
@@ -99,7 +117,7 @@ impl ZeroSessionTrimmer {
     /// A periodic footprint reading: a host that grew enough since the last collection trims whatever its session
     /// count did. The collection's record is owed a tick, so the caller re-arms the timer.
     pub fn sampled(&mut self, footprint_bytes: u64) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.deferred.is_some() {
             return;
         }
         let sessions = (self.options.sessions)();
@@ -122,6 +140,9 @@ impl ZeroSessionTrimmer {
     fn evaluate(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.report(pending);
+        }
+        if self.deferred.is_some() {
+            return;
         }
         let sessions = (self.options.sessions)();
         if sessions < self.last_session_count {
@@ -167,6 +188,13 @@ impl ZeroSessionTrimmer {
         self.interval_elapsed(minimum)
     }
     fn trim(&mut self, sessions: usize) {
+        if self.before_trim.as_mut().is_some_and(|hook| hook()) {
+            self.deferred = Some(sessions);
+            return;
+        }
+        self.collect(sessions);
+    }
+    fn collect(&mut self, sessions: usize) {
         let before_bytes = (self.options.read_footprint)().bytes;
         let started_at = (self.options.monotonic_now)();
         let collected = (self.options.collect)();
@@ -278,6 +306,45 @@ mod tests {
             footprint,
             pause,
         }
+    }
+    #[test]
+    fn the_before_trim_hook_runs_ahead_of_each_collection() {
+        let mut h = harness();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (record, collected) = (seen.clone(), h.collected.clone());
+        h.trimmer.set_before_trim(Box::new(move || {
+            record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(collected.load(Ordering::SeqCst));
+            false
+        }));
+        h.trimmer.start();
+        h.sessions.store(1, Ordering::SeqCst);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [0]
+        );
+    }
+    #[test]
+    fn a_deferred_release_holds_the_collection_until_it_is_asked_for() {
+        let mut h = harness();
+        h.trimmer.set_before_trim(Box::new(|| true));
+        h.trimmer.start();
+        h.sessions.store(1, Ordering::SeqCst);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 0);
+        h.trimmer.collect_deferred();
+        h.trimmer.collect_deferred();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        assert!(h.trimmer.owes_tick());
     }
     #[test]
     fn idle_host_that_never_held_a_session_owes_no_tick() {

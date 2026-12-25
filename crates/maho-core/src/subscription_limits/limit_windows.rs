@@ -25,6 +25,18 @@ pub struct LimitWindow {
     pub resets_at: Option<String>,
 }
 
+const SCOPED_WEEK: &str = "claude:7d_";
+
+/// The model family a weekly scoped window belongs to, or `None` for an account window. Even an
+/// unfamiliar weekly scope from the usage endpoint is not an account quota (senpi#9060).
+pub fn window_model(window: &LimitWindow) -> Option<&str> {
+    window.id.strip_prefix(SCOPED_WEEK)
+}
+
+pub fn is_account_window(window: &LimitWindow) -> bool {
+    window_model(window).is_none()
+}
+
 fn number(value: Option<&String>) -> Option<f64> {
     let text = value?.trim();
     if text.is_empty() {
@@ -156,6 +168,9 @@ fn sdk_window(kind: &str) -> Option<(&'static str, &'static str, u64)> {
         "seven_day" => Some(("claude:7d", "7d", 10080)),
         "seven_day_opus" => Some(("claude:7d_opus", "7d opus", 10080)),
         "seven_day_sonnet" => Some(("claude:7d_sonnet", "7d sonnet", 10080)),
+        "seven_day_fable" => Some(("claude:7d_fable", "7d fable", 10080)),
+        "seven_day_haiku" => Some(("claude:7d_haiku", "7d haiku", 10080)),
+        "seven_day_mythos" => Some(("claude:7d_mythos", "7d mythos", 10080)),
         _ => None,
     }
 }
@@ -357,6 +372,57 @@ mod tests {
                 vec!["claude:5h".to_owned(), "claude:7d".to_owned()]
             )]
         );
+    }
+
+    #[test]
+    fn weekly_model_windows_keep_the_top_level_reading_and_ignore_overage() {
+        let reset = 1_784_000_000_u64;
+        let event = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "seven_day_fable",
+                "utilization": 1,
+                "resetsAt": reset,
+                "unifiedWindows": {
+                    "seven_day_fable": {"utilization": 0.7},
+                    "seven_day_overage_included": {"utilization": 1},
+                    "seven_day_haiku": {"utilization": 0.2}
+                }
+            }
+        });
+        assert_eq!(
+            claude_windows_from_sdk_event(&event),
+            vec![
+                LimitWindow {
+                    id: "claude:7d_fable".into(),
+                    label: "7d fable".into(),
+                    window_minutes: Some(10080),
+                    used_percent: 100.0,
+                    resets_at: Some("2026-07-14T03:33:20.000Z".into()),
+                },
+                LimitWindow {
+                    id: "claude:7d_haiku".into(),
+                    label: "7d haiku".into(),
+                    window_minutes: Some(10080),
+                    used_percent: 20.0,
+                    resets_at: None,
+                },
+            ]
+        );
+        assert_eq!(
+            window_model(&claude_windows_from_sdk_event(&event)[0]),
+            Some("fable")
+        );
+        assert!(!is_account_window(
+            &claude_windows_from_sdk_event(&event)[0]
+        ));
+        assert!(is_account_window(&LimitWindow {
+            id: "claude:5h".into(),
+            label: "5h".into(),
+            window_minutes: Some(300),
+            used_percent: 10.0,
+            resets_at: None,
+        }));
     }
 
     #[test]

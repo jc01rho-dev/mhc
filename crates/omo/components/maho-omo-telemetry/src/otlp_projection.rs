@@ -27,6 +27,7 @@ const EVENT_FIELDS: &[(&str, Fields)] = &[
             ("cat_deep", "omo.cat_deep"),
             ("cat_deep_high", "omo.cat_deep_high"),
             ("cat_deep_low", "omo.cat_deep_low"),
+            ("cat_git", "omo.cat_git"),
             ("cat_quick", "omo.cat_quick"),
             ("cat_ultrabrain", "omo.cat_ultrabrain"),
             ("cat_unspecified_high", "omo.cat_unspecified_high"),
@@ -434,7 +435,7 @@ pub fn otlp_spans() -> SpanAllowlist {
     )])
 }
 
-const MODEL_WIRE_KEYS: [&str; 16] = [
+const MODEL_WIRE_KEYS: [&str; 17] = [
     "gen_ai.request.model",
     "gen_ai.response.model",
     "omo.cat_architect",
@@ -442,6 +443,7 @@ const MODEL_WIRE_KEYS: [&str; 16] = [
     "omo.cat_deep",
     "omo.cat_deep_high",
     "omo.cat_deep_low",
+    "omo.cat_git",
     "omo.cat_quick",
     "omo.cat_ultrabrain",
     "omo.cat_unspecified_high",

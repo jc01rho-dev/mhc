@@ -21,6 +21,10 @@ pub enum ConfigReferenceReason {
 }
 
 impl ConfigReferenceReason {
+    pub fn from_name(value: &str) -> Option<Self> {
+        serde_json::from_value(Value::String(value.to_owned())).ok()
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Malformed => "malformed",
@@ -63,5 +67,87 @@ impl ConfigReferenceError {
             reference,
             reason,
         }
+    }
+}
+
+/// The reason a config reference was refused with, however many errors auth resolution and failover
+/// wrapped around it (senpi#9465).
+pub fn config_reference_reason_of(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<ConfigReferenceReason> {
+    let mut seen: Vec<*const (dyn std::error::Error + 'static)> = Vec::new();
+    let mut current = Some(error);
+    while let Some(error) = current {
+        let pointer: *const (dyn std::error::Error + 'static) = error;
+        if seen.iter().any(|seen| std::ptr::eq(*seen, pointer)) {
+            break;
+        }
+        if let Some(reference) = error.downcast_ref::<ConfigReferenceError>() {
+            return Some(reference.reason);
+        }
+        seen.push(pointer);
+        current = error.source();
+    }
+    None
+}
+
+/// `config_reference_reason_of` over an `anyhow::Error` chain.
+pub fn config_reference_reason_of_anyhow(error: &anyhow::Error) -> Option<ConfigReferenceReason> {
+    error.chain().find_map(config_reference_reason_of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Debug)]
+    struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Wrapper {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    #[derive(Debug)]
+    struct Cyclic;
+
+    impl std::fmt::Display for Cyclic {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("cyclic")
+        }
+    }
+
+    impl std::error::Error for Cyclic {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn the_reason_is_found_at_any_depth_and_a_cycle_is_bounded() {
+        let refusal = ConfigReferenceError::new(
+            "fixture.key",
+            json!({ "$file": "key" }),
+            ConfigReferenceReason::Missing,
+        );
+        let wrapped = Wrapper(Box::new(refusal.clone()));
+        assert_eq!(
+            config_reference_reason_of(&wrapped),
+            Some(ConfigReferenceReason::Missing)
+        );
+        let outer = anyhow::Error::new(wrapped).context("auth");
+        assert_eq!(
+            config_reference_reason_of_anyhow(&outer),
+            Some(ConfigReferenceReason::Missing)
+        );
+        assert_eq!(config_reference_reason_of(&Cyclic), None);
     }
 }

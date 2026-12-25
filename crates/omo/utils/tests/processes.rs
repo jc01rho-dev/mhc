@@ -522,6 +522,17 @@ fn process_tree_overflow_fails_without_partial_text() {
     assert_eq!((result.exit_code, result.stdout.as_str()), (1, ""));
 }
 
+#[test]
+fn process_tree_cancelled_before_its_run_spawns_nothing() {
+    let cancel = ProcessTreeCancel::default();
+    cancel.cancel();
+    let result = run_cancellable_process_with_tree_timeout(
+        &tree_options("printf ran", 1024, 5_000),
+        &cancel,
+    );
+    assert_eq!((result.exit_code, result.stdout.as_str()), (130, ""));
+}
+
 fn alive(pid: u32) -> bool {
     Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])

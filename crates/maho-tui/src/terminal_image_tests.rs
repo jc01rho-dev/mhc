@@ -134,3 +134,227 @@ fn herdr_pane_started_from_vs_code_keeps_the_probe() {
         assert_eq!(caps.image_probe, Some(ImageProbe::Kitty));
     }
 }
+
+#[test]
+fn hyperlink_leaves_oversized_targets_as_plain_text_at_the_js_string_length_boundary() {
+    let at_limit = "a".repeat(8192);
+    let linked = hyperlink("label", &at_limit);
+    assert!(linked.starts_with("\x1b]8;;"));
+    assert_eq!(
+        linked,
+        format!("\x1b]8;;{at_limit}\x1b\\label\x1b]8;;\x1b\\")
+    );
+    let over_limit = "a".repeat(8193);
+    assert_eq!(hyperlink("label", &over_limit), "label");
+    // JS `.length` counts UTF-16 units: 4097 astral characters are 8194 units.
+    let astral = "\u{1f600}".repeat(4097);
+    assert_eq!(hyperlink("label", &astral), "label");
+    // 4096 astral characters are exactly 8192 units, so they stay linked.
+    let astral_at_limit = "\u{1f600}".repeat(4096);
+    assert!(hyperlink("label", &astral_at_limit).starts_with("\x1b]8;;"));
+}
+
+#[test]
+fn allocate_image_id_stays_in_the_positive_signed_32_bit_range() {
+    for _ in 0..256 {
+        let id = allocate_image_id();
+        assert!(id >= 1);
+        assert!(id <= 0x7fff_ffff);
+    }
+}
+
+fn tmux_ready_state(rgb: bool) -> crate::tmux_image_probe::TmuxImageState {
+    use crate::terminal_capabilities::CellDimensions;
+    crate::tmux_image_probe::TmuxImageState::Detected {
+        base: crate::tmux_image_probe::TmuxBaseState {
+            support_tier: crate::tmux_image_probe::TmuxSupportTier::OnAndAll,
+            allow_passthrough: crate::tmux_image_probe::TmuxAllowPassthrough::On,
+            focus_events: true,
+            pane_active: true,
+            window_active: true,
+            visible: true,
+            client_count: 1,
+            client_termname: "xterm-kitty".to_string(),
+            nested: false,
+            hyperlinks: false,
+            rgb,
+            cell_dimensions: Some(CellDimensions {
+                width_px: 9,
+                height_px: 18,
+            }),
+        },
+        version: "3.7b".to_string(),
+    }
+}
+
+#[test]
+fn tmux_placeholder_images_require_rgb_and_an_allowing_regular_screen() {
+    let env = crate::process_env::env_from(&[("TMUX", "1"), ("TERM", "xterm-256color")]);
+    let detected = |allow_placeholders: bool, rgb: bool| {
+        let state = tmux_ready_state(rgb);
+        detect_capabilities_from_environment(&env, "linux", &|| false, allow_placeholders, &|| {
+            state.clone()
+        })
+    };
+
+    // Detection reports the pane's cell size instead of writing the process-wide value; only the
+    // caller applies it.
+    let before = get_cell_dimensions();
+    let enabled = detected(true, true);
+    assert_eq!(enabled.images, Some(ImageProtocol::Kitty));
+    assert_eq!(enabled.tmux_passthrough, Some(true));
+    assert_eq!(enabled.kitty_unicode_placeholders, Some(true));
+    assert_eq!(
+        enabled.cell_dimensions,
+        Some(CellDimensions {
+            width_px: 9,
+            height_px: 18,
+        })
+    );
+    assert_eq!(get_cell_dimensions(), before);
+
+    let quantized = detected(true, false);
+    assert_eq!(quantized.images, None);
+    assert_eq!(quantized.tmux_passthrough, None);
+    assert_eq!(quantized.kitty_unicode_placeholders, None);
+
+    let alt_screen = detected(false, true);
+    assert_eq!(alt_screen.images, None);
+    assert_eq!(alt_screen.tmux_passthrough, None);
+    assert_eq!(alt_screen.kitty_unicode_placeholders, None);
+}
+
+#[test]
+fn regular_image_guard_keeps_explicit_capabilities_when_released() {
+    let _guard_lock = REGULAR_IMAGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let explicit = TerminalCapabilities {
+        images: Some(ImageProtocol::Kitty),
+        true_color: true,
+        hyperlinks: false,
+        tmux_passthrough: false,
+        kitty_unicode_placeholders: false,
+        image_probe: None,
+    };
+    reset_capabilities_cache();
+    set_capabilities(explicit);
+    {
+        let outer = activate_regular_images();
+        {
+            let inner = activate_regular_images();
+            drop(inner);
+        }
+        drop(outer);
+    }
+    assert_eq!(get_capabilities(), explicit);
+    reset_capabilities_cache();
+}
+
+static REGULAR_IMAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn virtual_kitty_placements_are_not_treated_as_deletable_image_rows() {
+    let virtual_line = "\x1b_Ga=T,f=100,q=2,U=1,r=2,i=77;AAAA\x1b\\";
+    assert!(
+        crate::image_stub::extract_kitty_image_ids(virtual_line).is_empty(),
+        "a U=1 upload backs text cells and must not be deleted"
+    );
+    assert_eq!(crate::image_stub::extract_kitty_image_rows(virtual_line), 1);
+    let regular_line = "\x1b_Ga=T,f=100,q=2,r=2,i=77;AAAA\x1b\\";
+    assert_eq!(
+        crate::image_stub::extract_kitty_image_ids(regular_line),
+        vec![77]
+    );
+    assert_eq!(crate::image_stub::extract_kitty_image_rows(regular_line), 2);
+}
+
+fn passthrough_caps() -> TerminalCapabilities {
+    TerminalCapabilities {
+        images: Some(ImageProtocol::Kitty),
+        true_color: true,
+        hyperlinks: false,
+        tmux_passthrough: true,
+        kitty_unicode_placeholders: false,
+        image_probe: None,
+    }
+}
+
+#[test]
+fn deleting_every_kitty_placement_wraps_the_command_for_tmux_passthrough() {
+    let direct = TerminalCapabilities {
+        tmux_passthrough: false,
+        ..passthrough_caps()
+    };
+    let bare = with_capabilities(direct, delete_all_kitty_placements);
+    let wrapped = with_capabilities(passthrough_caps(), delete_all_kitty_placements);
+    assert_eq!(bare, "\x1b_Ga=d,d=a,q=2\x1b\\");
+    assert_eq!(wrapped, wrap_tmux_passthrough(&bare));
+}
+
+#[test]
+fn a_multi_chunk_kitty_transfer_wrapped_for_tmux_ends_at_its_last_chunk() {
+    let first = "\x1bPtmux;\x1b\x1b_Ga=T,f=100,q=2,C=1,r=2,c=4,i=69691,m=1;AAAA\x1b\x1b\\\x1b\\";
+    let second = "\x1bPtmux;\x1b\x1b_Gm=0;BBBB\x1b\x1b\\\x1b\\";
+    let line = format!("ab{first}{second}cd");
+    let transfer = get_kitty_transmission(&line).expect("wrapped transfer");
+    assert!(transfer.wrapped);
+    assert_eq!(transfer.start, 2);
+    assert_eq!(
+        transfer.end,
+        2 + first.len() + second.len(),
+        "the transfer stops at the last chunk, before the trailing text"
+    );
+    assert_eq!(transfer.controls, "a=T,f=100,q=2,C=1,r=2,c=4,i=69691,m=1");
+}
+
+#[test]
+fn a_multi_chunk_kitty_placement_wrapped_for_tmux_keeps_its_wrapped_sequence() {
+    register_kitty_image_metadata(KittyImageMetadata {
+        image_id: 69692,
+        columns: 4,
+        rows: 2,
+        width_px: 36,
+        height_px: 36,
+    });
+    let first = "\x1bPtmux;\x1b\x1b_Ga=T,f=100,q=2,C=1,r=2,c=4,i=69692,m=1;AAAA\x1b\x1b\\\x1b\\";
+    let second = "\x1bPtmux;\x1b\x1b_Gm=0;BBBB\x1b\x1b\\\x1b\\";
+    let line = format!("ab{first}{second}cd");
+    let placement = get_kitty_image_placement(&line).expect("placement");
+    assert_eq!(placement.image_id, 69692);
+    assert_eq!(
+        placement.transmission_bytes,
+        (first.len() + second.len()) as u64
+    );
+    let command = "\x1b_Ga=p,q=2,C=1,r=2,c=4,i=69692\x1b\\";
+    assert_eq!(placement.sequence, wrap_tmux_passthrough(command));
+    assert_eq!(
+        placement.replacement_line,
+        format!("ab{}cd", placement.sequence)
+    );
+}
+
+#[test]
+fn native_kitty_placeholders_follow_term_program_version_and_term_program() {
+    let _guard_lock = REGULAR_IMAGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _regular = activate_regular_images();
+    let kitty = |extra: &[(&'static str, &'static str)]| {
+        let mut pairs = vec![("TERM_PROGRAM", "kitty"), ("TERM", "xterm-kitty")];
+        pairs.extend_from_slice(extra);
+        detect(&crate::process_env::env_from(&pairs)).kitty_unicode_placeholders
+    };
+    assert_eq!(kitty(&[]), Some(true), "no version is treated as current");
+    assert_eq!(kitty(&[("TERM_PROGRAM_VERSION", "0.27.1")]), None);
+    assert_eq!(kitty(&[("TERM_PROGRAM_VERSION", "0.28.0")]), Some(true));
+    // Only a native Kitty session gets placeholders; another terminal that exports the id does not.
+    let inherited = crate::process_env::env_from(&[
+        ("KITTY_WINDOW_ID", "1"),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "iTerm.app"),
+    ]);
+    let caps = detect(&inherited);
+    assert_eq!(caps.images, Some(ImageProtocol::Kitty));
+    assert_eq!(caps.kitty_unicode_placeholders, None);
+}

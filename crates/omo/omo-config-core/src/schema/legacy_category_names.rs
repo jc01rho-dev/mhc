@@ -2,11 +2,17 @@ use serde_json::{Map, Value};
 
 /// Retired builtin category keys and the canonical key that replaced them.
 ///
-/// The 2026-09 split of `deep` into `deep-low` and `deep-high` was folded back into one `deep` lane
-/// (#16620). A config written against either split name keeps working: the key is canonicalized to
-/// `deep` when the config is loaded, and the startup migration rewrites the file itself.
-pub const LEGACY_CATEGORY_NAME_ALIASES: [(&str, &str); 2] =
-    [("deep-low", "deep"), ("deep-high", "deep")];
+/// Retired builtin names remain accepted as aliases so existing configurations keep working. A config
+/// written against a legacy name is canonicalized when loaded, and the startup migration rewrites the
+/// file itself.
+pub const LEGACY_CATEGORY_NAME_ALIASES: [(&str, &str); 6] = [
+    ("artistry", "visual-engineering"),
+    ("deep-low", "deep"),
+    ("deep-high", "deep"),
+    ("git", "quick"),
+    ("ultrabrain", "deep"),
+    ("writing", "unspecified-low"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyCategoryRename {

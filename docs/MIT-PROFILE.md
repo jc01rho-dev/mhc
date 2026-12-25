@@ -206,7 +206,7 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     `apply: false` nothing touches the parent. Outside git, changed files are written back only
     if the parent's copies are unchanged since the start (all or nothing; otherwise the copy is
     kept).
-  - A failed or cancelled child's changes are discarded. If capturing fails, the isolation is
+  - A failed or cancelled child's changes are kept as a patch and never applied. If capturing fails, the isolation is
     kept as `<root>/t<hash>.retained-*` and named in the result. Otherwise the isolation (and its
     worktree registration) is removed. Each isolation carries an owner marker (pid + start token);
     isolations of processes that are gone are swept when `mhc` starts.

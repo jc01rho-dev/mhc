@@ -36,7 +36,7 @@ pub async fn download_archive_with(
     idle: std::time::Duration,
     total: std::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let client = reqwest::Client::builder()
+    let client = maho_support::http::client_builder()
         .connect_timeout(connect)
         .read_timeout(idle)
         .timeout(total)

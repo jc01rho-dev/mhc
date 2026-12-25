@@ -99,3 +99,5 @@ mod task33_selectors;
 mod tui_render_root;
 #[path = "upstream_regressions.rs"]
 mod upstream_regressions;
+#[path = "viewport_input_ownership.rs"]
+mod viewport_input_ownership;

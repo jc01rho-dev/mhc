@@ -30,6 +30,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                     fallback_chain: vec![
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -132,40 +137,15 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
                         entry(&["opencode-go"], "glm-5.2", None),
-                    ],
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
-                "librarian",
-                ModelRequirement {
-                    fallback_chain: vec![
-                        entry(
-                            &["kimi-for-coding"],
-                            "kimi-for-coding-highspeed",
-                            Some("off"),
-                        ),
-                        entry(
-                            &["openai", "chatgpt-subscription"],
-                            "gpt-6-luna-fast",
-                            Some("low"),
-                        ),
-                        entry(
-                            &["anthropic", "github-copilot"],
-                            "claude-haiku-5-5",
-                            Some("medium"),
-                        ),
-                        entry(&["deepseek"], "deepseek-flash", Some("max")),
-                        entry(
-                            &["opencode-go", "bailian-coding-plan"],
-                            "qwen3.7-plus",
-                            None,
-                        ),
-                        entry(&["opencode-go"], "minimax-m2.7", None),
                     ],
                     ..ModelRequirement::default()
                 },
@@ -241,6 +221,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -266,6 +251,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
                             "claude-fable-5-1",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
                             Some("max"),
                         ),
                         entry(
@@ -306,6 +296,11 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.2-astra",
                             Some("high"),
+                        ),
+                        entry(
+                            &["anthropic", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
                         ),
                         entry(
                             &["anthropic", "github-copilot", "opencode"],
@@ -481,34 +476,34 @@ mod tests {
 
     #[test]
     fn fast_agents_use_haiku_medium_as_third_rung() {
-        for agent in ["librarian", "explore"] {
-            assert_eq!(
-                AGENT_MODEL_REQUIREMENTS[agent].fallback_chain,
-                vec![
-                    entry(
-                        &["kimi-for-coding"],
-                        "kimi-for-coding-highspeed",
-                        Some("off")
-                    ),
-                    entry(
-                        &["openai", "chatgpt-subscription"],
-                        "gpt-6-luna-fast",
-                        Some("low")
-                    ),
-                    entry(
-                        &["anthropic", "github-copilot"],
-                        "claude-haiku-5-5",
-                        Some("medium")
-                    ),
-                    entry(&["deepseek"], "deepseek-flash", Some("max")),
-                    entry(
-                        &["opencode-go", "bailian-coding-plan"],
-                        "qwen3.7-plus",
-                        None
-                    ),
-                    entry(&["opencode-go"], "minimax-m2.7", None),
-                ]
-            );
-        }
+        assert!(!AGENT_MODEL_REQUIREMENTS.contains_key("librarian"));
+        let agent = "explore";
+        assert_eq!(
+            AGENT_MODEL_REQUIREMENTS[agent].fallback_chain,
+            vec![
+                entry(
+                    &["kimi-for-coding"],
+                    "kimi-for-coding-highspeed",
+                    Some("off")
+                ),
+                entry(
+                    &["openai", "chatgpt-subscription"],
+                    "gpt-6-luna-fast",
+                    Some("low")
+                ),
+                entry(
+                    &["anthropic", "github-copilot"],
+                    "claude-haiku-5-5",
+                    Some("medium")
+                ),
+                entry(&["deepseek"], "deepseek-flash", Some("max")),
+                entry(
+                    &["opencode-go", "bailian-coding-plan"],
+                    "qwen3.7-plus",
+                    None
+                ),
+                entry(&["opencode-go"], "minimax-m2.7", None),
+            ]
+        );
     }
 }

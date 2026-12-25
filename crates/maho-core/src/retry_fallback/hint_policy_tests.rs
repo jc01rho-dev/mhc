@@ -514,57 +514,32 @@ fn repeated_short_hints_increase_pressure() {
 fn degraded_no_hint_backoff() {
     for (attempt, expected) in [(1, 2_000.0), (3, 8_000.0)] {
         assert_eq!(
-            degrade_without_fallback(
-                HintTier::NoHintFastFallback,
-                None,
-                attempt,
-                2_000.0,
-                300_000.0
-            ),
+            degrade_without_fallback(None, attempt, 2_000.0),
             DegradedRateLimitAction::InTurn { delay_ms: expected }
         );
     }
 }
 #[test]
-fn degraded_tier_two_cap() {
-    assert_eq!(
-        degrade_without_fallback(
-            HintTier::Tier2FallbackProbeBack,
-            Some(360_000.0),
-            1,
-            2_000.0,
-            300_000.0
-        ),
-        DegradedRateLimitAction::InTurn {
-            delay_ms: 300_000.0
-        }
-    );
+fn degraded_named_wait_is_served_up_to_the_fixed_limit() {
+    for hint_ms in [360_000.0, NO_FALLBACK_WAIT_LIMIT_MS as f64] {
+        assert_eq!(
+            degrade_without_fallback(Some(hint_ms), 1, 2_000.0),
+            DegradedRateLimitAction::InTurn { delay_ms: hint_ms }
+        );
+    }
 }
 #[test]
-fn degraded_tier_two_floor() {
+fn degraded_named_wait_is_floored_by_the_exponential_schedule() {
     assert_eq!(
-        degrade_without_fallback(
-            HintTier::Tier2FallbackProbeBack,
-            Some(5_000.0),
-            4,
-            2_000.0,
-            5_000.0
-        ),
+        degrade_without_fallback(Some(5_000.0), 4, 2_000.0),
         DegradedRateLimitAction::InTurn { delay_ms: 16_000.0 }
     );
 }
 #[test]
-fn degraded_tier_three_terminal() {
+fn degraded_wait_above_the_fixed_limit_is_terminal() {
+    let hint_ms = NO_FALLBACK_WAIT_LIMIT_MS as f64 + 1.0;
     assert_eq!(
-        degrade_without_fallback(
-            HintTier::Tier3FallbackOnly,
-            Some(3_600_000.0),
-            1,
-            2_000.0,
-            300_000.0
-        ),
-        DegradedRateLimitAction::Fail {
-            hint_ms: 3_600_000.0
-        }
+        degrade_without_fallback(Some(hint_ms), 1, 2_000.0),
+        DegradedRateLimitAction::Fail { hint_ms }
     );
 }

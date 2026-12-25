@@ -11,10 +11,10 @@ use crate::terminal_capabilities::{
 use crate::terminal_text::{ImageDimensions, sanitize_terminal_label, shorten_image_path};
 use crate::tmux_cursor_query::{TmuxExecFile, exec_file_sync};
 use crate::tmux_image_capability::{
-    TmuxImageDecision, TmuxKittyPlacement, TmuxKittyTerminalOverride, decide_tmux_image_capability,
-    parse_tmux_kitty_terminal_override,
+    TmuxImageDecision, TmuxKittyPlacement, TmuxKittyTerminal, TmuxKittyTerminalOverride,
+    decide_tmux_image_capability, parse_tmux_kitty_terminal_override,
 };
-use crate::tmux_image_probe::{TmuxAllowPassthrough, probe_tmux_image_state};
+use crate::tmux_image_probe::{TmuxAllowPassthrough, TmuxImageState, probe_tmux_image_state};
 
 const PROBE_TIMEOUT_MS: u64 = 250;
 const KITTY_PREFIX: &str = "\x1b_G";
@@ -160,8 +160,33 @@ pub fn with_capabilities<R>(caps: TerminalCapabilities, f: impl FnOnce() -> R) -
 
 #[derive(Default)]
 struct CapabilityCache {
-    cached: Option<TerminalCapabilities>,
+    regular_screens: u32,
+    detected: Option<TerminalCapabilities>,
+    explicit: Option<TerminalCapabilities>,
     overrides: CapabilityOverrides,
+}
+
+/// Image components render direct placements outside a regular screen (tool renderers, alt
+/// screen). A regular screen owning the terminal turns on virtual placeholders until it stops.
+pub struct RegularImagesGuard;
+
+impl Drop for RegularImagesGuard {
+    fn drop(&mut self) {
+        let mut state = write_lock(&CAPABILITY_STATE);
+        state.regular_screens = state.regular_screens.saturating_sub(1);
+        if state.regular_screens == 0 {
+            state.detected = None;
+        }
+    }
+}
+
+pub fn activate_regular_images() -> RegularImagesGuard {
+    let mut state = write_lock(&CAPABILITY_STATE);
+    state.regular_screens = state.regular_screens.saturating_add(1);
+    if state.regular_screens == 1 {
+        state.detected = None;
+    }
+    RegularImagesGuard
 }
 
 #[derive(Default)]
@@ -209,7 +234,8 @@ pub fn allocate_image_id() -> u32 {
     x ^= x >> 7;
     x ^= x << 17;
     *state = x;
-    (x % 0xffff_fffe) as u32 + 1
+    // Konsole parses Kitty IDs as signed 32-bit integers and treats overflow as zero.
+    (x % 0x7fff_ffff) as u32 + 1
 }
 
 fn probe_tmux_hyperlinks() -> bool {
@@ -231,6 +257,8 @@ fn detect_capabilities_from_environment(
     env: &Env,
     platform: &str,
     tmux_forwards_hyperlink: &dyn Fn() -> bool,
+    allow_placeholders: bool,
+    tmux_state_probe: &dyn Fn() -> TmuxImageState,
 ) -> DetectedTerminalCapabilities {
     let term_program = env
         .get("TERM_PROGRAM")
@@ -264,6 +292,33 @@ fn detect_capabilities_from_environment(
     };
 
     if process_env::truthy(env, "TMUX") || term.starts_with("tmux") {
+        // Placeholder IDs are encoded in 24-bit foreground colors; a quantizing client loses the image.
+        if allow_placeholders && process_env::truthy(env, "TMUX") {
+            let state = tmux_state_probe();
+            let decision = decide_tmux_image_capability(
+                &state,
+                parse_tmux_kitty_terminal_override(
+                    env.get("PI_TUI_TMUX_KITTY_TERMINAL").map(String::as_str),
+                ),
+            );
+            if let TmuxImageDecision::Enabled {
+                terminal: TmuxKittyTerminal::Kitty,
+                ..
+            } = decision
+                && state.base().rgb
+            {
+                return DetectedTerminalCapabilities {
+                    images: Some(ImageProtocol::Kitty),
+                    true_color: has_true_color_hint,
+                    hyperlinks: state.base().hyperlinks,
+                    tmux_passthrough: Some(true),
+                    kitty_unicode_placeholders: Some(true),
+                    cell_dimensions: state.base().cell_dimensions,
+                    image_probe: None,
+                };
+            }
+            return plain(None, has_true_color_hint, state.base().hyperlinks);
+        }
         return plain(None, has_true_color_hint, tmux_forwards_hyperlink());
     }
 
@@ -272,6 +327,31 @@ fn detect_capabilities_from_environment(
     }
 
     if process_env::truthy(env, "KITTY_WINDOW_ID") || term_program == "kitty" {
+        // Kitty added Unicode placeholders in 0.28. Most native sessions omit the version.
+        let native = term_program == "kitty" || (term_program.is_empty() && term == "xterm-kitty");
+        let supports_placeholders = env
+            .get("TERM_PROGRAM_VERSION")
+            .and_then(|version| {
+                version.strip_prefix("0.").map(|minor| {
+                    minor
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                })
+            })
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .is_none_or(|minor| minor >= 28);
+        if allow_placeholders && native && supports_placeholders {
+            return DetectedTerminalCapabilities {
+                images: Some(ImageProtocol::Kitty),
+                true_color: true,
+                hyperlinks: true,
+                tmux_passthrough: None,
+                kitty_unicode_placeholders: Some(true),
+                cell_dimensions: None,
+                image_probe: None,
+            };
+        }
         return plain(Some(ImageProtocol::Kitty), true, true);
     }
 
@@ -360,9 +440,10 @@ fn tmux_image_detector(
     );
     let decision = decide_tmux_image_capability(&state, override_terminal);
     let (enabled, placeholder) = match decision {
-        TmuxImageDecision::Enabled { placement, .. } => {
-            (true, placement == TmuxKittyPlacement::Placeholder)
-        }
+        TmuxImageDecision::Enabled { placement, .. } => (
+            true,
+            placement == TmuxKittyPlacement::Placeholder && state.base().rgb,
+        ),
         TmuxImageDecision::Disabled { .. } => (false, false),
     };
     terminal_capabilities::TmuxImageDetection {
@@ -390,6 +471,33 @@ pub fn detect_capabilities() -> DetectedTerminalCapabilities {
     )
 }
 
+fn allow_placeholders_in(env: &Env) -> bool {
+    let state = read_lock(&CAPABILITY_STATE);
+    if state.regular_screens == 0 {
+        return false;
+    }
+    let env_images = match env
+        .get("PI_IMAGE_PROTOCOL")
+        .map(|value| value.to_lowercase())
+        .as_deref()
+    {
+        Some("kitty") => Some(Some(ImageProtocol::Kitty)),
+        Some("iterm2") => Some(Some(ImageProtocol::Iterm2)),
+        Some("none") | Some("0") => Some(None),
+        _ => None,
+    };
+    let requested = state.overrides.images.or(env_images);
+    let allows_request = match requested {
+        None => true,
+        Some(Some(ImageProtocol::Kitty)) => true,
+        Some(_) => false,
+    };
+    allows_request
+        && !process_env::truthy(env, "HERDR_ENV")
+        && !process_env::truthy(env, "STY")
+        && !process_env::truthy(env, "ZELLIJ")
+}
+
 pub fn detect_capabilities_in(
     env: &Env,
     platform: &str,
@@ -397,12 +505,29 @@ pub fn detect_capabilities_in(
 ) -> DetectedTerminalCapabilities {
     let hyperlink_override =
         parse_boolean_capability_override(env.get("PI_HYPERLINKS").map(String::as_str));
+    let allow_placeholders = allow_placeholders_in(env);
+    let tmux_state_probe = || probe_tmux_image_state(env, None);
     let detected = if let Some(value) = hyperlink_override {
         let probe = move || value;
-        detect_capabilities_from_environment(env, platform, &probe)
+        detect_capabilities_from_environment(
+            env,
+            platform,
+            &probe,
+            allow_placeholders,
+            &tmux_state_probe,
+        )
     } else {
-        detect_capabilities_from_environment(env, platform, &tmux_hyperlink_probe)
+        detect_capabilities_from_environment(
+            env,
+            platform,
+            &tmux_hyperlink_probe,
+            allow_placeholders,
+            &tmux_state_probe,
+        )
     };
+    if let Some(dimensions) = detected.cell_dimensions {
+        set_cell_dimensions(dimensions);
+    }
     merge_env_overrides(env, detected)
 }
 
@@ -514,10 +639,16 @@ pub fn get_capabilities() -> TerminalCapabilities {
         return scoped;
     }
     install_tmux_image_detector();
-    if let Some(cached) = read_lock(&CAPABILITY_STATE).cached {
+    let (cached, overrides) = {
+        let state = read_lock(&CAPABILITY_STATE);
+        if let Some(explicit) = state.explicit {
+            return explicit;
+        }
+        (state.detected, state.overrides)
+    };
+    if let Some(cached) = cached {
         return cached;
     }
-    let overrides = read_lock(&CAPABILITY_STATE).overrides;
     let mut resolved = to_capabilities(detect_capabilities());
     if let Some(images) = overrides.images {
         resolved.images = images;
@@ -529,7 +660,7 @@ pub fn get_capabilities() -> TerminalCapabilities {
     if let Some(hyperlinks) = overrides.hyperlinks {
         resolved.hyperlinks = hyperlinks;
     }
-    write_lock(&CAPABILITY_STATE).cached = Some(resolved);
+    write_lock(&CAPABILITY_STATE).detected = Some(resolved);
     resolved
 }
 
@@ -543,11 +674,13 @@ pub fn set_probed_image_protocol(protocol: Option<ImageProtocol>) {
         }
         *probed = protocol;
     }
-    write_lock(&CAPABILITY_STATE).cached = None;
+    reset_capabilities_cache();
 }
 
 pub fn reset_capabilities_cache() {
-    write_lock(&CAPABILITY_STATE).cached = None;
+    let mut state = write_lock(&CAPABILITY_STATE);
+    state.detected = None;
+    state.explicit = None;
 }
 
 pub fn set_capability_overrides(overrides: CapabilityOverrides) {
@@ -559,7 +692,8 @@ pub fn set_capability_overrides(overrides: CapabilityOverrides) {
         return;
     }
     state.overrides = overrides;
-    state.cached = None;
+    state.detected = None;
+    state.explicit = None;
 }
 
 pub fn set_capabilities(caps: TerminalCapabilities) {
@@ -567,7 +701,7 @@ pub fn set_capabilities(caps: TerminalCapabilities) {
         SCOPED_CAPABILITIES.with(|scoped| scoped.set(Some(caps)));
         return;
     }
-    write_lock(&CAPABILITY_STATE).cached = Some(caps);
+    write_lock(&CAPABILITY_STATE).explicit = Some(caps);
 }
 
 pub fn wrap_tmux_passthrough(sequence: &str) -> String {
@@ -711,6 +845,17 @@ pub fn delete_kitty_image(image_id: u32) -> String {
     }
 }
 
+/// Delete visible Kitty placements for an image ID while retaining uploaded image data in the
+/// terminal (senpi#9404).
+pub fn delete_kitty_image_placement(image_id: u32) -> String {
+    let sequence = format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\");
+    if get_capabilities().tmux_passthrough {
+        wrap_tmux_passthrough(&sequence)
+    } else {
+        sequence
+    }
+}
+
 pub fn delete_all_kitty_images() -> String {
     let sequence = "\x1b_Ga=d,d=A,q=2\x1b\\";
     if get_capabilities().tmux_passthrough {
@@ -721,7 +866,12 @@ pub fn delete_all_kitty_images() -> String {
 }
 
 pub fn delete_all_kitty_placements() -> String {
-    "\x1b_Ga=d,d=a,q=2\x1b\\".to_string()
+    let sequence = "\x1b_Ga=d,d=a,q=2\x1b\\";
+    if get_capabilities().tmux_passthrough {
+        wrap_tmux_passthrough(sequence)
+    } else {
+        sequence.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -839,45 +989,94 @@ fn is_transmission_continuation(controls: &str) -> bool {
     controls.split(',').any(|control| control == "m=1")
 }
 
-pub fn get_kitty_image_placement(line: &str) -> Option<KittyImagePlacement> {
-    let (match_index, controls) = kitty_controls_before_semicolon(line)?;
-    let metadata = registered_kitty_image_metadata(line)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyTransmission {
+    pub start: usize,
+    pub end: usize,
+    pub controls: String,
+    pub wrapped: bool,
+}
 
-    let mut command_start = match_index;
-    let mut command_controls = controls.clone();
-    let transmission_end;
+const TMUX_PASSTHROUGH_PREFIX: &str = "\x1bPtmux;\x1b";
+
+/// A transfer can span several APCs, each in its own tmux passthrough envelope.
+pub fn get_kitty_transmission(line: &str) -> Option<KittyTransmission> {
+    let kitty_index = line.find(KITTY_PREFIX)?;
+    let wrapped = kitty_index >= TMUX_PASSTHROUGH_PREFIX.len()
+        && line[..kitty_index].ends_with(TMUX_PASSTHROUGH_PREFIX);
+    let start = if wrapped {
+        kitty_index - TMUX_PASSTHROUGH_PREFIX.len()
+    } else {
+        kitty_index
+    };
+    let controls_start = kitty_index + KITTY_PREFIX.len();
+    let controls_len = line[controls_start..]
+        .bytes()
+        .take_while(|byte| *byte != b';' && *byte != 0x1b)
+        .count();
+    if line.as_bytes().get(controls_start + controls_len) != Some(&b';') {
+        return None;
+    }
+    let original_controls = line[controls_start..controls_start + controls_len].to_string();
+    let mut controls = original_controls.clone();
+    let mut offset = controls_start + controls_len + 1;
+    let prefix = if wrapped {
+        "\x1bPtmux;\x1b\x1b_G"
+    } else {
+        "\x1b_G"
+    };
+    let terminator = if wrapped {
+        "\x1b\x1b\\\x1b\\"
+    } else {
+        "\x1b\\"
+    };
     loop {
-        let terminator = line[command_start + KITTY_PREFIX.len()..].find("\x1b\\")?;
-        let end = command_start + KITTY_PREFIX.len() + terminator + 2;
-        if !is_transmission_continuation(&command_controls) {
-            transmission_end = end;
-            break;
+        let stop = line[offset..].find(terminator)? + offset;
+        let end = stop + terminator.len();
+        if !is_transmission_continuation(&controls) {
+            return Some(KittyTransmission {
+                start,
+                end,
+                controls: original_controls,
+                wrapped,
+            });
         }
-        command_start = end;
-        if !line[command_start..].starts_with(KITTY_PREFIX) {
+        if !line[end..].starts_with(prefix) {
             return None;
         }
-        let controls_start = command_start + KITTY_PREFIX.len();
-        let controls_end = controls_start + line[controls_start..].find(';')?;
-        command_controls = line[controls_start..controls_end].to_string();
+        let next_controls_start = end + prefix.len();
+        let next_controls_end = next_controls_start + line[next_controls_start..].find(';')?;
+        controls = line[next_controls_start..next_controls_end].to_string();
+        offset = next_controls_end + 1;
     }
+}
 
-    let filtered: Vec<&str> = controls
+/// Build a placement-only command for an image line emitted by [`render_image`].
+pub fn get_kitty_image_placement(line: &str) -> Option<KittyImagePlacement> {
+    let metadata = registered_kitty_image_metadata(line)?;
+    let transfer = get_kitty_transmission(line)?;
+    let filtered: Vec<&str> = transfer
+        .controls
         .split(',')
-        .filter(|c| is_placement_control(c))
+        .filter(|control| is_placement_control(control))
         .collect();
-    let sequence = format!("\x1b_Ga=p,q=2,{}\x1b\\", filtered.join(","));
+    let command = format!("\x1b_Ga=p,q=2,{}\x1b\\", filtered.join(","));
+    let sequence = if transfer.wrapped {
+        wrap_tmux_passthrough(&command)
+    } else {
+        command
+    };
     let image_id = metadata.metadata.image_id;
     let replacement_line = format!(
         "{}{}{}",
-        &line[..match_index],
+        &line[..transfer.start],
         sequence,
-        &line[transmission_end..]
+        &line[transfer.end..]
     );
     Some(KittyImagePlacement {
         image_id,
         transmission_generation: metadata.transmission_generation,
-        transmission_bytes: (transmission_end - match_index) as u64,
+        transmission_bytes: (transfer.end - transfer.start) as u64,
         estimated_decoded_bytes: u64::from(metadata.metadata.width_px)
             * u64::from(metadata.metadata.height_px)
             * 4,
@@ -1268,7 +1467,12 @@ pub fn render_image(
 }
 
 pub fn hyperlink(text: &str, url: &str) -> String {
-    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+    // Oversized targets stay unlinked because wrapping repeats the URL on every row.
+    if url.encode_utf16().count() > 8192 {
+        text.to_string()
+    } else {
+        format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+    }
 }
 
 pub fn path_to_file_url(path: &str) -> String {

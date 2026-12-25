@@ -67,8 +67,9 @@ fn does_not_overflow_with_wide_cjk_and_fullwidth_text() {
         "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ０１２３４５６７８９ａｂｃｄｅｆｇｈｉｊｋｌｍ",
     ];
     let cursor_positions: [CursorPosition; 3] = [
-        ("start", |_| {}),
+        ("start", |input| input.handle_input("\x01")),
         ("middle", |input| {
+            input.handle_input("\x01");
             for _ in 0..10 {
                 input.handle_input("\x1b[C");
             }

@@ -220,7 +220,7 @@ fn user_file_reference_to_engine_state_is_rejected_in_every_layout() {
         &json!({ "agents": {
             "explore": { "prompt": "Explore.", "prompt_append": "file://~/.omo/prompts/explore.md" },
             "oracle": { "prompt": "Advise.", "prompt_append": "file://~/.omo/auth.json" },
-            "librarian": { "prompt": "Look up.", "prompt_append": "file://~/.omo/sessions/s.jsonl" },
+            "reviewer": { "prompt": "Review.", "prompt_append": "file://~/.omo/sessions/s.jsonl" },
             "nested": { "prompt": "Nest.", "prompt_append": "file://~/.omo/agent/models.json" },
             "scout": { "prompt": "Scout.", "prompt_append": "file://~/.omo/custom-agent/auth.json" },
         } })
@@ -234,7 +234,7 @@ fn user_file_reference_to_engine_state_is_rejected_in_every_layout() {
             .and_then(|agent| agent.prompt_append.as_deref()),
         Some("Read first.")
     );
-    for name in ["oracle", "librarian", "nested", "scout"] {
+    for name in ["oracle", "reviewer", "nested", "scout"] {
         assert_eq!(
             result.agent(name).expect(name).prompt_append,
             None,

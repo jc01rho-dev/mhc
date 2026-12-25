@@ -5,6 +5,8 @@ use ignore::types::TypesBuilder;
 use ignore::{WalkBuilder, WalkState};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -109,6 +111,64 @@ pub(crate) fn order_candidates(files: &mut Vec<Candidate>) {
     files.retain(|file| seen.insert(file.path.clone()));
 }
 
+/// The `directories` below `canonical`, spelled the way a walk started at `alias` meets them.
+fn excluded_below<P: AsRef<Path>>(alias: &Path, canonical: &Path, directories: &[P]) -> Vec<PathBuf> {
+    directories
+        .iter()
+        .filter_map(|dir| dir.as_ref().strip_prefix(canonical).ok())
+        .filter(|suffix| !suffix.as_os_str().is_empty())
+        .map(|suffix| alias.join(suffix))
+        .collect()
+}
+
+/// Passes every entry below the directory `root` to `visit`, a directory before its content and siblings by name,
+/// with whether it is a directory, until `visit` breaks. Hidden entries are included; `.git`, what the ignore files
+/// exclude (`.gitignore` files count outside a repository only without `require_git`) and `excluded_directories` are
+/// not, and links are not followed. A directory that cannot be read is passed over, as `fd` does.
+pub fn walk_entries(
+    root: &Path,
+    excluded_directories: &[PathBuf],
+    require_git: bool,
+    visit: impl FnMut(&Path, bool) -> ControlFlow<()>,
+) -> io::Result<()> {
+    walk_entries_with_filter(root, excluded_directories, require_git, |_| true, visit)
+}
+
+/// [`walk_entries`], not entering an entry for which `descend` answers false. Used for privacy-protected folders,
+/// whose comparison depends on the walk's start and the volume's case.
+pub fn walk_entries_with_filter(
+    root: &Path,
+    excluded_directories: &[PathBuf],
+    require_git: bool,
+    descend: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    mut visit: impl FnMut(&Path, bool) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let canonical = fs::canonicalize(root)?;
+    if excluded_directories.iter().any(|dir| canonical.starts_with(dir)) {
+        return Ok(());
+    }
+    let excluded = excluded_below(root, &canonical, excluded_directories);
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(require_git)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || (entry.file_name() != ".git"
+                    && !excluded.iter().any(|dir| entry.path().starts_with(dir))
+                    && descend(entry.path()))
+        });
+    for entry in builder.build().flatten() {
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if entry.depth() > 0 && visit(entry.path(), is_dir).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn collect(
     options: &GrepOptions,
     cancel: &CancelToken,
@@ -191,11 +251,7 @@ pub(crate) fn collect(
     let gitignore = options.gitignore.unwrap_or(true);
     let excluded: Vec<PathBuf> = roots
         .iter()
-        .flat_map(|(alias, canonical)| {
-            excluded_dirs
-                .iter()
-                .filter_map(move |dir| dir.strip_prefix(canonical).ok().map(|suffix| alias.join(suffix)))
-        })
+        .flat_map(|(alias, canonical)| excluded_below(alias, canonical, &excluded_dirs))
         .collect();
     let mut builder = WalkBuilder::from_iter(roots.keys());
     builder

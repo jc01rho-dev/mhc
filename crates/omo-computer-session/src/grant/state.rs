@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use omo_computer_core::backend::{Backend, Route};
+use omo_computer_core::listing::WindowInfo;
 use omo_computer_core::methods::Method;
 use omo_computer_safety::gate::verdicts::{ConsentRefusal, LeaseRefusal};
 use omo_computer_safety::guard::StageVerdicts;
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::{is_global_target, ForegroundGrant, LeaseHook, NoLeaseHook};
 use crate::consent::{AppTarget, BoundIdentity, Consent, Part};
-use crate::lease::{ControlSlot, Holder, SessionToken, SlotRefusal};
+use crate::lease::{ControlSlot, Holder, SessionToken};
 use crate::mutate::{Refused, TRANSACTION_FAILED};
 use crate::presence::PresenceState;
 use crate::preview::Preview;
@@ -38,7 +39,9 @@ pub struct Control {
     pub(crate) preview: Preview,
     pub(crate) runtime: Option<PathBuf>,
     pub(crate) display_released: bool,
-    pub(crate) lease_epoch: Option<u64>,
+    pub(super) lease: Option<super::origin::Lease>,
+    pub(crate) lease_generation: u64,
+    pub(crate) restoration: super::Restoration,
     pub(crate) clock: MachineClock,
     pub(crate) lease_hook: Box<dyn LeaseHook>,
     /// A-IS-62 rev 5 (R70an C): the hand reads tampered after a refused chord.
@@ -88,11 +91,53 @@ impl Default for Control {
             preview: Preview::default(),
             runtime: None,
             display_released: false,
-            lease_epoch: None,
+            lease: None,
+            lease_generation: 0,
+            restoration: super::Restoration::default(),
             clock: wall_clock(),
             lease_hook: Box::new(NoLeaseHook),
             chord_tamper: ChordTamper::default(),
             armed_chord: None,
+        }
+    }
+}
+
+impl Plan {
+    /// The Consent (6) stage on `target` over the listed `windows`.
+    pub(crate) fn consent(
+        &mut self,
+        consent: &Consent,
+        backend: &dyn Backend,
+        windows: &[WindowInfo],
+        target: &TargetRef<'_>,
+    ) {
+        let app = match target {
+            TargetRef::Desktop => None,
+            TargetRef::Window(id) => windows.iter().find(|w| w.id == *id).map(|w| AppTarget {
+                app_key: w.app_key.clone(),
+                bound: BoundIdentity::new(
+                    backend.executable_path(w.identity.pid),
+                    backend.code_identity(w.identity.pid),
+                ),
+            }),
+        };
+        match consent.admit_exec(app.as_ref()) {
+            Ok(admission) => {
+                self.identity_unavailable =
+                    app.is_some() && admission.binding == Some(crate::consent::Binding::PathOnly);
+                self.audit_binding = admission.binding.zip(app.as_ref()).map(|(binding, app)| {
+                    let observed = app
+                        .bound
+                        .identity
+                        .as_ref()
+                        .and_then(|id| serde_json::to_vec(id).ok());
+                    (binding == crate::consent::Binding::Identity, observed)
+                });
+            }
+            Err(denial) => {
+                self.stages.consent = Some(denial.refusal);
+                self.consent_detail = denial.detail;
+            }
         }
     }
 }
@@ -118,6 +163,22 @@ impl Control {
         (self.clock)()
     }
 
+    /// The Consent (6) verdict alone, for a call whose route was already refused: the gate still
+    /// answers a Consent refusal ahead of the Route gate.
+    pub(crate) fn consent_plan(
+        &mut self,
+        backend: &mut dyn Backend,
+        target: &TargetRef<'_>,
+    ) -> Plan {
+        let windows = backend
+            .windows(&omo_computer_core::backend::WindowFilter::default())
+            .map(|list| list.windows)
+            .unwrap_or_default();
+        let mut plan = Plan::default();
+        plan.consent(&self.consent, backend, &windows, target);
+        plan
+    }
+
     /// The Consent (6) and Lease (8) verdicts of one call; nothing is taken yet.
     pub(crate) fn plan(
         &mut self,
@@ -131,37 +192,11 @@ impl Control {
             .windows(&omo_computer_core::backend::WindowFilter::default())
             .map(|list| list.windows)
             .unwrap_or_default();
-        let (target_str, app) = match target {
-            TargetRef::Desktop => (Some("desktop"), None),
-            TargetRef::Window(id) => {
-                let app = windows.iter().find(|w| w.id == *id).map(|w| AppTarget {
-                    app_key: w.app_key.clone(),
-                    bound: BoundIdentity::new(
-                        backend.executable_path(w.identity.pid),
-                        backend.code_identity(w.identity.pid),
-                    ),
-                });
-                (Some(*id), app)
-            }
+        plan.consent(&self.consent, backend, &windows, target);
+        let target_str = match target {
+            TargetRef::Desktop => Some("desktop"),
+            TargetRef::Window(id) => Some(*id),
         };
-        match self.consent.admit_exec(app.as_ref()) {
-            Ok(admission) => {
-                plan.identity_unavailable =
-                    app.is_some() && admission.binding == Some(crate::consent::Binding::PathOnly);
-                plan.audit_binding = admission.binding.zip(app.as_ref()).map(|(binding, app)| {
-                    let observed = app
-                        .bound
-                        .identity
-                        .as_ref()
-                        .and_then(|id| serde_json::to_vec(id).ok());
-                    (binding == crate::consent::Binding::Identity, observed)
-                });
-            }
-            Err(denial) => {
-                plan.stages.consent = Some(denial.refusal);
-                plan.consent_detail = denial.detail;
-            }
-        }
         // `design/d-safety.md` '### Full access': input lands globally only for the eight
         // desktop / display-target methods (`posts_globally`, by where input lands); any other
         // method aimed at no window reserves nothing and needs no lease unless sent foreground.
@@ -236,28 +271,22 @@ impl Control {
             detail: detail.map(Box::new),
             ..refusal.refusal().into()
         };
-        if plan.foreground && !self.slot.is_mine(&self.token) {
-            self.slot
-                .acquire(&self.token)
-                .map_err(|refused| match refused {
-                    SlotRefusal::Held(holder) => {
-                        lease(LeaseRefusal::InputBusy, Some(holder_detail(&holder)))
-                    }
-                    SlotRefusal::LockUnavailable => TRANSACTION_FAILED.into(),
-                })?;
-            if let Err(refusal) = self.presence.begin(backend) {
-                self.slot.release(&self.token);
-                return Err(lease(refusal, None));
-            }
-            self.lease_epoch = Some(stop_epoch);
+        let taking = plan.foreground && !self.slot.is_mine(&self.token);
+        if taking {
+            self.begin_lease(backend, stop_epoch)?;
         }
         let now = self.now_ms();
-        self.reservations
+        let result = self
+            .reservations
             .admit(&self.token, &plan.windows, now)
             .map_err(|refused| match refused {
                 AdmitRefusal::Busy(busy) => lease(LeaseRefusal::Window, Some(busy.detail())),
                 AdmitRefusal::LockUnavailable => TRANSACTION_FAILED.into(),
-            })
+            });
+        if taking && result.is_err() {
+            self.finish_lease(backend, crate::presence::LeaseEnd::Release);
+        }
+        result
     }
 
     /// The call's report went out.

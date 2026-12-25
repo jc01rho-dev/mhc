@@ -300,17 +300,26 @@ pub fn register_cpa_provider(
 }
 
 /// The cache and HTTP client both providers share, so one refresh round fans out once.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ProviderRuntime {
     pub catalog: CatalogCache,
     pub client: reqwest::Client,
+}
+
+impl Default for ProviderRuntime {
+    fn default() -> Self {
+        Self {
+            catalog: CatalogCache::default(),
+            client: maho_ai::utils::http_client::client(),
+        }
+    }
 }
 
 impl ProviderRuntime {
     pub fn new() -> Self {
         Self {
             catalog: CatalogCache::new(),
-            client: reqwest::Client::new(),
+            client: maho_ai::utils::http_client::client(),
         }
     }
 

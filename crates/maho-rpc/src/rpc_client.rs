@@ -572,6 +572,7 @@ pub enum RpcClientEventKind {
     LoadedSurfacesChanged,
     AuthAccountsChanged,
     AccountFailover,
+    AccountSignInEnding,
     AuthLoginUrl,
     AuthLoginEnd,
 }
@@ -610,6 +611,7 @@ pub fn classify_rpc_client_event(value: &Value) -> Option<RpcClientEventKind> {
         "loaded_surfaces_changed" => K::LoadedSurfacesChanged,
         "auth_accounts_changed" => K::AuthAccountsChanged,
         "account_failover" => K::AccountFailover,
+        "account_sign_in_ending" => K::AccountSignInEnding,
         "auth_login_url" => K::AuthLoginUrl,
         "auth_login_end" => K::AuthLoginEnd,
         _ => return None,
@@ -619,7 +621,7 @@ pub fn classify_rpc_client_event(value: &Value) -> Option<RpcClientEventKind> {
 pub fn is_provider_account_event(value: &Value) -> bool {
     matches!(
         value["type"].as_str(),
-        Some("auth_accounts_changed" | "account_failover")
+        Some("auth_accounts_changed" | "account_failover" | "account_sign_in_ending")
     )
 }
 
@@ -670,6 +672,14 @@ pub enum QueuedInputDisposition {
     Handled,
     Queued,
     Started,
+}
+/// An older host omits the disposition, which reads as `Handled`.
+fn queued_input_disposition(data: &Value) -> QueuedInputDisposition {
+    match data.get("disposition").and_then(Value::as_str) {
+        Some("started") => QueuedInputDisposition::Started,
+        Some("queued") => QueuedInputDisposition::Queued,
+        _ => QueuedInputDisposition::Handled,
+    }
 }
 impl QueuedInputDisposition {
     pub fn as_str(self) -> &'static str {
@@ -1706,11 +1716,18 @@ impl RpcClient {
             payload["whenIdle"] = when_idle.into();
         }
         let data = self.request_value(payload, true).await?;
-        Ok(match data.get("disposition").and_then(Value::as_str) {
-            Some("started") => QueuedInputDisposition::Started,
-            Some("queued") => QueuedInputDisposition::Queued,
-            _ => QueuedInputDisposition::Handled,
-        })
+        Ok(queued_input_disposition(&data))
+    }
+    /// senpi `followUp`: `steer_with_disposition` for a follow-up, so a refusal reaches the caller.
+    pub async fn follow_up_with_disposition(
+        &self,
+        message: &str,
+        images: Option<Value>,
+        enqueue_order: Option<f64>,
+    ) -> RpcClientResult<QueuedInputDisposition> {
+        let payload = serde_json::json!({"type": "follow_up", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        let data = self.request_value(payload, true).await?;
+        Ok(queued_input_disposition(&data))
     }
     pub async fn follow_up(
         &self,
@@ -2741,6 +2758,9 @@ mod tests {
         );
         assert!(is_provider_account_event(
             &json!({"type":"account_failover"})
+        ));
+        assert!(is_provider_account_event(
+            &json!({"type":"account_sign_in_ending"})
         ));
         assert!(!is_provider_account_event(&json!({"type":"agent_start"})));
     }

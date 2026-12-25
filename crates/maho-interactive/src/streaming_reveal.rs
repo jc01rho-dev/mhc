@@ -102,9 +102,64 @@ impl StreamingRevealController {
         self.display()
     }
     fn display(&mut self) -> Value {
-        self.target.as_ref().map_or(Value::Null, |t| {
-            build_display_message(t, self.revealed, self.hide_thinking, &mut self.counter)
-        })
+        let Some(target) = self.target.take() else {
+            return Value::Null;
+        };
+        let units = self.display_units(&target);
+        let display = build_display_message(&target, units, self.hide_thinking, &mut self.counter);
+        self.target = Some(target);
+        display
+    }
+    // Show the first answer glyph on arrival without spending the burst reserve. Markdown trims leading
+    // whitespace, so keep the prefix through that glyph until the pacing clock catches up.
+    fn display_units(&mut self, message: &Value) -> usize {
+        let mut units = 0;
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            return self.revealed;
+        };
+        for (index, block) in blocks.iter().enumerate() {
+            let block_type = block.get("type").and_then(Value::as_str);
+            if block_type == Some("thinking")
+                && !self.hide_thinking
+                && block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            {
+                break;
+            }
+            let Some(text) = block_type
+                .filter(|kind| *kind == "text")
+                .and(block.get("text"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            else {
+                continue;
+            };
+            let Some(start_byte) = text
+                .char_indices()
+                .find_map(|(offset, ch)| (!ch.is_whitespace()).then_some(offset))
+            else {
+                units += self.counter.count(index, text);
+                continue;
+            };
+            // A UTF-16 offset bounds the number of preceding graphemes, so skip segmentation once paced.
+            let start = text[..start_byte].encode_utf16().count();
+            if self.revealed > units + start {
+                break;
+            }
+            if start == 0 {
+                return units + 1;
+            }
+            for (offset, grapheme) in maho_tui::utils::grapheme_indices(text) {
+                let _ = offset;
+                units += 1;
+                if !grapheme.trim().is_empty() {
+                    return self.revealed.max(units);
+                }
+            }
+        }
+        self.revealed
     }
     fn sync(&mut self, total: usize, now: f64) {
         if self.revealed >= total {

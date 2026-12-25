@@ -20,7 +20,7 @@ pub fn parse_oauth_url(
 pub fn redirect_free_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        maho_support::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("a reqwest client with only a redirect policy builds")

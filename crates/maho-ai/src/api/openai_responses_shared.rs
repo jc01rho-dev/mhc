@@ -130,12 +130,23 @@ impl Default for ResponsesStreamOptions<'_> {
 #[error("{message}")]
 pub struct ResponsesStreamError {
     pub message: String,
+    /// Whether an event the provider sent failed the stream: a broken or silent connection, a stream
+    /// that just ends and a caller's own event hook did not.
+    pub provider_sent: bool,
 }
 
 impl ResponsesStreamError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            provider_sent: true,
+        }
+    }
+
+    fn not_provider_sent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            provider_sent: false,
         }
     }
 }
@@ -1006,9 +1017,20 @@ enum SlotKind {
 struct Slot {
     kind: SlotKind,
     content_index: usize,
+    output_index: usize,
+    item_id: Option<String>,
+    call_id: Option<String>,
     partial_json: Option<String>,
     partial_json_parsed_len: usize,
     custom_input: Option<CustomToolInput>,
+}
+
+#[derive(Clone, Copy)]
+struct SlotLookup<'a> {
+    output_index: usize,
+    kind: SlotKind,
+    item_id: Option<&'a str>,
+    call_id: Option<&'a str>,
 }
 
 struct CustomToolInput {
@@ -1017,14 +1039,32 @@ struct CustomToolInput {
 }
 
 impl Slot {
-    fn new(kind: SlotKind, content_index: usize) -> Self {
+    fn new(
+        kind: SlotKind,
+        content_index: usize,
+        output_index: usize,
+        item_id: Option<String>,
+        call_id: Option<String>,
+    ) -> Self {
         Self {
             kind,
             content_index,
+            output_index,
+            item_id,
+            call_id,
             partial_json: None,
             partial_json_parsed_len: 0,
             custom_input: None,
         }
+    }
+}
+
+fn slot_kind_for_item_type(item_type: &str) -> SlotKind {
+    match item_type {
+        "reasoning" => SlotKind::Thinking,
+        "message" => SlotKind::Text,
+        "function_call" | "custom_tool_call" => SlotKind::ToolCall,
+        _ => SlotKind::ProviderNative,
     }
 }
 
@@ -1043,6 +1083,10 @@ impl crate::api::responses_completion_grace::TypedEvent for ResponsesEvent {
 
 fn field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
+}
+
+fn non_empty_field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    field_str(value, key).filter(|text| !text.is_empty())
 }
 
 fn field_usize(value: &Value, key: &str) -> Option<usize> {
@@ -1281,10 +1325,17 @@ fn sse_boundary_resume_offset(buffer: &str) -> usize {
 }
 
 struct StreamState {
-    output_slots: HashMap<usize, Slot>,
+    /// Active (unfinalized) slots keyed by their immutable `content_index` in `output.content`.
+    slots: HashMap<usize, Slot>,
+    /// Most-recent active slot for each `output_index`. Reusing an `output_index` updates this
+    /// pointer without discarding an earlier open slot, which stays addressable by `item_id`/`call_id`.
+    output_slots: HashMap<usize, usize>,
+    item_id_slots: HashMap<String, usize>,
+    tool_call_id_slots: HashMap<String, usize>,
     reasoning_blocks_by_id: HashMap<String, usize>,
-    native_image_chars_by_output_index: HashMap<usize, usize>,
+    native_image_chars_by_content_index: HashMap<usize, usize>,
     finalized_native_image_output_indexes: HashSet<usize>,
+    finalized_native_image_ids: HashSet<String>,
     partial_json_blocks: HashSet<usize>,
     native_image_base64_chars: usize,
     saw_terminal_response_event: bool,
@@ -1298,10 +1349,14 @@ struct StreamState {
 impl StreamState {
     fn new() -> Self {
         Self {
+            slots: HashMap::new(),
             output_slots: HashMap::new(),
+            item_id_slots: HashMap::new(),
+            tool_call_id_slots: HashMap::new(),
             reasoning_blocks_by_id: HashMap::new(),
-            native_image_chars_by_output_index: HashMap::new(),
+            native_image_chars_by_content_index: HashMap::new(),
             finalized_native_image_output_indexes: HashSet::new(),
+            finalized_native_image_ids: HashSet::new(),
             partial_json_blocks: HashSet::new(),
             native_image_base64_chars: 0,
             saw_terminal_response_event: false,
@@ -1309,6 +1364,98 @@ impl StreamState {
             saw_item_done: false,
             item_opened_since_last_read: false,
         }
+    }
+
+    fn slot_matches_lookup(slot: &Slot, lookup: SlotLookup<'_>) -> bool {
+        if slot.kind != lookup.kind {
+            return false;
+        }
+        if let (Some(expected), Some(actual)) = (lookup.item_id, slot.item_id.as_deref())
+            && expected != actual
+        {
+            return false;
+        }
+        if let (Some(expected), Some(actual)) = (lookup.call_id, slot.call_id.as_deref())
+            && expected != actual
+        {
+            return false;
+        }
+        true
+    }
+
+    fn register_slot(&mut self, slot: Slot) {
+        let content_index = slot.content_index;
+        self.output_slots.insert(slot.output_index, content_index);
+        if let Some(item_id) = slot.item_id.as_ref() {
+            self.item_id_slots.insert(item_id.clone(), content_index);
+        }
+        if slot.kind == SlotKind::ToolCall
+            && let Some(call_id) = slot.call_id.as_ref()
+        {
+            self.tool_call_id_slots
+                .insert(call_id.clone(), content_index);
+        }
+        self.slots.insert(content_index, slot);
+    }
+
+    fn rebind_output_index(&mut self, content_index: usize, output_index: usize) {
+        if let Some(slot) = self.slots.get_mut(&content_index) {
+            slot.output_index = output_index;
+            self.output_slots.insert(output_index, content_index);
+        }
+    }
+
+    fn resolve_slot_by_id(&self, lookup: SlotLookup<'_>) -> Option<usize> {
+        if let Some(item_id) = lookup.item_id
+            && let Some(&content_index) = self.item_id_slots.get(item_id)
+            && self
+                .slots
+                .get(&content_index)
+                .is_some_and(|slot| Self::slot_matches_lookup(slot, lookup))
+        {
+            return Some(content_index);
+        }
+        if lookup.kind == SlotKind::ToolCall
+            && let Some(call_id) = lookup.call_id
+            && let Some(&content_index) = self.tool_call_id_slots.get(call_id)
+            && self
+                .slots
+                .get(&content_index)
+                .is_some_and(|slot| Self::slot_matches_lookup(slot, lookup))
+        {
+            return Some(content_index);
+        }
+        None
+    }
+
+    fn resolve_slot_index(&self, lookup: SlotLookup<'_>) -> Option<usize> {
+        self.resolve_slot_by_id(lookup).or_else(|| {
+            self.output_slots
+                .get(&lookup.output_index)
+                .copied()
+                .filter(|content_index| {
+                    self.slots
+                        .get(content_index)
+                        .is_some_and(|slot| Self::slot_matches_lookup(slot, lookup))
+                })
+        })
+    }
+
+    fn remove_slot(&mut self, content_index: usize) -> Option<Slot> {
+        let slot = self.slots.remove(&content_index)?;
+        self.output_slots
+            .retain(|_, existing| *existing != content_index);
+        if let Some(item_id) = slot.item_id.as_deref()
+            && self.item_id_slots.get(item_id) == Some(&content_index)
+        {
+            self.item_id_slots.remove(item_id);
+        }
+        if let Some(call_id) = slot.call_id.as_deref()
+            && self.tool_call_id_slots.get(call_id) == Some(&content_index)
+        {
+            self.tool_call_id_slots.remove(call_id);
+        }
+        Some(slot)
     }
 }
 
@@ -1375,7 +1522,7 @@ pub async fn process_responses_stream(
             if let Some(hook) = options.async_on_provider_stream_event {
                 hook(event.value.clone(), model.clone())
                     .await
-                    .map_err(ResponsesStreamError::new)?;
+                    .map_err(ResponsesStreamError::not_provider_sent)?;
             }
             handle_event(event, output, stream, model, options, &mut state)?;
         }
@@ -1395,7 +1542,7 @@ fn finish(
     if !state.saw_terminal_response_event
         && (!has_finalized_tool_call || crate::openai_responses_compat::uses_siwc(model))
     {
-        return Err(ResponsesStreamError::new(
+        return Err(ResponsesStreamError::not_provider_sent(
             "OpenAI Responses stream ended before a terminal response event",
         ));
     }
@@ -1405,10 +1552,10 @@ fn finish(
                 continue;
             };
             let unfinished = state.partial_json_blocks.contains(&index)
-                || state.output_slots.values().any(|slot| {
-                    slot.content_index == index
-                        && (slot.partial_json.is_some() || slot.custom_input.is_some())
-                });
+                || state
+                    .slots
+                    .get(&index)
+                    .is_some_and(|slot| slot.partial_json.is_some() || slot.custom_input.is_some());
             if unfinished {
                 return Err(ResponsesStreamError::new(format!(
                     "OpenAI Responses stream completed with an unfinished tool call: {} ({})",
@@ -1443,7 +1590,7 @@ async fn read_chunk(
             None => Ok(None),
             Some(chunk) => chunk
                 .map(Some)
-                .map_err(|error| ResponsesStreamError::new(error.to_string())),
+                .map_err(|error| ResponsesStreamError::not_provider_sent(error.to_string())),
         };
     };
     let grace_left = Duration::from_millis(RESPONSES_COMPLETION_GRACE_MS)
@@ -1451,7 +1598,7 @@ async fn read_chunk(
         .unwrap_or_default();
     if grace_left.is_zero() {
         // A chunk that is already queued would win a zero timeout, and the budget would never end.
-        return Err(ResponsesStreamError::new(
+        return Err(ResponsesStreamError::not_provider_sent(
             format_responses_completion_stall(RESPONSES_COMPLETION_GRACE_MS),
         ));
     }
@@ -1459,43 +1606,31 @@ async fn read_chunk(
         Ok(None) => Ok(None),
         Ok(Some(chunk)) => chunk
             .map(Some)
-            .map_err(|error| ResponsesStreamError::new(error.to_string())),
-        Err(_) => Err(ResponsesStreamError::new(
+            .map_err(|error| ResponsesStreamError::not_provider_sent(error.to_string())),
+        Err(_) => Err(ResponsesStreamError::not_provider_sent(
             format_responses_completion_stall(RESPONSES_COMPLETION_GRACE_MS),
         )),
     }
-}
-
-fn get_slot(state: &StreamState, output_index: usize, kind: SlotKind) -> Option<&Slot> {
-    state
-        .output_slots
-        .get(&output_index)
-        .filter(|slot| slot.kind == kind)
 }
 
 /// `getCustomToolCallInput`.
 fn get_custom_tool_call_input(
     output: &AssistantMessage,
     state: &StreamState,
-    output_index: usize,
+    content_index: usize,
 ) -> String {
     let Some(property) = state
-        .output_slots
-        .get(&output_index)
+        .slots
+        .get(&content_index)
         .and_then(|slot| slot.custom_input.as_ref())
+        .map(|custom_input| custom_input.property.as_str())
     else {
         return String::new();
     };
-    let property = property.property.clone();
-    let Some(ContentBlock::ToolCall(block)) = state
-        .output_slots
-        .get(&output_index)
-        .map(|slot| slot.content_index)
-        .and_then(|content_index| output.content.get(content_index))
-    else {
+    let Some(ContentBlock::ToolCall(block)) = output.content.get(content_index) else {
         return String::new();
     };
-    match block.arguments.get(&property) {
+    match block.arguments.get(property) {
         Some(Value::String(value)) => value.clone(),
         _ => String::new(),
     }
@@ -1505,16 +1640,12 @@ fn get_custom_tool_call_input(
 fn append_custom_tool_call_input(
     output: &mut AssistantMessage,
     state: &mut StreamState,
-    output_index: usize,
+    content_index: usize,
     next_input: &str,
     close: bool,
 ) -> Result<Option<String>, ResponsesStreamError> {
-    let content_index = state
-        .output_slots
-        .get(&output_index)
-        .map(|slot| slot.content_index);
     let (property, delta) = {
-        let Some(slot) = state.output_slots.get_mut(&output_index) else {
+        let Some(slot) = state.slots.get_mut(&content_index) else {
             return Ok(None);
         };
         let Some(custom_input) = slot.custom_input.as_mut() else {
@@ -1530,9 +1661,7 @@ fn append_custom_tool_call_input(
         .map_err(ResponsesStreamError::new)?;
         (property, delta)
     };
-    if let Some(content_index) = content_index
-        && let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index)
-    {
+    if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
         let mut arguments = Map::new();
         arguments.insert(property, json!(next_input));
         block.arguments = arguments;
@@ -1541,14 +1670,14 @@ fn append_custom_tool_call_input(
 }
 
 fn push_tool_call_delta(
-    slot: &Slot,
+    content_index: usize,
     delta: Option<String>,
     output: &AssistantMessage,
     stream: &AssistantMessageEventStream,
 ) {
     let Some(delta) = delta else { return };
     stream.push(AssistantMessageEvent::ToolcallDelta {
-        content_index: slot.content_index,
+        content_index,
         delta,
         partial: output.clone(),
     });
@@ -1581,21 +1710,28 @@ fn create_slot(
     stream: &AssistantMessageEventStream,
     options: &ResponsesStreamOptions<'_>,
     state: &mut StreamState,
-) -> Result<(), ResponsesStreamError> {
+) -> Result<usize, ResponsesStreamError> {
     let item_type = field_str(item, "type").unwrap_or_default().to_owned();
-    match item_type.as_str() {
+    let tracked_item_id = non_empty_field_str(item, "id").map(str::to_owned);
+    let tracked_call_id = non_empty_field_str(item, "call_id").map(str::to_owned);
+    let content_index = match item_type.as_str() {
         "reasoning" => {
             output
                 .content
                 .push(ContentBlock::Thinking(ThinkingContent::default()));
             let content_index = output.content.len() - 1;
-            state
-                .output_slots
-                .insert(output_index, Slot::new(SlotKind::Thinking, content_index));
+            state.register_slot(Slot::new(
+                SlotKind::Thinking,
+                content_index,
+                output_index,
+                tracked_item_id,
+                None,
+            ));
             stream.push(AssistantMessageEvent::ThinkingStart {
                 content_index,
                 partial: output.clone(),
             });
+            content_index
         }
         "message" => {
             if field_str(item, "phase") == Some("final_answer") {
@@ -1605,13 +1741,18 @@ fn create_slot(
                 .content
                 .push(ContentBlock::Text(TextContent::default()));
             let content_index = output.content.len() - 1;
-            state
-                .output_slots
-                .insert(output_index, Slot::new(SlotKind::Text, content_index));
+            state.register_slot(Slot::new(
+                SlotKind::Text,
+                content_index,
+                output_index,
+                tracked_item_id,
+                None,
+            ));
             stream.push(AssistantMessageEvent::TextStart {
                 content_index,
                 partial: output.clone(),
             });
+            content_index
         }
         "function_call" => {
             let call_id = field_str(item, "call_id").unwrap_or_default();
@@ -1627,9 +1768,15 @@ fn create_slot(
             };
             output.content.push(ContentBlock::ToolCall(tool_call));
             let content_index = output.content.len() - 1;
-            let mut slot = Slot::new(SlotKind::ToolCall, content_index);
+            let mut slot = Slot::new(
+                SlotKind::ToolCall,
+                content_index,
+                output_index,
+                tracked_item_id,
+                tracked_call_id,
+            );
             slot.partial_json = Some(field_str(item, "arguments").unwrap_or_default().to_owned());
-            state.output_slots.insert(output_index, slot);
+            state.register_slot(slot);
             state.partial_json_blocks.insert(content_index);
             stream.push_with_hint(
                 AssistantMessageEvent::ToolcallStart {
@@ -1643,6 +1790,7 @@ fn create_slot(
                     ..Default::default()
                 },
             );
+            content_index
         }
         "custom_tool_call" => {
             let input_property = options
@@ -1666,16 +1814,23 @@ fn create_slot(
             };
             output.content.push(ContentBlock::ToolCall(tool_call));
             let content_index = output.content.len() - 1;
-            let mut slot = Slot::new(SlotKind::ToolCall, content_index);
+            let mut slot = Slot::new(
+                SlotKind::ToolCall,
+                content_index,
+                output_index,
+                tracked_item_id,
+                tracked_call_id,
+            );
             slot.custom_input = Some(CustomToolInput {
                 property: input_property,
                 json_buffer: GrammarToolInputJsonBuffer::default(),
             });
-            state.output_slots.insert(output_index, slot);
+            state.register_slot(slot);
             stream.push(AssistantMessageEvent::ToolcallStart {
                 content_index,
                 partial: output.clone(),
             });
+            content_index
         }
         _ => {
             let image_item = read_native_image_generation_call(item);
@@ -1685,13 +1840,7 @@ fn create_slot(
             };
             let content_index = output.content.len();
             if let Some(image_item) = image_item.as_ref() {
-                reconcile_native_image_slot(
-                    output_index,
-                    content_index,
-                    image_item,
-                    output,
-                    state,
-                )?;
+                reconcile_native_image_slot(content_index, image_item, output, state)?;
             }
             output
                 .content
@@ -1699,23 +1848,26 @@ fn create_slot(
                     subtype: item_type,
                     raw,
                 }));
-            state.output_slots.insert(
+            state.register_slot(Slot::new(
+                SlotKind::ProviderNative,
+                content_index,
                 output_index,
-                Slot::new(SlotKind::ProviderNative, content_index),
-            );
+                tracked_item_id,
+                None,
+            ));
             push_native_block_state(
                 stream,
                 output,
                 content_index,
                 crate::utils::assistant_capture::BlockPhase::Insert,
             );
+            content_index
         }
-    }
-    Ok(())
+    };
+    Ok(content_index)
 }
 
 fn reconcile_native_image_slot(
-    output_index: usize,
     content_index: usize,
     item: &Value,
     output: &mut AssistantMessage,
@@ -1723,8 +1875,8 @@ fn reconcile_native_image_slot(
 ) -> Result<(), ResponsesStreamError> {
     let reconciled = reconcile_native_image_generation_call(item);
     let previous_chars = state
-        .native_image_chars_by_output_index
-        .get(&output_index)
+        .native_image_chars_by_content_index
+        .get(&content_index)
         .copied()
         .unwrap_or(0);
     let next_chars = field_str(&reconciled, "result").map(str::len).unwrap_or(0);
@@ -1741,12 +1893,12 @@ fn reconcile_native_image_slot(
     state.native_image_base64_chars = next_total;
     if next_chars > 0 {
         state
-            .native_image_chars_by_output_index
-            .insert(output_index, next_chars);
+            .native_image_chars_by_content_index
+            .insert(content_index, next_chars);
     } else {
         state
-            .native_image_chars_by_output_index
-            .remove(&output_index);
+            .native_image_chars_by_content_index
+            .remove(&content_index);
     }
     if let Some(ContentBlock::ProviderNative(block)) = output.content.get_mut(content_index) {
         block.subtype = String::from("image_generation_call");
@@ -1778,7 +1930,7 @@ fn scrub_native_image_results(output: &mut AssistantMessage, state: &mut StreamS
         native.raw = Value::Object(raw);
     }
     state.native_image_base64_chars = 0;
-    state.native_image_chars_by_output_index.clear();
+    state.native_image_chars_by_content_index.clear();
 }
 
 fn handle_event(
@@ -1795,6 +1947,7 @@ fn handle_event(
     }
     let event_type = field_str(&event, "type").unwrap_or_default().to_owned();
     let output_index = field_usize(&event, "output_index").unwrap_or(0);
+    let event_item_id = non_empty_field_str(&event, "item_id");
 
     let apply_message_phase_stop_reason = |item: &Value, output: &mut AssistantMessage| {
         if field_str(item, "type") == Some("message")
@@ -1815,15 +1968,29 @@ fn handle_event(
         }
         "response.output_item.added" => {
             let item = event.get("item").cloned().unwrap_or(Value::Null);
-            create_slot(output_index, &item, output, stream, options, state)?;
-            state.open_items += 1;
+            let item_type = field_str(&item, "type").unwrap_or_default();
+            let lookup = SlotLookup {
+                output_index,
+                kind: slot_kind_for_item_type(item_type),
+                item_id: non_empty_field_str(&item, "id"),
+                call_id: non_empty_field_str(&item, "call_id"),
+            };
+            if let Some(existing) = state.resolve_slot_by_id(lookup) {
+                state.rebind_output_index(existing, output_index);
+            } else {
+                create_slot(output_index, &item, output, stream, options, state)?;
+                state.open_items += 1;
+            }
             state.item_opened_since_last_read = true;
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             let delta = field_str(&event, "delta").unwrap_or_default().to_owned();
-            if let Some(content_index) =
-                get_slot(state, output_index, SlotKind::Thinking).map(|slot| slot.content_index)
-            {
+            if let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::Thinking,
+                item_id: event_item_id,
+                call_id: None,
+            }) {
                 if let Some(ContentBlock::Thinking(block)) = output.content.get_mut(content_index) {
                     block.thinking.push_str(&delta);
                 }
@@ -1835,9 +2002,12 @@ fn handle_event(
             }
         }
         "response.reasoning_summary_part.done" => {
-            if let Some(content_index) =
-                get_slot(state, output_index, SlotKind::Thinking).map(|slot| slot.content_index)
-            {
+            if let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::Thinking,
+                item_id: event_item_id,
+                call_id: None,
+            }) {
                 if let Some(ContentBlock::Thinking(block)) = output.content.get_mut(content_index) {
                     block.thinking.push_str("\n\n");
                 }
@@ -1850,9 +2020,12 @@ fn handle_event(
         }
         "response.output_text.delta" | "response.refusal.delta" => {
             let delta = field_str(&event, "delta").unwrap_or_default().to_owned();
-            if let Some(content_index) =
-                get_slot(state, output_index, SlotKind::Text).map(|slot| slot.content_index)
-            {
+            if let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::Text,
+                item_id: event_item_id,
+                call_id: None,
+            }) {
                 if let Some(ContentBlock::Text(block)) = output.content.get_mut(content_index) {
                     block.text.push_str(&delta);
                 }
@@ -1865,15 +2038,20 @@ fn handle_event(
         }
         "response.function_call_arguments.delta" => {
             let delta = field_str(&event, "delta").unwrap_or_default().to_owned();
-            let Some(slot) = state.output_slots.get(&output_index) else {
+            let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::ToolCall,
+                item_id: event_item_id,
+                call_id: None,
+            }) else {
                 return Ok(());
             };
-            if slot.kind != SlotKind::ToolCall || slot.partial_json.is_none() {
+            let Some(slot) = state.slots.get_mut(&content_index) else {
                 return Ok(());
-            }
-            let content_index = slot.content_index;
-            let slot = state.output_slots.get_mut(&output_index).expect("checked");
-            let partial_json = slot.partial_json.get_or_insert_with(String::new);
+            };
+            let Some(partial_json) = slot.partial_json.as_mut() else {
+                return Ok(());
+            };
             partial_json.push_str(&delta);
             let total_len = partial_json.len();
             // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-responses-shared.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
@@ -1884,24 +2062,31 @@ fn handle_event(
                     block.arguments = parsed.as_object().cloned().unwrap_or_default();
                 }
             }
-            let slot = state.output_slots.get(&output_index).expect("checked");
-            push_tool_call_delta(slot, Some(delta), output, stream);
+            push_tool_call_delta(content_index, Some(delta), output, stream);
         }
         "response.function_call_arguments.done" => {
             let arguments = field_str(&event, "arguments")
                 .unwrap_or_default()
                 .to_owned();
-            let Some(slot) = state.output_slots.get(&output_index) else {
+            let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::ToolCall,
+                item_id: event_item_id,
+                call_id: None,
+            }) else {
                 return Ok(());
             };
-            if slot.kind != SlotKind::ToolCall || slot.partial_json.is_none() {
-                return Ok(());
-            }
-            let content_index = slot.content_index;
-            let previous_partial_json = slot.partial_json.clone().unwrap_or_default();
-            if let Some(slot) = state.output_slots.get_mut(&output_index) {
+            let previous_partial_json = {
+                let Some(slot) = state.slots.get_mut(&content_index) else {
+                    return Ok(());
+                };
+                if slot.partial_json.is_none() {
+                    return Ok(());
+                }
+                let previous = slot.partial_json.clone().unwrap_or_default();
                 slot.partial_json = Some(arguments.clone());
-            }
+                previous
+            };
             if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
                 block.arguments = parse_streaming_json(Some(&arguments))
                     .as_object()
@@ -1910,8 +2095,7 @@ fn handle_event(
             }
             if let Some(delta) = arguments.strip_prefix(previous_partial_json.as_str()) {
                 if !delta.is_empty() {
-                    let slot = state.output_slots.get(&output_index).expect("checked");
-                    push_tool_call_delta(slot, Some(delta.to_owned()), output, stream);
+                    push_tool_call_delta(content_index, Some(delta.to_owned()), output, stream);
                 }
             } else {
                 crate::utils::assistant_capture::push_assistant_progress(
@@ -1926,72 +2110,71 @@ fn handle_event(
         }
         "response.custom_tool_call_input.delta" => {
             let delta = field_str(&event, "delta").unwrap_or_default().to_owned();
-            let Some(slot) = state.output_slots.get(&output_index) else {
+            let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::ToolCall,
+                item_id: event_item_id,
+                call_id: None,
+            }) else {
                 return Ok(());
             };
-            if slot.kind != SlotKind::ToolCall || slot.custom_input.is_none() {
+            if state
+                .slots
+                .get(&content_index)
+                .is_none_or(|slot| slot.custom_input.is_none())
+            {
                 return Ok(());
             }
-            let content_index = slot.content_index;
             let next_input = format!(
                 "{}{delta}",
-                get_custom_tool_call_input(output, state, output_index)
+                get_custom_tool_call_input(output, state, content_index)
             );
             let delta =
-                append_custom_tool_call_input(output, state, output_index, &next_input, false)?;
-            let slot = Slot {
-                kind: SlotKind::ToolCall,
-                content_index,
-                partial_json: None,
-                partial_json_parsed_len: 0,
-                custom_input: None,
-            };
-            push_tool_call_delta(&slot, delta, output, stream);
+                append_custom_tool_call_input(output, state, content_index, &next_input, false)?;
+            push_tool_call_delta(content_index, delta, output, stream);
         }
         "response.custom_tool_call_input.done" => {
             let input = field_str(&event, "input").unwrap_or_default().to_owned();
-            let Some(slot) = state.output_slots.get(&output_index) else {
+            let Some(content_index) = state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: SlotKind::ToolCall,
+                item_id: event_item_id,
+                call_id: None,
+            }) else {
                 return Ok(());
             };
-            if slot.kind != SlotKind::ToolCall || slot.custom_input.is_none() {
+            if state
+                .slots
+                .get(&content_index)
+                .is_none_or(|slot| slot.custom_input.is_none())
+            {
                 return Ok(());
             }
-            let content_index = slot.content_index;
-            let delta = append_custom_tool_call_input(output, state, output_index, &input, true)?;
-            let slot = Slot {
-                kind: SlotKind::ToolCall,
-                content_index,
-                partial_json: None,
-                partial_json_parsed_len: 0,
-                custom_input: None,
-            };
-            push_tool_call_delta(&slot, delta, output, stream);
+            let delta = append_custom_tool_call_input(output, state, content_index, &input, true)?;
+            push_tool_call_delta(content_index, delta, output, stream);
         }
         "response.output_item.done" => {
             let item = event.get("item").cloned().unwrap_or(Value::Null);
             apply_message_phase_stop_reason(&item, output);
             let item_type = field_str(&item, "type").unwrap_or_default().to_owned();
             let image_item = read_native_image_generation_call(&item);
+            let expected_kind = slot_kind_for_item_type(&item_type);
+            let item_id = non_empty_field_str(&item, "id");
+            let call_id = non_empty_field_str(&item, "call_id");
+            let content_index = match state.resolve_slot_index(SlotLookup {
+                output_index,
+                kind: expected_kind,
+                item_id,
+                call_id,
+            }) {
+                Some(content_index) => content_index,
+                None => create_slot(output_index, &item, output, stream, options, state)?,
+            };
+            let kind = state.slots.get(&content_index).map(|slot| slot.kind);
 
-            if !state.output_slots.contains_key(&output_index) {
-                create_slot(output_index, &item, output, stream, options, state)?;
-            }
-            let kind = state.output_slots.get(&output_index).map(|slot| slot.kind);
-            let content_index = state
-                .output_slots
-                .get(&output_index)
-                .map(|slot| slot.content_index);
-
-            if let (Some(image_item), Some(SlotKind::ProviderNative), Some(content_index)) =
-                (image_item.as_ref(), kind, content_index)
+            if let (Some(image_item), Some(SlotKind::ProviderNative)) = (image_item.as_ref(), kind)
             {
-                reconcile_native_image_slot(
-                    output_index,
-                    content_index,
-                    image_item,
-                    output,
-                    state,
-                )?;
+                reconcile_native_image_slot(content_index, image_item, output, state)?;
                 push_native_block_state(
                     stream,
                     output,
@@ -2001,9 +2184,11 @@ fn handle_event(
                 state
                     .finalized_native_image_output_indexes
                     .insert(output_index);
-                state.output_slots.remove(&output_index);
+                if let Some(id) = item_id {
+                    state.finalized_native_image_ids.insert(id.to_owned());
+                }
+                state.remove_slot(content_index);
             } else if item_type == "reasoning" && kind == Some(SlotKind::Thinking) {
-                let content_index = content_index.expect("kind implies a slot");
                 let joined = |key: &str| {
                     item.get(key)
                         .and_then(Value::as_array)
@@ -2040,9 +2225,8 @@ fn handle_event(
                     content: thinking,
                     partial: output.clone(),
                 });
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             } else if item_type == "message" && kind == Some(SlotKind::Text) {
-                let content_index = content_index.expect("kind implies a slot");
                 let text = item
                     .get("content")
                     .and_then(Value::as_array)
@@ -2073,18 +2257,17 @@ fn handle_event(
                     content: text,
                     partial: output.clone(),
                 });
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             } else if item_type == "function_call"
                 && kind == Some(SlotKind::ToolCall)
                 && state
-                    .output_slots
-                    .get(&output_index)
+                    .slots
+                    .get(&content_index)
                     .is_some_and(|slot| slot.partial_json.is_some())
             {
-                let content_index = content_index.expect("kind implies a slot");
                 let slot_partial_json = state
-                    .output_slots
-                    .get(&output_index)
+                    .slots
+                    .get(&content_index)
                     .and_then(|slot| slot.partial_json.clone())
                     .unwrap_or_default();
                 let arguments = field_str(&item, "arguments")
@@ -2115,37 +2298,29 @@ fn handle_event(
                     tool_call,
                     partial: output.clone(),
                 });
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             } else if item_type == "custom_tool_call"
                 && kind == Some(SlotKind::ToolCall)
                 && state
-                    .output_slots
-                    .get(&output_index)
+                    .slots
+                    .get(&content_index)
                     .is_some_and(|slot| slot.custom_input.is_some())
             {
-                let content_index = content_index.expect("kind implies a slot");
                 let next_input = field_str(&item, "input")
                     .map(str::to_owned)
-                    .unwrap_or_else(|| get_custom_tool_call_input(output, state, output_index));
+                    .unwrap_or_else(|| get_custom_tool_call_input(output, state, content_index));
                 let delta =
-                    append_custom_tool_call_input(output, state, output_index, &next_input, true)?;
+                    append_custom_tool_call_input(output, state, content_index, &next_input, true)?;
                 let namespace = field_str(&item, "namespace").map(str::to_owned);
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index)
                     && let Some(namespace) = namespace
                 {
                     block.namespace = Some(namespace);
                 }
-                if let Some(slot) = state.output_slots.get_mut(&output_index) {
+                if let Some(slot) = state.slots.get_mut(&content_index) {
                     slot.custom_input = None;
                 }
-                let slot = Slot {
-                    kind: SlotKind::ToolCall,
-                    content_index,
-                    partial_json: None,
-                    partial_json_parsed_len: 0,
-                    custom_input: None,
-                };
-                push_tool_call_delta(&slot, delta, output, stream);
+                push_tool_call_delta(content_index, delta, output, stream);
                 let tool_call = match output.content.get(content_index) {
                     Some(ContentBlock::ToolCall(tool_call)) => tool_call.clone(),
                     _ => ToolCall::default(),
@@ -2155,9 +2330,8 @@ fn handle_event(
                     tool_call,
                     partial: output.clone(),
                 });
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             } else if item_type == "custom_tool_call" && kind == Some(SlotKind::ToolCall) {
-                let content_index = content_index.expect("kind implies a slot");
                 let input = field_str(&item, "input").unwrap_or_default().to_owned();
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
                     let mut arguments = Map::new();
@@ -2174,9 +2348,8 @@ fn handle_event(
                     tool_call,
                     partial: output.clone(),
                 });
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             } else if kind == Some(SlotKind::ProviderNative) {
-                let content_index = content_index.expect("kind implies a slot");
                 if let Some(ContentBlock::ProviderNative(block)) =
                     output.content.get_mut(content_index)
                 {
@@ -2189,7 +2362,7 @@ fn handle_event(
                     content_index,
                     crate::utils::assistant_capture::BlockPhase::End,
                 );
-                state.output_slots.remove(&output_index);
+                state.remove_slot(content_index);
             }
             state.open_items = state.open_items.saturating_sub(1);
             state.saw_item_done = true;
@@ -2272,6 +2445,7 @@ fn finalize_response(
         .unwrap_or_default();
     backfill_reasoning_signatures(&response_output, output, state);
     backfill_native_image_generation_calls(&response_output, output, stream, options, state)?;
+    backfill_completed_function_calls(response, &response_output, output, stream, state);
 
     if let Some(id) = field_str(response, "id") {
         output.response_id = Some(id.to_owned());
@@ -2406,9 +2580,11 @@ fn backfill_native_image_generation_calls(
     state: &mut StreamState,
 ) -> Result<(), ResponsesStreamError> {
     for (output_index, output_item) in response_output.iter().enumerate() {
+        let item_id = non_empty_field_str(output_item, "id");
         if state
             .finalized_native_image_output_indexes
             .contains(&output_index)
+            || item_id.is_some_and(|id| state.finalized_native_image_ids.contains(id))
         {
             continue;
         }
@@ -2417,27 +2593,18 @@ fn backfill_native_image_generation_calls(
         };
         // `existingSlot ?? createSlot(outputIndex, outputItem)`: a missing slot is created (and
         // its insert recorded) before the end record.
-        let existing = state
-            .output_slots
-            .get(&output_index)
-            .filter(|slot| slot.kind == SlotKind::ProviderNative)
-            .map(|slot| slot.content_index);
+        let existing = state.resolve_slot_index(SlotLookup {
+            output_index,
+            kind: SlotKind::ProviderNative,
+            item_id,
+            call_id: None,
+        });
         let content_index = match existing {
             Some(content_index) => {
-                reconcile_native_image_slot(
-                    output_index,
-                    content_index,
-                    &image_item,
-                    output,
-                    state,
-                )?;
+                reconcile_native_image_slot(content_index, &image_item, output, state)?;
                 content_index
             }
-            None => {
-                let content_index = output.content.len();
-                create_slot(output_index, output_item, output, stream, options, state)?;
-                content_index
-            }
+            None => create_slot(output_index, output_item, output, stream, options, state)?,
         };
         push_native_block_state(
             stream,
@@ -2445,9 +2612,99 @@ fn backfill_native_image_generation_calls(
             content_index,
             crate::utils::assistant_capture::BlockPhase::End,
         );
-        state.output_slots.remove(&output_index);
+        state.remove_slot(content_index);
     }
     Ok(())
+}
+
+/// Safely finalizes an open `function_call` slot from `response.completed.response.output` only
+/// when both the response and the item report `status == "completed"` and `arguments` strictly
+/// parses as a complete JSON object. Truncated or incomplete calls stay unfinalized so `finish()`
+/// rejects them.
+fn backfill_completed_function_calls(
+    response: &Value,
+    response_output: &[Value],
+    output: &mut AssistantMessage,
+    stream: &AssistantMessageEventStream,
+    state: &mut StreamState,
+) {
+    if field_str(response, "status") != Some("completed") || state.partial_json_blocks.is_empty() {
+        return;
+    }
+    for (output_index, item) in response_output.iter().enumerate() {
+        if field_str(item, "type") != Some("function_call")
+            || field_str(item, "status") != Some("completed")
+        {
+            continue;
+        }
+        let Some(raw_args) = non_empty_field_str(item, "arguments") else {
+            continue;
+        };
+        let Ok(Value::Object(parsed_args)) = serde_json::from_str::<Value>(raw_args) else {
+            continue;
+        };
+        let Some(content_index) = state.resolve_slot_index(SlotLookup {
+            output_index,
+            kind: SlotKind::ToolCall,
+            item_id: non_empty_field_str(item, "id"),
+            call_id: non_empty_field_str(item, "call_id"),
+        }) else {
+            continue;
+        };
+        if !state.partial_json_blocks.contains(&content_index) {
+            continue;
+        }
+        let Some(previous_partial_json) = state
+            .slots
+            .get(&content_index)
+            .and_then(|slot| slot.partial_json.clone())
+        else {
+            continue;
+        };
+        let expected_name = non_empty_field_str(item, "name");
+        let existing_name = match output.content.get(content_index) {
+            Some(ContentBlock::ToolCall(block)) => Some(block.name.as_str()),
+            _ => None,
+        };
+        if let (Some(expected), Some(actual)) = (expected_name, existing_name)
+            && expected != actual
+        {
+            continue;
+        }
+        let namespace = field_str(item, "namespace").map(str::to_owned);
+        if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
+            block.arguments = parsed_args;
+            if let Some(namespace) = namespace {
+                block.namespace = Some(namespace);
+            }
+        }
+        if let Some(delta) = raw_args.strip_prefix(previous_partial_json.as_str()) {
+            if !delta.is_empty() {
+                push_tool_call_delta(content_index, Some(delta.to_owned()), output, stream);
+            }
+        } else {
+            crate::utils::assistant_capture::push_assistant_progress(
+                stream,
+                crate::utils::assistant_capture::AssistantProgress::MessageToolArgumentsReset {
+                    content_index,
+                    parsed_through: crate::utils::assistant_capture::utf16_len(raw_args),
+                    raw_argument_prefix: raw_args.to_owned(),
+                },
+            );
+        }
+        state.partial_json_blocks.remove(&content_index);
+        let tool_call = match output.content.get(content_index) {
+            Some(ContentBlock::ToolCall(tool_call)) => tool_call.clone(),
+            _ => ToolCall::default(),
+        };
+        stream.push(AssistantMessageEvent::ToolcallEnd {
+            content_index,
+            tool_call,
+            partial: output.clone(),
+        });
+        state.remove_slot(content_index);
+        state.open_items = state.open_items.saturating_sub(1);
+    }
 }
 
 /// `getDoneReason`.
@@ -2833,6 +3090,190 @@ mod tests {
                 assert!(result.is_ok(), "{kind}, finalized={finalized}: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn reused_output_index_with_shifted_function_call_done_preserves_single_tool_call() {
+        let model = test_model("openai-responses", "test", None);
+        let mut output: AssistantMessage = serde_json::from_value(json!({
+            "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+            "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+        }))
+        .expect("output fixture");
+        // Live Inferhub/DeepSeek SSE sequence: function_call opens at output_index 1, then a
+        // message item collides on output_index 1 (with text deltas carrying no item_id), and the
+        // function_call finalizes later at shifted output_index 2.
+        let events = [
+            json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "status": "in_progress", "summary": []}}),
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_1", "delta": "thinking"}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "in_progress", "arguments": ""}}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_1", "delta": "{\"code\":"}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_1", "delta": "\"1+1\"}"}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "in_progress", "content": []}}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "delta": "running eval"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [{"type": "summary_text", "text": "thinking"}]}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "running eval"}]}}),
+            json!({"type": "response.function_call_arguments.done", "output_index": 2, "item_id": "fc_1", "arguments": "{\"code\":\"1+1\"}"}),
+            json!({"type": "response.output_item.done", "output_index": 2, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "completed", "arguments": "{\"code\":\"1+1\"}"}}),
+            json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": [
+                {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                {"type": "message", "id": "msg_1", "status": "completed", "content": [{"type": "output_text", "text": "running eval"}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "completed", "arguments": "{\"code\":\"1+1\"}"}
+            ]}}),
+        ];
+        let result = process_responses_events(
+            events,
+            &mut output,
+            &AssistantMessageEventStream::assistant(),
+            &model,
+            &Default::default(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(output.stop_reason, StopReason::ToolUse);
+        assert_eq!(output.content.len(), 3);
+        assert!(
+            matches!(&output.content[0], ContentBlock::Thinking(t) if t.thinking == "thinking")
+        );
+        assert!(matches!(
+            &output.content[1],
+            ContentBlock::ToolCall(tc) if tc.id == "call_1|fc_1" && tc.name == "eval" && tc.arguments == json!({"code": "1+1"}).as_object().cloned().unwrap_or_default()
+        ));
+        assert!(matches!(&output.content[2], ContentBlock::Text(t) if t.text == "running eval"));
+    }
+
+    #[test]
+    fn response_completed_backfills_only_completed_function_calls_with_valid_json_object() {
+        let model = test_model("openai-responses", "test", None);
+        let run_case = |completed_item: Value| {
+            let mut output: AssistantMessage = serde_json::from_value(json!({
+                "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+                "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+            }))
+            .expect("output fixture");
+            let events = [
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "arguments": ""}}),
+                json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": "{\"code\":"}),
+                json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": [completed_item]}}),
+            ];
+            let result = process_responses_events(
+                events,
+                &mut output,
+                &AssistantMessageEventStream::assistant(),
+                &model,
+                &Default::default(),
+            );
+            (result, output)
+        };
+
+        // Positive: completed status + strict valid JSON object backfills cleanly.
+        let (ok_res, ok_out) = run_case(json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval",
+            "status": "completed", "arguments": "{\"code\":\"1+1\"}"
+        }));
+        assert!(ok_res.is_ok(), "{ok_res:?}");
+        assert_eq!(ok_out.stop_reason, StopReason::ToolUse);
+        assert_eq!(ok_out.content.len(), 1);
+        assert!(matches!(
+            &ok_out.content[0],
+            ContentBlock::ToolCall(tc) if tc.arguments.get("code") == Some(&json!("1+1"))
+        ));
+
+        // Negative: non-completed status, truncated JSON, non-object JSON, empty arguments, or mismatched name must fail.
+        for (label, bad_item) in [
+            (
+                "in_progress",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "in_progress", "arguments": "{\"code\":\"1+1\"}"}),
+            ),
+            (
+                "missing_status",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "arguments": "{\"code\":\"1+1\"}"}),
+            ),
+            (
+                "truncated_json",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "completed", "arguments": "{\"code\":\"1+1"}),
+            ),
+            (
+                "non_object_json",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "completed", "arguments": "[1,2]"}),
+            ),
+            (
+                "empty_args",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "eval", "status": "completed", "arguments": ""}),
+            ),
+            (
+                "wrong_name",
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "other", "status": "completed", "arguments": "{\"code\":\"1+1\"}"}),
+            ),
+        ] {
+            let (err_res, _) = run_case(bad_item);
+            assert!(
+                err_res.is_err(),
+                "{label} should fail as unfinished tool call"
+            );
+        }
+    }
+
+    #[test]
+    fn displaced_unfinished_function_and_custom_calls_are_still_rejected() {
+        for kind in ["function_call", "custom_tool_call"] {
+            let model = test_model("openai-responses", "test", None);
+            let mut output: AssistantMessage = serde_json::from_value(json!({
+                "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+                "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+            }))
+            .expect("output fixture");
+            let events = [
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": kind, "id": "fc_1", "call_id": "call_1", "name": "run"}}),
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}}),
+                json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+            ];
+            let result = process_responses_events(
+                events,
+                &mut output,
+                &AssistantMessageEventStream::assistant(),
+                &model,
+                &Default::default(),
+            );
+            assert!(
+                result.is_err(),
+                "{kind}: displaced unfinished call must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_call_survives_output_index_collision_via_item_id() {
+        let model = test_model("openai-responses", "test", None);
+        let mut output: AssistantMessage = serde_json::from_value(json!({
+            "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+            "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+        }))
+        .expect("output fixture");
+        let events = [
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": ""}}),
+            json!({"type": "response.custom_tool_call_input.delta", "output_index": 0, "item_id": "ctc_1", "delta": "echo hi"}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}}),
+            json!({"type": "response.custom_tool_call_input.done", "output_index": 1, "item_id": "ctc_1", "input": "echo hi"}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": "echo hi"}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ];
+        let result = process_responses_events(
+            events,
+            &mut output,
+            &AssistantMessageEventStream::assistant(),
+            &model,
+            &Default::default(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(output.stop_reason, StopReason::ToolUse);
+        assert_eq!(output.content.len(), 2);
+        assert!(matches!(
+            &output.content[0],
+            ContentBlock::ToolCall(tc) if tc.id == "call_1|ctc_1" && tc.arguments.get("input") == Some(&json!("echo hi"))
+        ));
     }
 
     /// The resumed search must split frames exactly like the previous full rescan from

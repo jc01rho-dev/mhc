@@ -339,8 +339,15 @@ pub fn create_assistant_render_descriptors(
         return descriptors;
     }
     let error_message = message["errorMessage"].as_str();
+    // The session stopped the turn on purpose, to compact (senpi#4172) or for a stream rule: a status, not
+    // an error.
+    let own_stop = match message["abortSource"].as_str() {
+        Some("compaction") => Some("Paused to compact the conversation"),
+        Some("stream_rule") => Some("Output interrupted by a stream rule"),
+        _ => None,
+    };
     if message["stopReason"].as_str() == Some("aborted")
-        && message["abortSource"].as_str() == Some("compaction")
+        && let Some(own_stop) = own_stop
         && (!options.has_tool_calls || options.owns_turn_notice)
         && !options.provider_error_owned
     {
@@ -351,7 +358,7 @@ pub fn create_assistant_render_descriptors(
                 ThemeColor::Muted,
                 error_message
                     .filter(|text| !text.is_empty())
-                    .unwrap_or("Paused to compact the conversation"),
+                    .unwrap_or(own_stop),
             ),
             None,
         ));

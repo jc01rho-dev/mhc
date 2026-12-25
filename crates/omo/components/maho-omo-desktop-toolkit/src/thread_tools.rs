@@ -108,7 +108,7 @@ struct Client {
 
 impl Client {
     fn new(grant: &ToolkitGrant) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = maho_ai::utils::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()

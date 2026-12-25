@@ -21,8 +21,7 @@ use crate::{
 };
 use maho_ext_api::{
     AbortSource, AgentMessage, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionContext, ExtensionEvent, ExtensionFailure, FlagType, FlagValue, SendMessageOptions,
-    ToolContent,
+    ExtensionContext, ExtensionEvent, ExtensionFailure, FlagType, FlagValue, ToolContent,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -358,11 +357,19 @@ fn handle(
             if let Some(resolution) = outcome.resolution
                 && claim_abort(&mut state.generation_state, &resolution, now())
             {
+                let nudged = resolution.remediation.corruption_scope() != "generation";
+                let owner = resolution.owner;
                 state.pending_remediation = Some(StreamRemediationInput {
                     resolution,
                     stream_kind: delta.source,
                 });
-                ctx.abort(Some(AbortSource::System))?;
+                // Only a nudged turn continues; a corrupt generation becomes a provider error and
+                // takes the provider's bounded retry.
+                if nudged {
+                    ctx.interrupt_for_stream_rule(owner_name(owner))?;
+                } else {
+                    ctx.abort(Some(AbortSource::System))?;
+                }
                 return Ok(EventResult::None);
             }
             // Explicit interrupting stream rules (e.g. fabricated-unavailable-tool-call) take precedence over
@@ -377,8 +384,8 @@ fn handle(
                 state.generation_state.abort_claimed = true;
                 state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
                 state.generation_state.self_abort_at = Some(now());
+                ctx.interrupt_for_stream_rule(&rule.name)?;
                 state.pending_rule = Some(rule);
-                ctx.abort(Some(AbortSource::System))?;
                 return Ok(EventResult::None);
             }
             if delta.source == TtsrStreamSource::Text
@@ -391,7 +398,7 @@ fn handle(
                 state.generation_state.abort_claimed = true;
                 state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
                 state.generation_state.self_abort_at = Some(now());
-                ctx.abort(Some(AbortSource::System))?;
+                ctx.interrupt_for_stream_rule(REPETITIVE_TURNS_RULE_NAME)?;
                 return Ok(EventResult::None);
             }
         }
@@ -484,7 +491,7 @@ fn handle(
                 state.repetitive_turns.record_completed_turn(&text);
             }
         }
-        ExtensionEvent::AgentSettled => {
+        ExtensionEvent::AgentSettled { .. } => {
             let nudge = state.pending_nudge.take();
             if state.generation_state.user_cancelled || state.settling_user_abort {
                 state.settling_user_abort = false;
@@ -507,18 +514,12 @@ fn handle(
                     return Ok(EventResult::None);
                 }
             }
-            api.send_message(
-                CustomMessage {
-                    custom_type: nudge.custom_type,
-                    content: vec![ToolContent::text(nudge.content)],
-                    display: nudge.display,
-                    details: Some(serde_json::json!({"rules":nudge.details.rules})),
-                },
-                SendMessageOptions {
-                    trigger_turn: true,
-                    deliver_as: None,
-                },
-            )?;
+            api.continue_interrupted_turn(CustomMessage {
+                custom_type: nudge.custom_type,
+                content: vec![ToolContent::text(nudge.content)],
+                display: nudge.display,
+                details: Some(serde_json::json!({"rules":nudge.details.rules})),
+            })?;
         }
         _ => {}
     }

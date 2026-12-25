@@ -81,7 +81,7 @@ mhc update --all     # Update both installed resource packages and native mhc
 ```
 
 - **Session Safety & Rollback**: Updates refuse replacement if another active mhc session is running from the installation; automatic atomic rollback restores the previous version if replacement fails.
-- **Startup Notification**: Non-blocking background checks inform you when an update is available without delaying terminal startup.
+- **Startup Notification**: Non-blocking background checks at startup and every few minutes while a session runs inform you when an update is available without delaying terminal startup.
 
 ## Quick start
 

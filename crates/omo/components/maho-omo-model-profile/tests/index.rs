@@ -16,14 +16,15 @@ use maho_omo_model_profile::models_json::models_json_cache_contains_for_tests;
 use serde_json::json;
 use support::{PRIVATE_MARKER, TestRegistry, model};
 
-const OPUS: (&str, &str) = ("anthropic", "claude-opus-5-5");
+const OPUS: (&str, &str) = ("anthropic", "claude-opus-5-6");
+const OPUS_55: (&str, &str) = ("anthropic", "claude-opus-5-5");
 const FABLE: (&str, &str) = ("anthropic", "claude-fable-5-1");
 const FABLE_52: (&str, &str) = ("anthropic", "claude-fable-5-2");
-const SUBSCRIPTION_OPUS: (&str, &str) = ("anthropic-subscription", "claude-opus-5-5");
+const SUBSCRIPTION_OPUS: (&str, &str) = ("anthropic-subscription", "claude-opus-5-6");
 const KIMI: (&str, &str) = ("moonshotai", "kimi-k3.1-pro");
 const CODING_KIMI: (&str, &str) = ("kimi-coding", "kimi-k3.1-pro");
 const GLM: (&str, &str) = ("zai", "glm-5.3");
-const GATEWAY_OPUS: (&str, &str) = ("opengateway", "anthropic/claude-opus-5-5");
+const GATEWAY_OPUS: (&str, &str) = ("opengateway", "anthropic/claude-opus-5-6");
 const SOL: (&str, &str) = ("github-copilot", "gpt-6-sol");
 const SOL_56_COPILOT: (&str, &str) = ("github-copilot", "gpt-5.6-sol");
 const SOL_61: (&str, &str) = ("chatgpt-subscription", "gpt-6.1-sol");
@@ -127,7 +128,7 @@ async fn default_walk_keeps_request_failures_scoped_to_the_selector() {
     let harness = start(
         fable_allowed(json!({})),
         Arc::new(
-            TestRegistry::new(fixture(&[OPUS, FABLE])).broken_model("anthropic", "claude-opus-5-5"),
+            TestRegistry::new(fixture(&[OPUS, FABLE])).broken_model("anthropic", "claude-opus-5-6"),
         ),
         "session-default",
         ExtensionMode::Rpc,
@@ -144,7 +145,7 @@ async fn default_walk_keeps_request_failures_scoped_to_the_selector() {
         harness.registry.calls(),
         [
             "anthropic",
-            "anthropic/claude-opus-5-5",
+            "anthropic/claude-opus-5-6",
             "anthropic",
             "anthropic/claude-fable-5-1"
         ]
@@ -226,7 +227,7 @@ async fn a_tui_session_applies_nothing_for_unset_lane_and_pin_configs() {
     for config in [
         json!({}),
         json!({"model_profile": "daily-heavy"}),
-        json!({"model_profile": "anthropic/claude-opus-5-5"}),
+        json!({"model_profile": "anthropic/claude-opus-5-6"}),
     ] {
         let harness = start(
             config,
@@ -256,7 +257,7 @@ async fn an_unset_model_profile_applies_daily_normal() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(
         harness.session_thinking_levels(),
@@ -266,7 +267,7 @@ async fn an_unset_model_profile_applies_daily_normal() {
     assert_eq!(harness.first_details()["profile"], json!("daily-normal"));
     assert_eq!(
         harness.first_details()["model"],
-        json!("anthropic/claude-opus-5-5")
+        json!("anthropic/claude-opus-5-6")
     );
     assert_eq!(harness.first_details()["reasoning"], json!("medium"));
 }
@@ -277,8 +278,8 @@ async fn an_unset_model_profile_applies_daily_normal() {
 async fn a_resolved_model_the_registry_no_longer_finds_keeps_the_session_model_and_warns_the_user()
 {
     let registry = TestRegistry::new(fixture(&[OPUS, FABLE, KIMI]))
-        .dropped_from_find("anthropic", "claude-opus-5-5")
-        .dropped_from_find("anthropic-subscription", "claude-opus-5-5");
+        .dropped_from_find("anthropic", "claude-opus-5-6")
+        .dropped_from_find("anthropic-subscription", "claude-opus-5-6");
     let harness = start(
         json!({}),
         Arc::new(registry),
@@ -311,7 +312,7 @@ async fn a_blank_model_profile_applies_daily_normal() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(harness.first_details()["profile"], json!("daily-normal"));
 }
@@ -351,7 +352,7 @@ async fn the_claude_subscription_lane_wins_over_the_api_lane() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic-subscription/claude-opus-5-5"]
+        ["anthropic-subscription/claude-opus-5-6"]
     );
 }
 
@@ -443,7 +444,7 @@ async fn daily_normal_with_only_the_third_rung_applies_kimi_max_and_names_the_sk
     assert_eq!(
         harness.first_details()["skipped"],
         json!([
-            "anthropic-subscription/claude-opus-5-5",
+            "anthropic-subscription/claude-opus-5-6",
             "anthropic-subscription/claude-fable-5-2"
         ])
     );
@@ -451,10 +452,10 @@ async fn daily_normal_with_only_the_third_rung_applies_kimi_max_and_names_the_sk
 }
 
 #[tokio::test]
-async fn daily_heavy_applies_fable_xhigh() {
+async fn daily_heavy_applies_opus_xhigh_ahead_of_fable() {
     let harness = start(
         fable_allowed(json!({"model_profile": "daily-heavy"})),
-        Arc::new(TestRegistry::new(fixture(&[FABLE, KIMI]))),
+        Arc::new(TestRegistry::new(fixture(&[FABLE, FABLE_52, OPUS, KIMI]))),
         "session-1",
         ExtensionMode::Rpc,
         STARTUP,
@@ -463,12 +464,40 @@ async fn daily_heavy_applies_fable_xhigh() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-fable-5-1"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(
         harness.session_thinking_levels(),
         [ModelThinkingLevel::Xhigh]
     );
+}
+
+#[tokio::test]
+async fn daily_heavy_without_opus_5_6_falls_back_to_fable_past_opus_5_5() {
+    for (available, applied, level) in [
+        (
+            [OPUS_55, FABLE, FABLE_52],
+            "anthropic/claude-fable-5-2",
+            ModelThinkingLevel::High,
+        ),
+        (
+            [OPUS_55, FABLE, KIMI],
+            "anthropic/claude-fable-5-1",
+            ModelThinkingLevel::Xhigh,
+        ),
+    ] {
+        let harness = start(
+            fable_allowed(json!({"model_profile": "daily-heavy"})),
+            Arc::new(TestRegistry::new(fixture(&available))),
+            "session-1",
+            ExtensionMode::Rpc,
+            STARTUP,
+            Some("settings"),
+        )
+        .await;
+        assert_eq!(selectors(&harness.session_models()), [applied]);
+        assert_eq!(harness.session_thinking_levels(), [level]);
+    }
 }
 
 #[tokio::test]
@@ -588,7 +617,7 @@ async fn geeky_heavy_applies_astra_high() {
 #[tokio::test]
 async fn a_literal_provider_model_pin_is_applied_for_the_session() {
     let harness = start(
-        json!({"model_profile": "anthropic/claude-opus-5-5"}),
+        json!({"model_profile": "anthropic/claude-opus-5-6"}),
         Arc::new(TestRegistry::new(fixture(&[OPUS]))),
         "session-1",
         ExtensionMode::Rpc,
@@ -598,7 +627,7 @@ async fn a_literal_provider_model_pin_is_applied_for_the_session() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert!(harness.session_thinking_levels().is_empty());
     assert_eq!(harness.first_custom_type(), MODEL_PROFILE_APPLIED_TYPE);
@@ -757,12 +786,12 @@ async fn a_lane_skips_a_gate_blocked_fable_rung_for_its_next_rung() {
     let lane = |block_fable: bool| {
         json!({
             "model_profile": "night-shift",
-            "model_profiles": {"night-shift": {"display_name": "Night shift", "models": ["anthropic/claude-fable-5-1", "anthropic/claude-opus-5-5"]}},
+            "model_profiles": {"night-shift": {"display_name": "Night shift", "models": ["anthropic/claude-fable-5-1", "anthropic/claude-opus-5-6"]}},
             "model_policy": {"block_fable": block_fable}
         })
     };
     for (block_fable, applied) in [
-        (true, "anthropic/claude-opus-5-5"),
+        (true, "anthropic/claude-opus-5-6"),
         (false, "anthropic/claude-fable-5-1"),
     ] {
         let harness = start(
@@ -883,7 +912,7 @@ async fn a_rejected_refresh_on_desktop_skips_the_provider_and_applies_the_next_h
     );
     assert_eq!(
         harness.first_details()["authFailed"],
-        json!([{"provider": "anthropic", "model": "claude-opus-5-5", "reason": "refresh"}])
+        json!([{"provider": "anthropic", "model": "claude-opus-5-6", "reason": "refresh"}])
     );
     let lines = harness.logger.lines();
     assert!(
@@ -945,7 +974,7 @@ async fn two_distinct_rejected_providers_are_skipped_before_a_healthy_one() {
     assert_eq!(
         harness.first_details()["authFailed"],
         json!([
-            {"provider": "anthropic", "model": "claude-opus-5-5", "reason": "refresh"},
+            {"provider": "anthropic", "model": "claude-opus-5-6", "reason": "refresh"},
             {"provider": "kimi-coding", "model": "kimi-k3.1-pro", "reason": "refresh"}
         ])
     );
@@ -992,7 +1021,7 @@ async fn a_failing_model_request_configuration_skips_only_that_candidate_and_the
         fable_allowed(json!({})),
         Arc::new(
             TestRegistry::new(fixture(&[OPUS, FABLE_52]))
-                .broken_model("anthropic", "claude-opus-5-5"),
+                .broken_model("anthropic", "claude-opus-5-6"),
         ),
         "session-1",
         ExtensionMode::Rpc,
@@ -1008,14 +1037,14 @@ async fn a_failing_model_request_configuration_skips_only_that_candidate_and_the
         harness.registry.calls(),
         [
             "anthropic",
-            "anthropic/claude-opus-5-5",
+            "anthropic/claude-opus-5-6",
             "anthropic",
             "anthropic/claude-fable-5-2"
         ]
     );
     assert_eq!(
         harness.first_details()["authFailed"],
-        json!([{"provider": "anthropic", "model": "claude-opus-5-5", "reason": "request"}])
+        json!([{"provider": "anthropic", "model": "claude-opus-5-6", "reason": "request"}])
     );
 }
 
@@ -1070,11 +1099,11 @@ async fn a_lane_whose_first_rung_resolves_credentials_applies_after_one_provider
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-fable-5-1"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(
         harness.registry.calls(),
-        ["anthropic", "anthropic/claude-fable-5-1"]
+        ["anthropic", "anthropic/claude-opus-5-6"]
     );
     assert_eq!(harness.first_details()["authFailed"], json!(null));
 }
@@ -1082,7 +1111,7 @@ async fn a_lane_whose_first_rung_resolves_credentials_applies_after_one_provider
 #[tokio::test]
 async fn a_literal_pin_with_failing_credentials_is_applied_unprobed() {
     let harness = start(
-        json!({"model_profile": "anthropic/claude-opus-5-5"}),
+        json!({"model_profile": "anthropic/claude-opus-5-6"}),
         Arc::new(TestRegistry::new(fixture(&[OPUS, KIMI])).dead_provider("anthropic")),
         "session-1",
         ExtensionMode::Rpc,
@@ -1092,7 +1121,7 @@ async fn a_literal_pin_with_failing_credentials_is_applied_unprobed() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert!(harness.registry.calls().is_empty());
 }
@@ -1157,7 +1186,7 @@ async fn the_applied_notice_carries_the_profile_model_and_skipped_selector_detai
     assert_eq!(
         details["skipped"],
         json!([
-            "anthropic-subscription/claude-opus-5-5",
+            "anthropic-subscription/claude-opus-5-6",
             "anthropic-subscription/claude-fable-5-2"
         ])
     );
@@ -1166,7 +1195,7 @@ async fn the_applied_notice_carries_the_profile_model_and_skipped_selector_detai
 #[tokio::test]
 async fn reasoning_none_maps_to_the_off_session_level() {
     let harness = start(
-        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-5", "reasoning": "none"}]}}}),
+        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-6", "reasoning": "none"}]}}}),
         Arc::new(TestRegistry::new(fixture(&[OPUS]))),
         "session-1",
         ExtensionMode::Rpc,
@@ -1176,7 +1205,7 @@ async fn reasoning_none_maps_to_the_off_session_level() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(harness.session_thinking_levels(), [ModelThinkingLevel::Off]);
 }
@@ -1184,7 +1213,7 @@ async fn reasoning_none_maps_to_the_off_session_level() {
 #[tokio::test]
 async fn reasoning_auto_leaves_the_session_level_alone() {
     let harness = start(
-        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-5", "reasoning": "auto"}]}}}),
+        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-6", "reasoning": "auto"}]}}}),
         Arc::new(TestRegistry::new(fixture(&[OPUS]))),
         "session-1",
         ExtensionMode::Rpc,
@@ -1194,7 +1223,7 @@ async fn reasoning_auto_leaves_the_session_level_alone() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert!(harness.session_thinking_levels().is_empty());
 }
@@ -1202,7 +1231,7 @@ async fn reasoning_auto_leaves_the_session_level_alone() {
 #[tokio::test]
 async fn an_unknown_reasoning_token_leaves_the_session_level_alone() {
     let harness = start(
-        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-5", "reasoning": "ludicrous"}]}}}),
+        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": [{"model": "anthropic/claude-opus-5-6", "reasoning": "ludicrous"}]}}}),
         Arc::new(TestRegistry::new(fixture(&[OPUS]))),
         "session-1",
         ExtensionMode::Rpc,
@@ -1212,7 +1241,7 @@ async fn an_unknown_reasoning_token_leaves_the_session_level_alone() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert!(harness.session_thinking_levels().is_empty());
 }
@@ -1262,8 +1291,8 @@ async fn the_default_logger_records_skipped_candidates_without_raw_error_text() 
 #[tokio::test]
 async fn a_provider_that_only_fails_on_its_model_headers_keeps_its_sibling_eligible() {
     let harness = start(
-        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": ["anthropic/claude-opus-5-5", "zai/glm-5.3"]}}}),
-        Arc::new(TestRegistry::new(fixture(&[OPUS, GLM])).broken_model("anthropic", "claude-opus-5-5")),
+        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": ["anthropic/claude-opus-5-6", "zai/glm-5.3"]}}}),
+        Arc::new(TestRegistry::new(fixture(&[OPUS, GLM])).broken_model("anthropic", "claude-opus-5-6")),
         "session-1",
         ExtensionMode::Rpc,
         STARTUP,
@@ -1297,14 +1326,14 @@ async fn a_pool_rotates_onto_its_healthy_slot_and_applies_the_provider() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic/claude-opus-5-5"]
+        ["anthropic/claude-opus-5-6"]
     );
     assert_eq!(
         harness.registry.calls(),
         [
             "anthropic#expired",
             "anthropic#healthy",
-            "anthropic/claude-opus-5-5#healthy"
+            "anthropic/claude-opus-5-6#healthy"
         ]
     );
     assert_eq!(harness.first_details()["authFailed"], json!(null));
@@ -1352,7 +1381,7 @@ async fn a_pinned_pool_honors_the_pin_and_skips_the_provider_when_the_pin_fails(
     );
     assert_eq!(
         harness.first_details()["authFailed"],
-        json!([{"provider": "anthropic", "model": "claude-opus-5-5", "reason": "refresh"}])
+        json!([{"provider": "anthropic", "model": "claude-opus-5-6", "reason": "refresh"}])
     );
     assert!(
         !harness
@@ -1468,7 +1497,7 @@ async fn a_json_mode_session_applies_the_profile_like_any_headless_run() {
 #[tokio::test]
 async fn a_provider_removed_by_a_failure_never_returns_on_a_later_rung() {
     let harness = start(
-        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": ["anthropic/claude-opus-5-5", "anthropic-subscription/claude-opus-5-5", "zai/glm-5.3"]}}}),
+        json!({"model_profile": "pair", "model_profiles": {"pair": {"models": ["anthropic/claude-opus-5-6", "anthropic-subscription/claude-opus-5-6", "zai/glm-5.3"]}}}),
         Arc::new(
             TestRegistry::new(fixture(&[OPUS, SUBSCRIPTION_OPUS, GLM])).dead_provider("anthropic"),
         ),
@@ -1480,7 +1509,7 @@ async fn a_provider_removed_by_a_failure_never_returns_on_a_later_rung() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["anthropic-subscription/claude-opus-5-5"]
+        ["anthropic-subscription/claude-opus-5-6"]
     );
 }
 

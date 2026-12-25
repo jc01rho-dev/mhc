@@ -9,7 +9,8 @@ pub const TASK_CHILD_UI_ONLY_TOOL_NAMES: [&str; 2] = ["memory", "memory_apply_pa
 /// Tools that act on the PARENT session's own state (its eval kernel, monitors, background terminals,
 /// todo list, goal, wakeups, session file). A shared tool runs on the parent session, so a child calling
 /// one would drive the parent's state and its notifications would wake the parent instead of the child.
-/// Upstream shares only omo-registered tools, so children never see these.
+/// Upstream shares only omo-registered tools. An in-process child has its own instances of these, from the
+/// builtin extensions it loads (`maho-cli` `task_child_factories`); this list only keeps the parent's out.
 pub const TASK_CHILD_PARENT_SESSION_TOOL_NAMES: [&str; 13] = [
     "eval",
     "monitor",

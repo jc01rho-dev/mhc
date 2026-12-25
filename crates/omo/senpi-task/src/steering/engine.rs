@@ -21,13 +21,13 @@ use crate::lifecycle::{DestroyCause, is_host_session_record};
 use crate::manager::ManagedChildHandle;
 use crate::manager::child_handle::InputIdentity;
 use crate::runners::rpc_host::session_wire::{
-    is_host_session_detached, is_host_session_unresponsive,
+    is_host_session_detached, is_host_session_unresponsive, is_session_held_elsewhere,
 };
 use crate::shared::iso_from_ms;
 use crate::state::{
     CancelRequest, DeliverAs, Messageability, PendingSteeringEntry, ResidencyState,
-    ReviveDeliveryUncertainty, TaskRecord, TaskStatus, TaskTransition, accepted_stop_owns_run,
-    burn_undone_run, messageability, next_run_epoch,
+    ReviveDeliveryUncertainty, RunFence, TaskRecord, TaskStatus, TaskTransition,
+    accepted_stop_owns_run, burn_undone_run, fence_run, messageability, next_run_epoch,
 };
 use crate::store::PersistedTaskEvent;
 
@@ -81,8 +81,10 @@ fn not_found(id_or_name: &str) -> SendOutcome {
     }
 }
 
+/// A reattach or fallback advances the epoch inside one run, so only a later run (or an epoch this record
+/// never issued) makes the handle stale.
 fn run_moved(record: &TaskRecord, expected_run_epoch: Option<i64>) -> bool {
-    expected_run_epoch.is_some_and(|expected| record.notification.run_epoch != expected)
+    expected_run_epoch.is_some_and(|expected| fence_run(record, expected) != RunFence::Live)
 }
 
 fn stale_send(record: &TaskRecord) -> SendOutcome {
@@ -195,9 +197,7 @@ impl SteeringEngine {
         if let Some(denied) = scope_denied(&record, input) {
             return Ok(denied);
         }
-        if let Some(expected) = input.expected_run_epoch
-            && record.notification.run_epoch != expected
-        {
+        if run_moved(&record, input.expected_run_epoch) {
             return Ok(stale_send(&record));
         }
         if !self.begin_send(&record.task_id) {
@@ -338,13 +338,15 @@ impl SteeringEngine {
                 Err(error) if is_host_session_unresponsive(&error) => {
                     return self.enqueue_pending(&record, input, deliver_as, None);
                 }
-                Err(error) if is_host_session_detached(&error) => {
-                    let queued = self.enqueue_pending(
-                        &record,
-                        input,
-                        deliver_as,
-                        Some(crate::state::SuspensionReason::DaemonUnavailable),
-                    )?;
+                Err(error)
+                    if is_host_session_detached(&error) || is_session_held_elsewhere(&error) =>
+                {
+                    let reason = if is_session_held_elsewhere(&error) {
+                        crate::state::SuspensionReason::HostDraining
+                    } else {
+                        crate::state::SuspensionReason::DaemonUnavailable
+                    };
+                    let queued = self.enqueue_pending(&record, input, deliver_as, Some(reason))?;
                     if matches!(queued, SendOutcome::Queued { .. })
                         && (self.port.live_handle)(&record.task_id)
                             .as_ref()
@@ -613,10 +615,46 @@ impl SteeringEngine {
                 )?,
                 // Nothing was sent: the rest stays queued until the session responds again.
                 Err(error) if is_host_session_unresponsive(&error) => break,
-                Err(error) => utils::logger::log(
-                    "senpi-task steering queued delivery failed",
-                    Some(&json!({ "taskId": task_id, "error": error.to_string() })),
-                ),
+                Err(error) => {
+                    utils::logger::log(
+                        "senpi-task steering queued delivery failed",
+                        Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+                    );
+                    if is_host_session_detached(&error) || is_session_held_elsewhere(&error) {
+                        let reason = if is_session_held_elsewhere(&error) {
+                            crate::state::SuspensionReason::HostDraining
+                        } else {
+                            crate::state::SuspensionReason::DaemonUnavailable
+                        };
+                        let mut parked = false;
+                        self.port.store.mutate(task_id, |current| {
+                            if current.status != TaskStatus::Running
+                                || current.killed == Some(true)
+                                || current.notification.run_epoch != fresh.notification.run_epoch
+                            {
+                                return current.clone();
+                            }
+                            parked = true;
+                            TaskRecord {
+                                residency_state: ResidencyState::RpcDetached,
+                                suspension_reason: Some(reason),
+                                ..current.clone()
+                            }
+                        })?;
+                        if parked
+                            && (self.port.live_handle)(task_id)
+                                .as_ref()
+                                .is_some_and(|live| Arc::ptr_eq(live, &handle))
+                        {
+                            let _ = self.port.destruction.destroy_resident_task_if_current(
+                                task_id,
+                                DestroyCause::RecoveryDetach,
+                                &handle,
+                            );
+                        }
+                        break;
+                    }
+                }
             }
             ids.insert(entry.id.clone());
         }

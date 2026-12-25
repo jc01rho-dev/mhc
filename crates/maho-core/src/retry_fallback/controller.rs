@@ -42,6 +42,95 @@ pub struct ActiveFallbackState {
     pub pinned: bool,
 }
 
+fn available_auth_providers(
+    models: &[Model],
+    is_auth_available: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mut providers: Vec<String> = models.iter().map(|model| model.provider.clone()).collect();
+    providers.sort();
+    providers.dedup();
+    providers
+        .into_iter()
+        .filter(|provider| is_auth_available(provider))
+        .collect()
+}
+
+/// senpi `compactionFallbackCandidates` over one chain's entries: skips the current model, duplicates,
+/// unknown models, providers without available auth and unusable entries, up to `max_candidates`.
+fn compaction_candidates_from_entries(
+    entries: &[String],
+    models: &[Model],
+    current: &Model,
+    max_candidates: usize,
+    auth_available: &HashSet<String>,
+    is_unusable: &mut dyn FnMut(&Model) -> bool,
+) -> Vec<Model> {
+    let current_base = format!("{}/{}", current.provider, current.id);
+    let mut seen: HashSet<String> = HashSet::from([current_base]);
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(selector) = parse_fallback_selector(entry, models) else {
+            continue;
+        };
+        let base = base_selector(&selector);
+        if !seen.insert(base) {
+            continue;
+        }
+        let Some(model) = models
+            .iter()
+            .find(|model| model.provider == selector.provider && model.id == selector.id)
+            .cloned()
+        else {
+            continue;
+        };
+        if !auth_available.contains(&model.provider) {
+            continue;
+        }
+        if is_unusable(&model) {
+            continue;
+        }
+        out.push(model);
+        if out.len() >= max_candidates {
+            break;
+        }
+    }
+    out
+}
+
+/// senpi `compactionFallbackCandidates` computed without a controller, for synchronous readers while the
+/// controller lock is held (senpi#9308): the canonical chains of `settings` and the session model's own chain.
+#[allow(clippy::too_many_arguments)]
+pub fn compaction_fallback_candidates_without_controller(
+    settings: &ResolvedRetryFallbackSettings,
+    models: &[Model],
+    tiers: &FallbackAuthTiers<'_>,
+    current: &Model,
+    thinking_level: Option<ModelThinkingLevel>,
+    max_candidates: usize,
+    is_auth_available: &dyn Fn(&str) -> bool,
+    is_unusable: &mut dyn FnMut(&Model) -> bool,
+) -> Vec<Model> {
+    if !settings.model_fallback {
+        return Vec::new();
+    }
+    let chains = canonicalize_fallback_chains(&settings.chains, models, tiers);
+    let Some(chain_key) = resolve_chain_key(current, thinking_level, &chains) else {
+        return Vec::new();
+    };
+    let Some(entries) = chains.get(&chain_key) else {
+        return Vec::new();
+    };
+    let auth_available = available_auth_providers(models, is_auth_available);
+    compaction_candidates_from_entries(
+        entries,
+        models,
+        current,
+        max_candidates,
+        &auth_available,
+        is_unusable,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,9 +141,11 @@ mod tests {
         events: Vec<FallbackEvent>,
         revert_policy: FallbackRevertPolicy,
         model_config_fallback: bool,
+        retry_reasons: Option<Vec<super::super::session_reasons::SessionRetryReason>>,
         /// `(level, event, selector)` for every decision line the controller wrote.
         logs: Vec<(FallbackLogLevel, String, Option<String>)>,
         pause_switch: Option<tokio::sync::oneshot::Sender<()>>,
+        unauthenticated: Vec<String>,
     }
     impl RetryFallbackDeps for Deps {
         fn settings(&self) -> ResolvedRetryFallbackSettings {
@@ -63,6 +154,8 @@ mod tests {
                 chains: self.chains.clone(),
                 revert_policy: self.revert_policy,
                 model_config_fallback: self.model_config_fallback,
+                retry_reasons: self.retry_reasons.clone(),
+                session_policy: false,
             }
         }
         fn models(&self) -> Vec<Model> {
@@ -71,8 +164,11 @@ mod tests {
         fn current(&self) -> Option<(Model, Option<ModelThinkingLevel>)> {
             Some(self.current.clone())
         }
-        fn is_auth_available(&self, _: &str) -> bool {
-            true
+        fn is_auth_available(&self, provider: &str) -> bool {
+            !self
+                .unauthenticated
+                .iter()
+                .any(|missing| missing == provider)
         }
         fn switch_model<'a>(
             &'a mut self,
@@ -121,8 +217,10 @@ mod tests {
             events: Vec::new(),
             revert_policy: policy,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
+            unauthenticated: Vec::new(),
         };
         RetryFallbackController::new(
             deps,
@@ -164,6 +262,66 @@ mod tests {
                 "no_fallback_for_limit".to_owned(),
                 Some("p/a".to_owned())
             )]
+        );
+    }
+    /// senpi `compactionFallbackCandidates` (senpi#9308): the chain's usable models in order, without the
+    /// current model, repeats, unknown, unauthenticated or held entries, up to the limit.
+    #[tokio::test]
+    async fn compaction_candidates_follow_the_active_chain_and_skip_unusable_entries() {
+        let mut controller = controller();
+        let a = controller.deps.models[0].clone();
+        for (provider, id) in [("p", "c"), ("p", "d"), ("q", "e")] {
+            let mut model = a.clone();
+            model.provider = provider.into();
+            model.id = id.into();
+            controller.deps.models.push(model);
+        }
+        controller.deps.chains = FallbackChains::from([
+            (
+                "p/a".to_owned(),
+                ["p/a", "p/b", "p/b:high", "p/missing", "q/e", "p/c", "p/d"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            ("p/b".to_owned(), vec!["p/d".to_owned()]),
+        ]);
+        controller.deps.unauthenticated = vec!["q".to_owned()];
+        let ids = |models: Vec<Model>| models.into_iter().map(|model| model.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 4)),
+            ["b", "c", "d"]
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 2)),
+            ["b", "c"]
+        );
+        let held = controller.deps.models[2].clone();
+        controller.note_unusable(
+            &held,
+            SelectorFailure {
+                retry_after_ms: None,
+                error_message: Some("You've hit your weekly limit for premium models"),
+            },
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&a, None, 4)),
+            ["b", "d"]
+        );
+        // Outside an episode `p/b` has its own chain; inside one the chain the walk started on governs.
+        let b = controller.deps.models[1].clone();
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&b, None, 4)),
+            ["d"]
+        );
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Transient, Default::default())
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(
+            ids(controller.compaction_fallback_candidates(&b, None, 4)),
+            ["a", "d"]
         );
     }
     #[tokio::test]
@@ -604,8 +762,10 @@ mod tests {
             events: Vec::new(),
             revert_policy: FallbackRevertPolicy::Turn,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
+            unauthenticated: Vec::new(),
         };
         let mut controller = RetryFallbackController::new(
             deps,
@@ -752,6 +912,78 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         );
         self.cache = Some((chains, canonical.clone()));
         canonical
+    }
+    /// senpi `managedChainKey` (senpi#9308): the chain governing `current`, when fallback is enabled. An
+    /// active episode's chain wins over the rung's own chain, so a walk continues down the chain it started
+    /// on; outside an episode the model's own chain governs.
+    fn managed_chain_key(
+        &mut self,
+        current: &Model,
+        thinking_level: Option<ModelThinkingLevel>,
+    ) -> Option<String> {
+        if !self.deps.settings().model_fallback {
+            return None;
+        }
+        let chains = self.canonical_chains();
+        if let Some(active) = self.state.as_ref().map(|state| state.chain_key.clone())
+            && chains.contains_key(&active)
+        {
+            return Some(active);
+        }
+        resolve_chain_key(current, thinking_level, &chains).filter(|key| chains.contains_key(key))
+    }
+    /// senpi `compactionFallbackCandidates` (senpi#9308): ordered usable fallback models for `current` when a
+    /// request outside the turns fails - a compaction, a branch summary or a session title. Read-only: never
+    /// mutates the active fallback episode or session model.
+    pub fn compaction_fallback_candidates(
+        &mut self,
+        current: &Model,
+        thinking_level: Option<ModelThinkingLevel>,
+        max_candidates: usize,
+    ) -> Vec<Model> {
+        let Some(chain_key) = self.managed_chain_key(current, thinking_level) else {
+            return Vec::new();
+        };
+        let chains = self.canonical_chains();
+        let Some(entries) = chains.get(&chain_key) else {
+            return Vec::new();
+        };
+        let models = self.deps.models();
+        let auth_providers =
+            available_auth_providers(&models, &|provider| self.deps.is_auth_available(provider));
+        compaction_candidates_from_entries(
+            entries,
+            &models,
+            current,
+            max_candidates,
+            &auth_providers,
+            &mut |model| self.unusable().is_unusable(model),
+        )
+    }
+    /// Every model the chain governing `current` names, whether or not it can serve right now: a rung that is
+    /// cooling down or signed out still belongs to the session's designated chain.
+    pub fn compaction_chain_members(
+        &mut self,
+        current: &Model,
+        thinking_level: Option<ModelThinkingLevel>,
+    ) -> Vec<Model> {
+        let Some(chain_key) = self.managed_chain_key(current, thinking_level) else {
+            return Vec::new();
+        };
+        let chains = self.canonical_chains();
+        let Some(entries) = chains.get(&chain_key) else {
+            return Vec::new();
+        };
+        let models = self.deps.models();
+        let every_provider = available_auth_providers(&models, &|_| true);
+        compaction_candidates_from_entries(
+            entries,
+            &models,
+            current,
+            usize::MAX,
+            &every_provider,
+            &mut |_| false,
+        )
     }
     /// senpi `nextCandidate(reserve, logDecision)`: `canTryFallback` is silent, `tryFallback` logs.
     /// `config_failed_model` is scoped to the current model-config walk so a cancelled async walk can
@@ -940,6 +1172,13 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             ],
         );
     }
+    /// senpi `permitsFallback(errorMessage)`: whether the session's own list of reasons, if it has one, lets a
+    /// request that failed this way change models (senpi#9073).
+    pub fn permits_fallback(&self, error_message: Option<&str>) -> bool {
+        self.deps.settings().retry_reasons.is_none_or(|reasons| {
+            super::session_reasons::permits_session_fallback(&reasons, error_message)
+        })
+    }
     pub fn can_try_fallback(&mut self) -> bool {
         self.next_candidate(false, None, None).is_some()
     }
@@ -953,7 +1192,8 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// model at another thinking level would fail the same way, so this scans with the exclusion the
     /// `try_fallback_model_config` walk applies to all of it (omo#10832).
     pub fn can_hop_model_config_failure(&mut self, refused_provider: Option<&str>) -> bool {
-        if !self.deps.settings().model_config_fallback {
+        let settings = self.deps.settings();
+        if !settings.model_config_fallback || settings.retry_reasons.is_some() {
             return false;
         }
         let Some((current, _)) = self.deps.current() else {
@@ -1014,6 +1254,14 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         model_config: bool,
         failure_observed: bool,
     ) -> Result<bool, String> {
+        // senpi controller.ts `tryFallback` (senpi#9073): a session's fallback reasons narrow which failures
+        // may change models. Billing and model configuration hops are never admitted by a reasons list.
+        let never_admitted = reason == FallbackReason::Billing || model_config;
+        if (never_admitted && self.deps.settings().retry_reasons.is_some())
+            || !self.permits_fallback(failure.error_message)
+        {
+            return Ok(false);
+        }
         let config_failed_model = model_config
             .then(|| {
                 self.deps
@@ -1167,6 +1415,23 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     pub fn note_unusable(&mut self, model: &Model, failure: SelectorFailure<'_>) {
         let models = self.deps.models();
         self.unusable().note(model, failure, &models);
+    }
+    /// senpi `noteServed` (senpi#3467, senpi#4577): a response the session got from `model` succeeded, so the
+    /// entry serves it again and the usage-limit holds that response disproves are released.
+    pub fn note_served(&mut self, model: &Model) {
+        self.unusable().note_served(model);
+    }
+    /// senpi `noteHealthFailure` (unusable half, senpi#9308): an account limit spends the whole provider, a
+    /// model limit or billing/quota exhaustion parks that entry on the session's own cooldown clock. The
+    /// shared circuit and probe halves are not part of this port.
+    pub fn note_health_failure(&mut self, model: &Model, error_message: Option<&str>) {
+        self.note_unusable(
+            model,
+            SelectorFailure {
+                retry_after_ms: None,
+                error_message,
+            },
+        );
     }
     /// senpi `isProviderSpent`: the provider's account hit a usage limit that has not yet reset.
     pub fn is_provider_spent(&mut self, provider: &str) -> bool {

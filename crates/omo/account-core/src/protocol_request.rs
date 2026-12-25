@@ -182,7 +182,7 @@ fn client() -> Result<reqwest::Client, SignInError> {
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            maho_support::http::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| format!("Cannot build the HTTP client: {error}"))

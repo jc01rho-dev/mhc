@@ -11,6 +11,7 @@ pub mod import_omo;
 pub mod internal_process;
 pub mod internal_role;
 pub mod legacy_dir_copy;
+pub mod legacy_flat_adoption;
 pub mod legacy_pi_edits;
 pub mod legacy_senpi_dir_migration;
 pub mod migrations;
@@ -20,8 +21,7 @@ pub mod nearest_parent_config;
 pub mod open_file_limit;
 pub mod package_manager_cli;
 pub mod pi_dir_restore;
-/// Windows std-handle privacy through `omo_utils` (built only with the `omo` feature).
-#[cfg(feature = "omo")]
+/// Windows std-handle privacy for both profiles.
 pub mod private_stdio;
 pub mod process_crash_record;
 /// Port of the omo-senpi plugin installer (SUL-1.0, built only with the `omo` feature).

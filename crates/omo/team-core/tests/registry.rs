@@ -833,9 +833,14 @@ fn validator_rejects_unknown_subagent_with_exact_message() {
         .expect_err("unknown subagent rejected");
     assert_eq!(
         error.to_string(),
-        "Unknown subagent_type 'unknown-worker'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, librarian, explore, metis, momus, multimodal-looker."
+        "Unknown subagent_type 'unknown-worker'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, explore, metis, momus, multimodal-looker."
     );
     assert_eq!(error.name(), "TeamSpecValidationError");
+}
+
+#[test]
+fn agent_eligibility_registry_omits_retired_librarian() {
+    assert!(agent_eligibility("librarian").is_none());
 }
 
 #[test]
@@ -910,33 +915,37 @@ fn adversarial_plan_spec(name: &str, members: Vec<Member>) -> TeamSpec {
 
 #[test]
 fn validator_rejects_adversarial_plan_teams_missing_adversarial_categories() {
+    let required = ["unspecified-low", "unspecified-high", "visual-engineering"];
     for name in ["adversarial-plan", "hyperplan"] {
-        let spec = adversarial_plan_spec(
-            name,
-            vec![
-                adversarial_plan_member("researcher", "deep"),
-                adversarial_plan_member("architect", "ultrabrain"),
-            ],
-        );
-        assert_eq!(
-            validate_spec(&spec).expect_err("missing").to_string(),
-            "Adversarial-plan team must include category 'unspecified-low'."
-        );
+        for missing in required {
+            let mut members = vec![adversarial_plan_member("architect", "deep")];
+            for category in required {
+                if category != missing {
+                    members.push(adversarial_plan_member(category, category));
+                }
+            }
+            let spec = adversarial_plan_spec(name, members);
+            assert_eq!(
+                validate_spec(&spec).expect_err("missing").to_string(),
+                format!("Adversarial-plan team must include category '{missing}'.")
+            );
+        }
     }
 }
 
 #[test]
 fn validator_accepts_adversarial_plan_teams_with_required_categories() {
-    let spec = adversarial_plan_spec(
-        "adversarial-plan",
-        vec![
-            adversarial_plan_member("skeptic", "unspecified-low"),
-            adversarial_plan_member("validator", "unspecified-high"),
-            adversarial_plan_member("architect", "ultrabrain"),
-            adversarial_plan_member("creative", "artistry"),
-        ],
-    );
-    validate_spec(&spec).expect("adversarial-plan valid");
+    for name in ["adversarial-plan", "hyperplan"] {
+        let spec = adversarial_plan_spec(
+            name,
+            vec![
+                adversarial_plan_member("skeptic", "unspecified-low"),
+                adversarial_plan_member("architect", "unspecified-high"),
+                adversarial_plan_member("creative", "visual-engineering"),
+            ],
+        );
+        validate_spec(&spec).expect("adversarial-plan valid");
+    }
 }
 
 #[test]

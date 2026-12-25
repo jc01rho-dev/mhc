@@ -17,11 +17,10 @@ use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_
 use crate::files::glob::local_glob_guarded_with_deadline;
 use crate::files::grep::local_grep_guarded_with_deadline;
 use crate::files::identity_access::{
-    FileIdentity, IdentitySnapshot, ToolFileOpen, canonicalize_answered,
-    check_identity_access_with_identity_signal, check_identity_access_with_signal,
-    is_symlink_loop_error, open_tool_file_with_signal, write_whole_with_signal,
+    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access_with_identity_signal,
+    check_identity_access_with_signal, open_tool_file_with_signal, write_whole_with_signal,
 };
-use crate::files::identity_walk::identity_walk;
+use crate::files::identity_walk::{hides_entry, identity_walk};
 use crate::files::path_lock::acquire_file_mutation_lock;
 use crate::files::privacy_protected::current_privacy_protected_dirs;
 use crate::node_path::{is_absolute_pattern, resolve};
@@ -385,6 +384,10 @@ impl LocalFileOps {
                 None => {}
             }
         }
+        #[cfg(windows)]
+        {
+            pattern = pattern.replace('\\', "/");
+        }
         check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
         gated(OpName::FilesGlob, OpArgs::Glob(req), ctx, async {
             check_identity_access_with_signal(&cwd, Some(&ctx.signal), deadline_ms).await?;
@@ -517,43 +520,19 @@ impl LocalFileOps {
                 .await?;
                 let name = dirent.file_name();
                 let file = resolve(&walk.start, Path::new(&name));
-                if walk.hidden(&file) {
+                // SAFETY-DIVERGENCE(packages/machine-ops/src/files/identity-walk.ts): an identity file, link or
+                // protected directory below the listing root is left out rather than refusing the whole listing.
+                if hides_entry(
+                    &walk,
+                    &snapshot,
+                    &walk.start,
+                    &file,
+                    Some(&ctx.signal),
+                    deadline_ms,
+                )
+                .await?
+                {
                     continue;
-                }
-                let mut symlink_loop = false;
-                if kind.is_symlink() {
-                    match canonicalize_answered(&file, Some(&ctx.signal), deadline_ms).await {
-                        Ok(target) if walk.hidden(&target) => continue,
-                        Ok(_) => {}
-                        Err(error)
-                            if error.is_filesystem_not_answering()
-                                || error.code == OpErrorCode::PolicyDenied
-                                || error.code == OpErrorCode::Aborted =>
-                        {
-                            return Err(error);
-                        }
-                        Err(error) if is_symlink_loop_error(&error) => {
-                            symlink_loop = true;
-                        }
-                        Err(_) => continue,
-                    }
-                }
-                if !symlink_loop {
-                    match snapshot
-                        .check_path_with_signal(&file, Some(&ctx.signal), deadline_ms)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
-                        Err(error)
-                            if error.is_filesystem_not_answering()
-                                || error.code == OpErrorCode::Aborted =>
-                        {
-                            return Err(error);
-                        }
-                        Err(error) if is_symlink_loop_error(&error) => {}
-                        Err(_) => continue,
-                    }
                 }
                 entries.push(ListEntry {
                     name: name.to_string_lossy().into_owned(),

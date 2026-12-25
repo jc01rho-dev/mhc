@@ -492,7 +492,7 @@ pub fn open_account_session(
         };
         let keyring = create_device_keyring(options.device_id.clone(), &options.material)
             .map_err(|error| error.to_string())?;
-        let client = reqwest::Client::new();
+        let client = maho_support::http::client();
         let mut chain = Chain {
             state: empty_chain(options.account_id.clone(), ChainAnchor::Pinned(anchor)),
             positions: BTreeMap::new(),

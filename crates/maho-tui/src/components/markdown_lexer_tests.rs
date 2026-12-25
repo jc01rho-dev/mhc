@@ -205,3 +205,55 @@ fn skipping_the_setext_rule_leaves_an_underline_line_as_a_paragraph() {
         "{tokens:?}"
     );
 }
+
+#[test]
+fn bare_url_autolinks_stop_before_cjk_punctuation() {
+    for (source, expected_href, trailing) in [
+        ("https://example.com/a。b\n", "https://example.com/a", "。b"),
+        (
+            "https://example.com/path、next\n",
+            "https://example.com/path",
+            "、next",
+        ),
+        (
+            "https://example.com/x）tail\n",
+            "https://example.com/x",
+            "）tail",
+        ),
+    ] {
+        let mut lexer = Lexer::new();
+        let tokens = lexer.lex(source);
+        let inline = inline_of(&tokens[0]);
+        let link = inline
+            .iter()
+            .find_map(|token| match token {
+                Token::Link { href, raw, .. } => Some((href.as_str(), raw.as_str())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("link missing for {source:?}: {inline:?}"));
+        assert_eq!(link, (expected_href, expected_href), "source {source:?}");
+        let texts: String = inline
+            .iter()
+            .filter_map(|token| match token {
+                Token::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.contains(trailing),
+            "trailing {trailing:?} must stay text, got {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn bare_url_autolinks_strip_ascii_punctuation_like_before() {
+    let mut lexer = Lexer::new();
+    let tokens = lexer.lex("See https://example.com/a).\n");
+    let inline = inline_of(&tokens[0]);
+    let href = inline.iter().find_map(|token| match token {
+        Token::Link { href, .. } => Some(href.as_str()),
+        _ => None,
+    });
+    assert_eq!(href, Some("https://example.com/a"));
+}

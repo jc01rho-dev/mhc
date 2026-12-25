@@ -21,6 +21,12 @@ pub enum ProviderAccountEvent {
         reason: SdkErrorKind,
         background: bool,
     },
+    /// An account's sign-in ends soon: only a new sign-in renews it (senpi#5350).
+    SignInEnding {
+        provider: String,
+        account: String,
+        ends_at: u64,
+    },
 }
 type Listener = Arc<dyn Fn(&ProviderAccountEvent) + Send + Sync>;
 #[derive(Default)]
@@ -101,6 +107,16 @@ pub fn emit_provider_account_failover(
         to,
         sdk_error_kind_name(reason),
         background,
+    );
+}
+pub fn emit_provider_account_sign_in_ending(provider: &str, account: &str, ends_at: u64) {
+    provider_account_events().emit(ProviderAccountEvent::SignInEnding {
+        provider: provider.into(),
+        account: account.into(),
+        ends_at,
+    });
+    maho_core::provider_account_events::emit_provider_account_sign_in_ending(
+        provider, account, ends_at,
     );
 }
 fn sdk_error_kind_name(kind: SdkErrorKind) -> &'static str {

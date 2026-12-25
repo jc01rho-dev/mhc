@@ -40,6 +40,11 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                         ),
                         entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -50,25 +55,6 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                         ),
                         entry(&["opencode"], "kimi-k3", Some("max")),
                     ],
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
-                "ultrabrain",
-                ModelRequirement {
-                    fallback_chain: vec![
-                        entry(
-                            &["openai", "chatgpt-subscription", "opencode"],
-                            "gpt-6.3-astra",
-                            Some("max"),
-                        ),
-                        entry(
-                            &["openai", "chatgpt-subscription", "opencode"],
-                            "gpt-6.2-astra",
-                            Some("max"),
-                        ),
-                    ],
-                    requires_any_model: Some(true),
                     ..ModelRequirement::default()
                 },
             ),
@@ -88,35 +74,6 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                         ),
                     ],
                     requires_any_model: Some(true),
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
-                "artistry",
-                ModelRequirement {
-                    fallback_chain: vec![
-                        entry(
-                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                            "claude-fable-5-2",
-                            Some("max"),
-                        ),
-                        entry(
-                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                            "claude-fable-5-1",
-                            Some("max"),
-                        ),
-                        entry(
-                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                            "claude-opus-5-5",
-                            Some("max"),
-                        ),
-                        entry(
-                            &["kimi-for-coding", "moonshotai", "opencode-go"],
-                            "kimi-k3.1-pro",
-                            Some("max"),
-                        ),
-                        entry(&["opencode"], "kimi-k3", Some("max")),
-                    ],
                     ..ModelRequirement::default()
                 },
             ),
@@ -219,6 +176,11 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                     fallback_chain: vec![
                         entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("medium"),
+                        ),
+                        entry(
+                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("medium"),
                         ),
@@ -233,52 +195,12 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                     ..ModelRequirement::default()
                 },
             ),
-            (
-                "writing",
-                ModelRequirement {
-                    fallback_chain: vec![
-                        entry(
-                            &["google", "google-vertex", "opencode"],
-                            "gemini-4-argon",
-                            Some("low"),
-                        ),
-                        entry(
-                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                            "claude-opus-5-5",
-                            Some("low"),
-                        ),
-                        entry(
-                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
-                            "claude-opus-4-6",
-                            Some("max"),
-                        ),
-                    ],
-                    requires_any_model: Some(true),
-                    ..ModelRequirement::default()
-                },
-            ),
         ])
     });
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn writing_leads_with_argon_low() {
-        assert_eq!(
-            CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain[0],
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            )
-        );
-        assert_eq!(
-            CATEGORY_MODEL_REQUIREMENTS["writing"].requires_any_model,
-            Some(true)
-        );
-    }
 
     #[test]
     fn quick_places_haiku_medium_after_luna() {

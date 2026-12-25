@@ -46,6 +46,7 @@ pub mod rpc_socket;
 pub mod session_child;
 pub mod shim_launch;
 pub mod socket_root;
+pub mod std_handles;
 pub mod test_controls;
 pub mod user_bash_job;
 pub mod windows_breakaway;

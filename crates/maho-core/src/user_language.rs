@@ -11,7 +11,9 @@
 //! previous one unchanged and the provider's cache prefix stays valid.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use maho_agent::harness::messages::{CustomMessageContent, custom_agent_message_to_llm};
 use maho_agent::types::{AgentMessage, CustomAgentMessage};
@@ -101,27 +103,101 @@ fn advance(state: ReplyLanguageState, content: &Value) -> ReplyLanguageState {
     advance_text(state, &text_of(content))
 }
 
-fn advance_text(state: ReplyLanguageState, text: &str) -> ReplyLanguageState {
-    if let Some(noted) = noted_reply_language(text) {
-        return if noted.requested {
-            ReplyLanguageState {
-                requested: Some(noted.language),
-                written: state.written,
-            }
-        } else {
-            ReplyLanguageState {
-                requested: None,
-                written: Some(noted.language),
-            }
-        };
+/// What one user text says about the reply language, whatever came before it.
+#[derive(Clone)]
+enum TextReading {
+    Noted(ReplyLanguage),
+    Written {
+        written: ReplyLanguageReading,
+        requested: Option<String>,
+    },
+}
+
+/// Readings kept before the table starts over.
+const MAX_TEXT_READINGS: usize = 16_384;
+
+/// The readings of user texts by two independent hashes of the text, so no text is kept alive.
+struct TextReadings {
+    hashers: [RandomState; 2],
+    readings: Mutex<HashMap<[u64; 2], TextReading>>,
+}
+
+static TEXT_READINGS: LazyLock<TextReadings> = LazyLock::new(|| TextReadings {
+    hashers: [RandomState::new(), RandomState::new()],
+    readings: Mutex::default(),
+});
+
+#[cfg(test)]
+thread_local! {
+    static TEXTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_text(text: &str) -> TextReading {
+    #[cfg(test)]
+    TEXTS_READ.with(|count| count.set(count.get() + 1));
+    match noted_reply_language(text) {
+        Some(noted) => TextReading::Noted(noted),
+        None => TextReading::Written {
+            written: read_reply_language(text),
+            requested: read_reply_language_request(text),
+        },
     }
-    let written = match read_reply_language(text) {
+}
+
+/// [`read_text`], read once per text: a request converts the whole transcript several times, and every
+/// conversion reads the language of every user message again.
+// PERF-DIVERGENCE(senpi user-language.ts readUserMessage): upstream keeps the reading on the message object.
+fn text_reading(text: &str) -> TextReading {
+    let table = &*TEXT_READINGS;
+    let key = [
+        table.hashers[0].hash_one(text),
+        table.hashers[1].hash_one(text),
+    ];
+    let known = table
+        .readings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(reading) = known {
+        return reading;
+    }
+    let reading = read_text(text);
+    let mut readings = table
+        .readings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if readings.len() >= MAX_TEXT_READINGS {
+        readings.clear();
+    }
+    readings.insert(key, reading.clone());
+    reading
+}
+
+fn advance_text(state: ReplyLanguageState, text: &str) -> ReplyLanguageState {
+    let (written, requested) = match text_reading(text) {
+        TextReading::Noted(noted) => {
+            return if noted.requested {
+                ReplyLanguageState {
+                    requested: Some(noted.language),
+                    written: state.written,
+                }
+            } else {
+                ReplyLanguageState {
+                    requested: None,
+                    written: Some(noted.language),
+                }
+            };
+        }
+        TextReading::Written { written, requested } => (written, requested),
+    };
+    let written = match written {
         ReplyLanguageReading::None => state.written,
         ReplyLanguageReading::Latin => None,
         ReplyLanguageReading::Language(language) => Some(language),
     };
     ReplyLanguageState {
-        requested: read_reply_language_request(text).or(state.requested),
+        requested: requested.or(state.requested),
         written,
     }
 }
@@ -495,6 +571,32 @@ mod tests {
     fn long_output() -> String {
         "The build finished and every check reported green on this head. "
             .repeat(REPLY_LANGUAGE_NOTE_MIN_CHARS.div_ceil(60))
+    }
+
+    /// senpi#9704: every request converts the whole transcript, so an unchanged user text is read once.
+    #[test]
+    fn converting_an_unchanged_transcript_reads_no_user_text_again() {
+        let messages: Vec<Value> = (0..50)
+            .map(|turn| {
+                json!({"role": "user", "content": format!("오십 번 중 {turn}번째 부탁입니다"), "timestamp": turn})
+            })
+            .chain([
+                tool_call("read-once"),
+                json!({"role": "toolResult", "toolCallId": "read-once", "toolName": "read", "content": [{"type": "text", "text": long_output()}], "isError": false, "timestamp": 60}),
+            ])
+            .collect();
+        let read = || TEXTS_READ.with(std::cell::Cell::get);
+        let before = read();
+        let first = insert_reply_language_notes(messages.clone());
+        assert_eq!(read() - before, 50);
+        assert_eq!(first.len(), messages.len() + 1, "the note is added");
+        assert_eq!(insert_reply_language_notes(messages.clone()), first);
+        assert_eq!(read() - before, 50, "the second conversion reads nothing");
+
+        let mut longer = messages;
+        longer.push(json!({"role": "user", "content": "하나 더 부탁합니다", "timestamp": 70}));
+        insert_reply_language_notes(longer);
+        assert_eq!(read() - before, 51, "only the new text is read");
     }
 
     fn tool_call(id: &str) -> Value {

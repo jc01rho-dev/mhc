@@ -1570,17 +1570,27 @@ mod tui_render_and_overlays {
 
     // ---------- tui-render.test.ts: TUI resize handling ----------
 
+    /// How often a resize redrew the frame: in full, or on native Windows by repainting the viewport
+    /// (senpi#9402).
+    fn resize_redraws(tui: &mut Harness) -> u64 {
+        if cfg!(windows) {
+            tui.base().mux_viewport_repaints()
+        } else {
+            tui.full_redraws()
+        }
+    }
+
     #[test]
     fn triggers_full_re_render_when_terminal_height_changes() {
         with_overrides(&[("TERMUX_VERSION", None)], || {
             let (mut tui, _lines) = with_lines(40, 10, &["Line 0", "Line 1", "Line 2"]);
             tui.start();
-            let initial = tui.full_redraws();
+            let initial = resize_redraws(&mut tui);
 
             tui.resize(40, 15);
 
             assert!(
-                tui.full_redraws() > initial,
+                resize_redraws(&mut tui) > initial,
                 "height change should trigger a full redraw"
             );
             assert!(tui.viewport()[0].contains("Line 0"));
@@ -1625,15 +1635,141 @@ mod tui_render_and_overlays {
     fn triggers_full_re_render_when_terminal_width_changes() {
         let (mut tui, _lines) = with_lines(40, 10, &["Line 0", "Line 1", "Line 2"]);
         tui.start();
-        let initial = tui.full_redraws();
+        let initial = resize_redraws(&mut tui);
 
         tui.resize(60, 10);
 
         assert!(
-            tui.full_redraws() > initial,
+            resize_redraws(&mut tui) > initial,
             "width change should trigger a full redraw"
         );
         tui.stop();
+    }
+
+    // ---------- mux-scrollback.test.ts: resizes that keep the scrollback ----------
+
+    const HOME: &str = "\x1b[H";
+    const ROW_CLEAR: &str = "\x1b[2K";
+    const SCREEN_CLEAR: &str = "\x1b[2J";
+    const SCROLLBACK_CLEAR: &str = "\x1b[3J";
+
+    /// A started TUI inside a multiplexer pane. Its first frame is in `terminal.writes`.
+    fn in_multiplexer(columns: u16, rows: u16, content: Vec<String>) -> Harness {
+        let (mut tui, lines) = with_lines(columns, rows, &[]);
+        *lines.borrow_mut() = content;
+        tui.base().set_mux_detector(Box::new(|| true));
+        tui.start();
+        tui
+    }
+
+    fn trimmed_viewport(tui: &Harness) -> Vec<String> {
+        tui.viewport()
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn homes_and_repaints_the_viewport_when_the_width_changes_inside_a_multiplexer() {
+        let content = ["alpha", "beta", "gamma"].map(str::to_string).to_vec();
+        let mut tui = in_multiplexer(40, 6, content);
+        tui.terminal.writes.clear();
+
+        // A real pane re-wraps its own rows on a width change, which can push the cursor below the
+        // row the last frame left it on. vt100 does not re-wrap, so the move is made here.
+        tui.terminal.vt.write("\x1b[5;1H");
+        tui.resize(30, 6);
+
+        let writes = &tui.terminal.writes;
+        assert!(writes.contains(HOME), "{writes:?}");
+        assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
+        assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+        assert_eq!(
+            trimmed_viewport(&tui),
+            ["alpha", "beta", "gamma", "", "", ""]
+        );
+        tui.stop();
+    }
+
+    /// The first frame (no previous width) emits the whole transcript; a width change after it must
+    /// not scroll a second copy into the pane's history (senpi#1704).
+    #[test]
+    fn repaints_only_the_viewport_when_the_width_changes_inside_a_multiplexer() {
+        let mut tui = in_multiplexer(40, 6, numbered("transcript row", 60));
+        assert!(tui.terminal.writes.contains("transcript row 0"));
+        assert_eq!(tui.full_redraws(), 1);
+        assert_eq!(tui.base().mux_viewport_repaints(), 0);
+        tui.terminal.writes.clear();
+
+        tui.resize(36, 6);
+
+        assert_eq!(tui.full_redraws(), 1);
+        assert_eq!(tui.base().mux_viewport_repaints(), 1);
+        let writes = &tui.terminal.writes;
+        assert_eq!(writes.matches(ROW_CLEAR).count(), 6, "{writes:?}");
+        assert!(!writes.contains("transcript row 0"), "{writes:?}");
+        assert_eq!(trimmed_viewport(&tui), numbered("transcript row", 60)[54..]);
+        tui.stop();
+    }
+
+    #[test]
+    fn repaints_only_the_viewport_when_the_height_changes_inside_a_multiplexer() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let mut tui = in_multiplexer(40, 10, numbered("Line", 20));
+            tui.terminal.writes.clear();
+
+            tui.resize(40, 7);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert_eq!(writes.matches(ROW_CLEAR).count(), 7, "{writes:?}");
+            assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
+            assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+            tui.stop();
+        });
+    }
+
+    /// A forced render drops every cached frame. That is not a width change to re-wrap.
+    #[test]
+    fn keeps_a_forced_render_inside_a_multiplexer_a_full_render() {
+        let mut tui = in_multiplexer(40, 6, numbered("transcript row", 20));
+        tui.terminal.writes.clear();
+
+        tui.render_and_flush();
+
+        assert_eq!(tui.full_redraws(), 2);
+        assert_eq!(tui.base().mux_viewport_repaints(), 0);
+        let writes = &tui.terminal.writes;
+        assert!(writes.contains("transcript row 0"), "{writes:?}");
+        assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+        tui.stop();
+    }
+
+    /// Native Windows keeps its scrollback on a resize as a multiplexer does (senpi#9402); every
+    /// other terminal gets the screen and the scrollback rewritten once.
+    #[test]
+    fn a_resize_outside_a_multiplexer_rewrites_the_scrollback_except_on_windows() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let clears = usize::from(!cfg!(windows));
+            for (columns, rows) in [(50, 6), (40, 8)] {
+                let (mut tui, _lines) = with_lines(40, 6, &["alpha", "beta", "gamma"]);
+                tui.start();
+                tui.terminal.writes.clear();
+
+                tui.resize(columns, rows);
+
+                let writes = &tui.terminal.writes;
+                assert_eq!(writes.matches(SCREEN_CLEAR).count(), clears, "{writes:?}");
+                assert_eq!(
+                    writes.matches(SCROLLBACK_CLEAR).count(),
+                    clears,
+                    "{writes:?}"
+                );
+                assert_eq!(trimmed_viewport(&tui)[..3], ["alpha", "beta", "gamma"]);
+                tui.stop();
+            }
+        });
     }
 
     // ---------- tui-render.test.ts: TUI content shrinkage ----------
@@ -3889,6 +4025,31 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn accelerates_the_viewport_during_a_fast_wheel_gesture_in_auto_mode() {
+        let mut alt = Alt::new(20, 4);
+        let view = scroll_view(
+            text(&numbered(50)),
+            ScrollViewFollow::None,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui.set_layout_root(Some(view.clone()));
+        alt.tui.set_wheel_scroll_auto();
+        alt.start();
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 100, &mut alt.terminal);
+        assert_eq!(view.borrow().scroll_top(), 1);
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 120, &mut alt.terminal);
+        // Only a macOS session over SSH pins wheel steps to one line; anywhere else it accelerates.
+        let pinned = cfg!(target_os = "macos")
+            && ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some());
+        assert_eq!(view.borrow().scroll_top(), if pinned { 2 } else { 6 });
+    }
+
+    #[test]
     fn routes_wheel_input_to_the_scroll_view_under_the_pointer() {
         let mut alt = Alt::new(20, 4);
         let left = scroll_view(
@@ -5660,4 +5821,250 @@ mod alt_screen_controls {
         assert!(alt.tui.viewport_top() < top_before);
         assert!(shows(&alt, "↑ ↓"));
     }
+}
+
+struct StagedSharedLines {
+    lines: Rc<RefCell<Vec<String>>>,
+    renders: Rc<RefCell<usize>>,
+}
+
+impl Component for StagedSharedLines {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        *self.renders.borrow_mut() += 1;
+        self.lines.borrow().clone()
+    }
+}
+
+/// Two regular-mode screens showing the same history and dock: `staged` is told only the dock
+/// changed, `full` renders everything, and every update must leave both identical.
+struct StagedPair {
+    history: Vec<String>,
+    staged: TuiMainScreen,
+    staged_lines: Rc<RefCell<Vec<String>>>,
+    staged_renders: Rc<RefCell<usize>>,
+    staged_term: RecordingTerminal,
+    full: TuiMainScreen,
+    full_lines: Rc<RefCell<Vec<String>>>,
+    full_term: RecordingTerminal,
+}
+
+impl StagedPair {
+    fn new(dock: &[String]) -> Self {
+        let history: Vec<String> = (0..300).map(|i| format!("history line {i}")).collect();
+        let frame: Vec<String> = history.iter().chain(dock).cloned().collect();
+        let screen_with = |lines: &Rc<RefCell<Vec<String>>>, renders: &Rc<RefCell<usize>>| {
+            let mut screen = TuiMainScreen::new();
+            screen.base.set_mux_detector(Box::new(|| false));
+            screen
+                .base
+                .add_child(Rc::new(RefCell::new(StagedSharedLines {
+                    lines: Rc::clone(lines),
+                    renders: Rc::clone(renders),
+                })));
+            screen.base.set_clear_on_shrink(false);
+            screen
+        };
+        let terminal = || RecordingTerminal {
+            columns: 80,
+            rows: 24,
+            out: String::new(),
+        };
+        let staged_lines = Rc::new(RefCell::new(frame.clone()));
+        let staged_renders = Rc::new(RefCell::new(0));
+        let full_lines = Rc::new(RefCell::new(frame));
+        let mut pair = Self {
+            history,
+            staged: screen_with(&staged_lines, &staged_renders),
+            staged_lines,
+            staged_renders,
+            staged_term: terminal(),
+            full: screen_with(&full_lines, &Rc::new(RefCell::new(0))),
+            full_lines,
+            full_term: terminal(),
+        };
+        pair.render();
+        pair
+    }
+
+    fn render(&mut self) {
+        self.staged.base.do_render(&mut self.staged_term);
+        self.full.base.do_render(&mut self.full_term);
+    }
+
+    /// Returns whether the staged screen had to re-render the history.
+    fn update(&mut self, tail: Vec<String>) -> bool {
+        let frame: Vec<String> = self.history.iter().chain(&tail).cloned().collect();
+        *self.staged_lines.borrow_mut() = frame.clone();
+        *self.full_lines.borrow_mut() = frame;
+        let renders_before = *self.staged_renders.borrow();
+        self.staged_term.out.clear();
+        self.full_term.out.clear();
+        self.staged
+            .base
+            .stage_raw_tail_update(self.history.len(), tail.clone());
+        self.render();
+
+        assert_eq!(
+            self.staged_term.out, self.full_term.out,
+            "dock {tail:?}: staged tail bytes differ from a full render"
+        );
+        assert_eq!(
+            self.staged.base.state.borrow().previous_lines(),
+            self.full.base.state.borrow().previous_lines()
+        );
+        assert_eq!(
+            self.staged.base.previous_lines_utf16_bytes(),
+            self.full.base.previous_lines_utf16_bytes()
+        );
+        *self.staged_renders.borrow() != renders_before
+    }
+}
+
+fn dock_rows(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|row| (*row).to_owned()).collect()
+}
+
+fn model_dock(selected: usize, rows: usize) -> Vec<String> {
+    (0..rows)
+        .map(|i| format!("{} model-{i}", if i == selected { ">" } else { " " }))
+        .collect()
+}
+
+#[test]
+fn staged_dock_tail_matches_a_full_render_without_rerendering_history() {
+    let mut pair = StagedPair::new(&model_dock(0, 6));
+
+    for (selected, rows) in [(1, 6), (2, 6), (0, 4), (3, 4)] {
+        let generation = pair.staged.base.lines_generation();
+        assert!(
+            !pair.update(model_dock(selected, rows)),
+            "selected {selected}, {rows} dock rows: the history was re-rendered"
+        );
+        assert_ne!(pair.staged.base.lines_generation(), generation);
+    }
+}
+
+#[test]
+fn staged_dock_tail_passes_over_unchanged_rows_between_changes() {
+    let mut pair = StagedPair::new(&model_dock(0, 6));
+
+    assert!(!pair.update(model_dock(4, 6)));
+
+    assert!(pair.staged_term.out.contains("> model-4"));
+    assert!(!pair.staged_term.out.contains("model-2"));
+}
+
+#[test]
+fn staged_dock_tail_drops_removed_blank_rows_from_the_committed_frame() {
+    let mut pair = StagedPair::new(&dock_rows(&["> a", "  b", "", ""]));
+
+    // Only rows past the new end changed, which the staged path leaves to the full render.
+    assert!(pair.update(dock_rows(&["> a", "  b"])));
+
+    assert_eq!(
+        pair.staged.base.state.borrow().previous_lines().len(),
+        pair.history.len() + 2
+    );
+    assert!(!pair.update(dock_rows(&["  a", "> b"])));
+}
+
+#[test]
+fn staged_dock_tail_treats_a_removed_empty_row_as_a_change() {
+    let mut pair = StagedPair::new(&dock_rows(&["> a", ""]));
+    // Committed rows are normally blank but not empty once normalized; make this one empty.
+    let last = pair.history.len() + 1;
+    pair.staged
+        .base
+        .state
+        .borrow_mut()
+        .replace_previous_line(last, String::new());
+    let renders_before = *pair.staged_renders.borrow();
+    let tail = dock_rows(&["> a"]);
+    *pair.staged_lines.borrow_mut() = pair.history.iter().chain(&tail).cloned().collect();
+    pair.staged
+        .base
+        .stage_raw_tail_update(pair.history.len(), tail);
+
+    pair.staged.base.do_render(&mut pair.staged_term);
+
+    assert_ne!(
+        *pair.staged_renders.borrow(),
+        renders_before,
+        "the staged path kept the removed row instead of handing it to the full render"
+    );
+}
+
+#[test]
+fn staged_dock_shrink_tracks_the_scroll_caused_by_erasing_rows_below_the_viewport() {
+    let mut pair = StagedPair::new(&model_dock(0, 6));
+    let bottom_top = pair.history.len() + 6 - 24;
+    assert_eq!(
+        pair.staged.base.state.borrow().previous_viewport_top,
+        bottom_top
+    );
+    // Leave the last two committed rows below the viewport.
+    pair.staged.base.state.borrow_mut().previous_viewport_top = bottom_top - 2;
+    pair.full.base.state.borrow_mut().previous_viewport_top = bottom_top - 2;
+
+    assert!(!pair.update(model_dock(1, 4)));
+
+    assert_eq!(
+        pair.staged.base.state.borrow().previous_viewport_top,
+        bottom_top
+    );
+}
+
+#[test]
+fn staged_dock_tail_moves_only_the_cursor_when_the_marker_moves() {
+    use maho_tui::tui::CURSOR_MARKER;
+    let dock = |before: &str, after: &str| vec![format!("> {before}{CURSOR_MARKER}{after}")];
+    let mut pair = StagedPair::new(&dock("ab", "cd"));
+
+    assert!(!pair.update(dock("a", "bcd")));
+
+    assert!(!pair.staged_term.out.is_empty());
+    assert!(!pair.staged_term.out.contains("bcd"));
+}
+
+#[test]
+fn staged_dock_tail_truncates_an_over_wide_row_like_a_full_render() {
+    let home = tempfile::tempdir().expect("temp home");
+    let home_path = home.path().to_string_lossy().into_owned();
+    maho_tui::process_env::with_overrides(
+        &[
+            ("HOME", Some(home_path.as_str())),
+            ("PI_TUI_STRICT_RENDER", None),
+        ],
+        || {
+            let mut pair = StagedPair::new(&dock_rows(&["> short"]));
+
+            assert!(!pair.update(vec!["y".repeat(100)]));
+
+            assert!(pair.staged_term.out.contains(&"y".repeat(80)));
+            assert!(!pair.staged_term.out.contains(&"y".repeat(81)));
+        },
+    );
+}
+
+#[test]
+fn staged_dock_tail_repaints_history_left_by_a_closed_overlay() {
+    let mut pair = StagedPair::new(&model_dock(0, 6));
+    pair.staged
+        .base
+        .show_overlay(Rc::new(RefCell::new(TabStatusOverlay)), None);
+    pair.full
+        .base
+        .show_overlay(Rc::new(RefCell::new(TabStatusOverlay)), None);
+    pair.render();
+    assert!(
+        !pair.staged.base.state.borrow().previous_lines()[..pair.history.len()]
+            .iter()
+            .all(|line| line.contains("history line")),
+        "the overlay must cover a history row for this case"
+    );
+    pair.staged.base.hide_overlay();
+    pair.full.base.hide_overlay();
+
+    assert!(pair.update(model_dock(1, 6)));
+    assert!(!pair.update(model_dock(2, 6)));
 }

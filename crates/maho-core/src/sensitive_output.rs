@@ -71,7 +71,7 @@ pub fn redact_sensitive_token_values(text: &str, replacement: &str) -> String {
 /// truncating it (senpi#6337): a resolved reference value or a credential shape is replaced, then an authorization
 /// header or credential query parameter keeps its name with the value replaced. Truncating first could leave a prefix
 /// of a value that no longer matches. Upstream's fourth caller, `moved-path-guard/guard-log.ts`, has no Rust
-/// counterpart: `maho-ext-moved-path-guard` carries only `tool_classes.rs`.
+/// counterpart: `maho-ext-moved-path-guard` writes no diagnostic log.
 pub fn redact_log_text(text: &str) -> String {
     log_credential_text()
         .replace_all(

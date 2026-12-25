@@ -19,6 +19,11 @@ fn visual_engineering_prioritizes_fable_opus_then_kimi_k3_1_pro_and_kimi_k3() {
             ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                "claude-opus-5-6",
+                Some("max")
+            ),
+            entry(
+                &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-opus-5-5",
                 Some("max")
             ),
@@ -124,39 +129,18 @@ fn unspecified_low_uses_the_selected_eleven_rung_chain() {
     );
 }
 #[test]
-fn high_artistry_and_writing_follow_selected_chains() {
+fn unspecified_high_tries_opus_and_glm_before_kimi_k3_1_pro_and_k3() {
     let providers = &["anthropic", "anthropic-api", "github-copilot", "opencode"];
     let kimi = &["kimi-for-coding", "moonshotai", "opencode-go"];
     let kimi_k3 = entry(&["opencode"], "kimi-k3", Some("max"));
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["unspecified-high"].fallback_chain,
         vec![
+            entry(providers, "claude-opus-5-6", Some("medium")),
             entry(providers, "claude-opus-5-5", Some("medium")),
             entry(&["zai-coding-plan", "opencode-go"], "glm-5.3", Some("max")),
             entry(kimi, "kimi-k3.1-pro", Some("max")),
             kimi_k3.clone()
-        ]
-    );
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["artistry"].fallback_chain,
-        vec![
-            entry(providers, "claude-fable-5-2", Some("max")),
-            entry(providers, "claude-fable-5-1", Some("max")),
-            entry(providers, "claude-opus-5-5", Some("max")),
-            entry(kimi, "kimi-k3.1-pro", Some("max")),
-            kimi_k3.clone()
-        ]
-    );
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain,
-        vec![
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
-            entry(providers, "claude-opus-5-5", Some("low")),
-            entry(providers, "claude-opus-4-6", Some("max"))
         ]
     );
 }

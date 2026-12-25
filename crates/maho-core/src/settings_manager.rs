@@ -22,6 +22,9 @@ use crate::settings_overrides::without_override;
 use crate::text::strip_bom;
 
 pub const DEFAULT_STREAM_START_TIMEOUT_MS: u64 = 300_000;
+/// Total provider attempt time one turn may spend on failed attempts of one model at one thinking
+/// level before trying the fallback chain (senpi#9420).
+pub const DEFAULT_MAX_SAME_MODEL_WAIT_MS: f64 = 300_000.0;
 /// Total cap on a provider stream that keeps receiving transport activity (keep-alives) without an
 /// answer, after which the retry watchdog aborts it anyway (senpi#7313).
 pub const DEFAULT_STREAM_KEEP_ALIVE_TIMEOUT_MS: u64 = 900_000;
@@ -1623,6 +1626,19 @@ impl SettingsManager {
         self.settings.get(key).and_then(Value::as_bool)
     }
 
+    /// senpi `getTipsEnabled`: startup and working tips are on unless `tips` is explicitly false.
+    pub fn get_tips_enabled(&self) -> bool {
+        self.get_bool("tips").unwrap_or(true)
+    }
+
+    /// senpi `setTipsEnabled`: persist the global `tips` flag without touching `tipsHistory`.
+    pub fn set_tips_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.set(
+            SettingsScope::Global,
+            &Settings::from_iter([("tips".to_owned(), Value::Bool(enabled))]),
+        )
+    }
+
     /// senpi `getDisabledBuiltinExtensions`: builtin extension ids to skip loading.
     pub fn get_disabled_builtin_extensions(&self) -> Vec<String> {
         string_list(self.settings.get("disabledBuiltinExtensions")).unwrap_or_default()
@@ -2121,6 +2137,24 @@ impl SettingsManager {
         )
     }
 
+    /// senpi `getRetryFallbackSettings()`: chains in the session-only override layer
+    /// (`applyRetryFallbackProfile`, `set_retry_fallback`, or an SDK `applyOverrides` call) are the session's
+    /// whole policy (senpi#4673, senpi#6175). Only a chains object counts: senpi also counts `null` or any
+    /// other value, which supplies no chain and would leave the session with none.
+    pub fn get_retry_fallback_settings(
+        &self,
+    ) -> crate::retry_fallback::settings::ResolvedRetryFallbackSettings {
+        let session_policy = self
+            .overrides
+            .get("retry")
+            .and_then(|retry| retry.get("fallbackChains"))
+            .is_some_and(Value::is_object);
+        crate::retry_fallback::settings::resolve_retry_fallback_settings_with_policy(
+            self.get_value("retry"),
+            session_policy,
+        )
+    }
+
     /// `getRetrySettings`. The `maxRetries` default is derived from the shipped profile so the one
     /// `retry.maxRetries` key means the same budget on every consumer.
     pub fn get_retry_settings(&self) -> maho_ai::utils::retry::RetryPolicy {
@@ -2146,6 +2180,26 @@ impl SettingsManager {
             ),
             random: None,
         }
+    }
+
+    /// senpi `isRetryMaxAgentDelayMsConfigured`: whether the user set `retry.maxAgentDelayMs`
+    /// themselves; the default must not shorten a wait the server named (senpi#9495). A null or
+    /// unusable value sets no cap, so the default stays the default.
+    pub fn is_retry_max_agent_delay_ms_configured(&self) -> bool {
+        self.get_value("retry")
+            .and_then(|retry| retry.get("maxAgentDelayMs"))
+            .and_then(Value::as_u64)
+            .is_some()
+    }
+
+    /// senpi `getSameModelRetryBudgetMs` (senpi#9420): `retry.maxSameModelWaitMs`, a finite
+    /// non-negative number, or the 5-minute default. `0` disables the budget.
+    pub fn get_same_model_retry_budget_ms(&self) -> f64 {
+        self.get_value("retry")
+            .and_then(|retry| retry.get("maxSameModelWaitMs"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(DEFAULT_MAX_SAME_MODEL_WAIT_MS)
     }
 
     /// `getProviderRetrySettings`.
@@ -3521,6 +3575,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_chains_object_override_is_a_session_fallback_policy() {
+        let shipped = crate::retry_fallback::settings::default_fallback_chains();
+        assert!(!shipped.is_empty());
+        for (chains, session_policy) in [
+            (r#"{"a/b":["c/d"]}"#, true),
+            ("{}", true),
+            ("null", false),
+            (r#"["c/d"]"#, false),
+            (r#""c/d""#, false),
+        ] {
+            let mut manager =
+                SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), true);
+            manager.apply_overrides(&settings(&format!(
+                r#"{{"retry":{{"fallbackChains":{chains}}}}}"#
+            )));
+            let resolved = manager.get_retry_fallback_settings();
+            assert_eq!(resolved.session_policy, session_policy, "{chains}");
+            if !session_policy {
+                assert_eq!(resolved.chains, shipped, "{chains}");
+            }
+        }
+    }
+
+    #[test]
     fn session_overrides_survive_reload_without_writing_storage() {
         let mut manager =
             SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), true);
@@ -3925,6 +4003,44 @@ mod tests {
         removal.insert("keep".to_owned(), Value::Null);
         manager.set(SettingsScope::Global, &removal).expect("set");
         assert_eq!(manager.get_string("keep"), None);
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn tips_enabled_defaults_true_and_persists_without_resetting_tips_history() {
+        reset_self_write_tracker_for_tests();
+        let mut defaults =
+            SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), false);
+        assert!(defaults.get_tips_enabled());
+        defaults.set_tips_enabled(false).expect("disable tips");
+        assert!(!defaults.get_tips_enabled());
+        defaults.set_tips_enabled(true).expect("enable tips");
+        assert!(defaults.get_tips_enabled());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        std::fs::write(format!("{agent}/settings.json"), "{}\n").expect("settings");
+        std::fs::write(
+            format!("{agent}/state.json"),
+            r#"{"tipsHistory":{"welcome-tip":1700000000000}}"#,
+        )
+        .expect("state");
+
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        assert!(manager.get_tips_enabled());
+        for enabled in [false, true] {
+            manager.set_tips_enabled(enabled).expect("set tips");
+            assert_eq!(manager.get_tips_enabled(), enabled);
+            let reopened = SettingsManager::create(&agent, &agent, &agent, true);
+            assert_eq!(reopened.get_tips_enabled(), enabled);
+            assert_eq!(
+                reopened.get_value("tipsHistory"),
+                Some(&json!({"welcome-tip": 1_700_000_000_000u64})),
+                "the tips visibility write does not reset tipsHistory"
+            );
+        }
         reset_self_write_tracker_for_tests();
     }
 
@@ -4660,5 +4776,45 @@ mod tests {
             !agent_dir.join("state.json").exists(),
             "config key must not be routed to the state store"
         );
+    }
+    #[test]
+    fn same_model_wait_budget_and_configured_agent_delay_follow_retry_settings() {
+        let empty = SettingsManager::in_memory(Settings::new(), false);
+        assert_eq!(
+            empty.get_same_model_retry_budget_ms(),
+            DEFAULT_MAX_SAME_MODEL_WAIT_MS
+        );
+        assert!(!empty.is_retry_max_agent_delay_ms_configured());
+
+        let disabled =
+            SettingsManager::in_memory(settings(r#"{"retry":{"maxSameModelWaitMs":0}}"#), false);
+        assert_eq!(disabled.get_same_model_retry_budget_ms(), 0.0);
+        assert!(!disabled.is_retry_max_agent_delay_ms_configured());
+
+        let configured = SettingsManager::in_memory(
+            settings(r#"{"retry":{"maxSameModelWaitMs":120000,"maxAgentDelayMs":5000}}"#),
+            false,
+        );
+        assert_eq!(configured.get_same_model_retry_budget_ms(), 120_000.0);
+        assert!(configured.is_retry_max_agent_delay_ms_configured());
+
+        for invalid in [r#"-1"#, r#""60000""#, r#"null"#, r#"true"#] {
+            let manager = SettingsManager::in_memory(
+                settings(&format!(
+                    r#"{{"retry":{{"maxSameModelWaitMs":{invalid},"maxAgentDelayMs":{invalid}}}}}"#
+                )),
+                false,
+            );
+            // senpi checks `!== undefined`, which turns its default into a cap nobody set.
+            assert!(
+                !manager.is_retry_max_agent_delay_ms_configured(),
+                "invalid maxAgentDelayMs {invalid} sets no cap"
+            );
+            assert_eq!(
+                manager.get_same_model_retry_budget_ms(),
+                DEFAULT_MAX_SAME_MODEL_WAIT_MS,
+                "invalid maxSameModelWaitMs {invalid} falls back to the default"
+            );
+        }
     }
 }

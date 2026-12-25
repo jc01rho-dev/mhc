@@ -116,11 +116,17 @@ pub fn tui_keybindings() -> KeybindingDefinitions {
         ),
         (
             "tui.editor.deleteCharBackward",
-            def("backspace", "Delete character backward"),
+            def(
+                ["backspace", "shift+backspace"],
+                "Delete character backward",
+            ),
         ),
         (
             "tui.editor.deleteCharForward",
-            def(["delete", "ctrl+d"], "Delete character forward"),
+            def(
+                ["delete", "shift+delete", "ctrl+d"],
+                "Delete character forward",
+            ),
         ),
         (
             "tui.editor.deleteWordBackward",

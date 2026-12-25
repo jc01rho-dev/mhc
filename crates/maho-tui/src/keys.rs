@@ -1204,6 +1204,13 @@ impl AsciiLowerU16 for u16 {
 
 const KITTY_PRINTABLE_ALLOWED_MODIFIERS: i64 = SHIFT | LOCK_MASK;
 
+const KITTY_FUNCTIONAL_PUA_START: i64 = 57344;
+const KITTY_FUNCTIONAL_PUA_END: i64 = 63743;
+
+fn is_control_codepoint(codepoint: i64) -> bool {
+    codepoint < 32 || codepoint == 0x7f || (0x80..=0x9f).contains(&codepoint)
+}
+
 /// Decode a Kitty CSI-u sequence into a printable character (plain or Shift-modified keys only).
 pub fn decode_kitty_printable(data: &str) -> Option<String> {
     let m = KITTY_CSI_U_REGEX.captures(data)?;
@@ -1228,7 +1235,12 @@ pub fn decode_kitty_printable(data: &str) -> Option<String> {
         effective = shifted;
     }
     effective = normalize_kitty_functional_codepoint(effective);
-    if effective < 32 {
+    // Drop control characters (C0, DEL, C1) or invalid codepoints.
+    if is_control_codepoint(effective) {
+        return None;
+    }
+    // Drop unmapped Kitty functional keys (F13-F35, media keys, ...).
+    if (KITTY_FUNCTIONAL_PUA_START..=KITTY_FUNCTIONAL_PUA_END).contains(&effective) {
         return None;
     }
     from_code_point(effective)
@@ -1248,7 +1260,7 @@ fn decode_modify_other_keys_printable(data: &str) -> Option<String> {
     if (modifier & !SHIFT) != 0 {
         return None;
     }
-    if parsed.codepoint < 32 {
+    if is_control_codepoint(parsed.codepoint) {
         return None;
     }
     from_code_point(parsed.codepoint)

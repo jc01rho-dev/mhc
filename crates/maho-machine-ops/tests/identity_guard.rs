@@ -258,25 +258,38 @@ async fn hard_link_and_symlink_to_identity_file_are_refused_across_all_ops() {
             f.ops.files.stat(&StatRequest::new("hard.txt"), &ctx).await,
             "stat hard link",
         );
-        assert_identity_refused(
-            local_glob("hard.txt", &f.root, None, &CancellationToken::new()).await,
-            "direct local_glob hard link",
+        // SAFETY-DIVERGENCE: a search below a shared root leaves an identity entry out instead of refusing.
+        assert!(
+            local_glob("hard.txt", &f.root, None, &CancellationToken::new())
+                .await
+                .expect("local_glob hides hard link")
+                .entries
+                .is_empty()
         );
-        assert_identity_refused(
-            f.ops.files.glob(&GlobRequest::new("hard.txt"), &ctx).await,
-            "ops glob hard link",
-        );
-        assert_identity_refused(
-            f.ops.files.list(&ListRequest::new("."), &ctx).await,
-            "list containing hard link",
-        );
-        assert_identity_refused(
+        assert!(
             f.ops
                 .files
-                .grep(&GrepRequest::new(".", "PRIVATE"), &ctx)
-                .await,
-            "grep containing hard link",
+                .glob(&GlobRequest::new("hard.txt"), &ctx)
+                .await
+                .expect("ops glob hides hard link")
+                .entries
+                .is_empty()
         );
+        let listed = f
+            .ops
+            .files
+            .list(&ListRequest::new("."), &ctx)
+            .await
+            .expect("list hides hard link");
+        let list_names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(list_names, vec!["normal.txt"]);
+        let grepped = f
+            .ops
+            .files
+            .grep(&GrepRequest::new(".", "PRIVATE"), &ctx)
+            .await
+            .expect("grep hides hard link");
+        assert!(grepped.matches.is_empty());
         assert_identity_refused(
             f.ops.files.read(&ReadRequest::new("sym.txt"), &ctx).await,
             "read symlink to identity",
