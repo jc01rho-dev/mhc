@@ -3128,6 +3128,7 @@ mod tests {
                         },
                     )]),
                     timestamp: 0,
+                    prompt_cache_breakpoint: None,
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,

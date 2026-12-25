@@ -676,6 +676,9 @@ async fn run_extension_compaction_with_body(
                         stream_runner,
                         cwd: cwd.clone(),
                         session_id: session_id.clone(),
+                        // Pictures the provider refused stay out of the correction too.
+                        without_images,
+                        on_images_sent: None,
                     },
                     on_progress,
                 )
