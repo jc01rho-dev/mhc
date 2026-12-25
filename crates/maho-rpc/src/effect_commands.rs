@@ -618,22 +618,25 @@ fn defer_tracked_model(
                 aborted_by: None,
             });
         }
-    } else if !session.is_streaming() && !session.is_compacting() {
-        on_idle(waiting_id);
-    } else if !session.is_streaming()
-        && session.is_compacting()
-        && let Some(handle) = runtime
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-    {
-        // Compaction settling without an active streaming turn does not emit `AgentIdle` (senpi#3931):
-        // wait for the session's work to settle, then apply the held switch.
-        let wait_session = Arc::clone(session);
-        let wait_on_idle = Arc::clone(&on_idle);
-        handle.spawn(async move {
-            wait_session.wait_for_session_work().await;
-            wait_on_idle(waiting_id);
-        });
+    } else if !session.is_streaming() {
+        // Compaction is read once: it can end between two reads, and then neither branch would run.
+        if session.is_compacting() {
+            // Compaction settling without an active streaming turn does not emit `AgentIdle` (senpi#3931):
+            // wait for the session's work to settle, then apply the held switch.
+            if let Some(handle) = runtime
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                let wait_session = Arc::clone(session);
+                let wait_on_idle = Arc::clone(&on_idle);
+                handle.spawn(async move {
+                    wait_session.wait_for_session_work().await;
+                    wait_on_idle(waiting_id);
+                });
+            }
+        } else {
+            on_idle(waiting_id);
+        }
     }
     answer
 }
@@ -1666,6 +1669,58 @@ mod tests {
             1
         );
         forget("ec-tracked-compaction");
+    }
+
+    /// Compaction without a turn emits no `AgentIdle`, so a compaction that ends while the switch is being held
+    /// must still apply it.
+    #[tokio::test]
+    async fn defer_tracked_model_applies_when_compaction_ends_while_the_switch_is_held() {
+        let (fake, ctx) = context("ec-tracked-compaction-race");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let command = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-compaction-race","settingsRevision":"rev-1","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-compaction-race",
+                &command,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-1".into(),
+                }),
+            )
+            .await
+            .expect("begin e-compaction-race");
+        fake.compaction_ends_after_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = defer_tracked_model(
+            &ledger,
+            &ctx.session,
+            TrackedModelRequest {
+                id: Value::Null,
+                effect_id: "e-compaction-race".into(),
+                provider: "anthropic".into(),
+                model_id: "claude".into(),
+                expected_durable: durable,
+                session_id: None,
+            },
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-compaction-race", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held switch applied although compaction ended mid-check");
+        assert_eq!(settled.disposition.as_deref(), Some("applied"));
+        forget("ec-tracked-compaction-race");
     }
 
     #[tokio::test]

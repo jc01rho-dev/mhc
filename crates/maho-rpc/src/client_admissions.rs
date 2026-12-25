@@ -906,6 +906,8 @@ pub(crate) mod test_session {
         pub compacting: std::sync::atomic::AtomicBool,
         /// Released by a test when its scripted compaction settles.
         pub compaction_settled: tokio::sync::Notify,
+        /// When set, the next `is_compacting` answers true and compaction has ended by the read after it.
+        pub compaction_ends_after_next_read: std::sync::atomic::AtomicBool,
     }
 
     pub type AppendGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -941,6 +943,7 @@ pub(crate) mod test_session {
                 draining: false.into(),
                 compacting: false.into(),
                 compaction_settled: tokio::sync::Notify::new(),
+                compaction_ends_after_next_read: false.into(),
             }
         }
         pub fn custom(&self, custom_type: &str) -> Vec<Value> {
@@ -990,7 +993,9 @@ pub(crate) mod test_session {
             self.streaming.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn is_compacting(&self) -> bool {
-            self.compacting.load(std::sync::atomic::Ordering::SeqCst)
+            self.compaction_ends_after_next_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                || self.compacting.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn wait_for_session_work(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
