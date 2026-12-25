@@ -161,5 +161,6 @@ fn canonical(
         questions,
         wait_for_answer,
         timeout_ms: timeout_ms.unwrap_or(DEFAULT_ASK_USER_TIMEOUT_MS),
+        required: args.get("required").and_then(Value::as_bool) == Some(true),
     })
 }

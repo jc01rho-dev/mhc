@@ -2406,6 +2406,8 @@ pub struct QuestionRequest {
     pub questions: Vec<Question>,
     pub wait_for_answer: bool,
     pub timeout_ms: u64,
+    /// The question gates an action: without an answer that action is refused (senpi#2949).
+    pub required: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionStatus {
