@@ -114,6 +114,8 @@ fn a_sleeping_display_answers_before_the_control_hint() {
     let refused = hover(&mut session);
     assert_eq!(wire(&refused), ("ControlRequired", Some("display_asleep")));
     assert_eq!(next_call(&refused), None);
+    // A refused call stops the cell; the gates answer again in a new one.
+    session.reset_cell();
     let pinned = session
         .move_pointer(params(
             json!({"target":"101","x":10,"y":10,"delivery":"background"}),
@@ -179,6 +181,7 @@ fn a_failed_window_listing_is_answered_not_masked_as_an_unknown_target() {
     assert_eq!(wire(&refused), ("Internal", Some("windows_unsupported")));
     assert_eq!(next_call(&refused), None);
 
+    session.reset_cell();
     session
         .guard
         .stop(Some("hotkey"), &mut omo_computer_safety::NoHolds);
@@ -221,6 +224,12 @@ fn an_unservable_route_with_nothing_earlier_to_refuse_still_names_control_acquir
         Some("computer.control.acquire({ reason })")
     );
     session.control_grant(params(json!({"reason":"approved"})));
+    assert_eq!(
+        wire(&hover(&mut session)),
+        ("ControlRequired", Some("needs_observe")),
+        "the grant does not reopen a stopped cell"
+    );
+    session.reset_cell();
     let answer = session
         .move_pointer(params(json!({"target":"101","x":10,"y":10})))
         .expect("hover under a grant");
