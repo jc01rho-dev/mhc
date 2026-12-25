@@ -331,9 +331,11 @@ fn starts_network_url(text: &[char]) -> bool {
         && text.get(scheme + 3) != Some(&'/')
 }
 
-/// The command with every network URL token blanked. A quoted URL runs to its closing quote, an unquoted one
-/// to whitespace or a shell metacharacter; either ends at a comma that starts a local path and at a
+/// The command with every network URL token blanked. A quoted URL runs to a quote of either kind, an unquoted
+/// one to whitespace or a shell metacharacter; either ends at a comma that starts a local path and at a
 /// substitution, whose operand the shell reads even inside double quotes.
+// SAFETY-DIVERGENCE(senpi moved-path-guard/command-paths.ts): a quoted URL runs to the quote that closes the
+// whole string, blanking the code and paths after a URL in nested quotes; mhc stops at the first quote.
 fn without_network_urls(command: &str, windows: bool) -> String {
     let letters = command.chars().collect::<Vec<_>>();
     let mut out = String::new();
@@ -348,10 +350,8 @@ fn without_network_urls(command: &str, windows: bool) -> String {
             while end < letters.len() {
                 let next = letters[end];
                 let substitution = next == '$' && matches!(letters.get(end + 1), Some('(' | '{'));
-                let closed = match quote {
-                    Some(open) => next == open,
-                    None => ";|&<>()\"'`}".contains(next),
-                };
+                let closed =
+                    matches!(next, '"' | '\'') || (quote.is_none() && ";|&<>()`}".contains(next));
                 let local = next == ',' && anchor_length(&letters[end + 1..], windows).is_some();
                 if next.is_whitespace() || next == '`' || substitution || closed || local {
                     break;
