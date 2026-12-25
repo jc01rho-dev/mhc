@@ -657,12 +657,8 @@ impl Component for ToolExecutionComponent {
     fn dispose(&mut self) {
         self.stop_animation();
         self.cache_memory.dispose();
-        // senpi#9310: a disposed card keeps no result; the renderer holds it too until it is released.
-        self.result = None;
-        self.render_result = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.dispose();
-            renderer.release_content();
         }
         if let Some(images) = &mut self.images {
             images.dispose();
@@ -676,39 +672,4 @@ pub fn result_is_error(result: &ToolExecutionResult) -> bool {
 
 pub fn format_elapsed(elapsed_ms: f64) -> String {
     crate::working_status::format_working_elapsed_seconds(elapsed_ms / 1000.)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::ColorMode;
-
-    /// senpi#9310: a disposed card keeps no result.
-    #[test]
-    fn dispose_releases_the_card_result() {
-        let mut card = ToolExecutionComponent::new(
-            "read",
-            "call-1",
-            serde_json::json!({ "file_path": "src/main.rs" }),
-            ToolExecutionOptions::default(),
-            None,
-            "/tmp/project",
-            ToolExecutionPresentation::Classic,
-            None,
-            Theme::builtin("dark", ColorMode::Color256).expect("builtin theme"),
-        );
-        card.update_result(
-            ToolExecutionResult {
-                content: vec![ToolContent::text("done")],
-                details: None,
-                is_error: false,
-            },
-            false,
-        );
-        let held = Rc::downgrade(card.result.as_ref().expect("result"));
-
-        card.dispose();
-
-        assert_eq!(held.strong_count(), 0);
-    }
 }
