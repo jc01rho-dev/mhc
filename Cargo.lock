@@ -3500,6 +3500,7 @@ dependencies = [
  "indexmap",
  "jiff",
  "maho-chord",
+ "maho-support",
  "maho-test-support",
  "pretty_assertions",
  "prost",

@@ -23,6 +23,7 @@ prost-build = "=0.14.4"
 
 [dependencies]
 maho-chord = { path = "../maho-chord" }
+maho-support = { path = "../maho-support" }
 anyhow = "=1.0.104"
 async-trait = "=0.1.92"
 base64 = "=0.22.1"

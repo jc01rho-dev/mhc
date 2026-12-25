@@ -67,7 +67,7 @@ fn selection_index(answer: &str, len: usize) -> Option<usize> {
 /// The stored credentials, empty when there is no file. A file that cannot be read or parsed is an
 /// error: taken for an empty one, the next save would replace it.
 fn load_auth(path: &std::path::Path) -> anyhow::Result<Map<String, Value>> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match maho_support::read_text(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(error) => anyhow::bail!("Could not read {}: {error}", path.display()),
@@ -323,8 +323,20 @@ mod tests {
             std::fs::write(&path, damaged).expect("write");
             load_auth(&path).expect_err("damaged");
         }
-        std::fs::write(&path, "{\"a\":1}").expect("write");
-        assert_eq!(load_auth(&path).expect("read").len(), 1);
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            let units = "{\"a\":1}".encode_utf16().flat_map(unit);
+            mark.into_iter().chain(units).collect()
+        };
+        for text in [
+            b"{\"a\":1}".to_vec(),
+            b"\xef\xbb\xbf{\"a\":1}".to_vec(),
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            std::fs::write(&path, &text).expect("write");
+            let auth = load_auth(&path).expect("read");
+            assert_eq!(auth.get("a"), Some(&Value::from(1)), "{text:?}");
+        }
     }
 
     #[test]
