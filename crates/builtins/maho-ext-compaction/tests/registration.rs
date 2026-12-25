@@ -1742,6 +1742,7 @@ fn idle_session(model: Model, actions: Arc<PolicyActions>) -> (ExtensionApi, Ext
 }
 
 /// An append-only session on a 1M window whose provider answers one summary request with a valid chunk.
+#[cfg(test)]
 struct AppendOnlyIdle {
     api: ExtensionApi,
     ctx: ExtensionContext,
@@ -1750,6 +1751,7 @@ struct AppendOnlyIdle {
     requests: tokio::sync::mpsc::UnboundedReceiver<()>,
     applied: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
+#[cfg(test)]
 impl AppendOnlyIdle {
     /// The session right after a response ended a turn, so its provider cache is warm.
     async fn after_a_turn(api_name: &str, tokens: u64) -> Self {
@@ -1836,10 +1838,12 @@ impl AppendOnlyIdle {
     }
 }
 /// Nothing arrives for `seconds` of virtual time.
+#[cfg(test)]
 async fn stays_silent(events: &mut tokio::sync::mpsc::UnboundedReceiver<()>, seconds: u64) {
     let event = tokio::time::timeout(std::time::Duration::from_secs(seconds), events.recv()).await;
     assert!(event.is_err(), "unexpected event: {event:?}");
 }
+#[cfg(test)]
 async fn arrives(events: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await;
     assert!(matches!(event, Ok(Some(()))), "missing event: {event:?}");
