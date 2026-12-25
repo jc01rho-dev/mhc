@@ -1610,12 +1610,17 @@ impl Terminal for ProcessTerminal {
     }
 
     fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
-        let pane = crate::process_env::var("TMUX_PANE")?;
+        // `TMUX` names the server. With only an inherited `TMUX_PANE`, tmux would ask whatever server
+        // owns the default socket about a pane that is not this one.
+        if process_env::var("TMUX").is_none_or(|server| server.is_empty()) {
+            return None;
+        }
+        let pane = process_env::var("TMUX_PANE")?;
         let valid = pane
             .strip_prefix('%')
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
         valid
-            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane))
+            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane, self.tmux_exec_file.as_ref()))
             .flatten()
     }
 
@@ -1624,24 +1629,32 @@ impl Terminal for ProcessTerminal {
         if self.clear_progress_interval() {
             output.push_str(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
         }
-        if self.paste_active {
+        // senpi runs this once, from the process `exit` event. Here `stop` or a second call can follow,
+        // and another `CSI < u` would pop a keyboard mode the parent program pushed.
+        if std::mem::take(&mut self.paste_active) {
             output.push_str("\x1b[?2004l");
         }
-        if self.keyboard_protocol_pushed {
+        if std::mem::take(&mut self.keyboard_protocol_pushed) {
             output.push_str("\x1b[<u");
+            self.kitty_protocol_active = false;
+            set_kitty_protocol_active(false);
         }
-        if self.modify_other_keys_active {
+        if std::mem::take(&mut self.modify_other_keys_active) {
             output.push_str("\x1b[>4;0m");
         }
         output.push_str(after);
-        // Neither the stdout guard nor queued stream writes can deliver an exit handler's output reliably.
-        if let Some(raw) = &self.raw_stdout_write {
-            raw(&output);
-        } else {
-            self.io.write(&output);
+        if !output.is_empty() {
+            // Neither the stdout guard nor queued stream writes can deliver an exit handler's output reliably.
+            if let Some(raw) = &self.raw_stdout_write {
+                raw(&output);
+            } else {
+                self.io.write(&output);
+            }
         }
-        if let Some(was_raw) = self.was_raw {
-            let _ = self.io.set_raw_mode(was_raw);
+        if let Some(was_raw) = self.was_raw
+            && self.io.set_raw_mode(was_raw).is_ok()
+        {
+            self.was_raw = None;
         }
     }
 

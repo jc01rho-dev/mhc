@@ -1188,6 +1188,81 @@ fn restore_on_exit_flushes_protocol_cleanup_before_leaving_and_restores_raw_mode
 }
 
 #[test]
+fn restore_on_exit_releases_each_mode_once_when_repeated_or_followed_by_stop() {
+    // A Kitty reply leaves only the pushed keyboard mode; a bare DA1 reply adds modifyOtherKeys.
+    for (reply, released) in [
+        ("\x1b[?7u", "\x1b[?2004l\x1b[<u"),
+        ("\x1b[?62;4;52c", "\x1b[?2004l\x1b[<u\x1b[>4;0m"),
+    ] {
+        with_env(&[], || {
+            let writes: Writes = Rc::default();
+            let raw_calls: Rc<RefCell<Vec<bool>>> = Rc::default();
+            let raw_calls_for_io = Rc::clone(&raw_calls);
+            let mut io = ScriptedIo::new(&writes);
+            io.raw_mode = Some(Box::new(move |raw| {
+                raw_calls_for_io.borrow_mut().push(raw);
+                Ok(())
+            }));
+            let clock = Arc::new(ManualClock::default());
+            let mut terminal = terminal_with(io, &clock, None);
+            terminal.start(Box::new(|_| {}), Box::new(|| {}));
+            terminal.feed(reply);
+            writes.borrow_mut().clear();
+            raw_calls.borrow_mut().clear();
+
+            terminal.restore_on_exit("", "");
+            assert_eq!(writes.borrow().join(""), released);
+            assert!(!terminal.kitty_protocol_active());
+            writes.borrow_mut().clear();
+
+            terminal.restore_on_exit("", "");
+            assert!(writes.borrow().is_empty(), "{:?}", writes.borrow());
+
+            // `stop` always turns bracketed paste off; the keyboard modes are already released.
+            terminal.stop().expect("stop");
+            assert_eq!(writes.borrow().join(""), "\x1b[?2004l");
+            assert_eq!(*raw_calls.borrow(), vec![false]);
+        });
+    }
+}
+
+#[test]
+fn tmux_reflow_asks_tmux_only_inside_a_tmux_session() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let exec: TmuxExecFile = Arc::new(move |_file: &str, args: &[String]| {
+        assert!(args.iter().any(|arg| arg == "%3"), "{args:?}");
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok("60 4 1\nfourth\neditor\n".to_string())
+    });
+    let clock = Arc::new(ManualClock::default());
+    let mut terminal = terminal_with(ScriptedIo::new(&Rc::default()), &clock, Some(exec));
+    // GNU screen or zellij can inherit the pane id of a tmux session that is not this one.
+    for server in [None, Some("")] {
+        let reflow = with_env(&[("TMUX", server), ("TMUX_PANE", Some("%3"))], || {
+            terminal.query_tmux_reflow()
+        });
+        assert_eq!(reflow, None, "TMUX={server:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let inside = [
+        ("TMUX", Some("/tmp/tmux-1000/default,1,0")),
+        ("TMUX_PANE", Some("%3")),
+    ];
+    assert_eq!(
+        with_env(&inside, || terminal.query_tmux_reflow()),
+        Some(crate::tmux_reflow::TmuxReflow {
+            width: 60,
+            height: 4,
+            cursor_row: 1,
+            rows: vec!["fourth".to_string(), "editor".to_string()],
+        })
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn swallows_a_stdin_eio_reported_with_nodes_string_code_while_running() {
     with_env(&[("PI_TUI_KEYBOARD_PROTOCOL", Some("0"))], || {
         let clock = Arc::new(ManualClock::default());

@@ -197,11 +197,21 @@ fn tmux_placeholder_images_require_rgb_and_an_allowing_regular_screen() {
         })
     };
 
+    // Detection reports the pane's cell size instead of writing the process-wide value; only the
+    // caller applies it.
+    let before = get_cell_dimensions();
     let enabled = detected(true, true);
     assert_eq!(enabled.images, Some(ImageProtocol::Kitty));
     assert_eq!(enabled.tmux_passthrough, Some(true));
     assert_eq!(enabled.kitty_unicode_placeholders, Some(true));
-    assert_eq!(enabled.cell_dimensions, None);
+    assert_eq!(
+        enabled.cell_dimensions,
+        Some(CellDimensions {
+            width_px: 9,
+            height_px: 18,
+        })
+    );
+    assert_eq!(get_cell_dimensions(), before);
 
     let quantized = detected(true, false);
     assert_eq!(quantized.images, None);
@@ -257,4 +267,94 @@ fn virtual_kitty_placements_are_not_treated_as_deletable_image_rows() {
         vec![77]
     );
     assert_eq!(crate::image_stub::extract_kitty_image_rows(regular_line), 2);
+}
+
+fn passthrough_caps() -> TerminalCapabilities {
+    TerminalCapabilities {
+        images: Some(ImageProtocol::Kitty),
+        true_color: true,
+        hyperlinks: false,
+        tmux_passthrough: true,
+        kitty_unicode_placeholders: false,
+        image_probe: None,
+    }
+}
+
+#[test]
+fn deleting_every_kitty_placement_wraps_the_command_for_tmux_passthrough() {
+    let direct = TerminalCapabilities {
+        tmux_passthrough: false,
+        ..passthrough_caps()
+    };
+    let bare = with_capabilities(direct, delete_all_kitty_placements);
+    let wrapped = with_capabilities(passthrough_caps(), delete_all_kitty_placements);
+    assert_eq!(bare, "\x1b_Ga=d,d=a,q=2\x1b\\");
+    assert_eq!(wrapped, wrap_tmux_passthrough(&bare));
+}
+
+#[test]
+fn a_multi_chunk_kitty_transfer_wrapped_for_tmux_ends_at_its_last_chunk() {
+    let first = "\x1bPtmux;\x1b\x1b_Ga=T,f=100,q=2,C=1,r=2,c=4,i=69691,m=1;AAAA\x1b\x1b\\\x1b\\";
+    let second = "\x1bPtmux;\x1b\x1b_Gm=0;BBBB\x1b\x1b\\\x1b\\";
+    let line = format!("ab{first}{second}cd");
+    let transfer = get_kitty_transmission(&line).expect("wrapped transfer");
+    assert!(transfer.wrapped);
+    assert_eq!(transfer.start, 2);
+    assert_eq!(
+        transfer.end,
+        2 + first.len() + second.len(),
+        "the transfer stops at the last chunk, before the trailing text"
+    );
+    assert_eq!(transfer.controls, "a=T,f=100,q=2,C=1,r=2,c=4,i=69691,m=1");
+}
+
+#[test]
+fn a_multi_chunk_kitty_placement_wrapped_for_tmux_keeps_its_wrapped_sequence() {
+    register_kitty_image_metadata(KittyImageMetadata {
+        image_id: 69692,
+        columns: 4,
+        rows: 2,
+        width_px: 36,
+        height_px: 36,
+    });
+    let first = "\x1bPtmux;\x1b\x1b_Ga=T,f=100,q=2,C=1,r=2,c=4,i=69692,m=1;AAAA\x1b\x1b\\\x1b\\";
+    let second = "\x1bPtmux;\x1b\x1b_Gm=0;BBBB\x1b\x1b\\\x1b\\";
+    let line = format!("ab{first}{second}cd");
+    let placement = get_kitty_image_placement(&line).expect("placement");
+    assert_eq!(placement.image_id, 69692);
+    assert_eq!(
+        placement.transmission_bytes,
+        (first.len() + second.len()) as u64
+    );
+    let command = "\x1b_Ga=p,q=2,C=1,r=2,c=4,i=69692\x1b\\";
+    assert_eq!(placement.sequence, wrap_tmux_passthrough(command));
+    assert_eq!(
+        placement.replacement_line,
+        format!("ab{}cd", placement.sequence)
+    );
+}
+
+#[test]
+fn native_kitty_placeholders_follow_term_program_version_and_term_program() {
+    let _guard_lock = REGULAR_IMAGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _regular = activate_regular_images();
+    let kitty = |extra: &[(&'static str, &'static str)]| {
+        let mut pairs = vec![("TERM_PROGRAM", "kitty"), ("TERM", "xterm-kitty")];
+        pairs.extend_from_slice(extra);
+        detect(&crate::process_env::env_from(&pairs)).kitty_unicode_placeholders
+    };
+    assert_eq!(kitty(&[]), Some(true), "no version is treated as current");
+    assert_eq!(kitty(&[("TERM_PROGRAM_VERSION", "0.27.1")]), None);
+    assert_eq!(kitty(&[("TERM_PROGRAM_VERSION", "0.28.0")]), Some(true));
+    // Only a native Kitty session gets placeholders; another terminal that exports the id does not.
+    let inherited = crate::process_env::env_from(&[
+        ("KITTY_WINDOW_ID", "1"),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "iTerm.app"),
+    ]);
+    let caps = detect(&inherited);
+    assert_eq!(caps.images, Some(ImageProtocol::Kitty));
+    assert_eq!(caps.kitty_unicode_placeholders, None);
 }

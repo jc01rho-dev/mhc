@@ -1,6 +1,6 @@
 //! Port of senpi `packages/tui/src/tmux-reflow.ts`.
 
-use crate::tmux_cursor_query::exec_file_sync;
+use crate::tmux_cursor_query::{TmuxExecFile, exec_file_sync};
 use crate::utils::strip_terminal_sequences;
 
 const PROBE_TIMEOUT_MS: u64 = 150;
@@ -14,7 +14,7 @@ pub struct TmuxReflow {
 }
 
 /// Join only tmux soft wraps, from the visible top through the real cursor. Never request history.
-pub fn read_tmux_reflow(pane: &str) -> Option<TmuxReflow> {
+pub fn read_tmux_reflow(pane: &str, exec_file: Option<&TmuxExecFile>) -> Option<TmuxReflow> {
     let args: Vec<String> = vec![
         "display-message".to_string(),
         "-p".to_string(),
@@ -30,7 +30,11 @@ pub fn read_tmux_reflow(pane: &str) -> Option<TmuxReflow> {
         "-E".to_string(),
         "#{cursor_y}".to_string(),
     ];
-    let output = exec_file_sync("tmux", &args, PROBE_TIMEOUT_MS).ok()?;
+    let output = match exec_file {
+        Some(exec_file) => exec_file("tmux", &args),
+        None => exec_file_sync("tmux", &args, PROBE_TIMEOUT_MS),
+    }
+    .ok()?;
     if !output.ends_with('\n') {
         return None;
     }
@@ -71,6 +75,11 @@ pub fn live_start(
     floor: usize,
     next: &[String],
 ) -> Option<usize> {
+    // A hardware cursor can move above the floor without changing a row. The walk below then checks
+    // no row at all, so the snapshot proves nothing about where the live rows start.
+    if cursor < floor {
+        return None;
+    }
     let mut start = cursor + 1;
     let mut row = snapshot.rows.len() as i64 - 1;
     while row >= 0 && start > floor {
@@ -157,6 +166,15 @@ mod tests {
         let previous = lines(&["first", "second", "editor"]);
         let snapshot = snapshot(&["second", "editor"]);
         assert_eq!(live_start(&snapshot, &previous, 2, 2, &previous), Some(2));
+    }
+
+    #[test]
+    fn a_cursor_above_the_floor_is_not_accepted_without_checking_a_row() {
+        let previous = lines(&["first", "second", "third", "editor"]);
+        // Nothing on this pane matches the previous frame, yet no row would be compared.
+        let unrelated = snapshot(&["other", "pane"]);
+        assert_eq!(live_start(&unrelated, &previous, 0, 2, &previous), None);
+        assert_eq!(live_start(&unrelated, &previous, 1, 2, &previous), None);
     }
 
     #[test]

@@ -307,16 +307,13 @@ fn detect_capabilities_from_environment(
             } = decision
                 && state.base().rgb
             {
-                if let Some(dimensions) = state.base().cell_dimensions {
-                    set_cell_dimensions(dimensions);
-                }
                 return DetectedTerminalCapabilities {
                     images: Some(ImageProtocol::Kitty),
                     true_color: has_true_color_hint,
                     hyperlinks: state.base().hyperlinks,
                     tmux_passthrough: Some(true),
                     kitty_unicode_placeholders: Some(true),
-                    cell_dimensions: None,
+                    cell_dimensions: state.base().cell_dimensions,
                     image_probe: None,
                 };
             }
@@ -528,6 +525,9 @@ pub fn detect_capabilities_in(
             &tmux_state_probe,
         )
     };
+    if let Some(dimensions) = detected.cell_dimensions {
+        set_cell_dimensions(dimensions);
+    }
     merge_env_overrides(env, detected)
 }
 

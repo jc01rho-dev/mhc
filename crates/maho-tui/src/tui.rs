@@ -833,10 +833,12 @@ fn composite_line_at(
         return base_line.to_string();
     }
     // Virtual placements need one upload even when the overlay replaces the first placeholder.
-    let transfer = base_line
-        .contains('\u{10eeee}')
-        .then(|| crate::terminal_image::get_kitty_transmission(base_line))
-        .flatten();
+    // `U=1` still names that upload once an earlier overlay has replaced every placeholder of this
+    // row, while the rows below keep drawing from it.
+    let transfer = crate::terminal_image::get_kitty_transmission(base_line).filter(|transfer| {
+        base_line.contains('\u{10eeee}')
+            || transfer.controls.split(',').any(|control| control == "U=1")
+    });
     let protocol_prefix = transfer
         .as_ref()
         .map_or("", |transfer| &base_line[transfer.start..transfer.end]);

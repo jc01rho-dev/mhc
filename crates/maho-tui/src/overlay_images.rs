@@ -100,12 +100,18 @@ fn placement(line: &str, row: i64) -> Option<ImagePlacement> {
         return Some(ImagePlacement {
             start: match_start,
             end: command_start + command.len(),
-            row: row - up as i64,
+            row: row.saturating_sub(i64::try_from(up).unwrap_or(i64::MAX)),
             width,
-            height: up + 1,
+            height: up.saturating_add(1),
         });
     }
     None
+}
+
+/// The cell just past `length` cells from `start`. Sizes come from the terminal sequence, and
+/// `usize::MAX` stands for senpi's `Infinity`, so the sum saturates instead of overflowing.
+fn edge(start: i64, length: usize) -> i64 {
+    start.saturating_add(i64::try_from(length).unwrap_or(i64::MAX))
 }
 
 /// Resolve images in the layer just painted against all panels above it.
@@ -148,18 +154,16 @@ pub fn prepare_overlay_images(
             if panel.height == 0 || panel.width == 0 {
                 continue;
             }
-            if image.row >= panel.row + panel.height as i64
-                || image.row + image.height as i64 <= panel.row
-            {
+            let panel_bottom = edge(panel.row, panel.height);
+            if image.row >= panel_bottom || edge(image.row, image.height) <= panel.row {
                 continue;
             }
             let col = col as i64;
-            let width = i64::try_from(image.width).unwrap_or(i64::MAX);
-            if col < panel.col + panel.width as i64 && col + width > panel.col {
+            if col < edge(panel.col, panel.width) && edge(col, image.width) > panel.col {
                 covered = true;
                 break;
             }
-            if anchor >= panel.row && anchor < panel.row + panel.height as i64 {
+            if anchor >= panel.row && anchor < panel_bottom {
                 beside = true;
             }
         }
@@ -169,8 +173,12 @@ pub fn prepare_overlay_images(
         let sequence = &line[image.start..image.end];
         *slot = format!("{}{}", &line[..image.start], &line[image.end..]);
         // Paint disjoint anchors after the text so padding cannot erase the image or inherit its cursor motion.
+        // Several layers can each leave an image on this row; senpi's `Map.set` keeps only the last one.
         if !covered {
-            adjacent.insert(index, format!("\x1b[{}G{sequence}", col + 1));
+            adjacent
+                .entry(index)
+                .or_default()
+                .push_str(&format!("\x1b[{}G{sequence}", col + 1));
         }
     }
 }

@@ -86,20 +86,25 @@ fn is_safe_stationary_text(text: &str) -> bool {
                 let Some(semi) = after.find(';') else {
                     return false;
                 };
-                let uri_part = &after[..semi];
-                let label_rest = &after[semi + 1..];
-                let (label, terminator_len) = if let Some(term) = label_rest.find("\x1b\\") {
-                    (&label_rest[..term], 2)
-                } else if let Some(term) = label_rest.find('\x07') {
-                    (&label_rest[..term], 1)
+                let params = &after[..semi];
+                let uri_rest = &after[semi + 1..];
+                if params.chars().any(is_control_char) {
+                    return false;
+                }
+                // Neither part may hold a control character, so the first one has to be the
+                // terminator: BEL or ST, whichever this link uses.
+                let Some(uri_len) = uri_rest.find(is_control_char) else {
+                    return false;
+                };
+                let terminator_len = if uri_rest[uri_len..].starts_with('\x07') {
+                    1
+                } else if uri_rest[uri_len..].starts_with("\x1b\\") {
+                    2
                 } else {
                     return false;
                 };
-                if uri_part.chars().any(is_control_char) || label.chars().any(is_control_char) {
-                    return false;
-                }
-                // "\x1b]8;" + params + ";" + label + terminator
-                index += 4 + uri_part.len() + 1 + label.len() + terminator_len;
+                // "\x1b]8;" + params + ";" + uri + terminator
+                index += 4 + params.len() + 1 + uri_len + terminator_len;
                 continue;
             }
             return false;
@@ -218,7 +223,8 @@ fn kitty_placement_rows(line: &str) -> usize {
     let Some(after_prefix) = line.split_once("\x1b_G").map(|(_, rest)| rest) else {
         return 1;
     };
-    let controls = after_prefix.split(';').next().unwrap_or("");
+    // A placement (`a=p`) carries no payload, so its controls end at the APC terminator instead.
+    let controls = after_prefix.split([';', '\x1b']).next().unwrap_or("");
     if let Some(rows) = controls
         .split(',')
         .find_map(|control| control.strip_prefix("r="))
@@ -3059,6 +3065,22 @@ impl TuiAltScreen {
     /// focused component): focus reports and the `tui.altScreen.*` bindings. Returns `true` when
     /// the input was consumed; a focused overlay other than the find bar keeps the keyboard.
     pub fn handle_viewport_input(&mut self, data: &str, is_key_release: bool) -> bool {
+        let focus_captures = self
+            .base
+            .get_focused_component()
+            .is_some_and(|focused| focused.borrow().captures_viewport_input());
+        self.handle_viewport_input_for(data, is_key_release, focus_captures)
+    }
+
+    /// [`TuiAltScreen::handle_viewport_input`] for a host that focuses a plain line buffer and routes
+    /// keys itself: `focus_captures` is [`Component::captures_viewport_input`] of the component that
+    /// gets those keys.
+    pub fn handle_viewport_input_for(
+        &mut self,
+        data: &str,
+        is_key_release: bool,
+        focus_captures: bool,
+    ) -> bool {
         if self.handle_focus_input(data) {
             return true;
         }
@@ -3093,11 +3115,7 @@ impl TuiAltScreen {
                 return true;
             }
         }
-        let focused_captures = self
-            .base
-            .get_focused_component()
-            .is_some_and(|focused| focused.borrow().captures_viewport_input());
-        if focused_captures || self.should_defer_viewport_input_to_overlay() {
+        if focus_captures || self.should_defer_viewport_input_to_overlay() {
             return false;
         }
         let viewport_height = self.get_primary_scroll_view().borrow().viewport_height() as i64;
