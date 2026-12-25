@@ -483,6 +483,36 @@ mod tests {
     }
 
     #[test]
+    fn the_taken_over_stderr_never_gets_a_stale_context_panic() {
+        let _serial = serial();
+        reset();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        take_over_stderr(
+            Some(Arc::new(move |text| {
+                capture.lock().expect("lock").push(text.to_owned())
+            })),
+            None,
+        );
+        let stale = maho_ext_api::ExtensionFailure::new(format!(
+            "{} retired-generation-probe",
+            crate::stale_extension_containment::STALE_EXTENSION_CONTEXT_ERROR_PREFIX
+        ));
+        let stale_unwound = std::thread::spawn(move || std::panic::panic_any(stale))
+            .join()
+            .is_err();
+        let plain_unwound = std::thread::spawn(|| panic!("ordinary-panic-probe"))
+            .join()
+            .is_err();
+        restore_stderr();
+        reset();
+        assert!(stale_unwound && plain_unwound);
+        let text = seen.lock().expect("lock").join("");
+        assert!(text.contains("ordinary-panic-probe"), "{text}");
+        assert!(!text.contains("retired-generation-probe"), "{text}");
+    }
+
+    #[test]
     fn visible_stderr_observers_are_notified_and_detached_on_drop() {
         let _serial = serial();
         reset();

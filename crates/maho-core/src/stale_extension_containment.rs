@@ -71,42 +71,107 @@ pub fn install_stale_extension_panic_containment() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    const PROBE_THREAD: &str = "stale-probe";
+
+    /// Runs `body` with `on_probe` as the panic hook of the probe threads; other threads keep the
+    /// process hook. The hook is process-wide, so this holds the lock of every test that swaps it.
+    /// `body` must not panic: a hook cannot be replaced from a panicking thread, so assert afterwards.
+    fn with_probe_hook<T>(
+        on_probe: impl Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let _serial = crate::output_guard::STDERR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = Arc::new(std::panic::take_hook());
+        let forward = Arc::clone(&previous);
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() == Some(PROBE_THREAD) {
+                on_probe(info);
+            } else {
+                forward(info);
+            }
+        }));
+        let result = body();
+        drop(std::panic::take_hook());
+        std::panic::set_hook(Box::new(move |info| previous(info)));
+        result
+    }
+
+    /// A stale-ctx panic, another `ExtensionFailure` and a plain panic, each on a probe thread.
+    /// True for each that unwound.
+    fn panic_on_probe_threads() -> [bool; 3] {
+        let probes: [fn(); 3] = [
+            || {
+                std::panic::panic_any(maho_ext_api::ExtensionFailure::new(format!(
+                    "{STALE_EXTENSION_CONTEXT_ERROR_PREFIX} retired"
+                )))
+            },
+            || std::panic::panic_any(maho_ext_api::ExtensionFailure::new("boom")),
+            || panic!("plain"),
+        ];
+        probes.map(|probe| {
+            std::thread::Builder::new()
+                .name(PROBE_THREAD.to_owned())
+                .spawn(probe)
+                .is_ok_and(|thread| thread.join().is_err())
+        })
+    }
 
     /// A stale-ctx panic from a spawned task is contained; any other `ExtensionFailure` or plain
     /// panic is not.
     #[test]
     fn only_a_stale_context_panic_is_contained() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let previous = std::panic::take_hook();
-        let record = std::sync::Arc::clone(&seen);
-        // The hook is process-wide: count only this test's threads.
-        std::panic::set_hook(Box::new(move |info| {
-            if std::thread::current().name() == Some("stale-probe") {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let unwound = with_probe_hook(
+            move |info| {
                 record
                     .lock()
-                    .expect("seen")
+                    .unwrap_or_else(PoisonError::into_inner)
                     .push(contain_stale_extension_panic(info));
-            }
-        }));
-        let stale = maho_ext_api::ExtensionFailure::new(format!(
-            "{STALE_EXTENSION_CONTEXT_ERROR_PREFIX} retired"
-        ));
-        let probes: [fn(maho_ext_api::ExtensionFailure); 3] = [
-            |stale| std::panic::panic_any(stale),
-            |_| std::panic::panic_any(maho_ext_api::ExtensionFailure::new("boom")),
-            |_| panic!("plain"),
-        ];
-        for probe in probes {
-            let stale = stale.clone();
-            let ended = std::thread::Builder::new()
-                .name("stale-probe".to_owned())
-                .spawn(move || probe(stale))
-                .expect("probe thread")
-                .join();
-            assert!(ended.is_err());
-        }
-        std::panic::set_hook(previous);
-        assert_eq!(*seen.lock().expect("seen"), [true, false, false]);
+            },
+            panic_on_probe_threads,
+        );
+        assert_eq!(unwound, [true; 3]);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn the_installed_containment_hands_every_other_panic_to_the_earlier_hook() {
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&reached);
+        let unwound = with_probe_hook(
+            move |info| {
+                let payload = info.payload();
+                let message = payload
+                    .downcast_ref::<maho_ext_api::ExtensionFailure>()
+                    .map(|failure| failure.message.clone())
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                    });
+                record
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(message);
+            },
+            || {
+                install_stale_extension_panic_containment();
+                panic_on_probe_threads()
+            },
+        );
+        assert_eq!(unwound, [true; 3]);
+        assert_eq!(
+            *reached.lock().unwrap_or_else(PoisonError::into_inner),
+            [Some("boom".to_owned()), Some("plain".to_owned())]
+        );
     }
 
     #[test]
