@@ -22,7 +22,8 @@ use crate::crash_marker::{
 };
 use crate::draft::{FeedbackKind, UploadRedactor};
 use crate::runtime::{
-    FeedbackCommandUi, FeedbackCore, FeedbackCoreConfig, FeedbackSession, run_feedback_command,
+    FeedbackCommandUi, FeedbackCore, FeedbackCoreConfig, FeedbackReplay, FeedbackSession,
+    run_feedback_command,
 };
 use crate::submit::{FeedbackSubmitRefusal, ReportTransport, SubmitResult, default_transport};
 
@@ -110,7 +111,8 @@ struct CrashState {
 
 /// Upstream `trackThisProcess`: claim the stale markers, record this process, and offer the report
 /// as a notice after the first paint. The host turns SIGTERM/SIGHUP into a `quit` shutdown, so the
-/// shutdown handler covers upstream's separate stop-signal watch.
+/// shutdown handler covers upstream's separate stop-signal watch. The component registers no process
+/// signal listener of its own, so no retired generation can keep a listener pair alive (#588).
 fn track_this_process(
     marker: &CrashMarker,
     crash: &Arc<Mutex<CrashState>>,
@@ -305,6 +307,9 @@ impl Extension for FeedbackComponent {
         ));
         let crash: Arc<Mutex<CrashState>> = Arc::default();
 
+        let command_state_dir = Arc::clone(&state_dir);
+        let transport = options.transport.clone().unwrap_or_else(default_transport);
+        let command_transport = Arc::clone(&transport);
         let core = Arc::new(FeedbackCore::new(FeedbackCoreConfig {
             env,
             now,
@@ -313,7 +318,7 @@ impl Extension for FeedbackComponent {
             channel,
             state_dir,
             api_origin: Arc::new(move || crate::submit::feedback_service_origin(&origin_env)),
-            transport: options.transport.clone().unwrap_or_else(default_transport),
+            transport,
             logger: options.logger.clone(),
         }));
         let command_env = env_for_commands;
@@ -414,7 +419,7 @@ impl Extension for FeedbackComponent {
                 Box::pin(async move {
                     Ok(match redactor {
                         None => SubmitResult::Refused(FeedbackSubmitRefusal::Unavailable),
-                        Some(redact) => core.submit(&input, &redact).await,
+                        Some(redact) => core.submit(&input, &redact, None).await,
                     }
                     .to_json())
                 })
@@ -445,13 +450,17 @@ impl Extension for FeedbackComponent {
             let command_env = command_env.clone();
             let command_store = command_store.clone();
             let command_crash = Arc::clone(&crash);
+            let command_replay_state_dir = Arc::clone(&command_state_dir);
+            let command_replay_transport = Arc::clone(&command_transport);
             api.register_command(
                 name,
                 Some(description.into()),
                 Some(hint.into()),
                 Arc::new(move |args: &str, ctx: &ExtensionContext| {
-                    // Only /bug carries the stopped runs the crash notice named, and only once.
-                    let exits = if kind == FeedbackKind::Bug {
+                    // Only /bug carries the stopped runs the crash notice named, and only once. A
+                    // retry replays a saved report, so it must not consume them.
+                    let retry = crate::runtime::retry_key(args).is_some();
+                    let exits = if kind == FeedbackKind::Bug && !retry {
                         std::mem::take(&mut lock(&command_crash).unreported)
                     } else {
                         Vec::new()
@@ -465,11 +474,19 @@ impl Extension for FeedbackComponent {
                     let redactor = command_redactor.clone();
                     let command_env = command_env.clone();
                     let command_store = command_store.clone();
+                    let replay_state_dir = Arc::clone(&command_replay_state_dir);
+                    let replay_transport = Arc::clone(&command_replay_transport);
                     Box::pin(async move {
                         let ui = UiAdapter(Arc::clone(&ctx.ui));
                         let Some(redact) = redactor else {
                             ui.notify(FEEDBACK_UNAVAILABLE, NotificationType::Warning);
                             return Ok(());
+                        };
+                        let replay = FeedbackReplay {
+                            state_dir: (replay_state_dir)(),
+                            redact: Arc::clone(&redact),
+                            transport: replay_transport,
+                            cwd: Some(ctx.cwd.to_string_lossy().into_owned()),
                         };
                         let prepare_core = Arc::clone(&core);
                         let prepare_redact = Arc::clone(&redact);
@@ -479,6 +496,7 @@ impl Extension for FeedbackComponent {
                             &ui,
                             &command_env,
                             command_store,
+                            replay,
                             || async move {
                                 Ok(prepare_core.prepare(
                                     Some(session_view(ctx)),
@@ -486,7 +504,9 @@ impl Extension for FeedbackComponent {
                                     &prepare_redact,
                                 ))
                             },
-                            |input| async move { core.submit(&input, &redact).await },
+                            |input, capture| async move {
+                                core.submit(&input, &redact, Some(capture)).await
+                            },
                         )
                         .await;
                         Ok(())

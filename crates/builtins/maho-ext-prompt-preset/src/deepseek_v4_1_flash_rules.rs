@@ -83,7 +83,7 @@ pub fn deepseek_v41_flash_rules() -> Vec<DeepseekV41FlashRule> {
             section: "Goal and plan",
             requires_tool: &["todo"],
             surfaces: &[],
-            directive: "Keep the list true at every moment: the one item marked in progress is the one you are acting on now, an item is closed only when its own result is in hand (one that waits on a running result stays open until then), new work is added the moment you discover it, and what turned out unnecessary is dropped.".to_owned(),
+            directive: "Keep the list true at every moment: the one item marked in progress is the one you are acting on now, an item is closed only when its own result is in hand (one that waits on a running result stays open until then), new work is added the moment you discover it, and what turned out unnecessary is dropped. Batch todo calls with real work in the same response rather than spending a turn on todo alone.".to_owned(),
         },
         DeepseekV41FlashRule {
             id: "read-in-full",

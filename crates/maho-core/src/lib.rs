@@ -134,6 +134,7 @@ pub mod engine_turn_input;
 pub mod engine_turn_limit;
 pub mod engine_turn_release;
 pub mod entry_id_set;
+pub mod error_settle_wake_hold;
 pub mod experimental;
 pub mod export_html;
 pub mod footer_data_provider;

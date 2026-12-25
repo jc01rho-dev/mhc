@@ -9,7 +9,9 @@ use crate::host::HostError;
 use crate::runners::in_process::shared_tool_filter::ChildTool;
 
 use serde_json::{Value, json};
-use utils::process_tree::{ProcessTreeRunOptions, run_process_with_tree_timeout};
+use utils::process_tree::{
+    ProcessTreeCancel, ProcessTreeRunOptions, run_cancellable_process_with_tree_timeout,
+};
 
 /// senpi's `DEFAULT_MAX_LINES` / `DEFAULT_MAX_BYTES` tool-output budget.
 pub const DEFAULT_MAX_LINES: usize = 2000;
@@ -49,7 +51,12 @@ pub struct CuratedReadonlyBashInput {
 pub struct CuratedReadonlyCommandError(pub String);
 
 pub type CuratedReadonlyExecutor = Arc<
-    dyn Fn(&CuratedReadonlyCommand, &str, u64) -> Result<String, CuratedReadonlyCommandError>
+    dyn Fn(
+            &CuratedReadonlyCommand,
+            &str,
+            u64,
+            &ProcessTreeCancel,
+        ) -> Result<String, CuratedReadonlyCommandError>
         + Send
         + Sync,
 >;
@@ -222,10 +229,31 @@ impl CuratedReadonlyBashTool {
         &self,
         input: &CuratedReadonlyBashInput,
     ) -> Result<String, CuratedReadonlyCommandError> {
+        self.execute_cancellable(input, &ProcessTreeCancel::default())
+    }
+
+    fn execute_cancellable(
+        &self,
+        input: &CuratedReadonlyBashInput,
+        cancel: &ProcessTreeCancel,
+    ) -> Result<String, CuratedReadonlyCommandError> {
         let command = plan_curated_readonly_command(input.program, &input.args)?;
-        (self.executor)(&command, &self.cwd, input.timeout_seconds.unwrap_or(30))
-            .map(|text| cap_result_text(&text))
-            .map_err(|error| CuratedReadonlyCommandError(cap_result_text(&error.0)))
+        (self.executor)(
+            &command,
+            &self.cwd,
+            input.timeout_seconds.unwrap_or(30),
+            cancel,
+        )
+        .map(|text| cap_result_text(&text))
+        .map_err(|error| CuratedReadonlyCommandError(cap_result_text(&error.0)))
+    }
+
+    fn run_tool(&self, input: &Value, cancel: &ProcessTreeCancel) -> Result<Value, HostError> {
+        let input = parse_input(input).map_err(|message| HostError { message })?;
+        let text = self
+            .execute_cancellable(&input, cancel)
+            .map_err(|error| HostError { message: error.0 })?;
+        Ok(json!({ "content": [{ "type": "text", "text": text }] }))
     }
 }
 
@@ -277,11 +305,72 @@ impl ChildTool for CuratedReadonlyBashTool {
         DESCRIPTION
     }
 
+    /// `CuratedReadonlyBashParams`.
+    fn parameters(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "program": {
+                    "anyOf": [
+                        { "type": "string", "const": "curl" },
+                        { "type": "string", "const": "gh" }
+                    ],
+                    "description": "Read-only client to invoke directly. No shell is used."
+                },
+                "args": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Argument vector. Shell syntax, writes, uploads, and mutation-capable flags are rejected.",
+                    "minItems": 1,
+                    "maxItems": 64
+                },
+                "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 120 }
+            },
+            "required": ["program", "args"]
+        }))
+    }
+
+    /// The client runs on the blocking pool, so the async caller's worker thread is not held for it. `signal`
+    /// terminates it, as upstream's `execFile(.., { signal })` does.
+    fn execute_async<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        input: &'a Value,
+        signal: Option<maho_ai::utils::abort::AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, HostError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if let Some(signal) = &signal {
+                signal.throw_if_aborted().map_err(|error| HostError {
+                    message: error.to_string(),
+                })?;
+            }
+            let tool = Self {
+                cwd: self.cwd.clone(),
+                executor: Arc::clone(&self.executor),
+            };
+            let input = input.clone();
+            let cancel = Arc::new(ProcessTreeCancel::default());
+            let running = Arc::clone(&cancel);
+            let mut run = tokio::task::spawn_blocking(move || tool.run_tool(&input, &running));
+            let joined = match signal {
+                Some(signal) => tokio::select! {
+                    joined = &mut run => joined,
+                    () = signal.cancelled() => {
+                        cancel.cancel();
+                        run.await
+                    }
+                },
+                None => run.await,
+            };
+            joined.map_err(|error| HostError {
+                message: error.to_string(),
+            })?
+        })
+    }
+
     fn execute(&self, _tool_call_id: &str, input: &Value) -> Result<Value, HostError> {
-        let input = parse_input(input).map_err(|message| HostError { message })?;
-        let text = CuratedReadonlyBashTool::execute(self, &input)
-            .map_err(|error| HostError { message: error.0 })?;
-        Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+        self.run_tool(input, &ProcessTreeCancel::default())
     }
 }
 
@@ -426,6 +515,7 @@ fn execute_command(
     command: &CuratedReadonlyCommand,
     cwd: &str,
     timeout_seconds: u64,
+    cancel: &ProcessTreeCancel,
 ) -> Result<String, CuratedReadonlyCommandError> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     for (key, value) in [
@@ -436,17 +526,20 @@ fn execute_command(
     ] {
         env.insert(key.to_string(), value.to_string());
     }
-    let result = run_process_with_tree_timeout(&ProcessTreeRunOptions {
-        command: command.program.as_str().to_string(),
-        args: command.args.clone(),
-        cwd: PathBuf::from(cwd),
-        env,
-        max_buffer: MAX_BUFFER,
-        timeout_ms: timeout_seconds * 1000,
-        termination_grace_ms: None,
-        termination_wait_ms: None,
-        on_termination_report: None,
-    });
+    let result = run_cancellable_process_with_tree_timeout(
+        &ProcessTreeRunOptions {
+            command: command.program.as_str().to_string(),
+            args: command.args.clone(),
+            cwd: PathBuf::from(cwd),
+            env,
+            max_buffer: MAX_BUFFER,
+            timeout_ms: timeout_seconds * 1000,
+            termination_grace_ms: None,
+            termination_wait_ms: None,
+            on_termination_report: None,
+        },
+        cancel,
+    );
     let stdout = result.stdout.trim();
     let stderr = result.stderr.trim();
     if result.exit_code != 0 || result.timed_out || result.signal.is_some() {

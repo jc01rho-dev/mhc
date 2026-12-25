@@ -8,15 +8,20 @@ pub mod bm25_store;
 pub mod bm25_terms_transfer;
 mod corpus_derived;
 pub mod english_stem;
+mod excerpt;
 pub mod gate;
 pub mod haystack;
 pub mod ledger;
+mod note;
+mod note_load;
 pub mod planner;
 pub mod project_corpus;
 pub mod provider;
 pub mod render;
 pub mod select;
 pub mod strategy;
+mod text_segment;
+mod text_store;
 
 pub use assets::{KIBITZER_PERSONA_MARKDOWN, kibitzer_persona, load_kibitzer_persona};
 pub use bm25::{
@@ -44,6 +49,7 @@ pub use ledger::{
     RECALL_LEDGER_VERSION, RecallLedger, RecallLedgerEntry, RecallLedgerFile, RecallSurfacedEntry,
     recall_ledger_disk_reads, sanitize_session_filename,
 };
+pub use note::NoteText;
 pub use planner::{MAX_RECALL_QUERIES, plan_recall_queries};
 pub use project_corpus::{
     PROJECT_MEMORY_PATH_PREFIX, ProjectMemoryPath, parse_project_memory_path,
@@ -59,3 +65,4 @@ pub use strategy::{
     CJK_CORPUS_MIN_SHARE, LARGE_CORPUS_MIN_DOCUMENTS, RecallStrategy, choose_recall_strategy,
     corpus_cjk_share, has_cjk,
 };
+pub use text_store::RECALL_TEXT_STORE_NAME;

@@ -145,7 +145,11 @@ pub fn tokenize_recall_text(text: &str) -> Vec<String> {
 
 /// A document's index terms and BM25 length: what the index and the persisted term store hold.
 pub fn recall_document_terms(document: &RecallDocument) -> DocumentTermsInput {
-    let tokens = tokenize(&format!("{}\n{}", document.description, document.body));
+    let tokens = tokenize(&format!(
+        "{}\n{}",
+        document.description,
+        document.body.read()
+    ));
     // The stand-alone Han characters repeat text the run and its bigrams already count.
     DocumentTermsInput {
         terms: tokens
@@ -221,11 +225,14 @@ pub(crate) fn sha1_digest(data: &[u8]) -> DocumentKey {
 
 /// The key of `description\nbody`, the text [`recall_document_terms`] tokenizes.
 pub fn document_key(document: &RecallDocument) -> DocumentKey {
+    if let Some(key) = document.body.stored_key() {
+        return key;
+    }
     // PERF-DIVERGENCE(recall/bm25.ts): upstream hashes a concatenated `description\nbody` string; this port feeds the same bytes to an incremental SHA-1 context, skipping the full-body copy. The digest is identical.
     let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     context.update(document.description.as_bytes());
     context.update(b"\n");
-    context.update(document.body.as_bytes());
+    context.update(document.body.read().as_bytes());
     let digest = context.finish();
     let mut key = [0u8; 20];
     for (slot, byte) in key.iter_mut().zip(digest.as_ref()) {

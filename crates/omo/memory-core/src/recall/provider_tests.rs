@@ -47,7 +47,7 @@ fn the_corpus_reads_committed_files_and_skips_the_system_tree() {
     let paths: Vec<&str> = corpus.documents.iter().map(|d| d.path.as_str()).collect();
     assert_eq!(paths, vec!["notes/fact.md", "reference/system/deploy.md"]);
     assert_eq!(corpus.documents[0].description, "A fact");
-    assert_eq!(corpus.documents[0].body, "body text\n");
+    assert_eq!(corpus.documents[0].body.read(), "body text\n");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn uncommitted_edits_never_leak_into_the_corpus() {
     .expect("edit working tree");
 
     let corpus = load_recall_corpus(&repo).expect("corpus");
-    assert_eq!(corpus.documents[0].body, "committed\n");
+    assert_eq!(corpus.documents[0].body.read(), "committed\n");
 }
 
 fn seeded_repo(dir: &std::path::Path, description: &str) -> GitMemoryRepo {
@@ -188,7 +188,7 @@ fn two_shared_caches_report_one_corpus_and_exact_utf16_text_bytes() {
         .map(|document| {
             2 * (document.path.encode_utf16().count()
                 + document.description.encode_utf16().count()
-                + document.body.encode_utf16().count())
+                + document.body.read().encode_utf16().count())
         })
         .sum::<usize>();
     assert_eq!(figures.document_text_bytes, expected_bytes);

@@ -3106,6 +3106,18 @@ fn set_extension_mode_reflects_mode_and_ui_presence_in_created_context() {
 }
 
 #[test]
+fn a_live_mode_switch_through_a_clone_keeps_the_bound_ui_presence() {
+    let mut runner = runner(vec![]);
+    runner
+        .set_extension_mode(ExtensionMode::Print, true)
+        .expect("active runtime");
+    runner.clone().switch_live_mode(ExtensionMode::Rpc);
+    let context = runner.create_context().expect("context");
+    assert_eq!(context.mode, ExtensionMode::Rpc);
+    assert!(context.has_ui);
+}
+
+#[test]
 fn clone_taken_before_binding_observes_later_mode_and_ui() {
     let mut runner = runner(vec![]);
     let tool_runner = runner.clone();

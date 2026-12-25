@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use super::bm25_persist::{RecallTermErrorHandler, RecallTermPersistence};
+use super::note::NoteText;
+use super::note_load::{FILL_WAIT_MS, MAX_HEAP_TEXT_UNITS, NoteTexts};
 use crate::fs::resilient;
-use crate::git::{GitError, GitMemoryRepo};
+use crate::git::{GitError, GitMemoryRepo, GitTreeBlobEntry};
 use crate::memfs::parse_memory_file;
 
 /// One recallable memory document.
@@ -15,7 +17,8 @@ use crate::memfs::parse_memory_file;
 pub struct RecallDocument {
     pub path: String,
     pub description: String,
-    pub body: String,
+    /// May be read from disk on each access; read it once per use.
+    pub body: NoteText,
 }
 
 /// A corpus revision with its documents.
@@ -39,23 +42,47 @@ pub fn load_recall_corpus(repo: &GitMemoryRepo) -> Result<RecallCorpus, GitError
     let Some(revision) = repo.head()? else {
         return Ok(RecallCorpus::default());
     };
-    load_corpus_at_revision(repo, &revision, &BTreeMap::new()).map(|(corpus, _)| corpus)
+    load_corpus_at_revision(repo, &revision, &BTreeMap::new(), None).map(|(corpus, _)| corpus)
 }
 
 /// A parsed file keyed by the blob it came from; `None` records an unparseable blob.
 type LoadedBlob = Option<RecallDocument>;
-type LoadedBlobs = BTreeMap<String, (String, LoadedBlob)>;
+pub(super) type LoadedBlobs = BTreeMap<String, (String, LoadedBlob)>;
 
 fn load_corpus_at_revision(
     repo: &GitMemoryRepo,
     revision: &str,
     previous: &LoadedBlobs,
+    texts: Option<&mut NoteTexts>,
 ) -> Result<(RecallCorpus, LoadedBlobs), GitError> {
     let entries: Vec<_> = repo
         .ls_tree_blobs(Some(revision))?
         .into_iter()
         .filter(|entry| is_recall_candidate_path(&entry.path))
         .collect();
+    let loaded = match texts {
+        Some(texts) => texts.load(repo, &entries, previous)?,
+        None => load_into_heap(repo, &entries, previous)?,
+    };
+    // Keyed by path, so the documents come out in path order.
+    let documents = loaded
+        .values()
+        .filter_map(|(_, document)| document.clone())
+        .collect();
+    Ok((
+        RecallCorpus {
+            revision: Some(revision.to_string()),
+            documents,
+        },
+        loaded,
+    ))
+}
+
+fn load_into_heap(
+    repo: &GitMemoryRepo,
+    entries: &[GitTreeBlobEntry],
+    previous: &LoadedBlobs,
+) -> Result<LoadedBlobs, GitError> {
     let wanted: Vec<String> = entries
         .iter()
         .filter(|entry| previous.get(&entry.path).map(|(oid, _)| oid) != Some(&entry.oid))
@@ -64,8 +91,7 @@ fn load_corpus_at_revision(
     let blobs = repo.read_blobs(&wanted)?;
 
     let mut loaded = BTreeMap::new();
-    let mut documents = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let reused = previous
             .get(&entry.path)
             .filter(|(oid, _)| oid == &entry.oid)
@@ -82,29 +108,19 @@ fn load_corpus_at_revision(
                 parse_recall_document(&entry.path, content)
             }
         };
-        loaded.insert(entry.path.clone(), (entry.oid.clone(), document.clone()));
-        if let Some(document) = document {
-            documents.push(document);
-        }
+        loaded.insert(entry.path.clone(), (entry.oid.clone(), document));
     }
-    documents.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok((
-        RecallCorpus {
-            revision: Some(revision.to_string()),
-            documents,
-        },
-        loaded,
-    ))
+    Ok(loaded)
 }
 
-fn parse_recall_document(path: &str, content: &str) -> LoadedBlob {
+pub(super) fn parse_recall_document(path: &str, content: &str) -> LoadedBlob {
     // Fail-closed: files without valid frontmatter are silently skipped.
     parse_memory_file(content)
         .ok()
         .map(|parsed| RecallDocument {
             path: path.to_string(),
             description: parsed.frontmatter.description,
-            body: parsed.body,
+            body: parsed.body.into(),
         })
 }
 
@@ -130,8 +146,15 @@ pub struct RecallCorpusCacheOptions {
     pub shared: bool,
     /// Told when the persisted recall terms cannot be read or saved; recall itself is unaffected.
     pub on_term_store_error: Option<RecallTermErrorHandler>,
-    /// Loads the persisted-terms store on the first corpus load.
+    /// Loads the persisted-terms store on the first corpus load. With it, a large memory's note text
+    /// is kept in the repository's text store instead of the heap.
     pub term_store: Option<RecallTermStoreLoader>,
+    /// UTF-16 units of note text kept in the heap before it moves to disk; `None` keeps the default,
+    /// tests lower it.
+    pub max_heap_text_units: Option<usize>,
+    /// How long a load waits for another session that is writing the same notes to disk; `None`
+    /// keeps the default, tests shorten it.
+    pub text_fill_wait_ms: Option<u64>,
 }
 
 type SharedCache = Arc<Mutex<RecallCorpusCache>>;
@@ -199,7 +222,7 @@ pub struct RecallMemoryFigures {
     /// Caches holding a parsed corpus; a shared corpus counts once however many sessions hold it.
     pub corpus_caches: usize,
     pub documents: usize,
-    /// UTF-16 size of every held document's path, description and body.
+    /// UTF-16 size of every held document's path and description, and of the body text in the heap.
     pub document_text_bytes: usize,
     /// Term id and count arrays the BM25 index keeps for those documents.
     pub term_array_bytes: usize,
@@ -239,7 +262,7 @@ fn memory_figures_for_caches(live: Vec<Arc<CacheAccounting>>) -> RecallMemoryFig
             document_text_bytes += 2
                 * (document.path.encode_utf16().count()
                     + document.description.encode_utf16().count()
-                    + document.body.encode_utf16().count());
+                    + document.body.heap_utf16_units());
         }
     }
     let terms =
@@ -265,6 +288,7 @@ pub struct RecallCorpusCache {
     probe: Option<(PathBuf, String)>,
     blobs: Option<(PathBuf, LoadedBlobs)>,
     terms: Option<Arc<RecallTermPersistence>>,
+    texts: Option<NoteTexts>,
     /// Every repository's persisted terms this cache attached, so `settled()` covers a save started
     /// before a switch.
     attached: Vec<Arc<RecallTermPersistence>>,
@@ -295,6 +319,7 @@ impl RecallCorpusCache {
             probe: None,
             blobs: None,
             terms: None,
+            texts: None,
             attached: Vec::new(),
             resolve_head,
             options,
@@ -323,7 +348,10 @@ impl RecallCorpusCache {
                 .load(repo);
         }
         let signature = head_signature(&repo.dir);
-        if let Some(entry) = &self.entry
+        // A text file that failed a read is replaced by loading again, moved HEAD or not.
+        let damaged = self.texts.as_ref().is_some_and(NoteTexts::is_damaged);
+        if !damaged
+            && let Some(entry) = &self.entry
             && let Some(signature) = &signature
             && self
                 .probe
@@ -335,7 +363,8 @@ impl RecallCorpusCache {
 
         let revision = (self.resolve_head)(repo)?;
         let probe = signature.map(|signature| (repo.dir.clone(), signature));
-        if let Some(entry) = &self.entry
+        if !damaged
+            && let Some(entry) = &self.entry
             && entry.revision == revision
         {
             self.probe = probe;
@@ -383,6 +412,7 @@ impl RecallCorpusCache {
         }
         self.probe = None;
         self.blobs = None;
+        self.texts = None;
         self.accounting.release();
     }
 
@@ -427,6 +457,23 @@ impl RecallCorpusCache {
         }
     }
 
+    fn texts_for(&self, repo: &GitMemoryRepo) -> Option<NoteTexts> {
+        self.options.term_store.as_ref()?;
+        let on_error: RecallTermErrorHandler = self
+            .options
+            .on_term_store_error
+            .clone()
+            .unwrap_or_else(|| Arc::new(|_| {}));
+        NoteTexts::open(
+            repo,
+            on_error,
+            self.options
+                .max_heap_text_units
+                .unwrap_or(MAX_HEAP_TEXT_UNITS),
+            self.options.text_fill_wait_ms.unwrap_or(FILL_WAIT_MS),
+        )
+    }
+
     fn load_revision(
         &mut self,
         repo: &GitMemoryRepo,
@@ -440,7 +487,10 @@ impl RecallCorpusCache {
                 (BTreeMap::new(), false)
             }
         };
-        match load_corpus_at_revision(repo, revision, &previous) {
+        if self.texts.as_ref().map(NoteTexts::dir) != Some(repo.dir.as_path()) {
+            self.texts = self.texts_for(repo);
+        }
+        match load_corpus_at_revision(repo, revision, &previous, self.texts.as_mut()) {
             Ok((corpus, loaded)) => {
                 self.blobs = Some((repo.dir.clone(), loaded));
                 Ok(corpus)

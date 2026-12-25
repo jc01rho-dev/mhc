@@ -34,8 +34,19 @@ pub fn create_repo_backup(
         candidate = root.join(format!("{BACKUP_PREFIX}{stamp}-{suffix}"));
         suffix += 1;
     }
-    copy_dir_recursive(&identity.identity_paths.repo, &candidate)
-        .map_err(|error| error.to_string())?;
+    // The recall text store is a cache as large as twice the notes, and sessions replace its files
+    // while this runs.
+    let recall_texts = identity
+        .identity_paths
+        .repo
+        .join(".git")
+        .join(memory_core::recall::RECALL_TEXT_STORE_NAME);
+    copy_dir_recursive(
+        &identity.identity_paths.repo,
+        &candidate,
+        Some(&recall_texts),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(candidate)
 }
 
@@ -78,7 +89,7 @@ pub fn restore_repo_backup(
             {
                 return Err(error.to_string());
             }
-            copy_dir_recursive(&source, repo_dir).map_err(|error| error.to_string())?;
+            copy_dir_recursive(&source, repo_dir, None).map_err(|error| error.to_string())?;
             Ok(safety_backup)
         },
     )?;
@@ -94,17 +105,24 @@ pub fn restore_repo_backup(
 ///
 /// `destination` must be a new path: both callers copy into a fresh backup directory or into a
 /// repository directory they just removed. An entry already there is not merged; a link fails the
-/// copy with `AlreadyExists`.
-fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
+/// copy with `AlreadyExists`. `skip` is a path under `source` that is left out.
+fn copy_dir_recursive(
+    source: &Path,
+    destination: &Path,
+    skip: Option<&Path>,
+) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        if skip == Some(entry.path().as_path()) {
+            continue;
+        }
         let target = destination.join(entry.file_name());
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             copy_link(&entry.path(), &file_type, &target)?;
         } else if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            copy_dir_recursive(&entry.path(), &target, skip)?;
         } else {
             fs::copy(entry.path(), &target)?;
         }
@@ -135,7 +153,29 @@ fn copy_link(source: &Path, file_type: &fs::FileType, target: &Path) -> std::io:
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{FakeDepsOverrides, fake_deps, temp_identity};
     use super::*;
+
+    #[test]
+    fn a_backup_leaves_the_recall_text_cache_out_and_keeps_the_repository() {
+        let (_root, identity) = temp_identity();
+        let git = identity.identity_paths.repo.join(".git");
+        let cache = git.join(memory_core::recall::RECALL_TEXT_STORE_NAME);
+        fs::create_dir_all(&cache).expect("cache dir");
+        fs::write(cache.join("a.seg"), "cache").expect("segment");
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("head");
+        let fake = fake_deps(Some(identity.clone()), FakeDepsOverrides::default());
+
+        let backup = create_repo_backup(&fake.deps, &identity).expect("backup");
+
+        assert!(backup.join(".git/HEAD").is_file());
+        assert!(
+            !backup
+                .join(".git")
+                .join(memory_core::recall::RECALL_TEXT_STORE_NAME)
+                .exists()
+        );
+    }
 
     /// Given a repository tree with a directory link back to itself, a link outside the tree, a
     /// dangling link, a file link and a mutual link loop, when it is backed up, then the copy
@@ -158,7 +198,7 @@ mod tests {
         std::os::unix::fs::symlink("x", from.join("y")).expect("y");
         let to = dir.path().join("copy");
 
-        copy_dir_recursive(&from, &to).expect("copy");
+        copy_dir_recursive(&from, &to, None).expect("copy");
 
         assert_eq!(fs::read_to_string(to.join("notes/a.md")).expect("a"), "a");
         let looped = fs::symlink_metadata(to.join("notes/loop")).expect("loop");

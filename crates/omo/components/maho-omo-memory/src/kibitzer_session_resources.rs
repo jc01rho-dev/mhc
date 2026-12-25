@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use memory_core::recall::{RecallCorpusCache, RecallCorpusCacheOptions, RecallNudge};
+use memory_core::recall::{RecallCorpusCache, RecallNudge};
 
 use crate::kibitzer_contract::{KIBITZER_WAKE_TOOL_BUDGET, KibitzerBudgetSlot, KibitzerToolBudget};
 use crate::kibitzer_tools_budget::WakeToolBudget;
@@ -179,9 +179,11 @@ impl KibitzerSessionResources {
             searched: Arc::new(Mutex::new(BTreeSet::new())),
             accepted: KibitzerAcceptedSlot::new(),
             project_scope: Arc::new(Mutex::new(None)),
-            corpus_cache: Arc::new(Mutex::new(RecallCorpusCache::new(
-                RecallCorpusCacheOptions::default(),
-            ))),
+            // The shared corpus, so a large memory's text is read from the text store instead of
+            // being held once per session.
+            corpus_cache: Arc::new(Mutex::new(
+                crate::recall_wiring::create_shared_recall_corpus_cache(None),
+            )),
             max_items: Arc::new(AtomicUsize::new(0)),
             detached,
         }

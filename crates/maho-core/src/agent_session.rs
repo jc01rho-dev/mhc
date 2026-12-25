@@ -1034,6 +1034,8 @@ struct AgentSessionState {
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
     extension_mode: ExtensionMode,
+    /// The mode the bound extensions see from the next run's `agent_start` on.
+    extension_mode_on_next_run: Option<ExtensionMode>,
     extension_ui_context: Option<Arc<dyn ExtensionUi>>,
     extension_bound_ui: Option<(Arc<dyn ExtensionUi>, Arc<dyn ExtensionUi>)>,
     extension_abort_handler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1130,6 +1132,8 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
+    /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
+    last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
     hint_deadline_ms: Option<f64>,
     cumulative_hinted_wait_ms: f64,
@@ -1622,45 +1626,83 @@ fn carries_image_block(message: &Value) -> bool {
         })
 }
 
-/// `estimate_context_tokens` of `messages` with every resident token hydrated from `store`, while
-/// hydrating only the messages it reads text from: those after the newest counted usage (the
-/// estimated ones) and those with an image block (the measured ones). The counted mask and the
-/// usage come from fields that hold no token (checked first), so they are the same before and
-/// after hydration. `None` when such a field holds a token, or when the store no longer has a
-/// string, which the full build repairs from the session file.
-fn estimate_context_tokens_hydrating(
-    mut messages: Vec<Value>,
-    store: &crate::session_resident_store::ResidentStringStore,
-) -> Option<crate::compaction::ContextUsageEstimate> {
-    if messages.iter().any(estimate_shape_holds_resident_token) {
+/// `estimate_context_tokens` of a context whose resident tokens are not hydrated yet: the estimate of
+/// everything else, plus the messages it still has to read from the store. Drafting reads no file, so
+/// it runs under the session manager lock; [`ContextEstimateDraft::finish`] runs after its release.
+struct ContextEstimateDraft {
+    estimate: crate::compaction::ContextUsageEstimate,
+    /// Each message still to hydrate, and whether its text counts (it follows the newest counted usage).
+    unread: Vec<(Value, bool)>,
+}
+
+/// Drafts the estimate of `messages`. Only the messages whose text the estimate reads are copied out for
+/// hydration: those after the newest counted usage and those with an image block. The counted mask and
+/// the usage come from fields that hold no token (checked first), so they are the same before and after
+/// hydration. `None` when such a field holds a token.
+fn draft_context_estimate(
+    messages: &[std::borrow::Cow<'_, Value>],
+) -> Option<ContextEstimateDraft> {
+    if messages
+        .iter()
+        .any(|message| estimate_shape_holds_resident_token(message))
+    {
         return None;
     }
-    let shape = crate::compaction::estimate_context_tokens(&messages);
-    let mut hydrated = false;
-    for (index, message) in messages.iter_mut().enumerate() {
-        let read =
-            shape.last_usage_index.is_none_or(|last| index > last) || carries_image_block(message);
-        if !read || !crate::session_resident_store::contains_resident_token(message) {
+    let mut estimate = crate::compaction::estimate_context_tokens(messages);
+    let counted = crate::compaction::compaction::counted_message_mask(messages);
+    let last_usage_index = estimate.last_usage_index;
+    let mut unread = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let trailing = last_usage_index.is_none_or(|last| index > last);
+        if !(trailing || carries_image_block(message))
+            || !crate::session_resident_store::contains_resident_token(message)
+        {
             continue;
         }
-        let missing = std::cell::Cell::new(false);
-        *message = store.materialize_with(
-            message,
-            Some(&|_| {
-                missing.set(true);
-                None
-            }),
-        );
-        if missing.get() {
-            return None;
+        // Take the token form's share back out; `finish` adds the hydrated message's share.
+        estimate.media_bytes -=
+            crate::compaction::estimate_messages_media_bytes(std::slice::from_ref(message));
+        let counts = trailing && counted[index];
+        if counts {
+            let tokens = crate::compaction::estimate_tokens(message);
+            estimate.tokens -= tokens;
+            estimate.trailing_tokens -= tokens;
         }
-        hydrated = true;
+        unread.push((Value::clone(message), counts));
     }
-    Some(if hydrated {
-        crate::compaction::estimate_context_tokens(&messages)
-    } else {
-        shape
-    })
+    Some(ContextEstimateDraft { estimate, unread })
+}
+
+impl ContextEstimateDraft {
+    /// The estimate with every unread message hydrated from `store`. `None` when the store no longer has
+    /// a string, which the full build repairs from the session file.
+    fn finish(
+        self,
+        store: &crate::session_resident_store::ResidentStringStore,
+    ) -> Option<crate::compaction::ContextUsageEstimate> {
+        let mut estimate = self.estimate;
+        for (message, counts) in &self.unread {
+            let missing = std::cell::Cell::new(false);
+            let message = store.materialize_with(
+                message,
+                Some(&|_| {
+                    missing.set(true);
+                    None
+                }),
+            );
+            if missing.get() {
+                return None;
+            }
+            estimate.media_bytes +=
+                crate::compaction::estimate_messages_media_bytes(std::slice::from_ref(&message));
+            if *counts {
+                let tokens = crate::compaction::estimate_tokens(&message);
+                estimate.tokens += tokens;
+                estimate.trailing_tokens += tokens;
+            }
+        }
+        Some(estimate)
+    }
 }
 
 /// What an idle release read when it began: the park generation and the open session. The park
@@ -1963,6 +2005,7 @@ pub struct AgentSessionInner {
     /// The in-place replacements (new, switch, import, fork) this session went through.
     session_replacements: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
+    error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
     monitor_generation: AtomicU64,
     settlement_epoch: AtomicU64,
@@ -6165,6 +6208,7 @@ impl AgentSession {
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
             extension_mode: ExtensionMode::Print,
+            extension_mode_on_next_run: None,
             extension_ui_context: None,
             extension_bound_ui: None,
             extension_abort_handler: None,
@@ -6220,6 +6264,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
+            last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
             cumulative_hinted_wait_ms: 0.0,
@@ -6435,6 +6480,11 @@ impl AgentSession {
                 session_replacements: AtomicU64::new(0),
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
+                ),
+                // Standalone SDK/TUI sessions have no external controller reacting to `agent_settled`
+                // with `set_model`; RPC handlers enable `DEFAULT_ERROR_SETTLE_WAKE_HOLD` while attached.
+                error_settle_wake_hold: Mutex::new(
+                    crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
                 monitor_generation: AtomicU64::new(0),
@@ -6758,8 +6808,15 @@ impl AgentSession {
                         state.agent_end_continuation =
                             Some(if pending.retry { "retry" } else { "queued" });
                     }
+                    // Before any handler or listener of this event runs, as upstream's own subscriber does it.
+                    if let Some(mode) = state.extension_mode_on_next_run.take()
+                        && let Some(runner) = state.extension_runner_snapshot.as_ref()
+                    {
+                        runner.switch_live_mode(mode);
+                    }
                     // The new run is not the aborted one's kept queue.
                     state.resume_queue_after_abort = false;
+                    state.last_turn_ended_with_error = false;
                     // core-c (main): reset run_limit on a new run.
                     state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
@@ -6968,6 +7025,9 @@ impl AgentSession {
                 }
                 self.emit_queue_update();
             }
+        }
+        if matches!(event, AgentEvent::AgentStart) {
+            lock(&self.error_settle_wake_hold).release();
         }
         // senpi `_endSelectedModels`: frozen when the end arrives, before any await lets a queued run or a
         // fallback switch replace the selection the failing request was dispatched under.
@@ -7238,6 +7298,13 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            self.state().last_turn_ended_with_error = !boundary.will_retry
+                && boundary
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(AgentMessage::as_assistant)
+                    .is_some_and(|message| message.stop_reason == StopReason::Error);
             // A turn that was served (or one that ended without an account refusal) is not that refusal: the
             // recorded episode must not answer the next failure (senpi#7870).
             if !boundary
@@ -12913,6 +12980,7 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         if !system {
             self.state().user_aborted = true;
         }
@@ -15229,7 +15297,15 @@ impl AgentSession {
         let messages = self.with_session_manager(|manager| {
             manager
                 .current_context_messages_unmaterialized()
-                .unwrap_or_else(|| manager.current_context().messages)
+                .map_or_else(
+                    || manager.current_context().messages,
+                    |messages| {
+                        messages
+                            .into_iter()
+                            .map(std::borrow::Cow::into_owned)
+                            .collect()
+                    },
+                )
         });
         self.boundary_can_continue(
             &crate::llm_context_roles::llm_context_roles(messages),
@@ -17271,6 +17347,7 @@ impl AgentSession {
                 budget,
                 notice,
             });
+            lock(&self.error_settle_wake_hold).release();
             return Ok(None);
         }
         if context_changed {
@@ -17407,6 +17484,7 @@ impl AgentSession {
                         budget: post_hook_budget,
                         notice,
                     });
+                    lock(&self.error_settle_wake_hold).release();
                     return Ok(None);
                 }
                 let admitted = if matches!(
@@ -17497,6 +17575,7 @@ impl AgentSession {
             source,
             effect_id: effect_id.map(str::to_owned),
         });
+        lock(&self.error_settle_wake_hold).release();
         if old_tier != self.service_tier() {
             self.emit(AgentSessionEvent::ServiceTierChanged {
                 tier: self.service_tier(),
@@ -23110,6 +23189,15 @@ impl AgentSession {
     ) {
         {
             let mut state = self.state();
+            // senpi `buildToolRegistry` lists the SDK's `customTools` after the extensions' tools, so a caller's
+            // own definition of a name wins (a curated child's read-only `bash` over the terminal's).
+            if state
+                .custom_tools
+                .iter()
+                .any(|custom| custom.name == definition.name)
+            {
+                return;
+            }
             if (source_info.source == "builtin" || source_info.path.starts_with("<builtin:"))
                 && state
                     .default_tool_names
@@ -23684,6 +23772,20 @@ impl AgentSession {
     /// read live through the shared runtime), for UI paths that cannot await the runner lock.
     fn extension_runner_snapshot(&self) -> Option<ExtensionRunner> {
         self.state().extension_runner_snapshot.clone()
+    }
+
+    /// Upstream `session.extensionRunner.setUIContext(uiContext, mode)`: the bound extensions see `mode` from here
+    /// on, while the session's own bound mode stays. It replaces a switch still due at the next run.
+    pub fn switch_extension_mode(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = None;
+        if let Some(runner) = self.extension_runner_snapshot() {
+            runner.switch_live_mode(mode);
+        }
+    }
+
+    /// [`Self::switch_extension_mode`] at the next run's `agent_start`, before that event reaches an extension.
+    pub fn switch_extension_mode_on_next_run(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = Some(mode);
     }
 
     /// The extension runner currently bound to the session, if any.
@@ -24261,6 +24363,7 @@ impl AgentSession {
         }
         self.monitor_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.audit_queued_custom_receipts("session invalidated before custom message delivery");
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
             runner.invalidate("This extension ctx is stale after session replacement or reload.");
@@ -25122,26 +25225,23 @@ impl AgentSession {
     ///
     /// The context is projected under the session manager lock without hydrating anything, and
     /// after the lock is released only the messages the estimate reads text from are hydrated (see
-    /// `estimate_context_tokens_hydrating`). A path with a retained-message checkpoint, a token in a
+    /// [`draft_context_estimate`]). A path with a retained-message checkpoint, a token in a
     /// field that picks the counted messages or the usage, or a string the store no longer holds
     /// takes the full build.
     // PERF-DIVERGENCE(senpi agent-session.ts): continuation admission used to materialize every
     // context message (reading spilled blobs) under the session manager lock and serialize-estimate
     // all of them, freezing the footer that takes the same lock every frame.
     fn current_context_estimate(&self) -> crate::compaction::ContextUsageEstimate {
-        let (messages, store) = self.with_session_manager(|manager| {
-            (
-                manager.current_context_messages_unmaterialized(),
+        let draft = self.with_session_manager(|manager| {
+            let messages = crate::messages::filter_context_excluded_messages(
+                manager.current_context_messages_unmaterialized()?,
+            );
+            Some((
+                draft_context_estimate(&messages)?,
                 manager.resident_store().clone(),
-            )
+            ))
         });
-        let hydrated = messages.and_then(|messages| {
-            estimate_context_tokens_hydrating(
-                crate::messages::filter_context_excluded_messages(messages),
-                &store,
-            )
-        });
-        if let Some(estimate) = hydrated {
+        if let Some(estimate) = draft.and_then(|(draft, store)| draft.finish(&store)) {
             return estimate;
         }
         let messages = self.with_session_manager(|manager| manager.current_context().messages);
@@ -25358,6 +25458,12 @@ impl AgentSession {
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
+        let ended_with_error = std::mem::take(&mut self.state().last_turn_ended_with_error);
+        if ended_with_error && !kept {
+            lock(&self.error_settle_wake_hold).arm();
+        } else {
+            lock(&self.error_settle_wake_hold).release();
+        }
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
@@ -26927,6 +27033,18 @@ impl AgentSession {
         Ok(crate::itemized_send::delivered_receipts(&items, &entry_id))
     }
 
+    /// Returns the configured hold window applied to background engine wakes after an unretried
+    /// error settlement (`Duration::ZERO` when disabled).
+    pub fn error_settle_wake_hold_duration(&self) -> std::time::Duration {
+        lock(&self.error_settle_wake_hold).duration()
+    }
+
+    /// Configures the bounded hold window applied to background engine wakes after an unretried
+    /// error settlement. Setting `Duration::ZERO` disables the hold.
+    pub fn set_error_settle_wake_hold_duration(&self, duration: std::time::Duration) {
+        lock(&self.error_settle_wake_hold).set_duration(duration);
+    }
+
     pub async fn send_custom_message(
         &self,
         message: maho_ext_api::CustomMessage,
@@ -27179,6 +27297,61 @@ impl AgentSession {
             }
             self.state().pending_custom_messages.push(message);
         } else if options.trigger_turn {
+            let is_engine_wake = crate::input_origin::custom_turn_origin(&message.custom_type)
+                == InputOrigin::Engine
+                && message.custom_type
+                    != crate::host_restart_continuation::SESSION_CONTROL_DELIVERY_TYPE;
+            if is_engine_wake && let Some(waiter) = lock(&self.error_settle_wake_hold).waiter() {
+                let hold_id = waiter.id();
+                let mut delivery_guard = receipt.clone().map(|receipt| {
+                    maho_ext_api::MessageDeliveryGuard::new(
+                        receipt,
+                        "held engine wake dropped before release",
+                    )
+                });
+                let generation = self.user_abort_generation.load(Ordering::SeqCst);
+                let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
+                let session = self.clone();
+                let turn_flight = flight_guard.take();
+                self.spawn_session_task(async move {
+                    let _ = waiter.wait().await;
+                    lock(&session.error_settle_wake_hold).clear_if_id(hold_id);
+                    if session.state().disposed
+                        || session.monitor_generation.load(Ordering::SeqCst) != runtime_generation
+                        || session.user_abort_generation.load(Ordering::SeqCst) != generation
+                    {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(
+                                "held engine wake cancelled before turn started".to_owned(),
+                            );
+                        }
+                        if let Some(guard) = &mut delivery_guard {
+                            guard.disarm();
+                        }
+                        if let Some(flight) = turn_flight {
+                            flight.finish().await;
+                        }
+                        return;
+                    }
+                    if let Some(guard) = &mut delivery_guard {
+                        guard.disarm();
+                    }
+                    if let Err(error) = session.send_custom_message_content_with_receipt_and_flight(
+                        message,
+                        options,
+                        receipt.clone(),
+                        turn_flight,
+                    ) {
+                        if let Some(receipt) = &receipt {
+                            receipt.resolve_failed(error.message.clone());
+                        }
+                        session.emit(AgentSessionEvent::ContinuationError {
+                            error_message: error.message,
+                        });
+                    }
+                });
+                return Ok(());
+            }
             if let Some(receipt) = receipt.clone() {
                 self.track_queued_custom_receipt(message.clone(), receipt);
             }
@@ -28217,6 +28390,7 @@ impl AgentSession {
             tracker.disarm();
         }
         lock(&self.settled_delivery).cancel();
+        lock(&self.error_settle_wake_hold).release();
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
         // senpi `dispose`: nothing may title a session that no longer exists.
         self.state().pending_session_title_prompt = None;

@@ -3351,6 +3351,9 @@ pub struct RpcConnectionHandler {
     dialog_binding: std::sync::Arc<
         std::sync::Mutex<Option<crate::session_extension_ui_requests::DialogBindingRegistration>>,
     >,
+    /// True when this handler enabled `DEFAULT_ERROR_SETTLE_WAKE_HOLD` on the session so `release`
+    /// disables and releases it once the external RPC controller detaches.
+    enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -3449,6 +3452,15 @@ impl RpcConnectionHandler {
                 }),
             ));
         session.set_control_endpoint_host(Some(session_control.clone()));
+        let enabled_error_settle_wake_hold = if session.error_settle_wake_hold_duration().is_zero()
+        {
+            session.set_error_settle_wake_hold_duration(
+                maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD,
+            );
+            true
+        } else {
+            false
+        };
         let pending: std::sync::Arc<
             std::sync::Mutex<crate::session_extension_ui_requests::SessionExtensionUiRequests>,
         > = Default::default();
@@ -3666,6 +3678,9 @@ impl RpcConnectionHandler {
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
             dialog_binding,
+            enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool::new(
+                enabled_error_settle_wake_hold,
+            ),
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -4417,6 +4432,13 @@ impl RpcConnectionHandler {
         }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        if self
+            .enabled_error_settle_wake_hold
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.session
+                .set_error_settle_wake_hold_duration(std::time::Duration::ZERO);
+        }
         self.grant_presentation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8550,5 +8572,35 @@ mod usage_limit_refusal_tests {
                 "{response}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_enables_error_settle_wake_hold_while_attached_and_releases_on_detach() {
+        let session = new_session_tests::session();
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+        let handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD
+        );
+        handler.release().await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+
+        let custom = std::time::Duration::from_secs(12);
+        session.set_error_settle_wake_hold_duration(custom);
+        let custom_handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
+        custom_handler.release().await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
     }
 }
