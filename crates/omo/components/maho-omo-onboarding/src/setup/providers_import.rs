@@ -364,7 +364,7 @@ mod tests {
         let text = r#"{"providers":{"kept":{}}}"#;
         let marked = format!("\u{feff}{text}");
         let utf16 = marked.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for bytes in [marked.clone().into_bytes(), utf16] {
+        for bytes in [marked.into_bytes(), utf16] {
             std::fs::write(&path, bytes).expect("write");
             let target = read_models_target(&path);
             assert!(!target.malformed);
