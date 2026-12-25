@@ -169,6 +169,16 @@ impl EffectSession for AgentEffectSession {
         self.session.is_streaming()
     }
 
+    fn is_compacting(&self) -> bool {
+        self.session.is_compacting()
+    }
+
+    fn wait_for_session_work(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.session.wait_for_session_work().await;
+        })
+    }
+
     fn has_pending_model_switch(&self) -> bool {
         self.session.pending_model_switch().is_some()
     }

@@ -271,6 +271,27 @@ pub struct SummaryRequestOptions<'a> {
     /// senpi#3406: `sessionManager.getSessionId()` rides the summary request so OpenCode providers
     /// send `x-opencode-session` for it.
     pub session_id: Option<String>,
+    /// Leave every picture out; for the attempts after a request the provider refused as too large
+    /// (senpi#9482).
+    pub without_images: bool,
+    /// Called when the request about to be sent carries pictures.
+    pub on_images_sent: Option<&'a (dyn Fn() + Sync)>,
+}
+
+fn carries_image(message: &maho_ai::types::Message) -> bool {
+    let has_image = |blocks: &[maho_ai::types::ContentBlock]| {
+        blocks
+            .iter()
+            .any(|block| matches!(block, maho_ai::types::ContentBlock::Image(_)))
+    };
+    match message {
+        maho_ai::types::Message::User(user) => match &user.content {
+            maho_ai::types::UserContent::Blocks(blocks) => has_image(blocks),
+            maho_ai::types::UserContent::Text(_) => false,
+        },
+        maho_ai::types::Message::ToolResult(result) => has_image(&result.content),
+        _ => false,
+    }
 }
 
 pub async fn generate_summary_message(
@@ -282,7 +303,14 @@ pub async fn generate_summary_message(
     );
     let mut messages = options.messages.to_vec();
     messages.push(json!({"role":"user","content":[{"type":"text","text":options.prompt.user}],"timestamp":chrono::Utc::now().timestamp_millis()}));
-    let mut typed = maho_core::messages::convert_to_llm(messages)
+    // senpi#9482: the summary request keeps the turn's image settings and budget, with no image
+    // exempt from the budget, and can leave every image out on a retry.
+    let transport = maho_core::messages::compaction_image_options(
+        options.snapshot.image_settings.block_images,
+        options.snapshot.image_settings.max_historical_images,
+        options.without_images,
+    );
+    let mut typed = maho_core::messages::convert_to_llm_for_transport(messages, &transport)
         .into_iter()
         .map(serde_json::from_value)
         .collect::<Result<Vec<maho_ai::types::Message>, _>>()
@@ -306,6 +334,16 @@ pub async fn generate_summary_message(
         &crate::summarization_turn_order::normalize_summarization_turn_order(&typed),
         chrono::Utc::now().timestamp_millis(),
     );
+    if options
+        .snapshot
+        .model
+        .input
+        .contains(&maho_ai::types::InputModality::Image)
+        && messages.iter().any(carries_image)
+        && let Some(on_images_sent) = options.on_images_sent
+    {
+        on_images_sent();
+    }
     let model = &options.snapshot.model;
     let max_tokens = summary_max_tokens(model, options.snapshot.context_window);
     let replay_tools = summary_replay_tools(&options.snapshot.tools, &model.api, &messages);

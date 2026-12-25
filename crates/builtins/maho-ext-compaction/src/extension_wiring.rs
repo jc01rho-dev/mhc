@@ -801,6 +801,8 @@ pub async fn generate_core_route_compaction(
         system_prompt: Some(context.get_system_prompt()),
         tools: summarization_tools(api),
         origin: Some("core-route".into()),
+        without_images: false,
+        image_settings: context.get_image_settings()?,
     };
     let result = if let Some(inherited) = inherited_warm_failure.filter(|failure| {
         required_fallback
