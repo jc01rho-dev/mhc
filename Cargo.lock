@@ -3730,6 +3730,7 @@ dependencies = [
  "maho-senpi-task",
  "maho-side-panel",
  "maho-skills",
+ "maho-support",
  "maho-task",
  "maho-team",
  "maho-telemetry",

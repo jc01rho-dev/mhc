@@ -11,6 +11,7 @@ pub mod import_omo;
 pub mod internal_process;
 pub mod internal_role;
 pub mod legacy_dir_copy;
+pub mod legacy_flat_adoption;
 pub mod legacy_pi_edits;
 pub mod legacy_senpi_dir_migration;
 pub mod migrations;
