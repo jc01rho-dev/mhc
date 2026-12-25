@@ -257,7 +257,8 @@ fn recovery_gateway_model(managed_effort: bool) -> Model {
     model
 }
 
-fn recovery_poisoned_context() -> Context {
+// The poisoned turn is `model`'s own: another model's signed thinking is dropped before it is sent.
+fn recovery_poisoned_context(model: &Model) -> Context {
     serde_json::from_value(json!({
         "systemPrompt": "Updated instructions",
         "tools": [{ "name": "read", "description": "Read a file", "parameters": {"type":"object","properties":{}} }],
@@ -270,8 +271,8 @@ fn recovery_poisoned_context() -> Context {
                     {"type":"toolCall","id":"toolu_read","name":"read","arguments":{"path":"a.txt"}}
                 ],
                 "api":"anthropic-messages",
-                "provider":"custom-gateway",
-                "model":"claude-opus-5-5",
+                "provider":model.provider,
+                "model":model.id,
                 "responseId":"msg_persisted_2",
                 "usage":{
                     "input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
@@ -379,7 +380,7 @@ async fn changed_system_prefix_recovers_after_binding_controls_and_thinking_reje
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut model = recovery_gateway_model(false);
     model.base_url = format!("http://{address}");
-    let context = recovery_poisoned_context();
+    let context = recovery_poisoned_context(&model);
     let original = context.clone();
     let session = "gateway-resume-9299-prefix";
     let output = tokio::time::timeout(
@@ -478,7 +479,7 @@ async fn managed_effort_survives_a_rebuilt_request_that_refuses_the_binding_cont
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut model = recovery_gateway_model(true);
     model.base_url = format!("http://{address}");
-    let context = recovery_poisoned_context();
+    let context = recovery_poisoned_context(&model);
     let session = "gateway-resume-9299-effort";
     let output = tokio::time::timeout(
         Duration::from_secs(5),
@@ -560,7 +561,7 @@ async fn repeated_mismatch_after_both_repairs_stops_with_start_a_new_session() -
         Duration::from_secs(5),
         stream(
             &model,
-            &recovery_poisoned_context(),
+            &recovery_poisoned_context(&model),
             Some(recovery_stream_options(session)),
         )
         .result(),
