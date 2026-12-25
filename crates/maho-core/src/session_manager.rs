@@ -10483,7 +10483,7 @@ mod policy_refusal_exchange_tests {
     /// senpi#9702: every model request projects the whole branch, so ordinary messages are lent, not copied.
     #[test]
     fn the_unmaterialized_context_borrows_its_messages_and_equals_the_built_context() {
-        let mut manager = SessionManager::in_memory("/workspace", None);
+        let mut manager = SessionManager::in_memory("/workspace", None, None);
         for turn in 0..3 {
             manager.append_message(
                 json!({"role": "user", "content": format!("question {turn}"), "timestamp": turn}),
