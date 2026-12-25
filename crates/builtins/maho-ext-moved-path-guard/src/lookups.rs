@@ -26,12 +26,15 @@ pub(crate) struct TrustedJson {
     identity: (u64, u64),
 }
 
+/// Runs on the lookup's thread before it, so a test can hold one as a wedged mount would.
+#[cfg(test)]
+pub(crate) type BeforeLookup = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub(crate) struct Lookups {
     pub(crate) deadline: Duration,
     in_flight: Arc<Mutex<HashMap<PathBuf, Instant>>>,
-    /// Runs on the lookup's thread before it, so a test can hold one as a wedged mount would.
     #[cfg(test)]
-    pub(crate) before: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    pub(crate) before: Option<BeforeLookup>,
 }
 
 impl Default for Lookups {
