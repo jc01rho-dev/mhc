@@ -219,15 +219,18 @@ const CONTEXT_TYPE: &str = "omo-onboarding:context";
 /// stops at the newest one; no other entry is copied.
 // PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans a copy of the whole branch.
 fn branch_has_context(session: &dyn SessionManager) -> bool {
-    !session
-        .get_branch_tail_where(
-            &|data| {
-                data.get("type").and_then(JsonValue::as_str) == Some("custom_message")
-                    && data.get("customType").and_then(JsonValue::as_str) == Some(CONTEXT_TYPE)
-            },
-            &mut |_| true,
-        )
-        .is_empty()
+    let mut found = false;
+    session.for_each_branch_entry_rev_where(
+        &|data| {
+            data.get("type").and_then(JsonValue::as_str) == Some("custom_message")
+                && data.get("customType").and_then(JsonValue::as_str) == Some(CONTEXT_TYPE)
+        },
+        &mut |_| {
+            found = true;
+            std::ops::ControlFlow::Break(())
+        },
+    );
+    found
 }
 
 fn show_welcome(ctx: &ExtensionContext) {
@@ -767,7 +770,8 @@ mod tests {
         ])));
     }
 
-    /// The host's filtered branch read over a real session manager; a whole-branch copy fails.
+    /// The host's one-entry-at-a-time branch read over a real session manager; any other read copies
+    /// the whole branch and fails.
     struct BranchOf(Mutex<maho_core::session_manager::SessionManager>);
     impl ToolSessionManager for BranchOf {
         fn session_id(&self) -> &str {
@@ -784,24 +788,23 @@ mod tests {
         fn get_branch(&self) -> Vec<SessionEntry> {
             panic!("copied the whole branch")
         }
-        fn get_branch_tail_where(
+        fn for_each_branch_entry_rev_where(
             &self,
             keep: &SessionEntryFilter<'_>,
-            satisfied: &mut dyn FnMut(&JsonValue) -> bool,
-        ) -> Vec<SessionEntry> {
+            visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+        ) {
             self.0
                 .lock()
                 .expect("session")
-                .current_branch_tail_where(keep, satisfied)
-                .into_iter()
-                .map(|data| SessionEntry {
-                    id: data["id"].as_str().unwrap_or_default().to_owned(),
-                    parent_id: None,
-                    timestamp: String::new(),
-                    kind: data["type"].as_str().unwrap_or_default().to_owned(),
-                    data,
-                })
-                .collect()
+                .for_each_current_branch_entry_rev(keep, &mut |data| {
+                    visit(SessionEntry {
+                        id: data["id"].as_str().unwrap_or_default().to_owned(),
+                        parent_id: None,
+                        timestamp: String::new(),
+                        kind: data["type"].as_str().unwrap_or_default().to_owned(),
+                        data,
+                    })
+                });
         }
         fn get_leaf_id(&self) -> Option<String> {
             None
