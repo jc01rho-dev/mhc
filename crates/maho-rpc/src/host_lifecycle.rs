@@ -1849,12 +1849,18 @@ pub mod win32_pipe {
             Ok::<_, std::io::Error>(pipe)
         })
         .await?;
-        crate::host_admission_proxy::proxy_named_pipe(
-            seat.observe(client),
-            internal,
-            options.admission,
-        )
-        .await;
+        if let Some(internal) = internal {
+            crate::host_admission_proxy::proxy_named_pipe(
+                seat.observe(client),
+                Some(internal),
+                options.admission,
+            )
+            .await;
+        } else {
+            // Such a client can never reach the host, so nothing it sends is occupancy (senpi#7425).
+            drop(seat);
+            crate::host_admission_proxy::proxy_named_pipe(client, None, options.admission).await;
+        }
         Ok(())
     }
     /// The internal hop of one client. A host that is stopping (or begins to stop while the hop connects or
@@ -2057,6 +2063,9 @@ pub mod win32_pipe {
                 let refusal: serde_json::Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(refusal["errorCode"], "host_stopping");
                 assert_eq!(refusal["id"], "open");
+                // Refused, never attached: not counted even while it is still connected.
+                let open = *counts.borrow();
+                assert_eq!((open.attached, open.unclassified), (0, 0));
                 drop(client);
                 counts
                     .wait_for(|open| open.attached + open.unclassified == 0)
