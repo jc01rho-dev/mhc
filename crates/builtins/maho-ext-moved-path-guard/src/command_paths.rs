@@ -158,9 +158,19 @@ fn anchor_after_flags(text: &[char], windows: bool) -> Option<(usize, usize)> {
         .find_map(|skip| anchor_length(&text[skip..], windows).map(|length| (skip, length)))
 }
 
+/// The word as the shell takes it, its quotes dropped.
+fn unquoted(letters: &[char]) -> String {
+    letters
+        .iter()
+        .filter(|letter| !matches!(letter, '"' | '\''))
+        .collect()
+}
+
 /// Every anchored path anywhere in the text (inline code, flag values, quote-concatenated words): it starts
 /// after a shell or quote boundary and runs to the next shell metacharacter. Quotes inside it are dropped, as
 /// the shell drops them.
+// SAFETY-DIVERGENCE(senpi moved-path-guard/command-paths.ts): a word runs on past `:` and `]`, which hides the
+// path in front of them and the ones after a `:`; mhc also takes the word up to the first of the two.
 fn embedded_paths(text: &str, home: &str, windows: bool) -> Vec<PathBuf> {
     let letters = text.chars().collect::<Vec<_>>();
     let mut paths = Vec::new();
@@ -184,11 +194,23 @@ fn embedded_paths(text: &str, home: &str, windows: bool) -> Vec<PathBuf> {
         {
             end += 1;
         }
-        let word = letters[start..end]
+        paths.extend(anchored_path(
+            &unquoted(&letters[start..end]),
+            home,
+            windows,
+        ));
+        // Both may belong to a file name, so the whole word above stays a path of its own.
+        if let Some(cut) = letters[start + length..end]
             .iter()
-            .filter(|letter| !matches!(letter, '"' | '\''))
-            .collect::<String>();
-        paths.extend(anchored_path(&word, home, windows));
+            .position(|letter| matches!(letter, ':' | ']'))
+        {
+            end = start + length + cut;
+            paths.extend(anchored_path(
+                &unquoted(&letters[start..end]),
+                home,
+                windows,
+            ));
+        }
         at = end;
     }
     paths
@@ -228,6 +250,13 @@ fn words(segment: &str) -> Vec<String> {
         .into_iter()
         .chain(bare)
         .flat_map(|word| word.split('='))
+        .flat_map(|word| {
+            // A relative word in a list (`dir:/mount`, `[dir]`) is taken whole and in its parts.
+            let parts = word
+                .split([':', '[', ']'])
+                .filter(move |part| *part != word && part.contains(['/', '\\']));
+            std::iter::once(word).chain(parts)
+        })
         .map(str::to_owned)
         .collect()
 }

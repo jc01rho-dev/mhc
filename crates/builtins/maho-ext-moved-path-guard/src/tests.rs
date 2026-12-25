@@ -204,6 +204,23 @@ async fn the_number_of_paths_does_not_refuse_a_call() {
     assert!(last.await.is_some());
 }
 
+#[tokio::test]
+async fn a_moved_path_next_to_a_colon_or_a_bracket_is_refused() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let old = fixture.old().join("userdata").display().to_string();
+    for command in [
+        "PATH=/usr/bin:~/.t3/userdata/db env".to_owned(),
+        format!("docker run -v /tmp:{old} image"),
+        format!("docker run -v {old}:/data image"),
+        "docker run -v .t3/userdata:/data image".to_owned(),
+        format!("python -c \"os.listdir(['{old}'][0])\""),
+    ] {
+        let reason = fixture.bash(&guard, command.clone()).await;
+        assert!(reason.is_some(), "{command}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn own_standard_streams_are_not_looked_up() {
