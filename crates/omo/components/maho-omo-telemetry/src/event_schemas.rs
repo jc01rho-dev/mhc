@@ -77,6 +77,7 @@ pub const EVENT_PROPERTY_ALLOWLISTS: &[(&str, &[&str])] = &[
             "cat_deep",
             "cat_deep_high",
             "cat_deep_low",
+            "cat_git",
             "cat_quick",
             "cat_ultrabrain",
             "cat_unspecified_high",
@@ -260,18 +261,22 @@ pub const EVENT_PROPERTY_ALLOWLISTS: &[(&str, &[&str])] = &[
 ];
 pub const BUILTIN_CATEGORY_NAMES: &[&str] = &[
     "visual-engineering",
-    "artistry",
-    "ultrabrain",
     "deep",
     "quick",
     "unspecified-low",
     "unspecified-high",
     "architect",
+];
+/// Retired category names a stored event may still carry: accepted from stored snapshots, never
+/// emitted by a new one. Mirrors `omo_config_core::LEGACY_CATEGORY_NAME_ALIASES` in declaration order.
+pub const RETIRED_CATEGORY_NAMES: &[&str] = &[
+    "artistry",
+    "deep-low",
+    "deep-high",
+    "git",
+    "ultrabrain",
     "writing",
 ];
-/// Retired split names a stored event may still carry (#16620): accepted from stored snapshots,
-/// never emitted by a new one.
-pub const RETIRED_CATEGORY_NAMES: &[&str] = &["deep-low", "deep-high"];
 pub fn builtin_category_names() -> Vec<&'static str> {
     BUILTIN_CATEGORY_NAMES.to_vec()
 }

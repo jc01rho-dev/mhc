@@ -21,6 +21,13 @@ pub fn run_migrations_with_lock(
             deprecation_warnings: Vec::new(),
         });
     }
+    // The omo launcher carries flat-layout state forward before the engine reads any of it.
+    #[cfg(feature = "omo")]
+    crate::legacy_flat_adoption::report_legacy_flat_adoption(
+        &maho_core::config::current_env(),
+        home,
+        agent,
+    );
     // A relocated brand home belongs to the app that set it: nothing of the user's is copied into it.
     migrate_brand_dir_state(
         home,

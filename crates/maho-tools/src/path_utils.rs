@@ -13,6 +13,11 @@ fn normalize_unicode_spaces(input: &str) -> String {
         .collect()
 }
 
+/// The home directory `~` stands for in a path argument.
+pub fn home_variable() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
 /// The path a tool argument names, still relative to `cwd` when it was written that way. Tools and permission checks
 /// both call this, so what is checked is what is opened.
 ///
@@ -20,7 +25,6 @@ fn normalize_unicode_spaces(input: &str) -> String {
 /// (a macOS screenshot, an ideographic space) wins here, also as the folder of a file that does not exist yet; only
 /// such an argument costs an lstat.
 pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
-    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     // The whole path, then the folders above it, down to the last one named with a Unicode space.
     let ends = std::iter::once(path.len()).chain(
         path.rmatch_indices(std::path::is_separator)
@@ -31,16 +35,19 @@ pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
         if normalize_unicode_spaces(named) == named {
             break;
         }
-        let literal = expand_path_with(named, home);
+        let literal = expand_path_with(named, home_variable);
         // A probe of a network path opens a connection to a host that only the text of a call names (senpi#6509).
         if is_network_path(&literal) {
             break;
         }
         if std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok() {
-            return expand_path_with(&format!("{named}{}", normalize_unicode_spaces(below)), home);
+            return expand_path_with(
+                &format!("{named}{}", normalize_unicode_spaces(below)),
+                home_variable,
+            );
         }
     }
-    expand_path_with(&normalize_unicode_spaces(path), home)
+    expand_path_with(&normalize_unicode_spaces(path), home_variable)
 }
 
 fn is_network_path(path: &Path) -> bool {
@@ -53,15 +60,21 @@ fn is_network_path(path: &Path) -> bool {
 }
 
 pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
-    let expanded = expand_percent_variables(path.strip_prefix('@').unwrap_or(path));
+    let normalized = expand_percent_variables(path.strip_prefix('@').unwrap_or(path));
     // Parity with senpi's `normalizePath`: a `/mnt/c/...`, `/cygdrive/c/...` or `/c/...` path pasted
     // from WSL/Git Bash names a Windows drive on Windows, and a `file://` URL is a local path.
-    let normalized = native_shell_path(&expanded);
     if normalized.starts_with("file://")
         && let Some(local) = file_url_to_path(&normalized)
     {
         return local;
     }
+    expand_shell_path(&normalized, home)
+}
+
+/// The path a Unix shell spelling names: `~` is `home`, and on Windows `/c/x` is `C:\x`. Every other character is kept,
+/// for a caller whose paths carry no `@`, URL or Unicode space notation.
+pub fn expand_shell_path(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+    let normalized = native_shell_path(path);
     let is_tilde = normalized == "~"
         || normalized.starts_with("~/")
         || (cfg!(windows) && normalized.starts_with("~\\"));

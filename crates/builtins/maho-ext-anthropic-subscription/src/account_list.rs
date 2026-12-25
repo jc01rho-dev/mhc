@@ -19,6 +19,8 @@ pub struct ClaudeAccountListInput<'a> {
     pub affinity_pick: Option<&'a str>,
     pub affinity_error: Option<&'a str>,
     pub now: f64,
+    /// Why there is nothing to show yet, where the caller knows more than "not reported yet".
+    pub blank_limits: Option<&'a str>,
     /// When each account's sign-in ends, where its store says (senpi#5350).
     pub sign_in_ends: &'a BTreeMap<String, u64>,
 }
@@ -148,15 +150,16 @@ fn limit_rows<'a>(
     limits: Option<&'a AccountLimits>,
     now: f64,
     when: &impl Fn(f64) -> String,
+    blank: &str,
 ) -> Vec<(&'a str, String)> {
     let Some(limits) = limits else {
-        return vec![("limits", "not reported yet".into())];
+        return vec![("limits", blank.into())];
     };
     if limits.windows.is_empty() {
         return vec![(
             "limits",
             limits.error.as_deref().map_or_else(
-                || "not reported yet".into(),
+                || blank.into(),
                 |error| format!("last check failed: {error}"),
             ),
         )];
@@ -211,6 +214,7 @@ fn render(
         affinity_pick,
         affinity_error,
         now,
+        blank_limits,
         sign_in_ends,
     } = input;
     let (pin_label, pin_tag) = match pin_source {
@@ -256,7 +260,12 @@ fn render(
             .into_iter()
             .enumerate()
             .map(|(i, status)| (if i == 0 { "status" } else { "" }, status))
-            .chain(limit_rows(limits, now, &when))
+            .chain(limit_rows(
+                limits,
+                now,
+                &when,
+                blank_limits.unwrap_or("not reported yet"),
+            ))
             .collect::<Vec<_>>();
             (label, rows)
         })
@@ -352,6 +361,7 @@ mod tests {
             ],
             reported_at: at(0.0),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
         }];
         let output = render(
@@ -362,6 +372,7 @@ mod tests {
                 affinity_pick: Some("alpha"),
                 affinity_error: None,
                 now,
+                blank_limits: None,
                 sign_in_ends: &BTreeMap::new(),
             },
             &limits,
@@ -408,6 +419,7 @@ mod tests {
             windows: vec![window("5h", 99.6), window("7d", 99.0)],
             reported_at: at(0.0),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
         }];
         let output = render(
@@ -418,6 +430,7 @@ mod tests {
                 affinity_pick: None,
                 affinity_error: None,
                 now,
+                blank_limits: None,
                 sign_in_ends: &BTreeMap::new(),
             },
             &limits,
@@ -466,6 +479,7 @@ mod tests {
             }],
             reported_at: "not a time".into(),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
         }];
         let output = render(
@@ -476,6 +490,7 @@ mod tests {
                 affinity_pick: None,
                 affinity_error: None,
                 now: 0.0,
+                blank_limits: None,
                 sign_in_ends: &BTreeMap::new(),
             },
             &limits,
@@ -515,6 +530,34 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_account_says_why_there_is_no_usage_yet() {
+        let accounts = [AccountSlot {
+            name: "alpha".into(),
+            ..Default::default()
+        }];
+        let render_with = |blank_limits| {
+            render(
+                ClaudeAccountListInput {
+                    accounts: &accounts,
+                    pinned: None,
+                    pin_source: PinSource::Stored,
+                    affinity_pick: None,
+                    affinity_error: None,
+                    now: 0.0,
+                    blank_limits,
+                    sign_in_ends: &BTreeMap::new(),
+                },
+                &[],
+                |_| "later".to_owned(),
+            )
+        };
+        let checking = render_with(Some("checking now; run /claude-account again shortly"));
+        assert!(checking.contains("checking now; run /claude-account again shortly"));
+        assert!(!checking.contains("not reported yet"));
+        assert!(render_with(None).contains("not reported yet"));
+    }
+
+    #[test]
     fn a_known_sign_in_end_is_listed_and_asks_for_a_new_sign_in_when_near() {
         let now = DateTime::parse_from_rfc3339("2026-12-18T00:00:00Z")
             .expect("fixture clock")
@@ -538,6 +581,7 @@ mod tests {
                     affinity_pick: None,
                     affinity_error: None,
                     now: now as f64,
+                    blank_limits: None,
                     sign_in_ends: &sign_in_ends,
                 },
                 &[],

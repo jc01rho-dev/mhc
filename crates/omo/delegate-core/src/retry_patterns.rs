@@ -46,7 +46,7 @@ pub const DELEGATE_TASK_ERROR_PATTERNS: &[DelegateTaskErrorPattern] = &[
     DelegateTaskErrorPattern {
         pattern: "Cannot call primary agent",
         error_type: "primary_agent",
-        fix_hint: "Primary agents cannot be called via task. Use a subagent like 'explore', 'oracle', or 'librarian'",
+        fix_hint: "Primary agents cannot be called via task. Use a subagent like 'explore' or 'oracle'",
     },
     DelegateTaskErrorPattern {
         pattern: "Skills not found",

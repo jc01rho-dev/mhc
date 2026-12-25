@@ -22,6 +22,7 @@ maho-omo-telemetry = { path = "../maho-omo-telemetry" }
 maho-service-endpoints = { path = "../../../maho-service-endpoints" }
 maho-telemetry-core = { path = "../../telemetry-core" }
 regex = { workspace = true }
+maho-support = { path = "../../../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }

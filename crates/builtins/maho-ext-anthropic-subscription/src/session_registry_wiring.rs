@@ -95,7 +95,18 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                             if !crate::session_entry_annotations::switch_entry_model(registry.entries.get_mut(&session), &event.model.id, &crate::context_window::sdk_model_id_now(&event.model.id, event.model.context_window), now).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))? { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
                         } else { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
                     },
-                    ExtensionEvent::ThinkingLevelSelect { .. } | ExtensionEvent::SessionShutdown(_) => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; },
+                    ExtensionEvent::ThinkingLevelSelect { .. } => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; },
+                    ExtensionEvent::SessionShutdown(event) => {
+                        // A close that fails has already dropped the entry, so the records go before its error does.
+                        let closed = registry.close(&session).await;
+                        // A reload keeps the session; every other reason ends it (senpi#9269).
+                        if event.reason != maho_ext_api::SessionReason::Reload {
+                            registry.forget_ended(&session);
+                            boundary.lock().expect("boundary").forget(&session);
+                            provider_final.lock().expect("provider final").remove(&session);
+                        }
+                        closed.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                    },
                     ExtensionEvent::AgentSettled { .. } if ctx.session_manager.is_spawned_child() => {
                         // A task/delegate child is done once its run settles, so its resident process must not sit out
                         // the 30-minute TTL meant for interactive sessions (senpi#5689). The binding stays, so a
@@ -108,7 +119,15 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         if let Some(binding) = binding { registry.bindings.remember(&session, &binding); }
                         registry.release_when_idle(&session, "child_settled").await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
-                    ExtensionEvent::SessionExtensionsRemoved { .. } => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; registry.bindings.forget(&session); registry.bindings.remember_invalidation(&session, Some("extensions_removed")); },
+                    ExtensionEvent::SessionExtensionsRemoved { reason, .. } => {
+                        let closed = registry.close(&session).await;
+                        registry.bindings.forget(&session);
+                        // A replacement already ended the session in session_shutdown; only the ledger record
+                        // below outlives it (senpi#9269).
+                        let kept = (*reason == maho_ext_api::SessionReason::Reload).then_some("extensions_removed");
+                        registry.bindings.remember_invalidation(&session, kept);
+                        closed.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                    },
                     ExtensionEvent::MessageUpdate { message, .. } => {
                         if let maho_ext_api::AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) = message
                             && assistant.api == "claude-sdk-oauth" && assistant.provider == "anthropic-subscription"

@@ -1129,8 +1129,7 @@ impl maho_ai::auth::types::OAuthAuth for ComposedOAuthAuth {
             &format!("provider \"{}\"", self.provider_id),
             env.as_ref(),
         )
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?
+        .await?
         .map(|values| {
             values
                 .into_iter()
@@ -1142,7 +1141,7 @@ impl maho_ai::auth::types::OAuthAuth for ComposedOAuthAuth {
             headers,
             self.auth_header,
         )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .map_err(anyhow::Error::msg)?;
         Ok(crate::provider_api_key_auth::result_to_model_auth(auth))
     }
 }
@@ -1249,7 +1248,7 @@ pub async fn resolve_compatibility_request_headers(
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ProviderConfigInput>,
     env: Option<&std::collections::HashMap<String, String>>,
-) -> Result<Option<maho_ai::types::ProviderHeaders>, String> {
+) -> anyhow::Result<Option<maho_ai::types::ProviderHeaders>> {
     crate::provider_api_key_auth::assert_configured_header_authority(
         config,
         extension.map(|e| &e.config),

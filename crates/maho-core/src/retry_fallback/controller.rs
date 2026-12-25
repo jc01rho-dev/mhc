@@ -141,6 +141,7 @@ mod tests {
         events: Vec<FallbackEvent>,
         revert_policy: FallbackRevertPolicy,
         model_config_fallback: bool,
+        retry_reasons: Option<Vec<super::super::session_reasons::SessionRetryReason>>,
         /// `(level, event, selector)` for every decision line the controller wrote.
         logs: Vec<(FallbackLogLevel, String, Option<String>)>,
         pause_switch: Option<tokio::sync::oneshot::Sender<()>>,
@@ -153,6 +154,7 @@ mod tests {
                 chains: self.chains.clone(),
                 revert_policy: self.revert_policy,
                 model_config_fallback: self.model_config_fallback,
+                retry_reasons: self.retry_reasons.clone(),
                 session_policy: false,
             }
         }
@@ -215,6 +217,7 @@ mod tests {
             events: Vec::new(),
             revert_policy: policy,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
             unauthenticated: Vec::new(),
@@ -759,6 +762,7 @@ mod tests {
             events: Vec::new(),
             revert_policy: FallbackRevertPolicy::Turn,
             model_config_fallback: false,
+            retry_reasons: None,
             logs: Vec::new(),
             pause_switch: None,
             unauthenticated: Vec::new(),
@@ -1168,6 +1172,13 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             ],
         );
     }
+    /// senpi `permitsFallback(errorMessage)`: whether the session's own list of reasons, if it has one, lets a
+    /// request that failed this way change models (senpi#9073).
+    pub fn permits_fallback(&self, error_message: Option<&str>) -> bool {
+        self.deps.settings().retry_reasons.is_none_or(|reasons| {
+            super::session_reasons::permits_session_fallback(&reasons, error_message)
+        })
+    }
     pub fn can_try_fallback(&mut self) -> bool {
         self.next_candidate(false, None, None).is_some()
     }
@@ -1181,7 +1192,8 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// model at another thinking level would fail the same way, so this scans with the exclusion the
     /// `try_fallback_model_config` walk applies to all of it (omo#10832).
     pub fn can_hop_model_config_failure(&mut self, refused_provider: Option<&str>) -> bool {
-        if !self.deps.settings().model_config_fallback {
+        let settings = self.deps.settings();
+        if !settings.model_config_fallback || settings.retry_reasons.is_some() {
             return false;
         }
         let Some((current, _)) = self.deps.current() else {
@@ -1242,6 +1254,14 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         model_config: bool,
         failure_observed: bool,
     ) -> Result<bool, String> {
+        // senpi controller.ts `tryFallback` (senpi#9073): a session's fallback reasons narrow which failures
+        // may change models. Billing and model configuration hops are never admitted by a reasons list.
+        let never_admitted = reason == FallbackReason::Billing || model_config;
+        if (never_admitted && self.deps.settings().retry_reasons.is_some())
+            || !self.permits_fallback(failure.error_message)
+        {
+            return Ok(false);
+        }
         let config_failed_model = model_config
             .then(|| {
                 self.deps

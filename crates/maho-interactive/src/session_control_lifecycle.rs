@@ -194,7 +194,7 @@ pub fn activate_control_endpoint(parts: ActivationParts) -> ActiveControlEndpoin
     let inputs_wake = wake.clone();
     let inputs_live = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let inputs_flag = inputs_live.clone();
-    session
+    let inputs_listener = session
         .external_admission()
         .on_inputs_settled(Arc::new(move || {
             if !inputs_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -220,6 +220,10 @@ pub fn activate_control_endpoint(parts: ActivationParts) -> ActiveControlEndpoin
         lock(&EXIT_ENTRIES).retain(|(id, _)| *id != exit_id);
         drop(subscription);
         inputs_live.store(false, std::sync::atomic::Ordering::SeqCst);
+        // senpi#9235: the session outlives the endpoint, so the listener and its wake go with it.
+        teardown_session
+            .external_admission()
+            .remove_inputs_settled(inputs_listener);
         stop_continue();
         stop_inbox();
         release_effects();

@@ -1,30 +1,35 @@
-//! Port of senpi packages/coding-agent/src/core/subscription-limits/usage-accounts.ts.
-//!
-//! The subscription accounts a usage poll can speak for, named exactly as turns name them in the store
-//! (senpi#3684): a Claude account by its slot name, a ChatGPT account by its pool slot name (`default`
-//! for a single login). The token is read only when a poll is actually due. A Claude account polls with its
-//! `CLAUDE_CODE_OAUTH_TOKEN` env token, or, for a claude CLI account, with the access token the CLI keeps in its own
-//! store, read as it stands: senpi never refreshes a Claude token (senpi#4436, v2026.11.19-5), so an expired one
-//! waits for the CLI's next turn, and a slot of the retired token login is not polled.
-//!
-//! deviation: maho-ext-anthropic-subscription depends on maho-core, so its account helpers cannot be
-//! imported here without a cycle; the few helpers this module needs (slot listing, env slot token, the auth-block
-//! re-probe interval) are small local ports. `read_claude_cli_access_token` ports
-//! `claude-cli-account-dir.ts` `readClaudeCliAccessToken` here for the same cycle reason. On macOS the CLI keeps the
-//! token in the Keychain, so a macOS account offers none and is not polled.
-
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use maho_ai::auth::types::{Credential, CredentialStore, OAuthCredential};
 use serde_json::Value;
+use sha2::Digest;
+use unicode_normalization::UnicodeNormalization;
 
 use super::usage_endpoints::UsageProvider;
-pub use super::usage_poller::{AccessFuture, AccessResult, PollAccount, SIGN_IN_NEEDED};
+pub use super::usage_poller::{
+    AccessFuture, AccessOutcome, AccessResult, PollAccount, SIGN_IN_NEEDED,
+};
 
 /// How long a rejected credential sits out before one request probes it again (senpi#3264).
 pub const AUTH_BLOCK_REPROBE_MS: u64 = 15 * 60_000;
 
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// What reading a Claude CLI login gave (senpi `ClaudeCliLoginRead`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaudeLoginRead {
+    Token(String),
+    Missing,
+    Unreadable,
+    Stale,
+}
+
+pub type KeychainFuture = Pin<Box<dyn std::future::Future<Output = ClaudeLoginRead> + Send>>;
+/// Injected Keychain lookup for status tests (senpi `readClaudeCliKeychain`).
+pub type KeychainLookup = Arc<dyn Fn(PathBuf, u64) -> KeychainFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AccountSources {
@@ -32,7 +37,9 @@ pub struct AccountSources {
     pub env: EnvLookup,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Where the claude CLI account dirs live; without it, claude CLI accounts are not polled.
-    pub agent_dir: Option<std::path::PathBuf>,
+    pub agent_dir: Option<PathBuf>,
+    /// Reads the Keychain item the claude CLI keeps for a config dir on macOS (senpi#6361).
+    pub read_claude_cli_keychain: Option<KeychainLookup>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +47,7 @@ struct ClaudeSlot {
     name: String,
     is_env: bool,
     /// A claude CLI account's dir: its token is the CLI's own, never refreshed here.
-    cli_account_dir: Option<std::path::PathBuf>,
+    cli_account_dir: Option<PathBuf>,
 }
 
 fn text(slot: &Value, key: &str) -> String {
@@ -59,10 +66,7 @@ fn is_valid_account_dir_id(dir_id: &str) -> bool {
 
 /// A claude CLI slot's account dir, or `None` when it cannot be polled: no agent dir, a sign-in it must redo, or a
 /// dir id that names no directory.
-fn cli_account_dir(
-    slot: &Value,
-    agent_dir: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+fn cli_account_dir(slot: &Value, agent_dir: Option<&Path>) -> Option<PathBuf> {
     let dir_id = text(slot, "dirId");
     if slot
         .get("signInRequired")
@@ -74,10 +78,7 @@ fn cli_account_dir(
     Some(crate::config::claude_cli_account_root(agent_dir?).join(dir_id))
 }
 
-fn stored_claude_slots(
-    credential: &OAuthCredential,
-    agent_dir: Option<&std::path::Path>,
-) -> Vec<ClaudeSlot> {
+fn stored_claude_slots(credential: &OAuthCredential, agent_dir: Option<&Path>) -> Vec<ClaudeSlot> {
     let Some(accounts) = credential.extra.get("accounts").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -166,59 +167,126 @@ fn claude_accounts(stored: Option<Credential>, sources: &AccountSources) -> Vec<
                 provider: UsageProvider::AnthropicSubscription,
                 account: slot.name.clone(),
                 access: Arc::new(move |_signal| {
-                    let result = claude_access(&sources, &slot);
-                    Box::pin(async move { result })
+                    let sources = sources.clone();
+                    let slot = slot.clone();
+                    Box::pin(async move { claude_access(&sources, &slot).await })
                 }),
             }
         })
         .collect()
 }
 
-fn claude_access(sources: &AccountSources, slot: &ClaudeSlot) -> AccessResult {
+async fn claude_access(sources: &AccountSources, slot: &ClaudeSlot) -> AccessResult {
     if slot.is_env {
-        return env_slot_token(&*sources.env, &slot.name).map(Ok);
+        return env_slot_token(&*sources.env, &slot.name).map(AccessOutcome::Access);
     }
     let account_dir = slot.cli_account_dir.as_ref()?;
-    read_claude_cli_access_token(account_dir, (sources.now)() as f64).map(Ok)
+    let now = (sources.now)() as u64;
+    let file = read_claude_cli_login(account_dir, now);
+    match file {
+        ClaudeLoginRead::Token(access) => return Some(AccessOutcome::Access(access)),
+        ClaudeLoginRead::Stale => return Some(AccessOutcome::TokenExpired),
+        // The Keychain never stands in for a credential file this engine rejects (senpi#6361).
+        ClaudeLoginRead::Unreadable => return None,
+        ClaudeLoginRead::Missing => {}
+    }
+    if !is_account_dir(account_dir) {
+        return None;
+    }
+    let keychain = match &sources.read_claude_cli_keychain {
+        Some(read) => read(account_dir.clone(), now).await,
+        None => ClaudeLoginRead::Missing,
+    };
+    match keychain {
+        ClaudeLoginRead::Token(access) => Some(AccessOutcome::Access(access)),
+        ClaudeLoginRead::Stale => Some(AccessOutcome::TokenExpired),
+        ClaudeLoginRead::Unreadable => Some(AccessOutcome::KeychainUnreadable),
+        ClaudeLoginRead::Missing => None,
+    }
 }
 
-/// senpi `readClaudeCliAccessToken`: the access token the claude CLI keeps for an account dir, as it stands: read
-/// only, never refreshed (senpi#4436). `None` when the credential file is missing, unreadable, malformed or already
-/// expired; the CLI renews it on its next turn. It follows no link: a linked account dir or credential file offers
-/// none, including one swapped in after the check.
-pub fn read_claude_cli_access_token(account_dir: &std::path::Path, now: f64) -> Option<String> {
-    let file = account_dir.join(".credentials.json");
-    let dir_before = std::fs::symlink_metadata(account_dir).ok()?;
-    let file_before = std::fs::symlink_metadata(&file).ok()?;
-    if !dir_before.is_dir() || !file_before.is_file() {
-        return None;
-    }
-    let contents = read_unlinked(&file, &file_before)?;
-    // The dir is not opened, so a dir swapped for a link during the read shows up as a changed dir afterwards.
-    let dir_after = std::fs::symlink_metadata(account_dir).ok()?;
-    if !dir_after.is_dir() || !same_file(&dir_before, &dir_after) {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(&contents).ok()?;
-    let oauth = parsed.get("claudeAiOauth")?.as_object()?;
-    let access = oauth
-        .get("accessToken")?
-        .as_str()
-        .filter(|token| !token.is_empty())?;
-    if oauth
+/// A real directory, never a link to one (`isAccountDir`).
+fn is_account_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+/// `parseClaudeCliLogin`: the `claudeAiOauth` record both stores hold, as a four-way read.
+fn parse_claude_cli_login(parsed: Option<&Value>, now: u64) -> ClaudeLoginRead {
+    let Some(parsed) = parsed else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    let Some(oauth) = parsed.get("claudeAiOauth").filter(|value| !value.is_null()) else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    let Some(object) = oauth.as_object() else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    let Some(access) = object
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    if object
         .get("expiresAt")
         .and_then(Value::as_f64)
-        .is_some_and(|expires| expires <= now)
+        .is_some_and(|expires| expires <= now as f64)
     {
-        return None;
+        return ClaudeLoginRead::Stale;
     }
-    Some(access.to_owned())
+    ClaudeLoginRead::Token(access.to_owned())
+}
+
+/// senpi `readClaudeCliLogin`: the file store's login as a four-way read. It follows no link: a linked account dir
+/// or credential file offers none, including one swapped in after the check.
+pub fn read_claude_cli_login(account_dir: &Path, now: u64) -> ClaudeLoginRead {
+    let file = account_dir.join(".credentials.json");
+    let dir_before = match std::fs::symlink_metadata(account_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ClaudeLoginRead::Missing;
+        }
+        Err(_) => return ClaudeLoginRead::Unreadable,
+    };
+    let file_before = match std::fs::symlink_metadata(&file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ClaudeLoginRead::Missing;
+        }
+        Err(_) => return ClaudeLoginRead::Unreadable,
+    };
+    if !dir_before.is_dir() || !file_before.is_file() {
+        return ClaudeLoginRead::Unreadable;
+    }
+    let Some(contents) = read_unlinked(&file, &file_before) else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    let dir_after = match std::fs::symlink_metadata(account_dir) {
+        Ok(metadata) => metadata,
+        Err(_) => return ClaudeLoginRead::Unreadable,
+    };
+    if !dir_after.is_dir() || !same_file(&dir_before, &dir_after) {
+        return ClaudeLoginRead::Unreadable;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
+        return ClaudeLoginRead::Unreadable;
+    };
+    parse_claude_cli_login(Some(&parsed), now)
+}
+
+/// The file store's current access token; `None` unless it holds a live one.
+pub fn read_claude_cli_access_token(account_dir: &Path, now: f64) -> Option<String> {
+    match read_claude_cli_login(account_dir, now as u64) {
+        ClaudeLoginRead::Token(access) => Some(access),
+        _ => None,
+    }
 }
 
 /// Checked, then read: the open refuses a final link where the platform can, and the opened handle must be the very
 /// file that was checked. O_NONBLOCK keeps a FIFO swapped in from blocking the open, so the handle check refuses it
 /// (senpi#5768).
-fn read_unlinked(file: &std::path::Path, checked: &std::fs::Metadata) -> Option<String> {
+fn read_unlinked(file: &Path, checked: &std::fs::Metadata) -> Option<String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -246,6 +314,183 @@ fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_file(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
     true
+}
+
+/// A failed `security` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityFailure {
+    pub status: Option<i32>,
+    pub stderr: String,
+}
+
+#[allow(clippy::type_complexity)]
+type SecurityRunner = Arc<
+    dyn Fn(
+            Vec<String>,
+            Duration,
+        )
+            -> Pin<Box<dyn std::future::Future<Output = Result<String, SecurityFailure>> + Send>>
+        + Send
+        + Sync,
+>;
+
+const KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ITEM_NOT_FOUND: i32 = 44;
+
+fn is_item_not_found(error: &SecurityFailure) -> bool {
+    error.status == Some(ITEM_NOT_FOUND)
+        || error
+            .stderr
+            .to_ascii_lowercase()
+            .contains("could not be found")
+}
+
+fn keychain_account(user: Option<&str>) -> String {
+    match user {
+        Some(user)
+            if !user.is_empty()
+                && user.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                }) =>
+        {
+            user.to_owned()
+        }
+        _ => "claude-code-user".into(),
+    }
+}
+
+/// `claudeCliKeychainService`: the first 8 hex of the dir's sha256 over its NFC form.
+fn claude_cli_keychain_service(config_dir: &Path) -> String {
+    let path = config_dir.to_string_lossy();
+    let normalized: String = path.nfc().collect();
+    let digest = sha2::Sha256::digest(normalized.as_bytes());
+    let mut service = String::from("Claude Code-credentials-");
+    for byte in digest.iter().take(4) {
+        use std::fmt::Write;
+        let _ = write!(service, "{byte:02x}");
+    }
+    service
+}
+
+fn parse_item(raw: &str) -> Option<Value> {
+    let text = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        return Some(parsed);
+    }
+    if text.is_empty()
+        || !text.len().is_multiple_of(2)
+        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let mut index = 0;
+    while index < text.len() {
+        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
+        index += 2;
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+/// The two-phase `security` protocol (senpi `readClaudeCliKeychainToken`): existence check without the secret,
+/// then the secret read, both bounded.
+async fn read_claude_cli_keychain_with(
+    config_dir: &Path,
+    now: u64,
+    user: Option<&str>,
+    enabled: bool,
+    run: &SecurityRunner,
+) -> Option<ClaudeLoginRead> {
+    if !enabled {
+        return None;
+    }
+    let item = vec![
+        "-a".to_owned(),
+        keychain_account(user),
+        "-s".to_owned(),
+        claude_cli_keychain_service(config_dir),
+    ];
+    let mut args = vec!["find-generic-password".to_owned()];
+    args.extend(item.iter().cloned());
+    if let Err(error) = run(args, KEYCHAIN_READ_TIMEOUT).await {
+        return Some(if is_item_not_found(&error) {
+            ClaudeLoginRead::Missing
+        } else {
+            ClaudeLoginRead::Unreadable
+        });
+    }
+    let mut with_secret = vec!["find-generic-password".to_owned()];
+    with_secret.extend(item);
+    with_secret.push("-w".to_owned());
+    Some(match run(with_secret, KEYCHAIN_READ_TIMEOUT).await {
+        Ok(raw) => parse_claude_cli_login(parse_item(&raw).as_ref(), now),
+        Err(_) => ClaudeLoginRead::Unreadable,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn run_security(
+    args: Vec<String>,
+    timeout: Duration,
+) -> Pin<Box<dyn std::future::Future<Output = Result<String, SecurityFailure>> + Send>> {
+    Box::pin(async move {
+        let mut command = tokio::process::Command::new("security");
+        command
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = command.spawn().map_err(|error| SecurityFailure {
+            status: None,
+            stderr: error.to_string(),
+        })?;
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
+            Ok(Ok(output)) => Err(SecurityFailure {
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }),
+            Ok(Err(error)) => Err(SecurityFailure {
+                status: None,
+                stderr: error.to_string(),
+            }),
+            Err(_) => Err(SecurityFailure {
+                status: None,
+                stderr: "timed out".into(),
+            }),
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_security(
+    _args: Vec<String>,
+    _timeout: Duration,
+) -> Pin<Box<dyn std::future::Future<Output = Result<String, SecurityFailure>> + Send>> {
+    Box::pin(async {
+        Err::<String, SecurityFailure>(SecurityFailure {
+            status: None,
+            stderr: String::new(),
+        })
+    })
+}
+
+/// The production Keychain lookup: macOS only, inert elsewhere.
+pub async fn read_claude_cli_keychain_default(config_dir: &Path, now: u64) -> ClaudeLoginRead {
+    let user = std::env::var("USER").ok();
+    let run: SecurityRunner = Arc::new(run_security);
+    read_claude_cli_keychain_with(
+        config_dir,
+        now,
+        user.as_deref(),
+        cfg!(target_os = "macos"),
+        &run,
+    )
+    .await
+    .unwrap_or(ClaudeLoginRead::Missing)
 }
 
 fn chatgpt_accounts(
@@ -285,7 +530,8 @@ fn chatgpt_accounts(
                 access: Arc::new(move |_signal| {
                     // An expired token is not renewed here; a turn renews it.
                     let usable = expires.is_none_or(|expires| ((now)() as f64) < expires);
-                    let result: AccessResult = usable.then(|| Ok(access.clone()));
+                    let result: AccessResult =
+                        usable.then(|| AccessOutcome::Access(access.clone()));
                     Box::pin(async move { result })
                 }),
             }
@@ -349,7 +595,10 @@ mod tests {
             slots[0].cli_account_dir.as_deref(),
             Some(account_dir.as_path())
         );
-        assert_eq!(read_claude_cli_access_token(&account_dir, 10.0), None);
+        assert_eq!(
+            read_claude_cli_login(&account_dir, 10),
+            ClaudeLoginRead::Missing
+        );
         let file = account_dir.join(".credentials.json");
         std::fs::write(
             &file,
@@ -360,11 +609,17 @@ mod tests {
             read_claude_cli_access_token(&account_dir, 10.0).as_deref(),
             Some("synthetic")
         );
-        assert_eq!(read_claude_cli_access_token(&account_dir, 100.0), None);
+        assert_eq!(
+            read_claude_cli_login(&account_dir, 100),
+            ClaudeLoginRead::Stale
+        );
         let elsewhere = temp.path().join("elsewhere.json");
         std::fs::rename(&file, &elsewhere).expect("move");
         std::os::unix::fs::symlink(&elsewhere, &file).expect("link");
-        assert_eq!(read_claude_cli_access_token(&account_dir, 10.0), None);
+        assert_eq!(
+            read_claude_cli_login(&account_dir, 10),
+            ClaudeLoginRead::Unreadable
+        );
     }
 
     /// senpi 5768-claude-cli-credential-fifo.test.ts: a FIFO swapped in between the check and the open is refused
@@ -395,5 +650,140 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the read must not block on a FIFO");
         assert_eq!(read, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_file_falls_back_to_the_macos_keychain_but_a_refused_file_never_does() {
+        use std::sync::Mutex;
+        let temp = tempfile::tempdir().expect("temp");
+        let account_dir = temp.path().join("account");
+        std::fs::create_dir_all(&account_dir).expect("dir");
+        let calls = Arc::new(Mutex::new(0usize));
+        let seen = Arc::clone(&calls);
+        let lookup: KeychainLookup = Arc::new(move |_dir, _now| {
+            *seen.lock().expect("lock") += 1;
+            Box::pin(async { ClaudeLoginRead::Token("dummy-keychain".into()) })
+        });
+        let sources = AccountSources {
+            store: Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 0),
+            agent_dir: Some(temp.path().to_path_buf()),
+            read_claude_cli_keychain: Some(lookup),
+        };
+        // Direct slot access through the claude account dir shape.
+        let slot = ClaudeSlot {
+            name: "my".into(),
+            is_env: false,
+            cli_account_dir: Some(account_dir.clone()),
+        };
+        assert_eq!(
+            claude_access(&sources, &slot).await,
+            Some(AccessOutcome::Access("dummy-keychain".into()))
+        );
+        assert_eq!(*calls.lock().expect("lock"), 1);
+        // An expired file is stale, not missing: no Keychain fallback, and the list can say it renews.
+        std::fs::write(
+            account_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"dummy-expired","expiresAt":1}}"#,
+        )
+        .expect("write");
+        let sources_now = AccountSources {
+            now: Arc::new(|| 100),
+            ..sources.clone()
+        };
+        assert_eq!(
+            claude_access(&sources_now, &slot).await,
+            Some(AccessOutcome::TokenExpired)
+        );
+        assert_eq!(*calls.lock().expect("lock"), 1);
+        // A malformed/unreadable file also never falls back to the Keychain.
+        std::fs::write(account_dir.join(".credentials.json"), "{}").expect("write");
+        assert_eq!(claude_access(&sources_now, &slot).await, None);
+        assert_eq!(*calls.lock().expect("lock"), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_keychain_item_is_reported_as_such_and_a_missing_item_offers_nothing() {
+        use std::sync::Mutex;
+        let temp = tempfile::tempdir().expect("temp");
+        let account_dir = temp.path().join("account");
+        std::fs::create_dir_all(&account_dir).expect("dir");
+        let answers = Arc::new(Mutex::new(vec![
+            ClaudeLoginRead::Unreadable,
+            ClaudeLoginRead::Missing,
+        ]));
+        let queue = Arc::clone(&answers);
+        let lookup: KeychainLookup = Arc::new(move |_dir, _now| {
+            let next = queue.lock().expect("lock").remove(0);
+            Box::pin(async move { next })
+        });
+        let sources = AccountSources {
+            store: Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 0),
+            agent_dir: Some(temp.path().to_path_buf()),
+            read_claude_cli_keychain: Some(lookup),
+        };
+        let slot = ClaudeSlot {
+            name: "my".into(),
+            is_env: false,
+            cli_account_dir: Some(account_dir),
+        };
+        assert_eq!(
+            claude_access(&sources, &slot).await,
+            Some(AccessOutcome::KeychainUnreadable)
+        );
+        assert_eq!(claude_access(&sources, &slot).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_keychain_reader_reads_once_existence_is_known_and_marks_locked_items_unreadable() {
+        let dir = std::path::Path::new("/tmp/accounts/0123456789abcdef0123456789abcdef");
+        let service = claude_cli_keychain_service(dir);
+        assert!(service.starts_with("Claude Code-credentials-"));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        let run: SecurityRunner = Arc::new(move |args, _timeout| {
+            recorder.lock().expect("lock").push(args.clone());
+            let result = if args.iter().any(|arg| arg == "-w") {
+                Ok(r#"{"claudeAiOauth":{"accessToken":"dummy","expiresAt":200}}"#.to_owned())
+            } else {
+                Ok(String::new())
+            };
+            Box::pin(async move { result })
+        });
+        assert_eq!(
+            read_claude_cli_keychain_with(dir, 100, Some("owner"), true, &run).await,
+            Some(ClaudeLoginRead::Token("dummy".into()))
+        );
+        {
+            let calls = recorded.lock().expect("lock");
+            assert_eq!(calls.len(), 2);
+            assert!(!calls[0].iter().any(|arg| arg == "-w"));
+            assert!(calls[1].iter().any(|arg| arg == "-w"));
+        }
+        let locked: SecurityRunner = Arc::new(|args, _timeout| {
+            let has_secret = args.iter().any(|arg| arg == "-w");
+            Box::pin(async move {
+                if has_secret {
+                    Err(SecurityFailure {
+                        status: Some(36),
+                        stderr: "User interaction is not allowed.".into(),
+                    })
+                } else {
+                    Ok(String::new())
+                }
+            })
+        });
+        assert_eq!(
+            read_claude_cli_keychain_with(dir, 100, Some("owner"), true, &locked).await,
+            Some(ClaudeLoginRead::Unreadable)
+        );
+        assert_eq!(
+            read_claude_cli_keychain_with(dir, 100, Some("owner"), false, &locked).await,
+            None
+        );
     }
 }

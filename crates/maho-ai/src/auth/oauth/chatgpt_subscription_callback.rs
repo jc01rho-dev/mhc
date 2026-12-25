@@ -73,7 +73,7 @@ pub async fn start_chat_gpt_callback(
                                 }
                             );
                             let cancel = async {
-                                let response = reqwest::Client::builder()
+                                let response = crate::utils::http_client::client_builder()
                                     .no_proxy()
                                     .redirect(reqwest::redirect::Policy::none())
                                     .build()?

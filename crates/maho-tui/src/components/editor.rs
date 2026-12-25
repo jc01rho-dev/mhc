@@ -402,6 +402,10 @@ pub trait EditorTuiHost {
     fn full_redraws(&self) -> u64 {
         0
     }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
+    }
     /// senpi `tui.getShowHardwareCursor()`: when the terminal cursor is shown the editor skips its
     /// reverse-video fake cursor.
     fn show_hardware_cursor(&self) -> bool {
@@ -3386,7 +3390,11 @@ impl Editor {
                 return;
             }
 
-            if kb.matches(&data, "tui.select.up") || kb.matches(&data, "tui.select.down") {
+            if kb.matches(&data, "tui.select.up")
+                || kb.matches(&data, "tui.select.down")
+                || kb.matches(&data, "tui.select.pageUp")
+                || kb.matches(&data, "tui.select.pageDown")
+            {
                 if let Some(list) = self.autocomplete_list.as_mut() {
                     list.handle_input(&data);
                 }
@@ -3490,13 +3498,11 @@ impl Editor {
             self.delete_word_forward();
             return;
         }
-        if kb.matches(&data, "tui.editor.deleteCharBackward")
-            || matches_key(&data, "shift+backspace")
-        {
+        if kb.matches(&data, "tui.editor.deleteCharBackward") {
             self.handle_backspace();
             return;
         }
-        if kb.matches(&data, "tui.editor.deleteCharForward") || matches_key(&data, "shift+delete") {
+        if kb.matches(&data, "tui.editor.deleteCharForward") {
             self.handle_forward_delete();
             return;
         }
@@ -3649,6 +3655,10 @@ impl Editor {
 impl Component for Editor {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.render_editor(width)
+    }
+
+    fn captures_viewport_input(&self) -> bool {
+        self.is_showing_autocomplete()
     }
 
     fn handle_input(&mut self, data: &str) {

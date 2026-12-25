@@ -44,5 +44,37 @@ impl Extension for Redraws {
                 })
             }),
         );
+        api.register_command(
+            "redraw",
+            Some("Redraw the whole screen, scrollback included".into()),
+            None,
+            Arc::new(|_, ctx| {
+                Box::pin(async move {
+                    if !ctx.has_ui || ctx.mode != ExtensionMode::Tui {
+                        return Ok(());
+                    }
+                    // Borrow the running TUI, then rebuild every component and repaint from a
+                    // cleared screen once the borrowed component is gone.
+                    ctx.ui
+                        .custom_factory(
+                            Arc::new(|host, _, _, done| {
+                                Box::pin(async move {
+                                    // Close the borrowed custom UI before asking for the repaint, like
+                                    // awaiting `currentTui` and invalidating the returned TUI.
+                                    done(JsonValue::Null);
+                                    host.invalidate();
+                                    host.request_full_redraw();
+                                    Ok(Box::new(maho_tui::components::text::Text::with_padding(
+                                        "", 0, 0,
+                                    )) as Box<dyn Component>)
+                                })
+                            }),
+                            Default::default(),
+                        )
+                        .await?;
+                    Ok(())
+                })
+            }),
+        );
     }
 }

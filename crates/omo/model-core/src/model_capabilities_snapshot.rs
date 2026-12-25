@@ -179,7 +179,9 @@ pub struct HttpSnapshotFetcher;
 
 impl SnapshotFetcher for HttpSnapshotFetcher {
     async fn fetch(&self, url: &str) -> Result<FetchResponse, SnapshotFetchError> {
-        let response = reqwest::get(url)
+        let response = maho_support::http::client()
+            .get(url)
+            .send()
             .await
             .map_err(|error| SnapshotFetchError::Transport(error.to_string()))?;
         let status = response.status().as_u16();

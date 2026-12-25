@@ -65,8 +65,10 @@ pub struct MouseTrackingSupport {
 
 impl TuiMainScreen {
     pub fn new() -> Self {
+        let mut base = TuiBase::new();
+        base.regular_mode = true;
         Self {
-            base: TuiBase::new(),
+            base,
             tracking_enabled: false,
             yielded: false,
             clicks: MouseClickSynthesizer::new(),
@@ -130,7 +132,7 @@ impl TuiMainScreen {
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) -> u64 {
-        let (token, should_apply) = self.base.acquire_mouse_capture(reason);
+        let (token, should_apply) = self.base.acquire_mouse_capture(reason, terminal);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
             self.apply_mouse_tracking(enabled, support, terminal);
@@ -205,6 +207,26 @@ impl TuiMainScreen {
         self.base.calibrate_mouse_anchor(terminal);
     }
 
+    /// senpi `TuiMainScreen.doRender`: when an external write displaced the old frame, restore
+    /// the render state so the fresh frame appends below the diagnostics instead of overwriting it.
+    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+        self.base.sync_mouse_external_write();
+        let pending = self.base.state.borrow().mouse_external_write_pending;
+        if pending {
+            self.restore_render_state(TuiMainScreenRenderState {
+                previous_lines: Vec::new(),
+                previous_width: 0,
+                previous_height: 0,
+                cursor_row: 0,
+                hardware_cursor_row: 0,
+                max_lines_rendered: 0,
+                previous_viewport_top: 0,
+            });
+        }
+        self.base.do_render_with_external_write(terminal, pending);
+        self.note_render(terminal);
+    }
+
     /// Called before `TuiBase::do_render` when a pending external write requires appending a
     /// fresh working frame instead of overwriting a displaced old one (senpi's
     /// `mouseExternalWritePending` branch at the top of `doRender`).
@@ -212,6 +234,7 @@ impl TuiMainScreen {
         &mut self,
         terminal: &mut dyn Terminal,
     ) -> Option<TuiMainScreenRenderState> {
+        self.base.sync_mouse_external_write();
         let pending = self.base.state.borrow().mouse_external_write_pending;
         if !pending {
             return None;
@@ -260,6 +283,7 @@ impl TuiMainScreen {
         now_ms: i64,
         terminal: &mut dyn Terminal,
     ) -> bool {
+        self.base.sync_mouse_external_write();
         if !is_mouse_sequence(data) {
             let cell_report = data
                 .strip_prefix("\x1b[")
@@ -609,6 +633,65 @@ mod tests {
         let mut stale = press;
         stale.components.push(Rc::new(RefCell::new(Target)));
         assert!(!screen.press_layout_unchanged(&stale));
+    }
+
+    #[test]
+    fn pending_external_write_resets_render_state_and_marks_append_line() {
+        use crate::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
+
+        #[derive(Default)]
+        struct WriteTerminal {
+            out: String,
+        }
+        impl Terminal for WriteTerminal {
+            fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+            fn stop(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+            fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+            fn write(&mut self, data: &str) {
+                self.out.push_str(data);
+            }
+            fn columns(&self) -> u16 {
+                80
+            }
+            fn rows(&self) -> u16 {
+                24
+            }
+            fn kitty_protocol_active(&self) -> bool {
+                false
+            }
+            fn move_by(&mut self, _lines: i64) {}
+            fn hide_cursor(&mut self) {}
+            fn show_cursor(&mut self) {}
+            fn clear_line(&mut self) {}
+            fn clear_from_cursor(&mut self) {}
+            fn clear_screen(&mut self) {}
+            fn set_title(&mut self, _title: &str) {}
+            fn set_progress(&mut self, _active: bool) {}
+        }
+
+        let mut screen = super::TuiMainScreen::new();
+        let mut terminal = WriteTerminal::default();
+        {
+            let mut state = screen.base.state.borrow_mut();
+            state.replace_previous_lines(vec!["old".into()]);
+            state.previous_width = 80;
+            state.previous_height = 24;
+            state.mouse_external_write_pending = true;
+        }
+        let reset = screen
+            .take_mouse_external_write_pending(&mut terminal)
+            .expect("pending external write");
+        assert_eq!(terminal.out, "\r\n");
+        assert!(reset.previous_lines.is_empty());
+        assert_eq!(reset.previous_width, 0);
+        assert!(!screen.base.state.borrow().mouse_external_write_pending);
+        assert!(
+            screen
+                .take_mouse_external_write_pending(&mut terminal)
+                .is_none()
+        );
     }
 
     #[test]

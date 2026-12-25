@@ -15,6 +15,7 @@ jiff.workspace = true
 regex.workspace = true
 gethostname.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+maho-support = { path = "../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 
 [dev-dependencies]

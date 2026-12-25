@@ -3,7 +3,7 @@ use crate::{
     context_reduction_frontier::{ContextReductionState, reduce_context_with_frontier},
     emergency_prune::{EmergencyPruneLatch, engaged_emergency_prune},
     openai_remote::{OpenAiRemoteReplayBoundary, mark_openai_remote_replay_boundary},
-    orchestration::{admit_owned_context_tool_results, inject_token_budget_reminder},
+    orchestration::{admit_owned_context_tool_results_tracked, inject_token_budget_reminder},
     overflow_retry::estimate_total_tokens,
     repair_tool_pairs::repair_orphaned_tool_results,
 };
@@ -108,13 +108,21 @@ pub fn build_compaction_context(
     };
     // Admission rewrites the owned history in place; it keeps every message's position, timestamp
     // and tool-call id, so `admitted` realigns the entry stamps exactly as `input.messages` did.
-    let admitted = admit_owned_context_tool_results(input.messages.into_owned(), window, admission);
+    let (admitted, rewritten) =
+        admit_owned_context_tool_results_tracked(input.messages.into_owned(), window, admission);
     let (source, admitted_base) = if managed {
+        // PERF-DIVERGENCE(senpi context-pipeline.ts): with nothing rewritten the admitted messages are the baseline,
+        // so the transcript is not converted a second time.
+        let admitted_converted = if rewritten.is_empty() {
+            Cow::Borrowed(unreduced_converted.as_slice())
+        } else {
+            Cow::Owned(typed_messages(&admitted)?)
+        };
         let state = reduction_state
             .as_deref_mut()
             .unwrap_or(&mut local_reduction_state);
         let reduced = reduce_context_with_frontier(
-            &typed_messages(&admitted)?,
+            &admitted_converted,
             input.unreduced_messages.unwrap_or(&unreduced_converted),
             state,
             crate::context_reduction_frontier::ReductionBudget {

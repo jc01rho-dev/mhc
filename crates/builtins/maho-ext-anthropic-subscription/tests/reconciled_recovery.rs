@@ -1041,6 +1041,51 @@ fn continuity_retry_checkpoint_requires_matching_prefix_and_fingerprint_drift_re
     );
 }
 
+/// senpi#9533: an appended reminder or a different message after the failed turn still forks before
+/// that turn, and a marked turn inside the answered stream continues as a new turn.
+#[test]
+fn retry_checkpoint_forks_with_appended_messages_and_ignores_an_answered_marker() {
+    let hashes = vec!["h1".into(), "h2".into(), "h3".into()];
+    let mut binding = continuity_snapshot();
+    binding.sent_prefix_hash = Some(prefix_digest(&hashes, 2));
+    binding.unanswered_turn_digest = Some(prefix_digest(&hashes, 3));
+    for current in [
+        vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()],
+        vec!["h1".into(), "h2".into(), "h4".into()],
+    ] {
+        let mut request = continuity_input(&current);
+        request.binding = Some(&binding);
+        assert_eq!(
+            decide(&request),
+            Decision::Fork {
+                sdk_session_id: "sdk".into(),
+                at_uuid: "a2".into(),
+                from: 2,
+                reason: "timeout_retry".into()
+            }
+        );
+    }
+    let mut answered = continuity_snapshot();
+    answered.sent_count = 3;
+    answered.sent_hashes = hashes.clone();
+    answered.last_assistant_uuid = Some("a3".into());
+    answered.assistant_uuid_by_index =
+        BTreeMap::from([(1, "a1".into()), (2, "a2".into()), (3, "a3".into())]);
+    answered.sent_prefix_hash = Some(prefix_digest(&hashes, 3));
+    answered.unanswered_turn_digest = Some(prefix_digest(&hashes, 3));
+    let current = vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()];
+    let mut request = continuity_input(&current);
+    request.binding = Some(&answered);
+    assert_eq!(
+        decide(&request),
+        Decision::Reattach {
+            sdk_session_id: "sdk".into(),
+            from: 3,
+            reason: "registry_miss".into()
+        }
+    );
+}
+
 #[test]
 fn retry_checkpoint_shadowing_cold_replays_only_on_matching_prefix() {
     let hashes = vec!["h1".to_owned(), "h2".to_owned(), "h3".to_owned()];

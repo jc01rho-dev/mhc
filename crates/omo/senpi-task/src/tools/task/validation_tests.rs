@@ -534,7 +534,6 @@ fn given_custom_subagent_type_with_model_when_validated_then_resolves_to_a_subag
 fn given_builtin_agent_with_model_when_validated_then_resolves_to_a_subagent_selection() {
     for name in [
         "explore",
-        "librarian",
         "plan-consultant",
         "plan-reviewer",
         "omo-native-code-reviewer",

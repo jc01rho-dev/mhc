@@ -6,8 +6,10 @@
 //! 65,536 bytes, the opened file must be the walked one (dev/ino), and its UTF-8 text is trimmed.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use maho_ai::utils::config_reference_error::{ConfigReferenceError, ConfigReferenceReason};
 use serde_json::{Value, json};
@@ -24,6 +26,55 @@ pub struct FileReference<'a> {
     pub base_dir: &'a Path,
 }
 
+/// An owned file reference for readers that outlive one stack frame (senpi#9465 status reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedFileReference {
+    pub field: String,
+    pub file: String,
+    pub base_dir: PathBuf,
+}
+
+impl OwnedFileReference {
+    pub fn as_ref(&self) -> FileReference<'_> {
+        FileReference {
+            field: &self.field,
+            file: &self.file,
+            base_dir: &self.base_dir,
+        }
+    }
+}
+
+/// Why a status file read did not supply a value: a refused reference, or a read that did not answer in time.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ConfigReferenceReadError {
+    #[error("{0}")]
+    Reference(#[from] ConfigReferenceError),
+    #[error("{field}: configuration reference could not be checked in time")]
+    TimedOut { field: String },
+}
+
+impl ConfigReferenceReadError {
+    pub fn into_config_reference_error(self) -> ConfigReferenceError {
+        match self {
+            Self::Reference(error) => error,
+            Self::TimedOut { field } => {
+                ConfigReferenceError::new(field, json!({}), ConfigReferenceReason::Unreadable)
+            }
+        }
+    }
+}
+
+/// A file reader a reference resolver awaits; the default reads synchronously.
+#[allow(clippy::type_complexity)]
+pub type ConfigReferenceFileReader = Arc<
+    dyn Fn(
+            OwnedFileReference,
+        )
+            -> Pin<Box<dyn Future<Output = Result<String, ConfigReferenceReadError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl FileReference<'_> {
     fn fail(&self, reason: ConfigReferenceReason) -> ConfigReferenceError {
         ConfigReferenceError::new(self.field, json!({ "$file": self.file }), reason)
@@ -31,7 +82,7 @@ impl FileReference<'_> {
 }
 
 /// `~/` names the home directory; any other relative path is relative to the declaring config.
-fn absolute_path(input: &FileReference<'_>) -> PathBuf {
+pub fn config_reference_path(input: &FileReference<'_>) -> PathBuf {
     let declared = input.file;
     let from_home = declared.starts_with("~/") || (cfg!(windows) && declared.starts_with("~\\"));
     if from_home {
@@ -132,7 +183,7 @@ fn walk(input: &FileReference<'_>) -> Result<(PathBuf, std::fs::Metadata), Confi
     let lstat = |path: &Path| {
         std::fs::symlink_metadata(path).map_err(|error| input.fail(io_reason(&error)))
     };
-    let absolute = absolute_path(input);
+    let absolute = config_reference_path(input);
     let (mut current, pending) = split(&absolute);
     let mut pending: std::collections::VecDeque<String> = pending.into();
     let mut stat = lstat(&current)?;
@@ -259,6 +310,13 @@ pub fn read_config_reference_file(
         ));
     }
     Ok(value)
+}
+
+/// A synchronous file read in the reader shape, for callers with no status reader.
+pub fn read_config_reference_file_owned(
+    input: &OwnedFileReference,
+) -> Result<String, ConfigReferenceReadError> {
+    read_config_reference_file(&input.as_ref()).map_err(ConfigReferenceReadError::Reference)
 }
 
 /// The declared `$file` reference as JSON (for errors raised outside this module).

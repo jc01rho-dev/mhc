@@ -313,6 +313,12 @@ pub fn is_autocomplete_separator(ch: char) -> bool {
     SEPARATOR.is_match(ch.encode_utf8(&mut buf))
 }
 
+/// `cjkPunctuationRegex.test(ch)`: CJK punctuation without the whitespace branch of
+/// [`AUTOCOMPLETE_SEPARATOR_CLASS`].
+pub fn is_cjk_punctuation(ch: char) -> bool {
+    !has(ch, WS) && is_autocomplete_separator(ch)
+}
+
 /// `cjkBreakRegex.test(segment)`: any Han/Hiragana/Katakana/Hangul/Bopomofo code point.
 pub fn is_cjk_break(segment: &str) -> bool {
     segment.chars().any(|c| has(c, CJK))

@@ -238,6 +238,7 @@ mod tests {
             windows,
             reported_at: iso(NOW),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
         }
     }

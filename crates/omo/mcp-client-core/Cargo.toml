@@ -22,6 +22,7 @@ libc.workspace = true
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-ext-mcp = { path = "../../builtins/maho-ext-mcp" }
 regex.workspace = true
+maho-support = { path = "../../maho-support", features = ["http"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

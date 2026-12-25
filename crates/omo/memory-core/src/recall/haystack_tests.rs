@@ -4,7 +4,7 @@ fn document(description: &str, body: &str) -> RecallDocument {
     RecallDocument {
         path: "notes/x.md".to_string(),
         description: description.to_string(),
-        body: body.to_string(),
+        body: body.into(),
     }
 }
 

@@ -14,6 +14,8 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::image_stub::{
     delete_kitty_image, extract_kitty_image_ids, extract_kitty_image_rows, get_capabilities,
@@ -327,6 +329,12 @@ pub trait Component {
 
     /// If true, the component receives key release events (Kitty protocol).
     fn wants_key_release(&self) -> bool {
+        false
+    }
+
+    /// While focused, receive viewport navigation keys (including prompt jumps) instead of
+    /// scrolling the transcript.
+    fn captures_viewport_input(&self) -> bool {
         false
     }
 
@@ -824,13 +832,27 @@ fn composite_line_at(
     if is_image_line(base_line) && visible_width(base_line) == 0 {
         return base_line.to_string();
     }
-    let placeholder_index = base_line.find('\u{10eeee}');
-    let protocol_end = placeholder_index.and_then(|idx| base_line[..idx].rfind("\x1b\\"));
-    let protocol_prefix = protocol_end.map_or("", |end| &base_line[..end + 2]);
+    // Virtual placements need one upload even when the overlay replaces the first placeholder.
+    // `U=1` still names that upload once an earlier overlay has replaced every placeholder of this
+    // row, while the rows below keep drawing from it.
+    let transfer = crate::terminal_image::get_kitty_transmission(base_line).filter(|transfer| {
+        base_line.contains('\u{10eeee}')
+            || transfer.controls.split(',').any(|control| control == "U=1")
+    });
+    let protocol_prefix = transfer
+        .as_ref()
+        .map_or("", |transfer| &base_line[transfer.start..transfer.end]);
+    let text = transfer.as_ref().map(|transfer| {
+        format!(
+            "{}{}",
+            &base_line[..transfer.start],
+            &base_line[transfer.end..]
+        )
+    });
 
     let after_start = start_col + overlay_width;
     let base = extract_segments(
-        base_line,
+        text.as_deref().unwrap_or(base_line),
         start_col,
         after_start,
         total_width.saturating_sub(after_start),
@@ -1799,6 +1821,12 @@ impl TuiBaseState {
 /// Base renderer shared by [`crate::tui_main_screen::TuiMainScreen`] and
 /// [`crate::tui_alt_screen::TuiAltScreen`]. Owns the [`Container`] children (via
 /// [`TuiBase::container`]), differential render loop, overlay stack, and keyboard focus.
+#[derive(Debug, Clone)]
+pub(crate) struct ExitScreen {
+    pub mouse: String,
+    pub leave: String,
+}
+
 pub struct TuiBase {
     container: Container,
     pub state: Rc<RefCell<TuiBaseState>>,
@@ -1831,6 +1859,16 @@ pub struct TuiBase {
     log_directory: std::path::PathBuf,
     staged_raw_tail: Option<(usize, Vec<String>)>,
     program_status: Option<ProgramStatusRecord>,
+    focus_reporting: bool,
+    /// Main-screen renderers own the terminal's Kitty history while started, so image
+    /// components render virtual placeholders there and direct placements everywhere else.
+    pub(crate) regular_mode: bool,
+    release_regular_images: Option<crate::terminal_image::RegularImagesGuard>,
+    reflow: Option<crate::tmux_reflow::TmuxReflow>,
+    mux_live_start: usize,
+    pub(crate) exit_screen: Option<ExitScreen>,
+    mouse_write_unsubscribe: Option<Box<dyn FnOnce()>>,
+    mouse_external_write_signal: Option<Arc<AtomicBool>>,
 }
 
 struct PendingKittyGraphicsProbe {
@@ -1969,6 +2007,14 @@ impl TuiBase {
             log_directory: default_diagnostic_log_directory(),
             staged_raw_tail: None,
             program_status: None,
+            focus_reporting: false,
+            regular_mode: false,
+            release_regular_images: None,
+            reflow: None,
+            mux_live_start: 0,
+            exit_screen: None,
+            mouse_write_unsubscribe: None,
+            mouse_external_write_signal: None,
         }
     }
 
@@ -2068,10 +2114,15 @@ impl TuiBase {
     pub fn after_terminal_start(&mut self, terminal: &mut dyn Terminal) {
         if in_tmux() {
             terminal.write(crate::tmux_focus::ENABLE_FOCUS_REPORTING);
+            self.focus_reporting = true;
         }
         self.set_cursor_visibility(false, terminal);
         if self.terminal_color_scheme_notifications_enabled {
             terminal.write(ENABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS);
+        }
+        if self.regular_mode {
+            self.release_regular_images
+                .get_or_insert_with(crate::terminal_image::activate_regular_images);
         }
         self.query_cell_size(terminal);
         self.probe_kitty_graphics(terminal);
@@ -2213,6 +2264,7 @@ impl TuiBase {
 
     /// The part of senpi's `stop()` that precedes `beforeTerminalStop`.
     pub fn begin_stop(&mut self, terminal: &mut dyn Terminal) {
+        self.release_regular_images = None;
         self.settle_title_for_stop(terminal);
         {
             let mut state = self.state.borrow_mut();
@@ -2258,17 +2310,93 @@ impl TuiBase {
         }
         self.state.borrow_mut().last_cursor_visibility = None;
         self.set_cursor_visibility(true, terminal);
-        if in_tmux() {
+        if self.focus_reporting {
             terminal.write(crate::tmux_focus::DISABLE_FOCUS_REPORTING);
+            self.focus_reporting = false;
         }
+    }
+
+    /// senpi's synchronous process-exit handler: release active terminal modes and leave the
+    /// fullscreen screen behind without replaying the transcript.
+    pub fn restore_on_exit(&mut self, terminal: &mut dyn Terminal) {
+        let screen = self.exit_screen.clone();
+        let (owns_frame, stopped) = {
+            let state = self.state.borrow();
+            (
+                screen.is_some() || state.last_cursor_visibility.is_some(),
+                state.stopped,
+            )
+        };
+        let mut before = if owns_frame {
+            "\x1b[?2026l\x1b[?7h".to_string()
+        } else {
+            String::new()
+        };
+        if let Some(screen) = &screen {
+            before.push_str(&screen.mouse);
+        } else if self.regular_mode && self.mouse_capture_enabled() {
+            before.push_str("\x1b[?1000l\x1b[?1006l");
+        }
+        let screen_has_mouse = screen
+            .as_ref()
+            .is_some_and(|screen| !screen.mouse.is_empty());
+        if self.focus_reporting && !screen_has_mouse {
+            before.push_str(crate::tmux_focus::DISABLE_FOCUS_REPORTING);
+        }
+        if self.terminal_color_scheme_notifications_enabled && !stopped {
+            before.push_str("\x1b[?2031l");
+        }
+        let after = if owns_frame {
+            format!(
+                "{}\x1b[?25h",
+                screen.as_ref().map_or("", |screen| screen.leave.as_str())
+            )
+        } else {
+            String::new()
+        };
+        terminal.restore_on_exit(&before, &after);
     }
 
     /// senpi's `resetMouseCaptureState`.
     fn reset_mouse_capture_state(&mut self) {
+        if let Some(unsubscribe) = self.mouse_write_unsubscribe.take() {
+            unsubscribe();
+        }
+        self.mouse_external_write_signal = None;
         let mut state = self.state.borrow_mut();
         state.mouse_leases.clear();
         state.mouse_blockers.clear();
         state.placement_epoch += 1;
+    }
+
+    /// senpi's `acquireMouseCapture` external-write subscription: any write that bypasses the
+    /// frame displaces the tracked rows, so the next main-screen frame appends below it.
+    fn subscribe_mouse_external_writes(&mut self, terminal: &mut dyn Terminal) {
+        if self.mouse_write_unsubscribe.is_some() {
+            return;
+        }
+        let signal = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&signal);
+        if let Some(unsubscribe) = terminal.observe_external_writes(Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        })) {
+            self.mouse_write_unsubscribe = Some(unsubscribe);
+            self.mouse_external_write_signal = Some(signal);
+        }
+    }
+
+    /// Moves an observed external write from the terminal listener into renderer state. The
+    /// listener runs on the terminal's thread, so `TuiBase` cannot be captured by it directly.
+    pub(crate) fn sync_mouse_external_write(&mut self) {
+        let Some(signal) = &self.mouse_external_write_signal else {
+            return;
+        };
+        if !signal.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        state.placement_epoch += 1;
+        state.mouse_external_write_pending = true;
     }
 
     /// senpi's `onTerminalColorSchemeChange`; returns the id for
@@ -2774,12 +2902,22 @@ impl TuiBase {
     /// port cannot express as a plain callback without borrowing `self` twice - see
     /// `TuiMainScreen::acquire_mouse_capture`) using [`TuiBase::mouse_capture_enabled`], then
     /// calls [`TuiBase::calibrate_mouse_anchor`].
-    pub fn acquire_mouse_capture(&mut self, reason: impl Into<String>) -> (u64, bool) {
-        let mut state = self.state.borrow_mut();
-        let token = state.next_mouse_lease_token;
-        state.next_mouse_lease_token += 1;
-        state.mouse_leases.insert(token, reason.into());
-        let first = state.mouse_leases.len() == 1;
+    pub fn acquire_mouse_capture(
+        &mut self,
+        reason: impl Into<String>,
+        terminal: &mut dyn Terminal,
+    ) -> (u64, bool) {
+        let (token, first) = {
+            let mut state = self.state.borrow_mut();
+            let token = state.next_mouse_lease_token;
+            state.next_mouse_lease_token += 1;
+            state.mouse_leases.insert(token, reason.into());
+            let first = state.mouse_leases.len() == 1;
+            (token, first)
+        };
+        if first {
+            self.subscribe_mouse_external_writes(terminal);
+        }
         (token, first)
     }
 
@@ -2879,6 +3017,7 @@ impl TuiBase {
     /// `calibrateMouseAnchor`). Issues a [`crate::terminal::CursorQueryTicket`] and polls it
     /// from [`TuiBase::poll_mouse_anchor_query`] on the next tick instead of awaiting a promise.
     pub fn calibrate_mouse_anchor(&mut self, terminal: &mut dyn Terminal) {
+        self.sync_mouse_external_write();
         let has_image_line = self.state.borrow().has_any_image_line();
         let ticket_context = {
             let state = self.state.borrow();
@@ -2980,7 +3119,10 @@ impl TuiBase {
         } else {
             screen_row - 1 - anchor.frame_top_screen_row.unwrap_or(0)
         };
-        if line >= 0 && (line as usize) < state.previous_lines.len() {
+        if line >= 0
+            && (line as usize) >= self.mux_live_start
+            && (line as usize) < state.previous_lines.len()
+        {
             Some(line as usize)
         } else {
             None
@@ -3253,6 +3395,8 @@ impl TuiBase {
     /// Reset renderer-side state for the next `start()`; mirrors senpi's `stop()` clearing the
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
+        self.reflow = None;
+        self.mux_live_start = 0;
         self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         // The hold itself belongs to the turn; a stop()/start() handover for an external editor
@@ -3340,6 +3484,8 @@ impl TuiBase {
     /// `reset_render_state_pending`: there is no virtual dispatch from `TuiBase` back onto
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
+        self.reflow = None;
+        self.mux_live_start = 0;
         self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         if state.scrollback_catchup_pending {
@@ -3765,8 +3911,25 @@ impl TuiBase {
             result.push(String::new());
         }
         let viewport_start = working_height.saturating_sub(term_height as usize) as i64;
+        let overlay_bounds: Vec<OverlayBounds> = rendered
+            .iter()
+            .map(|r| OverlayBounds {
+                row: r.row,
+                col: r.col,
+                width: r.width,
+                height: r.overlay_lines.len(),
+            })
+            .collect();
+        let mut adjacent_images = std::collections::BTreeMap::new();
 
-        for r in &rendered {
+        for (layer, r) in rendered.iter().enumerate() {
+            crate::overlay_images::prepare_overlay_images(
+                &mut result,
+                viewport_start.max(0) as usize,
+                &overlay_bounds,
+                layer,
+                &mut adjacent_images,
+            );
             for (i, overlay_line) in r.overlay_lines.iter().enumerate() {
                 let idx = viewport_start + r.row + i as i64;
                 if idx >= 0 && (idx as usize) < result.len() {
@@ -3783,6 +3946,11 @@ impl TuiBase {
                         term_width as usize,
                     );
                 }
+            }
+        }
+        for (index, command) in adjacent_images {
+            if let Some(line) = result.get_mut(index) {
+                line.push_str(&command);
             }
         }
 
@@ -4079,7 +4247,44 @@ impl TuiBase {
 
     /// senpi `#render`: one render, the frame, then a pending window title the frame did not carry.
     pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
-        self.render_frame(terminal);
+        self.do_render_with_external_write(terminal, false);
+    }
+
+    /// `doRender(appendAfterExternalWrite)`: after an external write the fresh frame appends below
+    /// the diagnostics instead of overwriting a displaced old frame.
+    pub fn do_render_with_external_write(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        append_after_external_write: bool,
+    ) {
+        let should_query_reflow = {
+            let state = self.state.borrow();
+            !state.stopped
+                && state.previous_width > 0
+                && state.previous_width != terminal.columns() as i64
+                && state.previous_lines.len() >= state.previous_height.max(0) as usize
+                && !state.previous_lines.iter().any(|line| is_image_line(line))
+                && self.should_preserve_mux_scrollback()
+        };
+        if should_query_reflow {
+            let columns = terminal.columns();
+            let rows = terminal.rows();
+            if let Some(snapshot) = terminal.query_tmux_reflow() {
+                if columns != terminal.columns() || rows != terminal.rows() {
+                    self.request_render(false, 0);
+                    return;
+                }
+                if snapshot.width == columns as usize && snapshot.height == rows as usize {
+                    self.reflow = Some(snapshot);
+                }
+            } else {
+                self.reflow = None;
+            }
+        } else {
+            self.reflow = None;
+        }
+        self.render_frame(terminal, append_after_external_write);
+        self.reflow = None;
         self.write_pending_title(terminal);
     }
 
@@ -4087,7 +4292,7 @@ impl TuiBase {
     /// `terminal`. Called by [`crate::tui_main_screen::TuiMainScreen::do_render`] and
     /// [`crate::tui_alt_screen::TuiAltScreen::do_render`] once per due frame.
     #[allow(clippy::too_many_lines)]
-    fn render_frame(&mut self, terminal: &mut dyn Terminal) {
+    fn render_frame(&mut self, terminal: &mut dyn Terminal, append_after_external_write: bool) {
         if self.state.borrow().stopped {
             return;
         }
@@ -4174,6 +4379,12 @@ impl TuiBase {
                 !width_changed && !height_changed,
             )
         };
+        if append_after_external_write {
+            // The fresh frame supersedes the displaced one. Replaying it would erase the diagnostic.
+            self.state.borrow_mut().scrollback_catchup_pending = false;
+            self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
+            normalized.bounded = false;
+        }
         // A pending catch-up replay precedes every other path (senpi #2836): a key press with
         // no content change must still replay the stale rows exactly once.
         {
@@ -4231,7 +4442,15 @@ impl TuiBase {
         if previous_lines_len == 0 && !width_changed && !height_changed {
             self.log_redraw("first render", new_lines.len(), height);
             self.full_render(
-                terminal, new_lines, raw_lines, cursor_pos, width, height, false, false,
+                terminal,
+                new_lines,
+                raw_lines,
+                cursor_pos,
+                width,
+                height,
+                false,
+                false,
+                append_after_external_write,
             );
             return;
         }
@@ -4271,6 +4490,7 @@ impl TuiBase {
                         height,
                         true,
                         !preserve_mux_scrollback,
+                        false,
                     );
                 }
                 return;
@@ -4284,6 +4504,7 @@ impl TuiBase {
                 height,
                 true,
                 !preserve_mux_scrollback,
+                false,
             );
             return;
         }
@@ -4310,11 +4531,12 @@ impl TuiBase {
                 ) {
                     self.full_render(
                         terminal, new_lines, raw_lines, cursor_pos, width, height, true, false,
+                        false,
                     );
                 }
             } else {
                 self.full_render(
-                    terminal, new_lines, raw_lines, cursor_pos, width, height, true, true,
+                    terminal, new_lines, raw_lines, cursor_pos, width, height, true, true, false,
                 );
             }
             return;
@@ -4342,6 +4564,7 @@ impl TuiBase {
                 height,
                 true,
                 !preserve_mux_scrollback,
+                false,
             );
             return;
         }
@@ -4410,6 +4633,9 @@ impl TuiBase {
             return;
         };
 
+        if first_changed < self.mux_live_start {
+            self.mux_live_start = first_changed;
+        }
         // Lines before this index match the held frame; the viewport branch below may move first_changed.
         let unchanged_prefix = match normalized.first_raw_changed {
             Some(raw) if normalized.bounded => first_changed.min(raw),
@@ -4521,7 +4747,7 @@ impl TuiBase {
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
-                                false,
+                                false, false,
                             );
                         }
                     } else if self.state.borrow().hold_scrollback_replay {
@@ -4593,7 +4819,7 @@ impl TuiBase {
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
-                                false,
+                                false, false,
                             );
                         }
                     } else if self.state.borrow().hold_scrollback_replay {
@@ -4910,7 +5136,7 @@ impl TuiBase {
         }
 
         let final_cursor_row = plan.viewport_top + final_painted_screen_row;
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
@@ -4982,6 +5208,7 @@ impl TuiBase {
             cursor_pos,
             new_lines.len(),
             buffer_length.saturating_sub(1),
+            width,
         );
         write_bounded(terminal, &buffer);
 
@@ -5076,7 +5303,7 @@ impl TuiBase {
             buffer += row;
         }
         let last_row = start + rows.len().saturating_sub(1);
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), last_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), last_row, width);
         write_bounded(terminal, &buffer);
 
         let kitty_image_ids = Self::collect_kitty_image_ids(new_lines);
@@ -5140,19 +5367,48 @@ impl TuiBase {
             }
         }
 
-        for row in 0..height {
-            if row > 0 {
+        // Grow by scrolling live rows into history. On contraction keep the space *above* the tail:
+        // otherwise a subsequent native reflow can commit the start of a paragraph above empty rows.
+        let start = match &self.reflow {
+            Some(snapshot) => {
+                let state = self.state.borrow();
+                crate::tmux_reflow::live_start(
+                    snapshot,
+                    &state.previous_lines,
+                    hardware_cursor_row,
+                    self.mux_live_start,
+                    &new_lines,
+                )
+            }
+            None => None,
+        };
+        if let Some(start) = start {
+            self.mux_live_start = start.max(viewport_top);
+        } else if self.mux_live_start > 0 {
+            // A replacement document does not inherit the previous transcript's committed rows.
+            let changed = {
+                let state = self.state.borrow();
+                (0..self.mux_live_start)
+                    .find(|&index| state.previous_lines.get(index) != new_lines.get(index))
+            };
+            if let Some(index) = changed {
+                self.mux_live_start = index;
+            }
+        }
+        let live_from = start.unwrap_or(self.mux_live_start);
+        let first = start.unwrap_or(viewport_top).min(viewport_top);
+        for index in first..(viewport_top + height) {
+            if index > first {
                 buffer += "\r\n";
             }
             buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
-            buffer += new_lines
-                .get(viewport_top + row)
-                .map(String::as_str)
-                .unwrap_or("");
+            if index >= live_from {
+                buffer += new_lines.get(index).map(String::as_str).unwrap_or("");
+            }
         }
 
         let final_cursor_row = viewport_top + height.saturating_sub(1);
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
@@ -5209,7 +5465,7 @@ impl TuiBase {
         }
 
         let final_cursor_row = viewport_top + height.saturating_sub(1);
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
@@ -5259,6 +5515,7 @@ impl TuiBase {
                     height,
                     true,
                     !preserve_mux_scrollback,
+                    false,
                 );
                 return;
             }
@@ -5278,6 +5535,7 @@ impl TuiBase {
                     height,
                     true,
                     !preserve_mux_scrollback,
+                    false,
                 );
                 return;
             }
@@ -5306,7 +5564,7 @@ impl TuiBase {
             if move_back > 0 {
                 buffer += &format!("\x1b[{move_back}A");
             }
-            buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), target_row);
+            buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), target_row, width);
             write_bounded(terminal, &buffer);
             self.state.borrow_mut().cursor_row = target_row;
         } else {
@@ -5509,6 +5767,8 @@ impl TuiBase {
         if first_changed < prev_viewport_top || first_changed >= new_total_len {
             return false;
         }
+        // As in the full pass: a repainted row is live again for the mouse.
+        self.mux_live_start = self.mux_live_start.min(first_changed);
 
         let mut buffer = FRAME_BEGIN.to_string();
         let prev_viewport_bottom = prev_viewport_top + height - 1;
@@ -5604,7 +5864,7 @@ impl TuiBase {
             buffer += &format!("\x1b[{extra_lines}A");
         }
 
-        buffer = self.finish_frame(buffer, cursor_pos, new_total_len, final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_total_len, final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let raw_taken = std::mem::take(tail_raw);
@@ -5775,7 +6035,7 @@ impl TuiBase {
             buffer += &format!("\x1b[{extra_lines}A");
         }
 
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
 
         // senpi `PI_TUI_DEBUG=1`: dump each differential frame to `/tmp/tui/render-*.log`.
         if crate::process_env::var("PI_TUI_DEBUG").as_deref() == Some("1") {
@@ -5824,7 +6084,9 @@ impl TuiBase {
         height: usize,
         clear: bool,
         clear_scrollback: bool,
+        append_after_external_write: bool,
     ) {
+        self.mux_live_start = 0;
         self.state.borrow_mut().full_redraw_count += 1;
         let mut buffer = FRAME_BEGIN.to_string();
         if clear {
@@ -5845,6 +6107,9 @@ impl TuiBase {
                 buffer += "\x1b[3J";
             }
         } else {
+            if append_after_external_write {
+                buffer += "\r\n";
+            }
             buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
         }
         let mut i = 0;
@@ -5873,7 +6138,7 @@ impl TuiBase {
             i += 1;
         }
         let final_cursor_row = new_lines.len().saturating_sub(1);
-        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let mut state = self.state.borrow_mut();
@@ -5894,6 +6159,9 @@ impl TuiBase {
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_width = width as i64;
         state.previous_height = height as i64;
+        if append_after_external_write {
+            state.mouse_external_write_pending = false;
+        }
         state.placement_epoch += 1;
     }
 
@@ -5901,6 +6169,7 @@ impl TuiBase {
         &mut self,
         cursor_pos: Option<(usize, usize)>,
         total_lines: usize,
+        columns: usize,
     ) -> String {
         let mut buffer = String::new();
         let mut state = self.state.borrow_mut();
@@ -5914,6 +6183,7 @@ impl TuiBase {
             }
             Some((row, col)) => {
                 let target_row = row.min(total_lines.saturating_sub(1));
+                let target_col = col.min(columns.saturating_sub(1));
                 let row_delta = target_row as i64 - state.hardware_cursor_row as i64;
                 if row_delta > 0 {
                     buffer += &format!("\x1b[{row_delta}B");
@@ -5922,9 +6192,9 @@ impl TuiBase {
                 }
                 // Vertical moves keep the column, so a cursor already parked in this column needs
                 // no move: a frame that changed nothing then writes nothing.
-                if state.hardware_cursor_col != Some(col) {
-                    buffer += &format!("\x1b[{}G", col + 1);
-                    state.hardware_cursor_col = Some(col);
+                if state.hardware_cursor_col != Some(target_col) {
+                    buffer += &format!("\x1b[{}G", target_col + 1);
+                    state.hardware_cursor_col = Some(target_col);
                 }
                 state.hardware_cursor_row = target_row;
                 let show = state.show_hardware_cursor;
@@ -5943,6 +6213,7 @@ impl TuiBase {
         cursor_pos: Option<(usize, usize)>,
         total_lines: usize,
         hardware_cursor_row: usize,
+        columns: usize,
     ) -> String {
         {
             let mut state = self.state.borrow_mut();
@@ -5951,7 +6222,7 @@ impl TuiBase {
             state.hardware_cursor_col = None;
         }
         let reports = self.frame_reports(&buffer);
-        let cursor = self.build_hardware_cursor_sequence(cursor_pos, total_lines);
+        let cursor = self.build_hardware_cursor_sequence(cursor_pos, total_lines, columns);
         // A written frame also carries a pending window title.
         let title = self.take_pending_title();
         format!("{buffer}{cursor}{reports}{title}{FRAME_END}")
@@ -5963,7 +6234,11 @@ impl TuiBase {
         cursor_pos: Option<(usize, usize)>,
         total_lines: usize,
     ) {
-        let buffer = self.build_hardware_cursor_sequence(cursor_pos, total_lines);
+        let buffer = self.build_hardware_cursor_sequence(
+            cursor_pos,
+            total_lines,
+            terminal.columns() as usize,
+        );
         if !buffer.is_empty() {
             let title = self.take_pending_title();
             terminal.write(&format!("{FRAME_BEGIN}{buffer}{title}{FRAME_END}"));

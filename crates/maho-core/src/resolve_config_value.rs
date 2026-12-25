@@ -390,12 +390,12 @@ pub async fn resolve_config_value_or_throw_of(
     description: &str,
     env: Option<&HashMap<String, String>>,
     context: Option<&ConfigReferenceContext>,
-) -> Result<String, String> {
+) -> anyhow::Result<String> {
     match config {
-        ConfigValue::String(value) => resolve_config_value_or_throw(value, description, env).await,
-        reference => {
-            resolve_config_reference(reference, context, env).map_err(|error| error.to_string())
-        }
+        ConfigValue::String(value) => resolve_config_value_or_throw(value, description, env)
+            .await
+            .map_err(anyhow::Error::msg),
+        reference => resolve_config_reference(reference, context, env).map_err(anyhow::Error::new),
     }
 }
 
@@ -405,12 +405,12 @@ pub async fn resolve_config_headers_or_throw(
     headers: Option<&HashMap<String, ConfigValue>>,
     description: &str,
     env: Option<&HashMap<String, String>>,
-) -> Result<Option<HashMap<String, String>>, String> {
+) -> anyhow::Result<Option<HashMap<String, String>>> {
     let Some(headers) = headers else {
         return Ok(None);
     };
     for value in headers.values() {
-        assert_config_reference_authority(value, None).map_err(|error| error.to_string())?;
+        assert_config_reference_authority(value, None).map_err(anyhow::Error::new)?;
     }
     let mut resolved = HashMap::new();
     for (key, value) in headers {

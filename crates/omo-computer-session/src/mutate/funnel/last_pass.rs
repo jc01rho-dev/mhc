@@ -7,11 +7,13 @@
 //! stop pressed during it refuses `Suspended`, and an input the user made right before switching
 //! away holds the send.
 
-use omo_computer_core::backend::{Refusal, Route};
+use omo_computer_core::backend::Refusal;
 use omo_computer_core::error::EngineCode;
+use omo_computer_core::params::ReportMode;
 
-use super::super::{Mutation, Refused, TRANSACTION_FAILED};
-use crate::intervention::{foreign_input_holds, Admission, MidSend};
+use super::super::{Refused, TRANSACTION_FAILED};
+use super::Admitted;
+use crate::intervention::{foreign_input_holds, MidSend};
 use crate::lock::LockGuard;
 use crate::Session;
 
@@ -27,11 +29,12 @@ impl Session {
     /// released and nothing sent.
     pub(super) fn last_pass(
         &mut self,
-        mutation: &Mutation<'_>,
-        route: &Route,
-        admission: &mut Admission,
-        (pausing, object, glide): (Option<u64>, bool, Option<MidSend>),
+        call: &mut Admitted<'_>,
+        glide: Option<MidSend>,
     ) -> Result<Option<LockGuard>, PassRefused> {
+        let object = call.report_mode == ReportMode::Object;
+        let admission = &mut call.admission;
+        let pausing = call.pausing;
         let mut may_pause = pausing.is_some();
         loop {
             let lock = self.interaction_lock().map_err(|error| {
@@ -41,9 +44,23 @@ impl Session {
             })?;
             // Row 21 on #13391's re-admit (R70bg(2)): the stop is reconciled through the funnel,
             // the epoch is read fresh and the gate runs on a fresh plan's stages.
-            if let Err(refused) = self.readmit(mutation, route) {
-                let (stage, out) = *refused;
-                return Err(Box::new((stage, self.stamp(out, object))));
+            let (plan, epoch) = match self.readmit(&call.mutation, &call.route) {
+                Ok(fresh) => fresh,
+                Err(refused) => {
+                    let (stage, out) = *refused;
+                    return Err(Box::new((stage, self.stamp(out, object))));
+                }
+            };
+            // A wait before the visit may have let the idle window end the lease after the
+            // fresh plan was admitted: commit that plan now, never visit without its lease.
+            if plan.foreground && !self.holds_lease() {
+                if let Err(out) = self
+                    .funnel
+                    .control
+                    .commit(self.backend.as_mut(), &plan, epoch)
+                {
+                    return Err(Box::new(("Lease".to_owned(), self.stamp(out, object))));
+                }
             }
             // R70s(5): a foreign input inside the attribution window just before the send holds it.
             if glide.is_some_and(|watch| watch.intervened(self.backend.as_ref()))

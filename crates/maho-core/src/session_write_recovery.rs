@@ -197,7 +197,7 @@ pub fn truncate_to_last_complete_line(
                 return Ok(Some(TailRepair::Complete));
             }
             let recovery = backup_torn_bytes(path, &torn, cause)?;
-            file.set_len(complete_length)?;
+            cut_after_backup(&file, complete_length, &recovery.backup_path)?;
             return Ok(Some(TailRepair::SetAside(recovery)));
         }
         let mut next = chunk[..read].to_vec();
@@ -206,6 +206,14 @@ pub fn truncate_to_last_complete_line(
         end = start;
     }
     Ok(None)
+}
+
+/// Truncates `file` to `length` once the cut bytes are at `backup_path`. A refused truncate leaves the
+/// transcript whole, so the copy, which nothing reports, is removed (senpi#9306).
+fn cut_after_backup(file: &File, length: u64, backup_path: &str) -> std::io::Result<()> {
+    file.set_len(length).inspect_err(|_| {
+        let _ = std::fs::remove_file(backup_path);
+    })
 }
 
 /// The write failed, and its partial file could not be cleaned up either.
@@ -287,6 +295,23 @@ mod tests {
             .map(|entry| entry.expect("entry").path())
             .filter(|path| path.to_string_lossy().contains(".torn-"))
             .collect()
+    }
+
+    /// senpi#9306: a refused truncate (a read-only handle refuses it) leaves no uncommitted backup behind.
+    #[test]
+    fn a_refused_truncate_removes_its_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "{}\ntorn").expect("write");
+        let backup = backup_torn_bytes(&path, b"torn", SessionRecoveryCause::Unknown)
+            .expect("backup")
+            .backup_path;
+        let read_only = File::open(&path).expect("open");
+
+        cut_after_backup(&read_only, 3, &backup).expect_err("a read-only handle cannot truncate");
+
+        assert!(!Path::new(&backup).exists());
+        assert_eq!(std::fs::read(&path).expect("transcript"), b"{}\ntorn");
     }
 
     #[test]

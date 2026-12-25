@@ -141,7 +141,7 @@ mod tests {
         RecallDocument {
             path: path.to_string(),
             description: description.to_string(),
-            body: body.to_string(),
+            body: body.into(),
         }
     }
 

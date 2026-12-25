@@ -126,3 +126,18 @@ fn still_reports_direct_user_binding_conflicts_without_evicting_defaults() {
     );
     let _: IndexMap<String, Option<Keys>> = keybindings.get_user_bindings();
 }
+
+#[test]
+fn shift_backspace_and_shift_delete_delete_characters_by_default() {
+    let keybindings = manager(&[]);
+    assert_eq!(
+        keys(&keybindings, "tui.editor.deleteCharBackward"),
+        ["backspace", "shift+backspace"]
+    );
+    assert_eq!(
+        keys(&keybindings, "tui.editor.deleteCharForward"),
+        ["delete", "shift+delete", "ctrl+d"]
+    );
+    assert!(keybindings.matches("\x1b[127;2u", "tui.editor.deleteCharBackward"));
+    assert!(keybindings.matches("\x1b[3;2~", "tui.editor.deleteCharForward"));
+}

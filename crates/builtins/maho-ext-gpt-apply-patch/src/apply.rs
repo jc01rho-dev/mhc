@@ -32,13 +32,14 @@ pub fn compact_apply_patch_result(mut result: ApplyPatchResult) -> ApplyPatchRes
 use crate::{
     errors::ApplyPatchError,
     patch_replace::replace_chunks,
-    preview::{build_patch_preview_file, read_patch_file_snapshot},
+    preview::{build_patch_preview_file, read_move_destination, read_patch_file_snapshot},
     recovery::create_recovery_instructions,
     types::{AppliedPatchOperation, ApplyPatchFailure},
     workspace::resolve_patch_path,
 };
+use maho_machine_ops::MachineOpError;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 #[derive(Debug)]
@@ -76,9 +77,41 @@ impl From<std::io::Error> for MutationError {
         }
     }
 }
+impl From<MachineOpError> for MutationError {
+    fn from(error: MachineOpError) -> Self {
+        let code = match error.io_kind {
+            Some(std::io::ErrorKind::NotFound) => Some("ENOENT"),
+            Some(std::io::ErrorKind::PermissionDenied) => Some(if error.raw_os_error == Some(1) {
+                "EPERM"
+            } else {
+                "EACCES"
+            }),
+            Some(std::io::ErrorKind::AlreadyExists) => Some("EEXIST"),
+            Some(std::io::ErrorKind::NotADirectory) => Some("ENOTDIR"),
+            Some(std::io::ErrorKind::IsADirectory) => Some("EISDIR"),
+            _ => match error.code {
+                maho_machine_ops::OpErrorCode::NotFound => Some("ENOENT"),
+                maho_machine_ops::OpErrorCode::PermissionDenied => Some("EACCES"),
+                _ => None,
+            },
+        };
+        Self {
+            message: error.message,
+            code: code.map(str::to_owned),
+        }
+    }
+}
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+/// An unused name beside `path`.
+fn temporary_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.tmp.{}.{}",
+        path.display(),
+        std::process::id(),
+        TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 struct FileOperations {
-    #[cfg(unix)]
     permissions: Option<std::fs::Permissions>,
 }
 impl crate::types::AtomicWriteOperations for FileOperations {
@@ -98,7 +131,7 @@ impl crate::types::AtomicWriteOperations for FileOperations {
             let mut file = options.open(path).await?;
             file.write_all(content).await?;
             file.flush().await?;
-            #[cfg(unix)]
+            #[cfg(not(windows))]
             if let Some(permissions) = &self.permissions {
                 file.set_permissions(permissions.clone()).await?;
             }
@@ -106,46 +139,106 @@ impl crate::types::AtomicWriteOperations for FileOperations {
         })
     }
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
-        Box::pin(tokio::fs::rename(from, to))
+        Box::pin(async move {
+            tokio::fs::rename(from, to).await?;
+            // Windows refuses to delete a read-only file, so a file becomes read-only only once it has its name.
+            #[cfg(windows)]
+            if let Some(permissions) = &self.permissions {
+                tokio::fs::set_permissions(to, permissions.clone()).await?;
+            }
+            Ok(())
+        })
     }
     fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
         Box::pin(tokio::fs::remove_file(path))
     }
 }
-async fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), MutationError> {
-    let operations = FileOperations {
-        #[cfg(unix)]
-        permissions: match tokio::fs::metadata(path).await {
-            Ok(meta) => Some(meta.permissions()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        },
-    };
-    write_file_atomic_with_operations(path, content, &operations)
+/// Writes an existing file in place, like write and edit.
+///
+/// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream renames a new file over it, which replaces a symlink,
+/// splits hard links and loses the owner, access rules and extended attributes.
+async fn write_existing_file(path: &Path, content: &[u8]) -> Result<(), MutationError> {
+    maho_machine_ops::write_whole(path, content)
         .await
         .map_err(MutationError::from)
 }
+/// Creates the file at `path` with the permissions of `moved_from`, the file it takes over from.
+async fn create_file(
+    path: &Path,
+    content: &[u8],
+    moved_from: Option<&Path>,
+) -> Result<(), MutationError> {
+    let permissions = match moved_from {
+        Some(source) => Some(tokio::fs::metadata(source).await?.permissions()),
+        None => None,
+    };
+    tokio::fs::create_dir_all(path.parent().expect("resolved parent")).await?;
+    write_file_atomic_with_operations(path, content, &FileOperations { permissions })
+        .await
+        .map_err(MutationError::from)
+}
+/// Leaves the one file both paths name at `destination` only. They are two links to it, or two spellings of one name,
+/// where unlinking the source would delete the file: moving the source aside first shows which.
+///
+/// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream compares the paths only and unlinks the source.
+async fn rename_same_file(source: &Path, destination: &Path) -> Result<(), MutationError> {
+    let aside = temporary_path(source);
+    let (source, destination) = (source.to_path_buf(), destination.to_path_buf());
+    // One blocking task: a cancelled call cannot stop between the two steps.
+    tokio::task::spawn_blocking(move || -> Result<(), MutationError> {
+        std::fs::rename(&source, &aside)?;
+        let moved = match std::fs::metadata(&destination) {
+            Ok(_) => std::fs::remove_file(&aside),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(&aside, &destination)
+            }
+            Err(error) => Err(error),
+        };
+        moved.map_err(|error| match std::fs::rename(&aside, &source) {
+            Ok(()) => MutationError::from(error),
+            Err(restore) => MutationError::from(format!(
+                "{error}; the file is now at {}: {restore}",
+                aside.display()
+            )),
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+/// Replaces `path` with a new file that holds `content`.
+///
+/// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream leaves the temporary file behind when the rename fails.
 pub async fn write_file_atomic_with_operations(
     path: &Path,
     content: &[u8],
     operations: &dyn crate::types::AtomicWriteOperations,
 ) -> std::io::Result<()> {
-    let temp = std::path::PathBuf::from(format!(
-        "{}.tmp.{}.{}",
-        path.display(),
-        std::process::id(),
-        TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
+    let temp = temporary_path(path);
     operations.write_file(&temp, content).await?;
-    match operations.rename(&temp, path).await {
-        Ok(()) => Ok(()),
+    let renamed = match operations.rename(&temp, path).await {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            operations.unlink(path).await?;
-            operations.rename(&temp, path).await?;
-            Ok(())
+            match operations.unlink(path).await {
+                Ok(()) => operations.rename(&temp, path).await,
+                Err(error) => Err(error),
+            }
         }
-        Err(error) => Err(error),
-    }
+        renamed => renamed,
+    };
+    let Err(error) = renamed else {
+        return Ok(());
+    };
+    Err(match operations.unlink(&temp).await {
+        Ok(()) => error,
+        // A rename that failed only after it moved the temporary leaves nothing to remove.
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => error,
+        Err(cleanup) => std::io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; {} could not be removed: {cleanup}",
+                temp.display()
+            ),
+        ),
+    })
 }
 async fn apply_single_hunk(
     cwd: &Path,
@@ -170,34 +263,19 @@ async fn apply_single_hunk(
     } else {
         None
     };
-    let mut paths = vec![path.clone()];
-    if let Some(destination) = &move_path {
-        paths.push(destination.clone());
-    }
-    // localeCompare can equate distinct spellings; break only those ties to keep
-    // opposite-direction moves on the same global acquisition order.
-    paths.sort_by(|left, right| {
-        crate::patch_diff::locale_compare(&left.to_string_lossy(), &right.to_string_lossy())
-            .then_with(|| left.cmp(right))
-    });
-    paths.dedup_by(|left, right| {
-        crate::patch_diff::locale_compare(&left.to_string_lossy(), &right.to_string_lossy())
-            == std::cmp::Ordering::Equal
-    });
-    let mut guards = Vec::new();
-    for path in paths {
-        guards.push(
-            maho_tools::file_mutation_queue::lock_file_mutation(&path)
-                .await
-                .map_err(|error| MutationError::from(error.to_string()))?,
-        );
-    }
+    let paths: Vec<PathBuf> = std::iter::once(&path).chain(&move_path).cloned().collect();
+    let _locks = maho_tools::file_mutation_queue::lock_file_mutations(&paths)
+        .await
+        .map_err(|error| MutationError::from(error.to_string()))?;
     let source = read_patch_file_snapshot(&path).await?;
     match hunk {
         ParsedPatch::Add { content, .. } => {
             let preview = build_patch_preview_file(hunk, &source, content, None);
-            tokio::fs::create_dir_all(path.parent().expect("resolved parent")).await?;
-            write_file_atomic(&path, content.as_bytes()).await?;
+            if source.exists {
+                write_existing_file(&path, content.as_bytes()).await?;
+            } else {
+                create_file(&path, content.as_bytes(), None).await?;
+            }
             Ok((format!("add: {file}"), file.clone(), 0, preview))
         }
         ParsedPatch::Delete { .. } => {
@@ -220,10 +298,8 @@ async fn apply_single_hunk(
                 });
             }
             let move_destination = match &move_path {
-                Some(destination) if destination != &path => {
-                    Some(read_patch_file_snapshot(destination).await?)
-                }
-                _ => None,
+                Some(destination) => read_move_destination(&path, destination).await?,
+                None => None,
             };
             if source.binary {
                 if !chunks.is_empty() {
@@ -232,31 +308,12 @@ async fn apply_single_hunk(
                     )
                     .into());
                 }
-                let Some(destination_path) = &move_path else {
+                if move_path.is_none() {
                     return Err(format!(
                         "apply_patch cannot update binary file without a move destination: {file}"
                     )
                     .into());
-                };
-                let preview =
-                    build_patch_preview_file(hunk, &source, "", move_destination.as_ref());
-                tokio::fs::create_dir_all(destination_path.parent().expect("resolved parent"))
-                    .await?;
-                write_file_atomic(
-                    destination_path,
-                    source.bytes.as_deref().expect("binary snapshot bytes"),
-                )
-                .await?;
-                if destination_path != &path {
-                    tokio::fs::remove_file(&path).await?;
                 }
-                let destination = destination.as_ref().expect("move destination");
-                return Ok((
-                    format!("move: {file} -> {destination}"),
-                    destination.clone(),
-                    0,
-                    preview,
-                ));
             }
             let (content, fuzz) = if chunks.is_empty() {
                 (source.content.clone(), 0)
@@ -264,26 +321,59 @@ async fn apply_single_hunk(
                 replace_chunks(&source.content, file, chunks)?
             };
             let fuzz = fuzz as usize;
+            let encoded;
+            let bytes = match &source.bytes {
+                Some(bytes) => bytes,
+                None => {
+                    encoded = source.encode(&content, file)?;
+                    &encoded
+                }
+            };
             let preview =
                 build_patch_preview_file(hunk, &source, &content, move_destination.as_ref());
-            if let Some(destination_path) = move_path {
-                tokio::fs::create_dir_all(destination_path.parent().expect("resolved parent"))
-                    .await?;
-                write_file_atomic(&destination_path, content.as_bytes()).await?;
-                if destination_path != path {
+            let Some(destination_path) = &move_path else {
+                write_existing_file(&path, bytes).await?;
+                return Ok((format!("update: {file}"), file.clone(), fuzz, preview));
+            };
+            match &move_destination {
+                None => {
+                    // A move without hunks changes the name only.
+                    if !chunks.is_empty() {
+                        write_existing_file(&path, bytes).await?;
+                    }
+                    if destination_path != &path
+                        && let Err(mut error) = rename_same_file(&path, destination_path).await
+                    {
+                        // The names can be on two filesystems, so the source gets its old text back. Decoded text
+                        // always encodes to the bytes it was read from (`decode_text`).
+                        if !chunks.is_empty() {
+                            let old = source.encode(&source.content, file)?;
+                            if let Err(restore) = write_existing_file(&path, &old).await {
+                                error.message = format!(
+                                    "{}; the old content could not be put back: {}",
+                                    error.message, restore.message
+                                );
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
+                Some(existing) => {
+                    if existing.exists {
+                        write_existing_file(destination_path, bytes).await?;
+                    } else {
+                        create_file(destination_path, bytes, Some(&path)).await?;
+                    }
                     tokio::fs::remove_file(&path).await?;
                 }
-                let destination = destination.as_ref().expect("move destination");
-                Ok((
-                    format!("move: {file} -> {destination}"),
-                    destination.clone(),
-                    fuzz,
-                    preview,
-                ))
-            } else {
-                write_file_atomic(&path, content.as_bytes()).await?;
-                Ok((format!("update: {file}"), file.clone(), fuzz, preview))
             }
+            let destination = destination.as_ref().expect("move destination");
+            Ok((
+                format!("move: {file} -> {destination}"),
+                destination.clone(),
+                fuzz,
+                preview,
+            ))
         }
     }
 }
@@ -451,10 +541,7 @@ mod tests {
                 path: &'a Path,
                 content: &'a [u8],
             ) -> crate::types::AtomicWriteFuture<'a> {
-                static FILES: FileOperations = FileOperations {
-                    #[cfg(unix)]
-                    permissions: None,
-                };
+                static FILES: FileOperations = FileOperations { permissions: None };
                 FILES.write_file(path, content)
             }
             fn rename<'a>(
@@ -488,6 +575,92 @@ mod tests {
         assert_eq!(operations.renames.load(Ordering::Relaxed), 2);
         assert_eq!(operations.unlinks.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    #[tokio::test]
+    async fn a_failed_rename_removes_the_temporary_of_a_read_only_file() {
+        struct FailingRename(FileOperations);
+        impl crate::types::AtomicWriteOperations for FailingRename {
+            fn write_file<'a>(
+                &'a self,
+                path: &'a Path,
+                content: &'a [u8],
+            ) -> crate::types::AtomicWriteFuture<'a> {
+                self.0.write_file(path, content)
+            }
+            fn rename<'a>(
+                &'a self,
+                _from: &'a Path,
+                _to: &'a Path,
+            ) -> crate::types::AtomicWriteFuture<'a> {
+                Box::pin(async { Err(std::io::ErrorKind::CrossesDevices.into()) })
+            }
+            fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
+                self.0.unlink(path)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, b"old\n").unwrap();
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        let operations = FailingRename(FileOperations {
+            permissions: Some(permissions),
+        });
+        let error = write_file_atomic_with_operations(
+            &directory.path().join("moved"),
+            b"new\n",
+            &operations,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        assert_eq!(names(directory.path()), ["source"]);
+    }
+    #[tokio::test]
+    async fn a_new_file_takes_over_the_read_only_attribute() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, b"old\n").unwrap();
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        let operations = FileOperations {
+            permissions: Some(permissions),
+        };
+        let moved = directory.path().join("moved");
+        write_file_atomic_with_operations(&moved, b"new\n", &operations)
+            .await
+            .unwrap();
+        assert!(std::fs::metadata(&moved).unwrap().permissions().readonly());
+        assert_eq!(names(directory.path()), ["moved", "source"]);
+    }
+    /// `/dev/shm` is its own filesystem, so the link there cannot take the file from the temporary directory.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_move_across_filesystems_that_fails_keeps_the_source_text() {
+        use std::os::unix::fs::MetadataExt;
+        const OLD: &str = "\u{feff}one\r\ntwo\r\n";
+        let directory = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_ne!(
+            std::fs::metadata(directory.path()).unwrap().dev(),
+            std::fs::metadata(other.path()).unwrap().dev()
+        );
+        let source = directory.path().join("source.txt");
+        std::fs::write(&source, OLD).unwrap();
+        let link = other.path().join("link.txt");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: source.txt\n*** Move to: {}\n@@\n-two\n+three\n*** End Patch",
+            link.display()
+        );
+        let result = apply_patch_detailed(directory.path(), &patch)
+            .await
+            .unwrap();
+        assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+        assert!(result.applied_files.is_empty());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), OLD);
+        assert_eq!(names(directory.path()), ["source.txt"]);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -693,6 +866,158 @@ mod tests {
         .await
         .unwrap();
         assert!(!directory.path().join("nested/b").exists());
+    }
+    async fn apply_one(directory: &Path, body: &str) -> ApplyPatchResult {
+        let patch = format!("*** Begin Patch\n{body}\n*** End Patch");
+        // Two waits for one lock never end, so the wait is bounded.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            apply_patch_detailed(directory, &patch),
+        )
+        .await
+        .expect("the patch does not wait for its own lock")
+        .unwrap();
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        result
+    }
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+    const MOVE_A: &str = "*** Update File: a\n*** Move to: b\n@@\n-old\n+new";
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_through_a_linked_directory_keeps_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, directory.path().join("link")).unwrap();
+        std::fs::write(real.join("a"), "old\n").unwrap();
+        apply_one(
+            directory.path(),
+            "*** Update File: real/a\n*** Move to: link/a\n@@\n-old\n+new",
+        )
+        .await;
+        assert_eq!(names(&real), ["a"]);
+        assert_eq!(std::fs::read(real.join("a")).unwrap(), b"new\n");
+        apply_one(
+            directory.path(),
+            "*** Update File: real/a\n*** Move to: link/b",
+        )
+        .await;
+        assert_eq!(names(&real), ["b"]);
+        assert_eq!(std::fs::read(real.join("b")).unwrap(), b"new\n");
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn case_only_move_renames_the_file() {
+        for body in ["", "\n@@\n-old\n+new"] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("Readme.md"), "old\n").unwrap();
+            let result = apply_one(
+                directory.path(),
+                &format!("*** Update File: Readme.md\n*** Move to: README.md{body}"),
+            )
+            .await;
+            assert_eq!(result.applied_files, ["README.md"]);
+            assert_eq!(names(directory.path()), ["README.md"]);
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("README.md")).unwrap(),
+                if body.is_empty() { "old\n" } else { "new\n" }
+            );
+        }
+    }
+    #[tokio::test]
+    async fn move_onto_a_hard_link_of_the_file_removes_the_source_name_only() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            let path = directory.path().join(name);
+            match name {
+                "a" => std::fs::write(path, "old\n").unwrap(),
+                _ => std::fs::hard_link(directory.path().join("a"), path).unwrap(),
+            }
+        }
+        apply_one(directory.path(), MOVE_A).await;
+        assert_eq!(names(directory.path()), ["b", "c"]);
+        for name in ["b", "c"] {
+            assert_eq!(
+                std::fs::read(directory.path().join(name)).unwrap(),
+                b"new\n"
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_between_a_symlink_and_its_target_keeps_the_text() {
+        for (file, link) in [("a", "b"), ("b", "a")] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join(file), "old\n").unwrap();
+            std::os::unix::fs::symlink(file, directory.path().join(link)).unwrap();
+            apply_one(directory.path(), MOVE_A).await;
+            assert_eq!(names(directory.path()), ["b"]);
+            let moved = directory.path().join("b");
+            assert!(std::fs::symlink_metadata(&moved).unwrap().is_file());
+            assert_eq!(std::fs::read(&moved).unwrap(), b"new\n");
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_to_a_new_name_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        for (content, hunk) in [(&b"old\n"[..], "\n@@\n-old\n+new"), (&b"\0\xff"[..], "")] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("a");
+            std::fs::write(&source, content).unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+            apply_one(
+                directory.path(),
+                &format!("*** Update File: a\n*** Move to: b{hunk}"),
+            )
+            .await;
+            let mode = std::fs::metadata(directory.path().join("b"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+    }
+    #[tokio::test]
+    async fn existing_files_are_written_in_place() {
+        for body in [
+            "*** Update File: a\n@@\n-old\n+new",
+            "*** Add File: a\n+new",
+            "*** Update File: source\n*** Move to: a\n@@\n-old\n+new",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("source"), "old\n").unwrap();
+            std::fs::write(directory.path().join("a"), "old\n").unwrap();
+            std::fs::hard_link(directory.path().join("a"), directory.path().join("linked"))
+                .unwrap();
+            apply_one(directory.path(), body).await;
+            assert_eq!(
+                std::fs::read(directory.path().join("linked")).unwrap(),
+                b"new\n",
+                "{body}"
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_through_a_symlink_keeps_the_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("real"), "old\n").unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        apply_one(directory.path(), "*** Update File: link\n@@\n-old\n+new").await;
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read(directory.path().join("real")).unwrap(),
+            b"new\n"
+        );
     }
     #[tokio::test]
     async fn binary_move_preserves_exact_bytes() {

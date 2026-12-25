@@ -200,8 +200,7 @@ struct RuleForm {
 }
 
 /// `pattern` with a leading `~` read as the home directory. "Allow always" stores the argument as it was written, and
-/// the tools open `~/x` in the home directory. A patch does not, so its parser stores `./~/x`. `$HOME` is only text to
-/// all of them.
+/// the tools, `apply_patch` included, open `~/x` in the home directory. `$HOME` is only text to all of them.
 fn from_home(pattern: String, home: &Path) -> String {
     match pattern.strip_prefix('~') {
         Some("") => home.to_string_lossy().into_owned(),

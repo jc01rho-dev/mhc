@@ -14,6 +14,7 @@ fn ready_base() -> TmuxBaseState {
         client_termname: "xterm-ghostty".to_string(),
         nested: false,
         hyperlinks: true,
+        rgb: true,
         cell_dimensions: Some(CellDimensions {
             width_px: 9,
             height_px: 18,

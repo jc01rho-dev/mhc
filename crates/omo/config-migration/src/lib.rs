@@ -20,7 +20,7 @@ mod transform_opencode;
 mod transform_types;
 mod types;
 
-pub use category_deep_merge::{CATEGORY_DEEP_MERGE_MIGRATION_ID, transform_category_deep_merge};
+pub use category_deep_merge::{CATEGORY_RETIREMENT_MIGRATION_ID, transform_category_deep_merge};
 pub use discovery::{
     CONFIG_JSONC_MIGRATION_ID, OPENCODE_CONFIG_MIGRATION_ID, discover_legacy_config_groups,
 };

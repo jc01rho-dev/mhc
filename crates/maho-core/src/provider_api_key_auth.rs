@@ -13,7 +13,7 @@ async fn resolve_config_value_or_throw(
     config: &ConfigValue,
     description: &str,
     env: Option<&HashMap<String, String>>,
-) -> Result<String, String> {
+) -> anyhow::Result<String> {
     resolve_config_value_or_throw_with(config, description, env, None).await
 }
 use async_trait::async_trait;
@@ -25,6 +25,7 @@ use maho_ai::auth::types::{
 use maho_ai::models::ProviderAuthResult;
 use maho_ai::types::{ProviderEnv, ProviderHeaders};
 use maho_ai::utils::abort::AbortSignal;
+use maho_ai::utils::config_reference_error::ConfigReferenceError;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,16 +34,15 @@ use std::sync::Arc;
 pub fn try_configured_api_key<'a>(
     config: Option<&'a ModelsJsonProvider>,
     extension: Option<&'a ModelsJsonProvider>,
-) -> Result<Option<&'a ConfigValue>, String> {
+) -> Result<Option<&'a ConfigValue>, ConfigReferenceError> {
     if let Some(value) = extension.and_then(|c| c.api_key.as_ref()) {
         assert_config_reference_authority(
             value,
             Some(&ConfigReferenceContext::extension("extension.apiKey")),
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
     }
     if let Some(value) = config.and_then(|c| c.api_key.as_ref()) {
-        assert_config_reference_authority(value, None).map_err(|error| error.to_string())?;
+        assert_config_reference_authority(value, None)?;
     }
     Ok(extension
         .and_then(|c| c.api_key.as_ref())
@@ -65,7 +65,7 @@ pub fn configured_api_key<'a>(
 pub fn assert_configured_header_authority(
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ModelsJsonProvider>,
-) -> Result<(), String> {
+) -> Result<(), ConfigReferenceError> {
     for model in extension
         .and_then(|c| c.models.as_ref())
         .into_iter()
@@ -76,8 +76,7 @@ pub fn assert_configured_header_authority(
                 "extension.models.{}.headers.{name}",
                 model.id
             ));
-            assert_config_reference_authority(value, Some(&context))
-                .map_err(|error| error.to_string())?;
+            assert_config_reference_authority(value, Some(&context))?;
         }
     }
     for (name, value) in extension
@@ -86,8 +85,7 @@ pub fn assert_configured_header_authority(
         .flatten()
     {
         let context = ConfigReferenceContext::extension(format!("extension.headers.{name}"));
-        assert_config_reference_authority(value, Some(&context))
-            .map_err(|error| error.to_string())?;
+        assert_config_reference_authority(value, Some(&context))?;
     }
     for value in config
         .and_then(|c| c.headers.as_ref())
@@ -95,7 +93,7 @@ pub fn assert_configured_header_authority(
         .flatten()
         .map(|(_, v)| v)
     {
-        assert_config_reference_authority(value, None).map_err(|error| error.to_string())?;
+        assert_config_reference_authority(value, None)?;
     }
     Ok(())
 }
@@ -231,7 +229,7 @@ pub async fn resolve_configured_auth(
     extension: Option<&ModelsJsonProvider>,
     stored_key: Option<&str>,
     env: Option<&HashMap<String, String>>,
-) -> Result<Option<ProviderAuthResult>, String> {
+) -> anyhow::Result<Option<ProviderAuthResult>> {
     // senpi providers/anthropic.ts: `ANTHROPIC_AUTH_TOKEN` resolves to an `Authorization: Bearer`
     // header (never an API key) ahead of `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`.
     let mut env_auth_token = None;
@@ -297,6 +295,7 @@ pub async fn resolve_configured_auth(
         auth_header,
     )
     .map(Some)
+    .map_err(anyhow::Error::msg)
 }
 
 /// `ModelAuth` <-> the collection's `ProviderAuthResult` (same three fields).
@@ -318,7 +317,7 @@ pub fn result_to_model_auth(auth: ProviderAuthResult) -> maho_ai::auth::types::M
 
 /// `configContextEnv`: explicit values first, then the auth context for every env var the config
 /// values reference.
-async fn config_context_env(
+pub async fn config_context_env(
     values: &[&ConfigValue],
     ctx: &dyn AuthContext,
     explicit: Option<&ProviderEnv>,
@@ -448,8 +447,7 @@ impl AmbientOnlyAuth {
             &format!("provider \"{}\"", self.provider_id),
             header_env.as_ref(),
         )
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?
+        .await?
         .map(|values| {
             values
                 .into_iter()
@@ -458,7 +456,7 @@ impl AmbientOnlyAuth {
         });
         let auth =
             with_configured_auth(model_auth_to_result(result.auth), headers, self.auth_header)
-                .map_err(|error| anyhow::anyhow!(error))?;
+                .map_err(anyhow::Error::msg)?;
         Ok(Some(AuthResult {
             ambient: result.ambient,
             auth: result_to_model_auth(auth),
@@ -547,8 +545,7 @@ impl ComposedApiKeyAuth {
             &format!("API key for provider \"{}\"", self.provider_id),
             env.as_ref(),
         )
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .await?;
         match &self.inherited {
             Some(inherited) => {
                 let credential = ApiKeyCredential {
@@ -716,8 +713,7 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
             &format!("provider \"{}\"", self.provider_id),
             header_env.as_ref(),
         )
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?
+        .await?
         .map(|values| {
             values
                 .into_iter()
@@ -744,7 +740,7 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
                 .extend(stored.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let auth = with_configured_auth(model_auth_to_result(auth), headers, self.auth_header)
-            .map_err(|error| anyhow::anyhow!(error))?;
+            .map_err(anyhow::Error::msg)?;
         Ok(Some(AuthResult {
             ambient,
             auth: result_to_model_auth(auth),
@@ -932,7 +928,11 @@ mod reference_tests {
             ..Default::default()
         };
         let error = try_configured_api_key(None, Some(&extension)).expect_err("forbidden");
-        assert_eq!(error, "extension.apiKey: configuration reference forbidden");
+        assert_eq!(error.field, "extension.apiKey");
+        assert_eq!(
+            error.reason,
+            maho_ai::utils::config_reference_error::ConfigReferenceReason::Forbidden
+        );
         let mut trusted = reference;
         crate::config_reference_resolver::remember_config_reference_origin(
             &mut trusted,

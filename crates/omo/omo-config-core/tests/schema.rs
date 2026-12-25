@@ -1700,17 +1700,34 @@ fn model_profile_inside_a_native_block_selects_the_profile() {
 }
 
 #[test]
-fn canonical_category_name_renames_either_retired_split_key_to_deep() {
-    assert_eq!(omo_config_core::canonical_category_name("deep-low"), "deep");
-    assert_eq!(
-        omo_config_core::canonical_category_name("deep-high"),
-        "deep"
-    );
+fn canonical_category_name_renames_every_retired_builtin_key() {
+    for (legacy, canonical) in [
+        ("artistry", "visual-engineering"),
+        ("deep-low", "deep"),
+        ("deep-high", "deep"),
+        ("git", "quick"),
+        ("ultrabrain", "deep"),
+        ("writing", "unspecified-low"),
+    ] {
+        assert_eq!(
+            omo_config_core::canonical_category_name(legacy),
+            canonical,
+            "{legacy}"
+        );
+    }
 }
 
 #[test]
 fn canonical_category_name_keeps_live_names() {
-    for name in ["deep", "quick", "ultrabrain", "my-custom-lane"] {
+    for name in [
+        "architect",
+        "deep",
+        "quick",
+        "unspecified-low",
+        "unspecified-high",
+        "visual-engineering",
+        "my-custom-lane",
+    ] {
         assert_eq!(omo_config_core::canonical_category_name(name), name);
     }
 }

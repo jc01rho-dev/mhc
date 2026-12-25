@@ -71,7 +71,7 @@ impl PostHogTelemetryTransport {
     }
 
     pub fn new(api_key: &str, options: &TelemetryTransportOptions) -> Result<Self, TelemetryError> {
-        let http = reqwest::Client::builder()
+        let http = maho_support::http::client_builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| TelemetryError::new(error.to_string()))?;

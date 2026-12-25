@@ -51,7 +51,7 @@ pub type OtlpFetch = Arc<
 
 /// The real transport, built on the crate's `reqwest` client.
 pub fn create_reqwest_fetch() -> OtlpFetch {
-    let client = reqwest::Client::new();
+    let client = maho_support::http::client();
     Arc::new(move |url, request| {
         let client = client.clone();
         async move {

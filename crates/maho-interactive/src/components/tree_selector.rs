@@ -2187,6 +2187,10 @@ impl Component for TreeSelectorComponent {
         true
     }
 
+    fn captures_viewport_input(&self) -> bool {
+        self.label_input.is_none()
+    }
+
     fn focusable_get(&self) -> Option<bool> {
         Some(self.focused)
     }

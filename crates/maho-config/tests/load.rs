@@ -363,6 +363,26 @@ fn first_legacy_category_in_document_order_wins() {
 }
 
 #[test]
+fn every_retired_category_loads_under_its_replacement() {
+    for (legacy, replacement) in [
+        ("artistry", "visual-engineering"),
+        ("git", "quick"),
+        ("ultrabrain", "deep"),
+        ("writing", "unspecified-low"),
+    ] {
+        let t = Tree::new();
+        t.write(
+            "home/.omo/omo.jsonc",
+            &json!({"categories": {legacy: {"model": "a/b"}}}).to_string(),
+        );
+        let r = t.load("home");
+        assert_eq!(kinds(&r), vec![DiagnosticKind::DeprecatedKeys], "{legacy}");
+        assert_eq!(r.view["categories"][replacement]["model"], json!("a/b"));
+        assert!(r.view["categories"].get(legacy).is_none(), "{legacy}");
+    }
+}
+
+#[test]
 fn legacy_harness_block_applies_and_native_wins() {
     let t = Tree::new();
     t.write(

@@ -5,9 +5,8 @@ use omo_computer_core::listing::{Placement, WindowInfo};
 use omo_computer_core::methods::Method;
 use omo_computer_core::params::{Point, ReportMode};
 use omo_computer_core::session_state::Tristate;
-use omo_computer_core::settings::Intervention;
 
-use super::super::Mutation;
+use super::Admitted;
 use crate::intervention::MidSend;
 use crate::presence::motion::Travel;
 use crate::presence::units::Points;
@@ -29,21 +28,16 @@ fn visible(windows: &[WindowInfo], id: &str, point: Point) -> bool {
 }
 
 impl Session {
-    pub(super) fn cursor_aim(
-        &mut self,
-        mutation: &Mutation<'_>,
-        route: &Route,
-        report_mode: ReportMode,
-    ) -> Option<Point> {
-        if mutation.method != Method::Click {
+    pub(super) fn cursor_aim(&mut self, call: &Admitted<'_>) -> Option<Point> {
+        if call.mutation.method != Method::Click {
             return None;
         }
-        let point = *mutation.call.points.first()?;
+        let point = *call.mutation.call.points.first()?;
         // Legacy calls keep their original intent and do not sample extra backend state.
-        if report_mode == ReportMode::Null || *route == Route::ForegroundHid {
+        if call.report_mode == ReportMode::Null || call.route == Route::ForegroundHid {
             return Some(point);
         }
-        let Route::BackgroundWindow { window } = route else {
+        let Route::BackgroundWindow { window } = &call.route else {
             return None;
         };
         let state = crate::session_state::sample(self.backend.as_ref());
@@ -58,13 +52,11 @@ impl Session {
 
     pub(super) fn wait_for_landing(
         &self,
-        report_mode: ReportMode,
-        pid: Option<u32>,
-        policy: Intervention,
+        call: &Admitted<'_>,
         previous: Option<Point>,
         aim: Option<Point>,
     ) -> Option<MidSend> {
-        if report_mode == ReportMode::Null {
+        if call.report_mode == ReportMode::Null {
             return None;
         }
         let to = aim?;
@@ -83,9 +75,9 @@ impl Session {
         }
         // The ordinary pre-send attribution window can be shorter than a glide.
         (travel != Travel::Place).then_some(MidSend {
-            pid: pid?,
+            pid: call.admission.pid?,
             since_ms: reported,
-            policy,
+            policy: call.policy,
         })
     }
 }

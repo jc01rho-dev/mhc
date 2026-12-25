@@ -53,7 +53,7 @@ pub async fn create_http_client(
                 .filter_map(|s| s.as_str().map(str::to_owned))
                 .collect()
         });
-        let http = reqwest::Client::new();
+        let http = maho_support::http::client();
         let refresh = Arc::new(McpRefreshManager::new(Arc::new(provider), http));
         let authorized = match refresh.ensure_fresh().await {
             Ok(Some(_)) => true,
@@ -136,7 +136,7 @@ pub(super) async fn login(
         &info.server_name,
         &server,
         root,
-        &reqwest::Client::new(),
+        &maho_support::http::client(),
     )
     .await
     .map_err(|e| e.to_string())

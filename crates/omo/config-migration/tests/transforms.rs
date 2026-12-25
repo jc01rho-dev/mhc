@@ -755,10 +755,93 @@ fn category_deep_merge_leaves_a_clean_document_untouched() {
 }
 
 #[test]
-fn category_deep_merge_migration_id_differs_from_the_shipped_split_id() {
+fn category_retirement_migration_id_differs_from_the_shipped_split_id() {
     assert_eq!(
-        config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID,
-        "2026-12-category-deep-merge"
+        config_migration::CATEGORY_RETIREMENT_MIGRATION_ID,
+        "2026-12-category-retirement"
+    );
+}
+
+#[test]
+fn category_retirement_rewrites_every_newly_retired_category_and_reports_it() {
+    let document = json!({
+        "categories": {
+            "artistry": { "model": "art/model" },
+            "git": { "model": "git/model" },
+            "ultrabrain": { "model": "brain/model" },
+            "writing": { "model": "prose/model" },
+        },
+        "teams": { "r": { "members": [
+            { "name": "one", "kind": "category", "category": "artistry", "prompt": "go" },
+            { "name": "two", "kind": "category", "category": "git", "prompt": "go" },
+            { "name": "three", "kind": "category", "category": "ultrabrain", "prompt": "go" },
+            { "name": "four", "kind": "category", "category": "writing", "prompt": "go" },
+        ] } },
+    });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({
+            "categories": {
+                "visual-engineering": { "model": "art/model" },
+                "quick": { "model": "git/model" },
+                "deep": { "model": "brain/model" },
+                "unspecified-low": { "model": "prose/model" },
+            },
+            "teams": { "r": { "members": [
+                { "name": "one", "kind": "category", "category": "visual-engineering", "prompt": "go" },
+                { "name": "two", "kind": "category", "category": "quick", "prompt": "go" },
+                { "name": "three", "kind": "category", "category": "deep", "prompt": "go" },
+                { "name": "four", "kind": "category", "category": "unspecified-low", "prompt": "go" },
+            ] } },
+        })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.artistry renamed to visual-engineering".to_string(),
+            "categories.git renamed to quick".to_string(),
+            "categories.ultrabrain renamed to deep".to_string(),
+            "categories.writing renamed to unspecified-low".to_string(),
+            "teams.r.members.0.category renamed to visual-engineering".to_string(),
+            "teams.r.members.1.category renamed to quick".to_string(),
+            "teams.r.members.2.category renamed to deep".to_string(),
+            "teams.r.members.3.category renamed to unspecified-low".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn category_retirement_drops_a_retired_entry_whose_replacement_is_taken() {
+    let document = json!({ "categories": {
+        "artistry": { "model": "art/model" },
+        "deep-low": { "model": "low/model" },
+        "git": { "model": "git/model" },
+        "quick": { "model": "quick/model" },
+        "ultrabrain": { "model": "brain/model" },
+        "unspecified-low": { "model": "effort/model" },
+        "visual-engineering": { "model": "visual/model" },
+        "writing": { "model": "prose/model" },
+    } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": {
+            "deep": { "model": "low/model" },
+            "quick": { "model": "quick/model" },
+            "unspecified-low": { "model": "effort/model" },
+            "visual-engineering": { "model": "visual/model" },
+        } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.artistry removed: visual-engineering is already configured".to_string(),
+            "categories.deep-low renamed to deep".to_string(),
+            "categories.git removed: quick is already configured".to_string(),
+            "categories.ultrabrain removed: deep is already configured".to_string(),
+            "categories.writing removed: unspecified-low is already configured".to_string(),
+        ]
     );
 }
 

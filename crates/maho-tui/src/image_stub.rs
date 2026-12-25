@@ -24,6 +24,10 @@ fn parse_kitty_image_header(line: &str) -> Option<KittyImageHeader> {
         let Some((key, value)) = param.split_once('=') else {
             continue;
         };
+        // A virtual upload backs text cells, including cells already in scrollback. Never delete it.
+        if key == "U" && value == "1" {
+            return None;
+        }
         let Ok(number) = value.parse::<u64>() else {
             continue;
         };

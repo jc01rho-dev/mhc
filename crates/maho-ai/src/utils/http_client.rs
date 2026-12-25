@@ -5,26 +5,49 @@
 //! The pool is per runtime because a pooled connection's I/O is driven by the runtime that
 //! opened it: mhc runs several runtimes in one process (in-process child agents, memory and
 //! task hosts), and a connection checked out after its runtime shut down fails the request.
+//!
+//! Clients come from `maho_support::http`, which trusts the system certificates as well as the
+//! bundled roots.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Id};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+pub use maho_support::http::{client, client_builder, tls_config};
+
+/// `tokio_tungstenite::connect_async` with [`tls_config`], for `wss` providers.
+pub async fn connect_websocket<R>(
+    request: R,
+) -> Result<
+    (WebSocketStream<MaybeTlsStream<TcpStream>>, Response),
+    tokio_tungstenite::tungstenite::Error,
+>
+where
+    R: IntoClientRequest + Unpin,
+{
+    let connector = Connector::Rustls(Arc::new(tls_config(&[])));
+    tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)).await
+}
 
 /// Bound on remembered runtimes; past it the map is cleared (clients of dropped runtimes are
 /// only reclaimed then, and live ones are rebuilt on their next request).
 const MAX_RUNTIMES: usize = 64;
 
 fn build() -> reqwest::Client {
-    reqwest::Client::builder()
+    client_builder()
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| client())
 }
 
 static CLIENTS: LazyLock<Mutex<HashMap<Id, reqwest::Client>>> =

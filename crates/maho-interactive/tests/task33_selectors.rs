@@ -776,6 +776,32 @@ fn settings_selector_dispatches_scalar_changes() {
     );
 }
 
+/// The Show tips row sits after Quiet startup, renders its description, and reports scalar changes.
+#[test]
+fn settings_selector_lists_show_tips_and_dispatches_its_toggle() {
+    let theme = theme();
+    let seen = Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    let sink = Rc::clone(&seen);
+    let callbacks = maho_interactive::components::settings_selector::SettingsCallbacks {
+        on_tips_enabled_change: Some(Box::new(move |enabled| sink.borrow_mut().push(enabled))),
+        ..Default::default()
+    };
+    let mut selector =
+        SettingsSelectorComponent::new(&theme, SettingsConfig::default(), callbacks, false);
+    selector.settings_list_mut().select_item("tips");
+    let rendered = selector.render(200).join("\n");
+    assert!(rendered.contains("Show tips"), "{rendered}");
+    assert!(
+        rendered.contains("Show tips at startup and while the agent works"),
+        "{rendered}"
+    );
+    assert!(seen.borrow().is_empty(), "no change before Enter");
+
+    // Default Show tips is true; Enter cycles true -> false and reports the change.
+    selector.handle_input("\r");
+    assert_eq!(*seen.borrow(), vec![false]);
+}
+
 /// The config selector groups resources by origin/scope and toggles a top-level resource.
 #[test]
 fn config_selector_groups_resources_and_toggles_them() {
