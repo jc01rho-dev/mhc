@@ -1146,6 +1146,119 @@ fn a_drain_refused_by_a_held_elsewhere_session_parks_and_keeps_the_queue() {
 }
 
 #[test]
+fn a_drain_refused_by_a_detached_session_parks_and_keeps_the_queue() {
+    let h = harness();
+    let record = h.seed_record();
+    send(&h, steer_input(&record.task_id, "first"));
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.detach_on_steer) = Some(Arc::new(|| {}));
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("notify");
+
+    let parked = h.load(&record.task_id);
+    assert_eq!(pending_len(&parked), 1);
+    assert_eq!(
+        parked.residency_state,
+        crate::state::ResidencyState::RpcDetached
+    );
+    assert_eq!(
+        parked.suspension_reason,
+        Some(crate::state::SuspensionReason::DaemonUnavailable)
+    );
+    assert_eq!(
+        *lock(&h.destruction.fenced),
+        vec![(record.task_id.clone(), DestroyCause::RecoveryDetach)]
+    );
+    assert!(fake.steers().is_empty());
+
+    *lock(&fake.detach_on_steer) = None;
+    h.engine.notify_started(&record.task_id).expect("drain");
+    assert_eq!(fake.steers(), vec!["first"]);
+    assert_eq!(pending_len(&h.load(&record.task_id)), 0);
+}
+
+#[test]
+fn a_refused_drain_does_not_park_the_run_that_replaced_its_own() {
+    let h = harness();
+    let record = h.seed_record();
+    send(&h, steer_input(&record.task_id, "first"));
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    let (store, task_id) = (h.store.clone(), record.task_id.clone());
+    *lock(&fake.detach_on_steer) = Some(Arc::new(move || {
+        store
+            .mutate(&task_id, |fresh| {
+                let mut next = fresh.clone();
+                next.notification.run_epoch += 1;
+                next.run_start_epoch = next.notification.run_epoch;
+                next
+            })
+            .expect("the next run starts");
+    }));
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("notify");
+
+    let next_run = h.load(&record.task_id);
+    assert_eq!(next_run.notification.run_epoch, 1);
+    assert_ne!(
+        next_run.residency_state,
+        crate::state::ResidencyState::RpcDetached
+    );
+    assert_eq!(next_run.suspension_reason, None);
+    assert_eq!(pending_len(&next_run), 1);
+    assert!(lock(&h.destruction.fenced).is_empty());
+    assert!(h.destroy_calls().is_empty());
+}
+
+/// A reattach or fallback advances the epoch inside one run; only a later run, or an epoch this record
+/// never issued, makes the caller's epoch stale.
+#[test]
+fn a_send_after_a_reattach_is_stale_only_outside_its_run() {
+    for (run_start_epoch, expected_run_epoch, delivered) in
+        [(0, 0, true), (0, 1, true), (0, 2, false), (1, 0, false)]
+    {
+        let h = harness();
+        let record = h.seed_record();
+        h.to_running(&record);
+        h.store
+            .mutate(&record.task_id, |fresh| {
+                let mut next = fresh.clone();
+                next.notification.run_epoch = 1;
+                next.run_start_epoch = run_start_epoch;
+                next
+            })
+            .expect("the epoch advances");
+        let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+        h.set_live(&record.task_id, fake.clone());
+
+        let outcome = send(
+            &h,
+            SendInput {
+                expected_run_epoch: Some(expected_run_epoch),
+                ..steer_input(&record.task_id, "still yours")
+            },
+        );
+
+        if delivered {
+            assert!(
+                matches!(outcome, SendOutcome::Steered { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(fake.steers(), vec!["still yours"]);
+        } else {
+            assert!(
+                matches!(outcome, SendOutcome::Stale { run_epoch: 1, .. }),
+                "{outcome:?}"
+            );
+            assert!(fake.steers().is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_run_send_refused_after_the_epoch_moved_is_queued_once_only_within_its_run() {
     for revived in [false, true] {
         let h = harness();
