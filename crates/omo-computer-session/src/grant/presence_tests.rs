@@ -1,8 +1,9 @@
-use omo_computer_backend_fake::RecordingSink;
+use omo_computer_backend_fake::{FakeBackend, FakeClock, RecordingSink, StopPathScript};
 use omo_computer_core::error::Reason;
 use serde_json::json;
 
-use super::session_tests::{capture, params, reason, session};
+use super::session_tests::{capture, params, reason, scenario, session};
+use crate::Session;
 
 #[test]
 fn lease_without_presence_surface_refused() {
@@ -310,6 +311,51 @@ fn acquire_refuses_a_tampered_or_consent_less_hand() {
                 .any(|line| line.contains("presence show")),
             "{consent}: {:?}",
             sink.lines()
+        );
+    }
+}
+
+/// The screen locks while the lease lives: whether the gate refuses the call on its first pass or
+/// only after activating the window, the lease ends for the lock, not as the session's release.
+#[test]
+fn a_lock_that_refuses_a_call_ends_the_lease_as_a_lock() {
+    for during_activation in [true, false] {
+        let sink = RecordingSink::default();
+        let clock = FakeClock::default();
+        let backend = FakeBackend::with_parts(
+            scenario(&json!({
+                "session_timeline": [{"t_ms":5000,"screen_locked":true}],
+                "foreground": {"enter_delay_ms": [6000]}
+            })),
+            clock.clone(),
+            sink.clone(),
+        )
+        .with_stop_path(StopPathScript::Live);
+        let mut s = Session::new(Box::new(backend));
+        s.open(params(json!({ "reportMode": "object" })))
+            .expect("open");
+        s.stop_path_start(params(json!({})));
+        let calls = Recorded::default();
+        s.set_lease_hook(Box::new(calls.clone()));
+        s.control_grant(params(json!({ "reason": "r" })));
+        capture(&mut s, "2");
+        s.control_acquire().expect("lease");
+        if !during_activation {
+            clock.advance(6000);
+        }
+        let click = s.click(params(
+            json!({ "target": "2", "x": 1, "y": 1, "delivery": "foreground" }),
+        ));
+        assert_eq!(
+            reason(&click),
+            Some(("ScreenLocked", Some("screen_locked"))),
+            "during activation: {during_activation}"
+        );
+        assert!(!s.holds_lease());
+        assert_eq!(
+            std::mem::take(&mut *calls.0.lock().expect("lock")),
+            ["ended Lock"],
+            "during activation: {during_activation}"
         );
     }
 }

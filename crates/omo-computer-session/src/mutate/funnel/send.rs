@@ -5,7 +5,7 @@ use omo_computer_safety::gate::verdicts::LeaseRefusal;
 use super::super::record::target_id;
 use super::super::recovery::Verdict;
 use super::super::{MARKER_UNAVAILABLE, TRANSACTION_FAILED};
-use super::{Admitted, Attempted};
+use super::{lease_end, Admitted, Attempted};
 use crate::budget::PermitKind;
 use crate::intervention::MidSend;
 use crate::Session;
@@ -60,11 +60,7 @@ impl Session {
             let mut visits: u8 = 0;
             loop {
                 if let Err(error) = self.funnel.control.visit(self.backend.as_mut(), target) {
-                    if error.code == omo_computer_core::error::EngineCode::UserIntervened {
-                        self.end_lease(crate::presence::LeaseEnd::Takeover);
-                    } else {
-                        self.control_release();
-                    }
+                    self.end_lease(lease_end(error.code));
                     return Attempted::before_send(self.refuse_stamped(
                         call.record,
                         Some("Lease".to_owned()),
@@ -81,7 +77,7 @@ impl Session {
                     Err(refused) => {
                         let (stage, error) = *refused;
                         if self.holds_lease() {
-                            self.control_release();
+                            self.end_lease(lease_end(error.refusal.code));
                         }
                         return Attempted::before_send(self.refuse_stamped(
                             call.record,

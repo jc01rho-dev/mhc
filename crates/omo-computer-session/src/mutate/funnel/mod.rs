@@ -2,6 +2,7 @@
 //! the exec permit. No stage retries the input.
 
 use omo_computer_core::backend::Route;
+use omo_computer_core::error::EngineCode;
 use omo_computer_core::params::ReportMode;
 use omo_computer_core::results::ExecReply;
 use omo_computer_core::settings::Intervention;
@@ -20,7 +21,19 @@ mod send;
 use super::record::Record;
 use super::{Mutation, Refused};
 use crate::intervention::{Admission, HoldLimits};
+use crate::presence::LeaseEnd;
 use crate::Session;
+
+/// Why a refusal ends the lease the call was made under: a stop, a takeover or a lock ends it
+/// under the user, which the next report states. Any other code is the session's own release.
+const fn lease_end(code: EngineCode) -> LeaseEnd {
+    match code {
+        EngineCode::Suspended => LeaseEnd::Stop,
+        EngineCode::UserIntervened => LeaseEnd::Takeover,
+        EngineCode::ScreenLocked => LeaseEnd::Lock,
+        _ => LeaseEnd::Release,
+    }
+}
 
 /// The call and its audit record after committing the lease and reservations.
 struct Admitted<'a> {
@@ -80,14 +93,9 @@ impl Session {
             Err(refused) => Attempted::before_send(refused),
         };
         if let Err(error) = &attempted.result {
-            use crate::presence::LeaseEnd;
-            use omo_computer_core::error::EngineCode;
-            if self.funnel.control.presence.is_shown() {
-                match error.refusal.code {
-                    EngineCode::Suspended => self.end_lease(LeaseEnd::Stop),
-                    EngineCode::UserIntervened => self.end_lease(LeaseEnd::Takeover),
-                    _ => {}
-                }
+            let why = lease_end(error.refusal.code);
+            if why != LeaseEnd::Release && self.funnel.control.presence.is_shown() {
+                self.end_lease(why);
             }
         }
         self.cell_result(target, attempted.result, attempted.sent)
