@@ -641,9 +641,11 @@ async fn available_cached_avoids_storms_on_recent_cached_failure() {
         .unwrap()
         .as_secs();
 
+    // Nothing listens here, so a check that bypassed the cached failure would store its own.
+    let endpoint = "http://127.0.0.1:1/releases/latest";
     let record = CacheRecord {
         schema_version: 1,
-        endpoint: "https://api.github.com/repos/jc01rho-dev/mhc/releases/latest".to_string(),
+        endpoint: endpoint.to_string(),
         target: "linux-x86_64".to_string(),
         checked_at: now,
         success: false,
@@ -652,16 +654,26 @@ async fn available_cached_avoids_storms_on_recent_cached_failure() {
     };
     write_cache_atomic(&cache_file, &record).expect("write cache");
 
-    let cached = available_cached_with(
-        &cache_file,
-        Some("https://api.github.com/repos/jc01rho-dev/mhc/releases/latest"),
-        Some("linux-x86_64"),
-        Some(false),
-        false,
-    )
-    .await;
+    for recheck in [false, true] {
+        let cached = available_cached_with(
+            &cache_file,
+            Some(endpoint),
+            Some("linux-x86_64"),
+            Some(false),
+            recheck,
+        )
+        .await;
 
-    assert!(cached.is_none());
+        assert!(cached.is_none(), "recheck={recheck}");
+        let stored: CacheRecord =
+            serde_json::from_slice(&std::fs::read(&cache_file).expect("cache bytes"))
+                .expect("cache record");
+        assert_eq!(
+            stored.failure_reason.as_deref(),
+            Some("HTTP 500"),
+            "a recent failure is respected with recheck={recheck}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -736,18 +748,21 @@ async fn offline_cache_read_requires_no_release_server() {
         failure_reason: None,
     };
     write_cache_atomic(&path, &record).expect("cache publication");
-    let cached = available_cached_with(
-        &path,
-        Some(&record.endpoint),
-        Some(&record.target),
-        Some(true),
-        false,
-    )
-    .await;
-    assert_eq!(
-        cached.map(|release| release.version),
-        Some("9999.12.31".into())
-    );
+    for recheck in [false, true] {
+        let cached = available_cached_with(
+            &path,
+            Some(&record.endpoint),
+            Some(&record.target),
+            Some(true),
+            recheck,
+        )
+        .await;
+        assert_eq!(
+            cached.map(|release| release.version),
+            Some("9999.12.31".into()),
+            "recheck={recheck}"
+        );
+    }
 }
 
 #[tokio::test]
