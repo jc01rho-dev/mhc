@@ -239,6 +239,51 @@ pub fn reduce_context_with_frontier(
 mod tests {
     use super::*;
     use crate::context_reduction_state::{read_context_reduction_state, snapshot_reduction_state};
+    /// Passing the baseline itself takes one estimate for both views; the result must not depend on that.
+    #[test]
+    fn the_baseline_itself_reduces_like_an_equal_copy_of_it() {
+        let messages = (0..40)
+            .map(|turn| {
+                serde_json::from_value(serde_json::json!({
+                    "role": "user",
+                    "content": format!("{turn} {}", "word ".repeat(400)),
+                    "timestamp": turn,
+                }))
+                .expect("user message")
+            })
+            .collect::<Vec<Message>>();
+        let copy = messages.clone();
+        let mut engaged = Vec::new();
+        for (window, ceiling, force) in [
+            (1_000_000, 900_000, false),
+            (1_000_000, 900_000, true),
+            (1_000_000, 10_000, false),
+            (20_000, 18_000, false),
+        ] {
+            let budget = || ReductionBudget {
+                window,
+                ceiling,
+                overhead: 500,
+                block_ratio: None,
+                force,
+            };
+            let (mut shared, mut separate) = (
+                create_context_reduction_state(),
+                create_context_reduction_state(),
+            );
+            for _ in 0..2 {
+                let from_shared =
+                    reduce_context_with_frontier(&messages, &messages, &mut shared, budget());
+                let from_copy =
+                    reduce_context_with_frontier(&copy, &messages, &mut separate, budget());
+                assert_eq!(json_messages(&from_shared), json_messages(&from_copy));
+                assert_eq!(shared, separate);
+            }
+            engaged.push(shared.engaged || shared.compaction_required);
+        }
+        assert!(!engaged[0], "a small context is left alone");
+    }
+
     #[test]
     fn checkpoints_copy_old_and_current_prefix_and_round_trip_state() {
         let assistant = || {

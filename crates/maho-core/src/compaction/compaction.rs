@@ -265,7 +265,7 @@ pub struct ContextUsageEstimate {
 
 /// senpi dropFailedAssistantTurns as an index mask: failed assistant turns and the tool results
 /// their calls alone declared are not counted.
-fn counted_message_mask<M: Borrow<Value>>(messages: &[M]) -> Vec<bool> {
+pub(crate) fn counted_message_mask<M: Borrow<Value>>(messages: &[M]) -> Vec<bool> {
     let mut kept_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut failed_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 

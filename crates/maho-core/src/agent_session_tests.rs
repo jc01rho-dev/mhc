@@ -5359,23 +5359,32 @@ fn continuation_admission_estimate_matches_the_full_context_estimate() {
         // Spilled strings hydrate from the blob files exactly as the full build reads them.
         session.with_session_manager(|manager| manager.resident_store().spill_resident());
         assert_continuation_estimate_matches(&session, &format!("compacted={compacted}, spilled"));
-        let store = session.with_session_manager(|manager| {
-            let unmaterialized = manager
-                .current_context_messages_unmaterialized()
-                .expect("no retained-message checkpoint");
+        let (draft, store) = session.with_session_manager(|manager| {
+            let unmaterialized = crate::messages::filter_context_excluded_messages(
+                manager
+                    .current_context_messages_unmaterialized()
+                    .expect("no retained-message checkpoint"),
+            );
             assert!(
                 unmaterialized
                     .iter()
                     .any(|message| crate::session_resident_store::contains_resident_token(message)),
                 "the context must hold resident tokens for this test to exercise hydration"
             );
-            let store = manager.resident_store().clone();
-            assert!(
-                estimate_context_tokens_hydrating(unmaterialized, &store).is_some(),
-                "the hydrating estimate must answer while the store has every string"
-            );
-            store
+            (
+                draft_context_estimate(&unmaterialized).expect("no token in a deciding field"),
+                manager.resident_store().clone(),
+            )
         });
+        assert!(
+            !draft.unread.is_empty(),
+            "spilled strings are left for after the session manager lock"
+        );
+        assert_eq!(
+            draft.finish(&store),
+            Some(full_context_estimate(&session)),
+            "the hydrating estimate must answer while the store has every string"
+        );
 
         // With the blobs gone the hydrating estimate declines, and the full build answers.
         let blobs = store.resolved_blobs_dir().expect("blobs dir");
