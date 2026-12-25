@@ -725,11 +725,15 @@ fn given_a_woken_turn_that_is_continued_when_it_settles_then_the_continuation_an
 
     fake.set_settling(true);
     fake.set_pending_work(None);
-    for answer in ["the build is green, one task left", "all done"] {
+    let turn = |answer: &str| {
         fake.emit(&json!({ "type": "agent_start" }));
         fake.emit(&assistant_end(answer, "stop", None));
         fake.emit(&json!({ "type": "agent_end" }));
-    }
+    };
+    turn("the build is green, one task left");
+    // The hold took the woken answer and is waiting for the turn to settle: the reminder's turn starts now.
+    fake.wait_settle_waits(1);
+    turn("all done");
     fake.set_settling(false);
 
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
