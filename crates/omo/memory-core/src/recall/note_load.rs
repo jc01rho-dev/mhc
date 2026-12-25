@@ -105,28 +105,7 @@ impl NoteTexts {
             blobs = repo.read_blobs(&missing(&self.store, entries, previous))?;
         }
 
-        let mut loaded = LoadedBlobs::new();
-        for entry in entries {
-            let document = match reused(&self.store, entry, previous) {
-                Some(document) => document.clone(),
-                None => match self.store.find(&entry.oid) {
-                    Some((segment, text)) => {
-                        text.description.clone().map(|description| RecallDocument {
-                            path: entry.path.clone(),
-                            description,
-                            body: self.stored_text(segment, text),
-                        })
-                    }
-                    None => {
-                        let content = blobs
-                            .get(&entry.oid)
-                            .ok_or_else(|| missing_blob(&entry.oid, &entry.path))?;
-                        parse_recall_document(&entry.path, content)
-                    }
-                },
-            };
-            loaded.insert(entry.path.clone(), (entry.oid.clone(), document));
-        }
+        let mut loaded = self.assemble(repo, entries, previous, &blobs)?;
 
         let heap_units: usize = loaded
             .values()
@@ -163,6 +142,51 @@ impl NoteTexts {
                     document.body = NoteText::from(body.as_str());
                 }
             }
+        }
+        Ok(loaded)
+    }
+
+    /// The document of every entry: from `previous`, the store, or `blobs`. A segment another session
+    /// found damaged after `blobs` was read leaves its notes in none of them, so git is asked for those.
+    pub(super) fn assemble(
+        &self,
+        repo: &GitMemoryRepo,
+        entries: &[GitTreeBlobEntry],
+        previous: &LoadedBlobs,
+        blobs: &BTreeMap<String, String>,
+    ) -> Result<LoadedBlobs, GitError> {
+        let mut loaded = LoadedBlobs::new();
+        let mut unread = Vec::new();
+        for entry in entries {
+            let document = match reused(&self.store, entry, previous) {
+                Some(document) => document.clone(),
+                None => match self.store.find(&entry.oid) {
+                    Some((segment, text)) => {
+                        text.description.clone().map(|description| RecallDocument {
+                            path: entry.path.clone(),
+                            description,
+                            body: self.stored_text(segment, text),
+                        })
+                    }
+                    None => match blobs.get(&entry.oid) {
+                        Some(content) => parse_recall_document(&entry.path, content),
+                        None => {
+                            unread.push(entry);
+                            continue;
+                        }
+                    },
+                },
+            };
+            loaded.insert(entry.path.clone(), (entry.oid.clone(), document));
+        }
+        let oids: Vec<String> = unread.iter().map(|entry| entry.oid.clone()).collect();
+        let late = repo.read_blobs(&oids)?;
+        for entry in unread {
+            let content = late
+                .get(&entry.oid)
+                .ok_or_else(|| missing_blob(&entry.oid, &entry.path))?;
+            let document = parse_recall_document(&entry.path, content);
+            loaded.insert(entry.path.clone(), (entry.oid.clone(), document));
         }
         Ok(loaded)
     }

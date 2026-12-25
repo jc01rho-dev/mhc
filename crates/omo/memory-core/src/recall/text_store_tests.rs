@@ -11,6 +11,7 @@ use crate::locks::{
 use crate::recall::NoteText;
 use crate::recall::bm25::RecallQueryExpansions;
 use crate::recall::bm25_persist::{RecallTermPersistence, with_recall_term_saves_excluded};
+use crate::recall::note_load::NoteTexts;
 use crate::recall::project_corpus::qualify_project_documents;
 use crate::recall::provider::{
     RecallCorpusCache, RecallCorpusCacheOptions, RecallDocument, load_recall_corpus,
@@ -321,6 +322,35 @@ fn a_memory_that_passes_the_limit_in_one_batch_waits_for_the_writing_session() {
     );
     let later = cache.load(&repo).expect("later load");
     assert!(all_on_disk(&later.documents));
+}
+
+/// Another session can find a segment damaged between the read of the missing blobs and the assembly.
+#[test]
+fn a_note_the_store_lost_after_the_missing_blobs_were_read_comes_from_git() {
+    let (_dir, repo) = large_memory();
+    let entries: Vec<_> = repo
+        .ls_tree_blobs(None)
+        .expect("tree")
+        .into_iter()
+        .filter(|entry| entry.path.starts_with("reference/"))
+        .collect();
+    let texts = NoteTexts::open(&repo, Arc::new(|_| {}), MAX_HEAP_UNITS, 0).expect("store");
+    let loaded = texts
+        .assemble(&repo, &entries, &Default::default(), &Default::default())
+        .expect("every note is still in git");
+    assert_eq!(loaded.len(), entries.len());
+    let (_, document) = &loaded[&note_path(3)];
+    let document = document.as_ref().expect("a valid note");
+    assert!(document.body.read().contains("needle3 rollback"));
+
+    let mut gone = entries[0].clone();
+    gone.oid = "0".repeat(40);
+    assert!(
+        texts
+            .assemble(&repo, &[gone], &Default::default(), &Default::default())
+            .is_err(),
+        "a blob git does not have stays an error"
+    );
 }
 
 #[test]
