@@ -1,5 +1,5 @@
 //! One active host binding. Neither a different call ID nor an implicit AX read starts a cell.
-use omo_computer_core::backend::Refusal;
+use omo_computer_core::backend::{Refusal, WindowFilter};
 use omo_computer_core::error::{EngineCode, Reason};
 use omo_computer_core::observation::Observation;
 use omo_computer_core::params::ReportMode;
@@ -8,6 +8,7 @@ use omo_computer_core::results::ExecReply;
 use serde_json::json;
 
 use super::Refused;
+use crate::grant::is_global_target;
 use crate::observe::{observe, Request};
 use crate::Session;
 
@@ -75,15 +76,28 @@ impl Session {
         if let Some(blocked) = self.funnel.cell.blocked() {
             return blocked.into();
         }
-        // A target-less missing-point refusal sent nothing and names no window an observation
-        // could clear; latching `Stopped(None)` here would wedge the session.
-        if self.object_cell() && target.is_some() {
-            self.funnel.cell = Cell::Stopped {
-                window: target.map(str::to_owned),
-                snapshot: None,
-            };
+        if self.object_cell() {
+            if let Some(window) = self.observable(target) {
+                self.funnel.cell = Cell::Stopped {
+                    window: Some(window.to_owned()),
+                    snapshot: None,
+                };
+            }
         }
         crate::session::POINT_REQUIRED.into()
+    }
+
+    /// The window whose observation could clear a stop after a call that sent nothing on
+    /// `target`. No target, a desktop or a display names none, and neither does a window the
+    /// backend does not list: a stop on those would wedge the session. A listing that fails
+    /// proves nothing, so the window still counts.
+    fn observable<'a>(&mut self, target: Option<&'a str>) -> Option<&'a str> {
+        let window = target.filter(|id| !is_global_target(Some(id)))?;
+        let unlisted = self
+            .backend
+            .windows(&WindowFilter::default())
+            .is_ok_and(|list| list.windows.iter().all(|info| info.id != window));
+        (!unlisted).then_some(window)
     }
 
     fn object_cell(&self) -> bool {
@@ -108,11 +122,11 @@ impl Session {
         if result.is_ok() && !report_stops {
             return result;
         }
-        // A pre-send refusal on a target-less call sent nothing and has no window an observation
-        // can name; latching `Stopped(None)` would wedge the session until a new binding.
-        if result.is_err() && target.is_none() && !sent {
+        if !sent && self.observable(target).is_none() {
             return result;
         }
+        // A committed call on a desktop or a display is one on no window.
+        let target = target.filter(|id| !is_global_target(Some(id)));
         let snapshot = report_stops
             .then(|| target.and_then(|window| self.fresh_snapshot(window)))
             .flatten()

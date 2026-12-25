@@ -33,6 +33,30 @@ fn targetless_pre_send_refusal_does_not_latch_the_cell() {
     assert!(!run.sink.is_empty());
 }
 
+/// None of these refusals sends anything, and no observation could ever name what they aimed at.
+#[test]
+fn a_pre_send_refusal_on_nothing_observable_does_not_latch_the_cell() {
+    for refused in [
+        json!({"target":"desktop","callId":"refused"}),
+        json!({"target":"display:1","callId":"refused"}),
+        json!({"target":"999","callId":"refused"}),
+        json!({"target":"display:1","x":10,"y":10,"delivery":"background","callId":"refused"}),
+        json!({"target":"999","x":10,"y":10,"callId":"refused"}),
+        json!({"target":"999","x":10,"y":10,"delivery":"foreground","callId":"refused"}),
+    ] {
+        let run = Run::new();
+        let mut session = object(Box::new(run.fake()));
+        session
+            .click(params(refused.clone()))
+            .expect_err("nothing to click");
+        assert!(run.sink.is_empty(), "{refused}: {:?}", run.sink.lines());
+        session
+            .click(click("after"))
+            .unwrap_or_else(|blocked| panic!("{refused} stopped the cell: {:?}", wire(&blocked)));
+        assert!(!run.sink.is_empty(), "{refused}");
+    }
+}
+
 #[test]
 fn session_open_and_close_clear_a_stopped_cell() {
     let run = Run::new();
