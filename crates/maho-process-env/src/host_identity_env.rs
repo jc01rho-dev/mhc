@@ -130,15 +130,23 @@ pub fn child_environment_of_on<M: EnvMap>(env: &mut M, windows: bool) {
             } else {
                 &mut alias
             };
-            *slot = env.env_get(&name);
+            // A blank value is no instance id: it must not hide the other brand's.
+            if let Some(value) = env.env_get(&name).filter(|value| !value.trim().is_empty()) {
+                *slot = Some(value);
+            }
         }
         env.env_remove(&name);
     }
     if let Some(instance) = canonical.or(alias) {
-        let instance = instance.trim();
-        if !instance.is_empty() {
-            env.env_set(ORIGIN_HOST_INSTANCE_ENV, instance.to_owned());
+        // Windows reads names case-insensitively, so an earlier origin under another casing would stay beside it.
+        if windows {
+            for name in env.env_names() {
+                if name.eq_ignore_ascii_case(ORIGIN_HOST_INSTANCE_ENV) {
+                    env.env_remove(&name);
+                }
+            }
         }
+        env.env_set(ORIGIN_HOST_INSTANCE_ENV, instance.trim().to_owned());
     }
 }
 
@@ -286,5 +294,25 @@ mod tests {
             present_host_handoff_env_names(present, false),
             ["MAHO_RPC_HOST_GENERATION", "SENPI_RPC_INTERNAL_KEY_DYNAMIC"]
         );
+    }
+
+    #[test]
+    fn a_blank_instance_id_does_not_hide_the_brand_alias() {
+        let mut vars = env(&[
+            ("SENPI_RPC_HOST_INSTANCE_ID", "   "),
+            ("MAHO_RPC_HOST_INSTANCE_ID", "alias-host"),
+        ]);
+        child_environment_of_on(&mut vars, false);
+        assert_eq!(vars, env(&[(ORIGIN_HOST_INSTANCE_ENV, "alias-host")]));
+    }
+
+    #[test]
+    fn a_windows_origin_under_another_casing_is_replaced_not_duplicated() {
+        let mut vars = env(&[
+            ("senpi_rpc_origin_host_instance", "earlier-host"),
+            ("SENPI_RPC_HOST_INSTANCE_ID", "host-instance"),
+        ]);
+        child_environment_of_on(&mut vars, true);
+        assert_eq!(vars, env(&[(ORIGIN_HOST_INSTANCE_ENV, "host-instance")]));
     }
 }
