@@ -6,7 +6,7 @@ use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionFailure, ExtensionMode, ExtensionWidgetAction, ExtensionWidgetOptions,
     InputEventResult, InputSource, Model, NewSessionOptions, NotificationType, SendMessageOptions,
-    SessionKind, SessionManager, ToolContent, WidgetContent, WidgetPlacement,
+    SessionKind, SessionManager, SessionReason, ToolContent, WidgetContent, WidgetPlacement,
 };
 use maho_ext_goal::types::{Goal, GoalStatus};
 use serde_json::{Value, json};
@@ -229,8 +229,17 @@ fn first_reply_tokens(memo: &mut Option<FirstReply>, session: &dyn SessionManage
     tokens
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Lifetime {
+    #[default]
+    Live,
+    Reloading,
+    Closed,
+}
+
 #[derive(Default)]
 struct State {
+    lifetime: Lifetime,
     ctx: Option<ExtensionContext>,
     timer: Option<JoinHandle<()>>,
     last_request_at_ms: Option<i64>,
@@ -242,6 +251,36 @@ struct State {
 }
 
 impl State {
+    /// Whether `event` still concerns this instance (senpi#9235). A turn can settle while other shutdown handlers
+    /// are still draining, and acting on it would arm a timer that keeps the ended session reachable until the
+    /// prompt cache expires. Only a failed reload starts this same instance again.
+    fn admits(&mut self, event: &ExtensionEvent) -> bool {
+        match event {
+            ExtensionEvent::SessionStart(start) => {
+                if self.lifetime != Lifetime::Live
+                    && !(self.lifetime == Lifetime::Reloading
+                        && start.reason == SessionReason::Reload)
+                {
+                    return false;
+                }
+                self.lifetime = Lifetime::Live;
+                true
+            }
+            ExtensionEvent::SessionShutdown(shutdown) => {
+                self.lifetime = if shutdown.reason == SessionReason::Reload {
+                    Lifetime::Reloading
+                } else {
+                    Lifetime::Closed
+                };
+                true
+            }
+            ExtensionEvent::AgentEnd { .. }
+            | ExtensionEvent::AgentSettled
+            | ExtensionEvent::ModelSelect(_) => self.lifetime == Lifetime::Live,
+            _ => true,
+        }
+    }
+
     /// Drops the remembered first reply on events after which the branch may start differently:
     /// another session (start, resume, fork, reload), a tree move, or a compaction. A compaction
     /// appended without an event (the model-switch reduction) is caught by `first_reply_tokens`.
@@ -602,7 +641,9 @@ impl Extension for HandoffHint {
                     let shared = Arc::clone(&shared);
                     let mut result = EventResult::None;
                     lock(&shared.state).forget_first_reply_on(event);
+                    let admitted = lock(&shared.state).admits(event);
                     match event {
+                        _ if !admitted => {}
                         ExtensionEvent::SessionStart(_) => {
                             shared.disarm();
                             let history = read_hint_history(ctx.session_manager.as_ref());
@@ -656,7 +697,9 @@ impl Extension for HandoffHint {
                         }
                         ExtensionEvent::SessionShutdown(_) => {
                             shared.disarm();
-                            lock(&shared.state).ctx = None;
+                            let mut state = lock(&shared.state);
+                            state.ctx = None;
+                            state.visible = None;
                         }
                         _ => {}
                     }
@@ -706,6 +749,42 @@ mod tests {
             "role": "assistant", "timestamp": timestamp,
             "usage": {"input": input, "cacheRead": cache_read, "cacheWrite": cache_write}
         }}))
+    }
+
+    /// senpi#9235: events that arrive after shutdown are ignored; a failed reload starts the instance again.
+    #[test]
+    fn events_after_shutdown_are_ignored_until_a_failed_reload_restarts_the_instance() {
+        let start = |reason| {
+            ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+                sizes_only: false,
+                reason,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            })
+        };
+        let shutdown = |reason| {
+            ExtensionEvent::SessionShutdown(maho_ext_api::SessionShutdownEvent {
+                reason,
+                target_session_file: None,
+                signal: None,
+                closed: false,
+            })
+        };
+
+        let mut reloading = State::default();
+        assert!(reloading.admits(&start(SessionReason::Startup)));
+        assert!(reloading.admits(&ExtensionEvent::AgentSettled));
+        assert!(reloading.admits(&shutdown(SessionReason::Reload)));
+        assert!(!reloading.admits(&ExtensionEvent::AgentSettled));
+        assert!(!reloading.admits(&start(SessionReason::New)));
+        assert!(reloading.admits(&start(SessionReason::Reload)));
+        assert!(reloading.admits(&ExtensionEvent::AgentSettled));
+
+        let mut closed = State::default();
+        assert!(closed.admits(&shutdown(SessionReason::Quit)));
+        assert!(!closed.admits(&ExtensionEvent::AgentSettled));
+        assert!(!closed.admits(&start(SessionReason::Reload)));
     }
 
     #[test]
