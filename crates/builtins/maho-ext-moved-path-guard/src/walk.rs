@@ -114,11 +114,20 @@ impl Walk<'_> {
         Err(error)
     }
 
-    async fn too_long(&self, path: &Path) -> bool {
-        self.lookups
+    /// Whether `path` is too long to look up; a probe without an answer is an error.
+    // SAFETY-DIVERGENCE(senpi moved-path-guard/impossible-name.ts): every failed probe but a too long one
+    // reads as "not too long", a timeout too; mhc refuses the call then.
+    async fn too_long(&self, path: &Path) -> Result<bool, MachineOpError> {
+        match self
+            .lookups
             .ask(path, |path| std::fs::symlink_metadata(path).map(drop))
             .await
-            .is_err_and(|error| is_too_long(&error))
+        {
+            Ok(()) => Ok(false),
+            Err(error) if is_too_long(&error) => Ok(true),
+            Err(error) if is_absent(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The location of a path one of whose names no file system there can hold, such as base64 text with a
@@ -134,7 +143,7 @@ impl Walk<'_> {
         let (mut low, mut high) = (0, parts.len().saturating_sub(1));
         while low < high {
             let middle = (low + high) / 2;
-            if self.too_long(parts[middle]).await {
+            if self.too_long(parts[middle]).await? {
                 high = middle;
             } else {
                 low = middle + 1;
@@ -146,7 +155,7 @@ impl Walk<'_> {
         let (Some(parent), Some(name)) = (first.parent(), first.file_name()) else {
             return Ok(None);
         };
-        if !self.too_long(first).await {
+        if !self.too_long(first).await? {
             return Ok(None);
         }
         let parent = self.canonicalize(parent).await?;
@@ -168,7 +177,7 @@ impl Walk<'_> {
             if bytes % 2 == 1 {
                 padded.push(".");
             }
-            if self.too_long(Path::new(&padded)).await {
+            if self.too_long(Path::new(&padded)).await? {
                 high = middle - 1;
             } else {
                 low = middle;
@@ -176,7 +185,7 @@ impl Walk<'_> {
         }
         Ok(self
             .too_long(&top.join(start(low)))
-            .await
+            .await?
             .then(|| parent.join(name)))
     }
 

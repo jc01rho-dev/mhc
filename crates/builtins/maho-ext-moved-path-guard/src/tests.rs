@@ -235,6 +235,30 @@ async fn a_lookup_that_panics_is_not_left_in_flight() {
     assert!(!guard.lookups.is_waiting_for(path));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_length_probe_that_does_not_answer_refuses_the_path() {
+    let fixture = Fixture::new();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let mut guard = fixture.guard();
+    guard.lookups.deadline = Duration::from_secs(1);
+    guard.lookups.before = Some(Arc::new(move |path: &Path| {
+        // Only the probes that measure the name alone are spelled with `/./`.
+        if path.to_string_lossy().contains("/./") {
+            // Held until the test drops the sender.
+            let _released = held.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        }
+    }));
+    let long = fixture.home.join("n".repeat(600)).join("x");
+    let reason = guard.check_path(&long, true).await.expect("refused");
+    assert!(
+        reason.contains("did not finish within 1 seconds"),
+        "{reason}"
+    );
+    drop(release);
+}
+
 #[tokio::test]
 async fn long_quoted_text_is_not_refused_but_a_long_moved_path_is() {
     let fixture = Fixture::moved();
