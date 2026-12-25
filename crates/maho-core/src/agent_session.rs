@@ -2906,6 +2906,23 @@ impl Drop for AutoCompactionOwnerGuard<'_> {
     }
 }
 
+/// A compaction that fails, or is dropped mid-way, settles no run, so the branch it materialized would stay
+/// cached until one does (senpi#9309, senpi#9327). The next reader rebuilds it from the mirror and blobs.
+struct FailedCompactionReleaseGuard<'a> {
+    session: &'a AgentSession,
+    armed: bool,
+}
+
+impl Drop for FailedCompactionReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session
+                .with_session_manager(|manager| manager.drop_materialized_cache());
+            maho_tool_child::allocator::reclaim_unused_heap();
+        }
+    }
+}
+
 struct PendingCompactionAdmissionGuard<'a> {
     session: &'a AgentSession,
     controller: crate::compaction::lifecycle::CompactionAbortController,
@@ -13050,6 +13067,10 @@ impl AgentSession {
         keep_recent_tokens_override: Option<i64>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let mut invalidated_reruns: usize = 0;
+        let mut failed_release = FailedCompactionReleaseGuard {
+            session: self,
+            armed: true,
+        };
         loop {
             self.state().compaction_invalidated = false;
             self.state().compaction_explicitly_aborted = false;
@@ -13081,6 +13102,7 @@ impl AgentSession {
                 || self.state().compaction_explicitly_aborted
                 || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
             {
+                failed_release.armed = result.is_err();
                 return result;
             }
             let mut data = Map::new();

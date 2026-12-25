@@ -7685,6 +7685,35 @@ async fn repeated_compaction_hook_receives_previous_summary() {
     assert_eq!(*lock(&summaries), [false, true]);
 }
 
+/// A compaction that fails settles no run, so nothing else would drop the branch it materialized
+/// (senpi#9309, senpi#9327).
+#[tokio::test]
+async fn a_failed_compaction_drops_the_branch_it_materialized() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    session.agent.set_model(test_model());
+    let large = "x".repeat(40 * 1024);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":large.clone(),"timestamp":1}),
+        );
+    });
+    session.with_session_manager(|manager| manager.drop_materialized_cache());
+
+    session
+        .compact(None)
+        .await
+        .expect_err("one message leaves nothing to compact");
+
+    assert!(!session.with_session_manager(|manager| manager.has_materialized_view()));
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(
+        branch.last().expect("entry")["message"]["content"],
+        large.as_str()
+    );
+}
+
 #[tokio::test]
 async fn a_native_stream_function_falls_back_to_the_bare_model() {
     let session = test_session_with_stream_function(false);
