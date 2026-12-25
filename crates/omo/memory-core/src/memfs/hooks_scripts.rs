@@ -193,6 +193,11 @@ pub const PRE_COMMIT_HOOK_SCRIPT: &str = r##"#!/bin/sh
 ALL_KNOWN_KEYS="description read_only limit kind aliases provenance expires"
 TAB=$(printf '\t')
 
+fail_scan() {
+  printf 'memory pre-commit: %s; refusing commit\n' "$1" >&2
+  exit 1
+}
+
 fm_value() {
   # $1 = file content, $2 = key. Prints the value of a top-level frontmatter
   # key, or nothing when the key is absent.
@@ -267,7 +272,10 @@ check_file() {
   # $1 = file, $2 = key policy ("contract" or "skill")
   file="$1"
   policy="${2:-contract}"
-  staged=$(git show ":$file")
+  staged=$(git show ":$file" 2>/dev/null) || {
+    printf '  %s: staged file could not be read for frontmatter validation\n' "$file"
+    return 0
+  }
 
   if [ "$(printf '%s\n' "$staged" | head -1)" != "---" ]; then
     printf '  %s: missing frontmatter (must start with ---)\n' "$file"
@@ -299,29 +307,36 @@ check_file() {
   fi
 }
 
-errors=$(
-  # Skills must always be directories: skills/<name>/SKILL.md.
-  git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR |
-    grep -E '^(memory/)?skills/[^/]+\.md$' |
-    while IFS= read -r skill_file; do
-      printf '  %s: invalid skill path (skills must be folders). Use skills/<name>/SKILL.md\n' "$skill_file"
-    done
+git rev-parse --git-dir >/dev/null 2>&1 || fail_scan "cannot scan staged changes (not in a git repository)"
+staged_names=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR 2>/dev/null) ||
+  fail_scan "cannot list staged files"
 
-  # Memory content keys are an allowlist under system/, reference/ and people/.
-  git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR |
-    grep -E '^(memory/)?(system|reference|people)/.*\.md$' |
-    while IFS= read -r file; do
-      check_file "$file" contract
-    done
+errors=""
+if [ -n "$staged_names" ]; then
+  errors=$(
+    # Skills must always be directories: skills/<name>/SKILL.md.
+    printf '%s\n' "$staged_names" |
+      grep -E '^(memory/)?skills/[^/]+\.md$' |
+      while IFS= read -r skill_file; do
+        printf '  %s: invalid skill path (skills must be folders). Use skills/<name>/SKILL.md\n' "$skill_file"
+      done
 
-  # SKILL.md is read by the skill loader as strict YAML: same value rules,
-  # description required, any key allowed.
-  git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR |
-    grep -E '^(memory/)?skills/.+/SKILL\.md$' |
-    while IFS= read -r file; do
-      check_file "$file" skill
-    done
-)
+    # Memory content keys are an allowlist under system/, reference/ and people/.
+    printf '%s\n' "$staged_names" |
+      grep -E '^(memory/)?(system|reference|people)/.*\.md$' |
+      while IFS= read -r file; do
+        check_file "$file" contract
+      done
+
+    # SKILL.md is read by the skill loader as strict YAML: same value rules,
+    # description required, any key allowed.
+    printf '%s\n' "$staged_names" |
+      grep -E '^(memory/)?skills/.+/SKILL\.md$' |
+      while IFS= read -r file; do
+        check_file "$file" skill
+      done
+  )
+fi
 
 if [ -n "$errors" ]; then
   echo "Frontmatter validation failed:"
@@ -336,8 +351,13 @@ fi
 # moved file is scanned too), so no file name (quoted,
 # non-ASCII or carrying shell metacharacters) decides what gets scanned; the
 # name is only ever printed, as data, in git's own quoting.
-secret_failed=$(
-  git diff --cached --no-renames --diff-filter=AMT --raw --no-abbrev |
+staged_raw=$(git diff --cached --no-renames --diff-filter=AMT --raw --no-abbrev 2>/dev/null) ||
+  fail_scan "cannot read staged changes for secret screening"
+
+secret_failed=""
+if [ -n "$staged_raw" ]; then
+  secret_failed=$(
+    printf '%s\n' "$staged_raw" |
     while IFS= read -r line; do
       meta=${line%%"$TAB"*}
       p=${line#*"$TAB"}
@@ -366,7 +386,8 @@ secret_failed=$(
         printf 'memory pre-commit: %s contains secret-like content (split_credential_assignment)\n' "$p"
       fi
     done
-)
+  )
+fi
 if [ -n "$secret_failed" ]; then
   printf '%s\n' "$secret_failed"
   exit 1

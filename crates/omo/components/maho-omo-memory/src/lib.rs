@@ -2,6 +2,7 @@
 pub mod agreement_notice;
 pub mod binding;
 pub mod capabilities;
+pub mod child_write_confinement;
 pub mod composition;
 pub mod consent_exchange;
 pub mod context;

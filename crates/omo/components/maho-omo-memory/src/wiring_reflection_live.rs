@@ -815,6 +815,7 @@ mod tests {
         let mut wiring = MemoryReflectionLiveWiring::default();
         let mut ui = Ui::default();
         wiring.attach("session");
+        wiring.rpc.lock().unwrap().subscribe();
         wiring
             .bind("session", context, &api, now, Some(&mut ui), None)
             .unwrap();

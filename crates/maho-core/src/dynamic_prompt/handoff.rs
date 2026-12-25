@@ -34,6 +34,20 @@ pub fn chat_replies_section() -> String {
 
 pub const CHAT_FINAL_MESSAGE: &str = "The final message is the answer itself";
 
+/// The `"on-change"` brief-update rule (Claude Opus 5.6, senpi#9393).
+const ON_CHANGE_UPDATE_RULE: &str = "Between handoffs, write one line when a finding changes the picture or you launch something slow.";
+
+/// `briefUpdatesBetweenHandoffs`: no narration between handoffs, the every-wave brief update
+/// (Claude Fable 5.1/5.2 and Claude Opus 5.5, senpi#2681 / senpi#7113), or the `"on-change"` line
+/// (Claude Opus 5.6, senpi#9393).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BriefUpdatesBetweenHandoffs {
+    #[default]
+    Off,
+    EveryWave,
+    OnChange,
+}
+
 /// `HandoffSectionOptions`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandoffSectionOptions {
@@ -48,8 +62,9 @@ pub struct HandoffSectionOptions {
     /// user-facing progress updates": remove narration-suppressing lines, then say when user-facing
     /// text is wanted and what each update contains), so the quiet-between-handoffs sentence becomes
     /// a brief-update instruction naming the moment and the shape. Rendered only by the Claude Fable
-    /// 5.1 preset (senpi#2681).
-    pub brief_updates_between_handoffs: bool,
+    /// 5.1 preset (senpi#2681). `OnChange` asks for the line only when a finding changes the picture
+    /// or something slow starts (Claude Opus 5.6, senpi#9393).
+    pub brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs,
     /// The app surface has no routing line, so the block stops referring to one; chat has no block at all.
     pub surface: PromptSurface,
     pub shared_sections: Option<SharedSections>,
@@ -65,10 +80,12 @@ pub fn build_handoff_section(options: HandoffSectionOptions) -> String {
     } else {
         "The Next you name is executed in this same response with tool calls; a Next with nothing after it is a defect."
     };
-    let between_rule = if options.brief_updates_between_handoffs {
-        "Between handoffs, after each tool wave that changes what you know, write one line of reply text: what you found, then `Now: [task]. Next: [task].`"
-    } else {
-        "Between handoffs, work without narration."
+    let between_rule = match options.brief_updates_between_handoffs {
+        BriefUpdatesBetweenHandoffs::OnChange => ON_CHANGE_UPDATE_RULE,
+        BriefUpdatesBetweenHandoffs::EveryWave => {
+            "Between handoffs, after each tool wave that changes what you know, write one line of reply text: what you found, then `Now: [task]. Next: [task].`"
+        }
+        BriefUpdatesBetweenHandoffs::Off => "Between handoffs, work without narration.",
     };
     let moment = if surface == PromptSurface::App {
         HANDOFF_MOMENTS_APP
@@ -119,7 +136,7 @@ mod tests {
     fn brief_updates_between_handoffs_is_opt_in() {
         let quiet = build_handoff_section(HandoffSectionOptions::default());
         let brief = build_handoff_section(HandoffSectionOptions {
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::EveryWave,
             ..Default::default()
         });
         assert_ne!(quiet, brief);
@@ -127,5 +144,31 @@ mod tests {
         assert_eq!(quiet.matches("Between handoffs").count(), 1);
         assert!(!quiet.contains("Now: [task]. Next: [task]."));
         assert!(brief.contains("`Now: [task]. Next: [task].`"));
+    }
+
+    /// Claude Opus 5.6 (senpi#9393): `"on-change"` replaces both the quiet rule and the every-wave
+    /// brief update with the one-line rule for a finding or a slow launch.
+    #[test]
+    fn on_change_brief_updates_replace_the_every_wave_rule() {
+        let every_wave = build_handoff_section(HandoffSectionOptions {
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::EveryWave,
+            ..Default::default()
+        });
+        let on_change = build_handoff_section(HandoffSectionOptions {
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::OnChange,
+            ..Default::default()
+        });
+        assert_eq!(
+            on_change
+                .matches(
+                    "Between handoffs, write one line when a finding changes the picture or you launch something slow."
+                )
+                .count(),
+            1
+        );
+        assert_eq!(on_change.matches("Between handoffs").count(), 1);
+        assert!(!on_change.contains("Now: [task]. Next: [task]."));
+        assert!(!on_change.contains("work without narration"));
+        assert_ne!(every_wave, on_change);
     }
 }

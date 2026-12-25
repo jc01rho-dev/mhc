@@ -3690,6 +3690,7 @@ dependencies = [
  "maho-ext-relocate-session",
  "maho-ext-rules",
  "maho-ext-schedule",
+ "maho-ext-slow-command-reminder",
  "maho-ext-terminal",
  "maho-ext-todotools",
  "maho-ext-tool-pair-guard",
@@ -4925,6 +4926,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-ext-slow-command-reminder"
+version = "0.0.0"
+dependencies = [
+ "maho-ext-api",
+ "serde_json",
+]
+
+[[package]]
 name = "maho-ext-terminal"
 version = "0.0.0"
 dependencies = [
@@ -5417,6 +5426,7 @@ dependencies = [
  "icu_collator",
  "libc",
  "loro",
+ "maho-support",
  "pkcs8",
  "pretty_assertions",
  "regex",
@@ -6044,6 +6054,7 @@ dependencies = [
  "maho-rpc",
  "maho-senpi-task",
  "maho-service-endpoints",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "maho-tui",
@@ -6792,6 +6803,7 @@ dependencies = [
  "maho-gateway",
  "maho-lsp",
  "maho-model-select",
+ "maho-support",
  "nix 0.28.0",
  "serde",
  "serde_json",

@@ -19,7 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use super::context::LifecycleContext;
 use super::destroy::spawn_spec_cwd;
 use super::host_session::{
-    HostSessionEnd, HostSessionEndVia, HostSessionLiveness, host_session_identity,
+    HostSessionEnd, HostSessionEndVia, HostSessionLiveness, HostSessionLivenessReport,
+    host_session_identity,
 };
 use super::host_session_close::{HostSessionCloseOutcome, close_host_session};
 use crate::state::{HostSessionIdentity, TaskRecord};
@@ -151,7 +152,8 @@ fn run_pass(
             HostSessionCloseOutcome::Refused => HostSessionEnd::NotEnded("close_refused"),
         }
     };
-    match listing(context, host_session) {
+    let first = listing(context, host_session);
+    match first.liveness {
         HostSessionLiveness::Live => return close(),
         HostSessionLiveness::Unknown => return HostSessionEnd::NotEnded("host_unknown"),
         HostSessionLiveness::Gone => {}
@@ -162,10 +164,15 @@ fn run_pass(
     if view.parked_entry_present(host_session) {
         return close();
     }
+    // omo#17632: the daemon that answered the listing proved on that same connection that it is this
+    // record's own generation, so the session is absent there, not hidden on a draining predecessor.
+    if first.serving_instance_id.as_deref() == Some(host_session.instance_id.as_str()) {
+        return HostSessionEnd::Ended(HostSessionEndVia::NotListed);
+    }
     if view.generation_present(host_session) {
         return HostSessionEnd::NotEnded("generation_cannot_cancel");
     }
-    match listing(context, host_session) {
+    match listing(context, host_session).liveness {
         HostSessionLiveness::Live => close(),
         HostSessionLiveness::Unknown => HostSessionEnd::NotEnded("host_unknown"),
         HostSessionLiveness::Gone => {
@@ -175,11 +182,16 @@ fn run_pass(
     }
 }
 
-fn listing(context: &LifecycleContext, host_session: &HostSessionIdentity) -> HostSessionLiveness {
+fn listing(
+    context: &LifecycleContext,
+    host_session: &HostSessionIdentity,
+) -> HostSessionLivenessReport {
     context
         .host_session_probe
         .refresh(Some(&host_session.socket));
-    context.host_session_probe.session_liveness(host_session)
+    context
+        .host_session_probe
+        .session_liveness_with_host(host_session)
 }
 
 fn record_generation_exited(

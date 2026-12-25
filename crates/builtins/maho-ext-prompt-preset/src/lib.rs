@@ -10,6 +10,7 @@ pub mod claude_opus_4_7;
 pub mod claude_opus_4_8;
 pub mod claude_opus_5;
 pub mod claude_opus_5_5;
+pub mod claude_opus_5_6;
 pub mod claude_sonnet_5_5;
 pub mod deepseek_v4;
 pub mod deepseek_v4_1_flash;
