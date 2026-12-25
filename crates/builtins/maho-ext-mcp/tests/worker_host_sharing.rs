@@ -222,3 +222,28 @@ async fn separates_worker_directories_and_session_dependent_declarations() {
     }
     registry.dispose().await.unwrap();
 }
+
+/// senpi#8856: an untrusted session attaching to the same project never retires a trusted session's servers.
+#[tokio::test]
+async fn an_untrusted_peer_leaves_a_trusted_sessions_project_server_running() {
+    let agent = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir(cwd.path().join(".omo")).unwrap();
+    set_config(&cwd.path().join(".omo"), json!({"fx": server(json!({}))}));
+    let registry = Arc::new(HostMcpRegistry::default());
+    let env = BTreeMap::new();
+    let mut trusted = session(&registry, 1, cwd.path(), agent.path(), &env).await;
+    let running = pid(&trusted, "fx").await;
+    let mut untrusted = McpService::new(registry.clone(), 2);
+    untrusted
+        .attach_session(cwd.path(), agent.path(), &env, false, &[])
+        .await
+        .unwrap();
+    assert!(!untrusted.connections.contains_key("fx"));
+    assert_eq!(pid(&trusted, "fx").await, running);
+    untrusted.dispose().await.unwrap();
+    assert!(maho_ext_mcp::process_tree::is_process_alive(running).await);
+    assert_eq!(pid(&trusted, "fx").await, running);
+    trusted.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
