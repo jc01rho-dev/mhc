@@ -70,6 +70,32 @@ pub fn omit_tool_choice_param(params: &Map<String, Value>) -> Map<String, Value>
     next
 }
 
+/// Whether a wire `tool_choice` makes the model call a tool. An `allowed_tools` list only narrows the
+/// tools the model may call, unless its mode is `required`.
+pub fn is_forced_tool_choice(tool_choice: Option<&Value>) -> bool {
+    match tool_choice {
+        None | Some(Value::Null) => false,
+        Some(Value::String(choice)) => choice != "auto" && choice != "none",
+        Some(choice) => match choice.get("type").and_then(Value::as_str) {
+            Some("auto" | "none") => false,
+            Some("allowed_tools") => choice.get("mode").and_then(Value::as_str) == Some("required"),
+            _ => true,
+        },
+    }
+}
+
+/// Lets the model answer without a tool call. An `allowed_tools` list stays, so a tool it leaves out
+/// stays out.
+pub fn relax_forced_tool_choice(params: &mut Map<String, Value>) {
+    if let Some(choice) = params.get_mut("tool_choice").and_then(Value::as_object_mut)
+        && choice.get("type").and_then(Value::as_str) == Some("allowed_tools")
+    {
+        choice.insert("mode".into(), "auto".into());
+        return;
+    }
+    params.remove("tool_choice");
+}
+
 pub fn is_request_refusal(error: &HttpFailure, in_band_before_content: bool) -> bool {
     error.status == Some(400) || (error.status.is_none() && in_band_before_content)
 }
@@ -621,6 +647,30 @@ mod tests {
         params.insert("tool_choice".into(), Value::from("any"));
         params.insert("model".into(), Value::from("m"));
         assert_eq!(omit_tool_choice_param(&params).len(), 1);
+    }
+
+    #[test]
+    fn an_allowed_tools_list_forces_a_call_only_in_required_mode() {
+        let allowed = |mode: &str| serde_json::json!({"type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": "read"}]});
+        for choice in [
+            Value::Null,
+            Value::from("auto"),
+            Value::from("none"),
+            serde_json::json!({"type": "auto"}),
+            serde_json::json!({"type": "none"}),
+            allowed("auto"),
+        ] {
+            assert!(!is_forced_tool_choice(Some(&choice)), "{choice}");
+        }
+        assert!(!is_forced_tool_choice(None));
+        for choice in [
+            Value::from("required"),
+            serde_json::json!({"type": "function", "name": "todo"}),
+            serde_json::json!({"type": "tool", "name": "todo"}),
+            allowed("required"),
+        ] {
+            assert!(is_forced_tool_choice(Some(&choice)), "{choice}");
+        }
     }
     fn stream_error(content: Vec<ContentBlock>, error: Option<Value>) -> AssistantMessage {
         AssistantMessage {

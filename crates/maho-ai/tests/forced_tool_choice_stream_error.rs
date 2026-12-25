@@ -219,6 +219,22 @@ async fn a_forced_stream_that_just_ends_is_not_marked() {
 }
 
 #[tokio::test]
+async fn an_allowed_tools_list_is_a_forced_choice_only_in_required_mode() {
+    let api = "openai-responses";
+    for (mode, marked) in [("auto", false), ("required", true)] {
+        let body = text_frames(api) + &error_frame(api, "upstream_server_error", UPSTREAM_ERROR);
+        let base_url = serve(body, Ending::Complete).await;
+        let choice = json!({"type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": "todo"}]});
+        let message = run(api, &base_url, Some(choice)).await;
+        assert_eq!(
+            has_forced_tool_choice_stream_error(&message),
+            marked,
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unforced_tool_call_and_limit_failures_are_not_marked() {
     let api = "openai-completions";
     let failure = || error_frame(api, "server_error", UPSTREAM_ERROR);

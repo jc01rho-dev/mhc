@@ -8,8 +8,8 @@ use maho_ai::types::{
     StopReason,
 };
 use maho_ai::utils::tool_choice_fallback::{
-    ForcedToolChoiceTarget, has_forced_tool_choice_stream_error,
-    remember_forced_tool_choice_refusal_target,
+    ForcedToolChoiceTarget, has_forced_tool_choice_stream_error, is_forced_tool_choice,
+    relax_forced_tool_choice, remember_forced_tool_choice_refusal_target,
 };
 use regex::Regex;
 use serde_json::Value;
@@ -144,19 +144,14 @@ impl ForcedToolChoiceRecovery {
         *target == ForcedToolChoiceTarget::from_model(model)
     }
 
-    pub fn strip_payload(&self, payload: Value, model: Option<&Model>) -> Value {
-        if !self.is_recovering(model) {
-            return payload;
+    pub fn strip_payload(&self, mut payload: Value, model: Option<&Model>) -> Value {
+        if self.is_recovering(model)
+            && let Some(params) = payload.as_object_mut()
+            && is_forced_tool_choice(params.get("tool_choice"))
+        {
+            relax_forced_tool_choice(params);
         }
-        let Some(object) = payload.as_object() else {
-            return payload;
-        };
-        if !is_forced_tool_choice_value(object.get("tool_choice")) {
-            return payload;
-        }
-        let mut next = object.clone();
-        next.remove("tool_choice");
-        Value::Object(next)
+        payload
     }
 
     pub fn record_success(&mut self, model: Option<&Model>) -> bool {
@@ -188,33 +183,17 @@ impl ForcedToolChoiceRecovery {
     }
 }
 
-fn is_forced_tool_choice_value(value: Option<&Value>) -> bool {
-    let Some(value) = value else {
-        return false;
-    };
-    if value == "auto" || value == "none" {
-        return false;
-    }
-    if let Some(object) = value.as_object()
-        && matches!(
-            object.get("type").and_then(Value::as_str),
-            Some("auto" | "none")
-        )
-    {
-        return false;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use maho_ai::types::{ProviderDiagnostic, ProviderDiagnosticEvidence, Usage};
     use maho_ai::utils::tool_choice_fallback::FORCED_TOOL_CHOICE_STREAM_ERROR_DIAGNOSTIC;
 
+    /// A refusal is remembered for the whole process, so no shipped model may be its target here.
     fn model(id: &str) -> Model {
         let mut model = maho_ai::providers::all::get_builtin_models("openai").remove(0);
         model.id = id.into();
+        model.base_url = "https://forced-tool-choice-recovery.test".into();
         model
     }
 
@@ -284,6 +263,26 @@ mod tests {
         );
         assert!(recovery.record_success(Some(&model)));
         assert!(!recovery.record_success(Some(&model)));
+    }
+
+    #[test]
+    fn recovery_keeps_the_allowed_tools_list_and_only_stops_requiring_a_call() {
+        let model = model("gpt-5-allowed-tools");
+        let mut recovery = ForcedToolChoiceRecovery::default();
+        recovery.begin(&model, None);
+        let payload = |mode: &str| {
+            serde_json::json!({
+                "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": "read"}]},
+                "model": "gpt-5",
+            })
+        };
+        for mode in ["required", "auto"] {
+            assert_eq!(
+                recovery.strip_payload(payload(mode), Some(&model)),
+                payload("auto"),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

@@ -70,7 +70,7 @@ use crate::utils::siwc_errors::{
     siwc_recovery_from_diagnostic,
 };
 use crate::utils::tool_choice_fallback::{
-    ForcedToolChoiceStreamTracking, record_forced_tool_choice_stream_error,
+    ForcedToolChoiceStreamTracking, is_forced_tool_choice, record_forced_tool_choice_stream_error,
 };
 
 pub const OPENAI_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "chatgpt-subscription", "opencode"];
@@ -81,10 +81,6 @@ pub const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16;
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 pub(crate) type ResponsesBody = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
-
-fn is_forced_openai_responses_tool_choice(tool_choice: Option<&Value>) -> bool {
-    tool_choice.is_some_and(|choice| choice != "auto" && choice != "none")
-}
 
 #[derive(Default)]
 pub(crate) struct ResponsesFailureMetadata {
@@ -2684,7 +2680,7 @@ async fn drive(
                     }
                 };
                 sent_forced_attempt.store(
-                    is_forced_openai_responses_tool_choice(sent_params.get("tool_choice")),
+                    is_forced_tool_choice(sent_params.get("tool_choice")),
                     Ordering::SeqCst,
                 );
                 *params.lock().unwrap_or_else(|poison| poison.into_inner()) = sent_params;
