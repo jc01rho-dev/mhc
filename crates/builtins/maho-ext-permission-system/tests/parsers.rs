@@ -290,6 +290,10 @@ fn a_path_spelling_is_checked_where_the_tool_opens_it() {
             "../new\u{3000}name".to_owned(),
             root.path().join("new name"),
         ),
+        (
+            "../own\u{3000}space/new\u{3000}name".to_owned(),
+            kept.join("new name"),
+        ),
     ] {
         assert_eq!(resolve_to_cwd(&raw, &project), opened, "{raw}");
         for tool in ["write", "edit", "ls", "find", "grep", "read"] {

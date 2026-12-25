@@ -17,20 +17,30 @@ fn normalize_unicode_spaces(input: &str) -> String {
 /// both call this, so what is checked is what is opened.
 ///
 /// DIVERGENCE: upstream always turns a Unicode space into an ASCII one. A name that exists with its own Unicode space
-/// (a macOS screenshot, an ideographic space) wins here; only such an argument costs an lstat.
+/// (a macOS screenshot, an ideographic space) wins here, also as the folder of a file that does not exist yet; only
+/// such an argument costs an lstat.
 pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
     let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let converted = normalize_unicode_spaces(path);
-    if converted != path {
-        let literal = expand_path_with(path, home);
+    // The whole path, then the folders above it, down to the last one named with a Unicode space.
+    let ends = std::iter::once(path.len()).chain(
+        path.rmatch_indices(std::path::is_separator)
+            .map(|(end, _)| end),
+    );
+    for end in ends {
+        let (named, below) = path.split_at(end);
+        if normalize_unicode_spaces(named) == named {
+            break;
+        }
+        let literal = expand_path_with(named, home);
         // A probe of a network path opens a connection to a host that only the text of a call names (senpi#6509).
-        if !is_network_path(&literal)
-            && std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok()
-        {
-            return literal;
+        if is_network_path(&literal) {
+            break;
+        }
+        if std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok() {
+            return expand_path_with(&format!("{named}{}", normalize_unicode_spaces(below)), home);
         }
     }
-    expand_path_with(&converted, home)
+    expand_path_with(&normalize_unicode_spaces(path), home)
 }
 
 fn is_network_path(path: &Path) -> bool {
@@ -501,6 +511,29 @@ mod tests {
             resolve_to_cwd("new\u{3000}name.txt", directory.path()),
             directory.path().join("new name.txt")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_name_goes_into_the_folder_named_with_a_unicode_space() -> std::io::Result<()> {
+        // Given: a folder holding its own Unicode space, and nothing in it.
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("a\u{3000}b"))?;
+        // Then: the folder keeps its name, and only what does not exist yet gets ASCII spaces.
+        for (input, expected) in [
+            ("a\u{3000}b/new.txt", "a\u{3000}b/new.txt"),
+            (
+                "@a\u{3000}b/c\u{a0}d/new\u{3000}name.txt",
+                "a\u{3000}b/c d/new name.txt",
+            ),
+            ("a\u{a0}b/new.txt", "a b/new.txt"),
+        ] {
+            assert_eq!(
+                resolve_to_cwd(input, directory.path()),
+                directory.path().join(expected),
+                "{input:?}"
+            );
+        }
         Ok(())
     }
 

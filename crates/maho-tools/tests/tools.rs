@@ -104,6 +104,17 @@ async fn tools_open_an_existing_name_with_its_own_unicode_space() {
     .await
     .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "written\n");
+    // A file that is new in the folder goes there too, not into an ASCII-spaced folder beside it.
+    execute(
+        &create_write_tool_definition(cwd(), WriteToolOptions::default()),
+        json!({"path": format!("{folder_name}/new.txt"), "content": "new\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("new.txt")).unwrap(),
+        "new\n"
+    );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 #[tokio::test]
