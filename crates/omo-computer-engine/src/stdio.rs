@@ -130,9 +130,11 @@ fn drive(
         };
         match event {
             Event::Line(line) => pending = Some(line),
-            Event::Flushed(result) => {
-                result?;
-                writing = false;
+            Event::Flushed(Ok(())) => writing = false,
+            Event::Flushed(Err(error)) => {
+                // A broken output ends the serve like a closed input: the session closes first.
+                session.close();
+                return Err(error);
             }
             Event::InputClosed(result) => {
                 session.close();
@@ -164,6 +166,7 @@ fn worker_stopped() -> io::Error {
 #[cfg(test)]
 mod tests {
     use omo_computer_backend_fake::FakeBackend;
+    use omo_computer_session::NOT_OPEN;
     use serde_json::Value;
 
     use super::*;
@@ -178,6 +181,54 @@ mod tests {
             .expect_err("oversized frame");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(output.is_empty());
+    }
+
+    /// One request, then an input that stays open until the test drops its sender.
+    struct OpenInput {
+        line: io::Cursor<&'static [u8]>,
+        held: Receiver<()>,
+    }
+
+    impl Read for OpenInput {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.line.read(buffer)?;
+            if count == 0 {
+                let _ = self.held.recv();
+            }
+            Ok(count)
+        }
+    }
+
+    struct BrokenOutput;
+
+    impl Write for BrokenOutput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_broken_output_closes_the_session_while_input_is_still_open() {
+        let backend = FakeBackend::from_json("{}").expect("empty scenario");
+        let mut session = Session::new(Box::new(backend));
+        let (hold, held) = sync_channel(0);
+        let input = OpenInput {
+            line: io::Cursor::new(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{}}\n",
+            ),
+            held,
+        };
+        let error = serve(&mut session, io::BufReader::new(input), &mut BrokenOutput)
+            .expect_err("the reply cannot be written");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let capture = serde_json::from_value(serde_json::json!({"target":"desktop"}))
+            .expect("capture params");
+        assert_eq!(session.capture(capture).err(), Some(NOT_OPEN));
+        drop(hold);
     }
 
     #[test]
