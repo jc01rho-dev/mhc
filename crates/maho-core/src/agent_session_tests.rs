@@ -3883,7 +3883,7 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     let generation = session.user_abort_generation.load(Ordering::SeqCst);
     let delivered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None, None),
     )
     .await
     .expect("bounded turn")
@@ -3898,7 +3898,7 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     session.state().held_input_resume_guard = None;
     let delivered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None, None),
     )
     .await
     .expect("bounded turn")
@@ -26383,6 +26383,7 @@ async fn a_refused_custom_turn_does_not_claim_its_released_wake() {
             None,
             generation,
             Some(admit),
+            None,
         ),
     )
     .await
@@ -34758,6 +34759,7 @@ async fn a_prompt_joined_to_a_failed_wake_drains_after_pre_admission_exit() {
                 None,
                 generation,
                 Some(Box::new(|| false)),
+                None,
             )
             .await
     });
@@ -34796,6 +34798,82 @@ async fn a_prompt_joined_to_a_failed_wake_drains_after_pre_admission_exit() {
         format!("{:?}", session.messages()).contains("joined before failed wake admission"),
         "the joined prompt reached the transcript"
     );
+    session.dispose().await;
+}
+
+/// senpi#9274: one wake holds one claim from its send to its run, so input that joins it before or during its
+/// admission has one owner to drain it.
+#[tokio::test]
+async fn one_wake_keeps_one_claim_from_send_to_admission() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("wake reply", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("first joined", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("second joined", Default::default())
+            .into(),
+    ]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![first_call_gated_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let bound = std::time::Duration::from_secs(5);
+    session
+        .send_custom_message(
+            wake_custom_message("wake"),
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("wake accepted");
+    let claimed_at_send = session.state().active_wake_turn_claim.clone();
+    let claimed_at_send = claimed_at_send.expect("the wake is claimed at send");
+    let joined_after_send = tokio::time::timeout(
+        bound,
+        session.prompt("joined after send", PromptOptions::default()),
+    )
+    .await
+    .expect("prompt acknowledged after send");
+    assert_eq!(joined_after_send, Ok(PromptDisposition::Queued));
+
+    tokio::time::timeout(bound, entered.notified())
+        .await
+        .expect("wake entered before_agent_start");
+    let admitting = session.state().active_wake_turn_claim.clone();
+    let admitting = admitting.expect("the wake is still claimed while it is admitted");
+    assert!(
+        Arc::ptr_eq(&claimed_at_send, &admitting),
+        "admission claimed the same wake a second time"
+    );
+    let joined_in_admission = tokio::time::timeout(
+        bound,
+        session.prompt("joined during admission", PromptOptions::default()),
+    )
+    .await
+    .expect("prompt acknowledged during admission");
+    assert_eq!(joined_in_admission, Ok(PromptDisposition::Queued));
+
+    gate.notify_one();
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("wake turn settles");
+    let transcript = format!("{:?}", session.messages());
+    assert!(transcript.contains("joined after send"), "{transcript}");
+    assert!(
+        transcript.contains("joined during admission"),
+        "{transcript}"
+    );
+    assert!(session.state().active_wake_turn_claim.is_none());
     session.dispose().await;
 }
 

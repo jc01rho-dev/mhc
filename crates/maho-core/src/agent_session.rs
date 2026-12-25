@@ -9110,7 +9110,7 @@ impl AgentSession {
                 && lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
-            .trigger_custom_message_turn_with(custom, None, generation, Some(admit))
+            .trigger_custom_message_turn_with(custom, None, generation, Some(admit), None)
             .await?
         {
             return Ok(false);
@@ -26779,7 +26779,6 @@ impl AgentSession {
             let deliver_as = options.deliver_as;
             let turn_flight = flight_guard.take();
             self.spawn_session_task(async move {
-                let _wake_turn = wake_turn;
                 if session.state().disposed
                     || session.monitor_generation.load(Ordering::SeqCst) != runtime_generation
                 {
@@ -26797,7 +26796,7 @@ impl AgentSession {
                     return;
                 }
                 let result = session
-                    .trigger_custom_message_turn(message.clone(), deliver_as, generation)
+                    .trigger_custom_message_turn(message.clone(), deliver_as, generation, wake_turn)
                     .await;
                 if let Some(guard) = &mut delivery_guard {
                     guard.disarm();
@@ -26929,10 +26928,17 @@ impl AgentSession {
         message: maho_agent::harness::messages::CustomMessage,
         deliver_as: Option<maho_ext_api::DeliverAs>,
         user_abort_generation: u64,
+        wake_turn: Option<WakeTurnGuard>,
     ) -> Result<(), String> {
-        self.trigger_custom_message_turn_with(message, deliver_as, user_abort_generation, None)
-            .await
-            .map(|_| ())
+        self.trigger_custom_message_turn_with(
+            message,
+            deliver_as,
+            user_abort_generation,
+            None,
+            wake_turn,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Claims the turn an engine wake is about to start (senpi#9274). A person's own custom turn and a TTSR
@@ -26943,7 +26949,8 @@ impl AgentSession {
         {
             return None;
         }
-        // The same wake claims again when its turn is admitted: until a run starts, the first claim's cut holds.
+        // A later wake replaces the claim, as upstream assigns it unconditionally. Until the replaced wake's run
+        // starts, its cut of the follow-ups ahead of it holds.
         let active = self.state().active_wake_turn_claim.clone();
         let follow_ups_ahead = match active.filter(|claim| !claim.started.load(Ordering::SeqCst)) {
             Some(claim) => claim.follow_ups_ahead.clone(),
@@ -26963,13 +26970,16 @@ impl AgentSession {
     }
 
     /// `released`: set when the turn delivers a held wake; it claims the wake once the turn is admitted and
-    /// the wake never rides a native queue. `Ok(true)` means the run started and settled.
+    /// the wake never rides a native queue. `wake_turn`: the claim `send_custom_message` already made for this
+    /// wake, kept here so one claim owns the wake from send to end; without one the turn claims on admission.
+    /// `Ok(true)` means the run started and settled.
     async fn trigger_custom_message_turn_with(
         &self,
         message: maho_agent::harness::messages::CustomMessage,
         deliver_as: Option<maho_ext_api::DeliverAs>,
         user_abort_generation: u64,
         released: Option<ReleasedWakeAdmit>,
+        wake_turn: Option<WakeTurnGuard>,
     ) -> Result<bool, String> {
         use crate::delivery_timing::{
             DeliveryGate, DeliveryPhase, begin_delivery_phase, delivery_gate,
@@ -27021,7 +27031,14 @@ impl AgentSession {
             }
             return Ok(false);
         }
-        let wake_turn = self.claim_wake_turn(&message.custom_type);
+        // A wake claimed at send keeps that claim: it is made the active one again, not claimed a second time.
+        let wake_turn = match wake_turn {
+            Some(wake) => {
+                self.state().active_wake_turn_claim = Some(wake.claim.clone());
+                Some(wake)
+            }
+            None => self.claim_wake_turn(&message.custom_type),
+        };
         {
             let mut state = self.state();
             state.user_aborted = false;
