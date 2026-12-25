@@ -11,6 +11,7 @@ mod logged;
 mod marker;
 mod poison;
 mod recovery;
+mod routing_gates;
 mod secure;
 mod standalone;
 mod swallowed;
@@ -161,6 +162,7 @@ pub(super) struct Probe {
     clock: Option<Box<dyn BackendClock + Send>>,
     on_input: OnInput,
     pub(super) captures: Arc<AtomicU32>,
+    input_permission: Option<PermissionProbe>,
 }
 
 impl Probe {
@@ -170,7 +172,14 @@ impl Probe {
             clock: None,
             on_input,
             captures: Arc::default(),
+            input_permission: None,
         }
+    }
+
+    /// The OS input permission the backend reports.
+    pub(super) fn input_permission(mut self, probe: PermissionProbe) -> Self {
+        self.input_permission = Some(probe);
+        self
     }
 }
 
@@ -231,7 +240,8 @@ impl Backend for Probe {
     }
 
     fn probe_permissions(&self) -> PermissionProbe {
-        self.inner.probe_permissions()
+        self.input_permission
+            .unwrap_or_else(|| self.inner.probe_permissions())
     }
 
     fn epoch_source(&mut self) -> Box<dyn EpochSource> {

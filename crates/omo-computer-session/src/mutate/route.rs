@@ -11,6 +11,7 @@ use omo_computer_core::backend::{InputEvent, Refusal, Route, WindowFilter};
 use omo_computer_core::error::{EngineCode, Reason};
 use omo_computer_core::params::{Delivery, ReportMode};
 use omo_computer_core::report::Escalation;
+use omo_computer_safety::Gate;
 
 pub(crate) fn key_event(key: &str, down: bool) -> InputEvent {
     InputEvent::Key {
@@ -45,29 +46,67 @@ pub(crate) fn route_for(
 pub(crate) const UNADDRESSED_BACKGROUND: Refusal =
     Refusal::new(EngineCode::BackgroundUnavailable, Reason::TargetUnknown);
 
+/// A call no route serves, with the gate that refused it. The gate's fixed order decides which
+/// refusal answers: only a gate before this one may outrank it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Unrouted {
+    pub gate: Gate,
+    pub refusal: Refusal,
+}
+
+impl Unrouted {
+    /// A route refusal the caller's own `control.acquire` could serve: a foreground plan outranks
+    /// it, so the answer names that call and carries no hint when the foreground would refuse too.
+    pub(super) const fn may_acquire(&self) -> bool {
+        !matches!(self.gate, Gate::Target)
+    }
+
+    /// The refusal of a call whose route was not even chosen: the session is not open, or a
+    /// listing the route reads failed its own gate.
+    pub(super) fn of(gate: Gate, refusal: Refusal) -> Self {
+        Self { gate, refusal }
+    }
+}
+
+/// The route one call takes, chosen from the backend's state now, or the refusal and the gate that
+/// stopped it: a failed listing or a vanished window is the Target gate's, a ladder refusal the
+/// Route gate's. Never a goal of its own: the caller runs the gates in their fixed order.
 impl Session {
     pub(super) fn select_route(
         &mut self,
-        mutation: &mut Mutation<'_>,
+        mutation: &Mutation<'_>,
         epoch: u64,
-    ) -> Option<Escalation> {
-        let Ok(Route::BackgroundWindow { window }) = &mutation.route else {
-            return None;
+    ) -> Result<(Route, Option<Escalation>), Unrouted> {
+        let chosen = mutation.route.clone();
+        let Route::BackgroundWindow { window } = match chosen {
+            Ok(route) => route,
+            Err(refusal) => {
+                return Err(Unrouted::of(
+                    if refusal == UNADDRESSED_BACKGROUND {
+                        Gate::Route
+                    } else {
+                        Gate::Target
+                    },
+                    refusal,
+                ));
+            }
         };
-        let opened = self.opened.as_ref()?;
-        let listing = self.backend.windows(&WindowFilter::default()).ok();
-        let Some(info) = listing
-            .as_ref()
-            .and_then(|l| l.windows.iter().find(|w| w.id == *window))
-        else {
-            mutation.route = Err(
-                if crate::liveness::exited(self.backend.as_ref(), Some(window)).is_some() {
+        let Some(opened) = self.opened.as_ref() else {
+            return Err(Unrouted::of(Gate::Target, UNADDRESSED_BACKGROUND));
+        };
+        let listing = self
+            .backend
+            .windows(&WindowFilter::default())
+            .map_err(|refusal| Unrouted::of(Gate::Target, refusal))?;
+        let Some(info) = listing.windows.iter().find(|w| w.id == window) else {
+            return Err(Unrouted::of(
+                Gate::Target,
+                if crate::liveness::exited(self.backend.as_ref(), Some(&window)).is_some() {
                     crate::liveness::WINDOW_NOT_FOUND
                 } else {
                     UNADDRESSED_BACKGROUND
                 },
-            );
-            return None;
+            ));
         };
         let caps = self.backend.capabilities();
         let toolkit = opened
@@ -99,26 +138,18 @@ impl Session {
             && matches!(
                 control.grant.admit(
                     control.consent.view(),
-                    (mutation.method, Some(window)),
+                    (mutation.method, Some(&window)),
                     control.consent.hand()
                 ),
                 Ok(GrantKind::Human { .. })
             );
-        match ladder::decide(
+        ladder::decide(
             mutation.method,
             mutation.delivery,
             &target,
             &caps,
             authorized,
-        ) {
-            Ok((route, escalation)) => {
-                mutation.route = Ok(route);
-                escalation
-            }
-            Err(refusal) => {
-                mutation.route = Err(refusal);
-                None
-            }
-        }
+        )
+        .map_err(|refusal| Unrouted::of(Gate::Route, refusal))
     }
 }

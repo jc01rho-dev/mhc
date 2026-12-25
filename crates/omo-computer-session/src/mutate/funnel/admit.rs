@@ -2,9 +2,12 @@
 
 use std::hash::{BuildHasher, Hasher};
 
+use omo_computer_core::backend::Route;
 use omo_computer_core::params::ReportMode;
+use omo_computer_safety::Gate;
 
 use super::super::record::target_id;
+use super::super::route::{Unrouted, UNADDRESSED_BACKGROUND};
 use super::{binding, Admitted, Mutation, Record, Refused};
 use crate::grant::Plan;
 use crate::{Session, NOT_OPEN};
@@ -12,7 +15,7 @@ use crate::{Session, NOT_OPEN};
 impl Session {
     pub(super) fn admit_mutation<'a>(
         &mut self,
-        mut mutation: Mutation<'a>,
+        mutation: Mutation<'a>,
     ) -> Result<(Plan, Admitted<'a>), Refused> {
         let (report_mode, tag, policy, ceiling) = {
             let opened = self.opened.as_ref().ok_or(NOT_OPEN)?;
@@ -44,24 +47,13 @@ impl Session {
         // Review M1 of #13788: a route refused at the call site (a background call that names no
         // window) is refused here, after NOT_OPEN and with its audit line and session stamp,
         // before a plan is made for a route that does not exist.
-        let escalation = self.select_route(&mut mutation, epoch);
-        let route = match mutation.route.clone() {
-            Ok(route) => route,
-            Err(refusal) => {
-                let stage = Some("Route".to_owned());
-                let mut out = Refused::from(refusal);
-                if mutation.delivery.is_none()
-                    && out.refusal.code
-                        == omo_computer_core::error::EngineCode::BackgroundUnavailable
-                    && out.refusal != super::super::route::UNADDRESSED_BACKGROUND
-                {
-                    out.detail = Some(Box::new(
-                        serde_json::json!({"nextCall":"computer.control.acquire({ reason })"}),
-                    ));
-                }
-                return Err(self.refuse_stamped(record, stage, out, object));
+        let (route, escalation) = match self.select_route(&mutation, epoch) {
+            Ok(chosen) => chosen,
+            Err(unrouted) => {
+                return Err(self.refuse_unrouted(record, &mutation, object, unrouted));
             }
         };
+        mutation.route = Ok(route.clone());
         record.resolved_route(&route);
         let call = (mutation.method, &mutation.call.target, route.clone());
         let mut plan = self.funnel.control.plan(self.backend.as_mut(), call, epoch);
@@ -132,6 +124,57 @@ impl Session {
             escalation,
         };
         Ok((plan, admitted))
+    }
+
+    /// A call no route serves answers the refusal of the gate that stopped it: the fixed gate
+    /// order runs the gates before the route gate first (a stop latch, the lock, the target, the
+    /// OS permission, consent), so a route refusal never masks one of them. A foreground plan is
+    /// tried only where acquiring control could serve the call.
+    fn refuse_unrouted(
+        &mut self,
+        record: Record,
+        mutation: &Mutation<'_>,
+        object: bool,
+        unrouted: Unrouted,
+    ) -> Refused {
+        self.reconcile_stop();
+        let epoch = self.guard.supervisor().stop_epoch();
+        let mut plan = self
+            .funnel
+            .control
+            .consent_plan(self.backend.as_mut(), &mutation.call.target);
+        if unrouted.may_acquire() {
+            let call = (mutation.method, &mutation.call.target, Route::ForegroundHid);
+            let foreground = self.funnel.control.plan(self.backend.as_mut(), call, epoch);
+            plan.stages = foreground.stages;
+            plan.consent_detail = foreground.consent_detail;
+        }
+        let admitted = self
+            .guard
+            .admit_on_with(self.backend.as_mut(), &mutation.call, plan.stages);
+        let (stage, refusal) = match admitted {
+            Ok(_) => (unrouted.gate, unrouted.refusal),
+            Err(blocked) if blocked.gate < Gate::Route => (blocked.gate, blocked.refusal),
+            Err(_) => (unrouted.gate, unrouted.refusal),
+        };
+        let detail = match stage {
+            Gate::Consent => plan.consent_detail,
+            _ => None,
+        };
+        let mut out = Refused {
+            detail: detail.map(Box::new),
+            ..refusal.into()
+        };
+        if stage == Gate::Route
+            && mutation.delivery.is_none()
+            && out.refusal.code == omo_computer_core::error::EngineCode::BackgroundUnavailable
+            && out.refusal != UNADDRESSED_BACKGROUND
+        {
+            out.detail = Some(Box::new(
+                serde_json::json!({"nextCall":"computer.control.acquire({ reason })"}),
+            ));
+        }
+        self.refuse_stamped(record, Some(format!("{stage:?}")), out, object)
     }
 }
 

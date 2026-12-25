@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use omo_computer_core::backend::{Backend, Route};
+use omo_computer_core::listing::WindowInfo;
 use omo_computer_core::methods::Method;
 use omo_computer_safety::gate::verdicts::{ConsentRefusal, LeaseRefusal};
 use omo_computer_safety::guard::StageVerdicts;
@@ -101,6 +102,46 @@ impl Default for Control {
     }
 }
 
+impl Plan {
+    /// The Consent (6) stage on `target` over the listed `windows`.
+    pub(crate) fn consent(
+        &mut self,
+        consent: &Consent,
+        backend: &dyn Backend,
+        windows: &[WindowInfo],
+        target: &TargetRef<'_>,
+    ) {
+        let app = match target {
+            TargetRef::Desktop => None,
+            TargetRef::Window(id) => windows.iter().find(|w| w.id == *id).map(|w| AppTarget {
+                app_key: w.app_key.clone(),
+                bound: BoundIdentity::new(
+                    backend.executable_path(w.identity.pid),
+                    backend.code_identity(w.identity.pid),
+                ),
+            }),
+        };
+        match consent.admit_exec(app.as_ref()) {
+            Ok(admission) => {
+                self.identity_unavailable =
+                    app.is_some() && admission.binding == Some(crate::consent::Binding::PathOnly);
+                self.audit_binding = admission.binding.zip(app.as_ref()).map(|(binding, app)| {
+                    let observed = app
+                        .bound
+                        .identity
+                        .as_ref()
+                        .and_then(|id| serde_json::to_vec(id).ok());
+                    (binding == crate::consent::Binding::Identity, observed)
+                });
+            }
+            Err(denial) => {
+                self.stages.consent = Some(denial.refusal);
+                self.consent_detail = denial.detail;
+            }
+        }
+    }
+}
+
 /// What the Consent and Lease stages decided for one call, with the wire members of a refusal.
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -122,6 +163,22 @@ impl Control {
         (self.clock)()
     }
 
+    /// The Consent (6) verdict alone, for a call whose route was already refused: the gate still
+    /// answers a Consent refusal ahead of the Route gate.
+    pub(crate) fn consent_plan(
+        &mut self,
+        backend: &mut dyn Backend,
+        target: &TargetRef<'_>,
+    ) -> Plan {
+        let windows = backend
+            .windows(&omo_computer_core::backend::WindowFilter::default())
+            .map(|list| list.windows)
+            .unwrap_or_default();
+        let mut plan = Plan::default();
+        plan.consent(&self.consent, backend, &windows, target);
+        plan
+    }
+
     /// The Consent (6) and Lease (8) verdicts of one call; nothing is taken yet.
     pub(crate) fn plan(
         &mut self,
@@ -135,37 +192,11 @@ impl Control {
             .windows(&omo_computer_core::backend::WindowFilter::default())
             .map(|list| list.windows)
             .unwrap_or_default();
-        let (target_str, app) = match target {
-            TargetRef::Desktop => (Some("desktop"), None),
-            TargetRef::Window(id) => {
-                let app = windows.iter().find(|w| w.id == *id).map(|w| AppTarget {
-                    app_key: w.app_key.clone(),
-                    bound: BoundIdentity::new(
-                        backend.executable_path(w.identity.pid),
-                        backend.code_identity(w.identity.pid),
-                    ),
-                });
-                (Some(*id), app)
-            }
+        plan.consent(&self.consent, backend, &windows, target);
+        let target_str = match target {
+            TargetRef::Desktop => Some("desktop"),
+            TargetRef::Window(id) => Some(*id),
         };
-        match self.consent.admit_exec(app.as_ref()) {
-            Ok(admission) => {
-                plan.identity_unavailable =
-                    app.is_some() && admission.binding == Some(crate::consent::Binding::PathOnly);
-                plan.audit_binding = admission.binding.zip(app.as_ref()).map(|(binding, app)| {
-                    let observed = app
-                        .bound
-                        .identity
-                        .as_ref()
-                        .and_then(|id| serde_json::to_vec(id).ok());
-                    (binding == crate::consent::Binding::Identity, observed)
-                });
-            }
-            Err(denial) => {
-                plan.stages.consent = Some(denial.refusal);
-                plan.consent_detail = denial.detail;
-            }
-        }
         // `design/d-safety.md` '### Full access': input lands globally only for the eight
         // desktop / display-target methods (`posts_globally`, by where input lands); any other
         // method aimed at no window reserves nothing and needs no lease unless sent foreground.
