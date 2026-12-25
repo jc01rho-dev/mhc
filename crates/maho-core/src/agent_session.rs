@@ -14058,6 +14058,7 @@ impl AgentSession {
             return false;
         }
         let turn_max_retries = profile.turn.max_retries;
+        // The one-shot recovery is outside the retry count, here and in the retry loop (senpi#9386).
         if self.forced_tool_choice_decision(message)
             == crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision::Recover
         {
@@ -15699,7 +15700,8 @@ impl AgentSession {
                     request_shape_recover = true;
                 }
             }
-            let mut forced_tool_choice_recover = false;
+            // The model whose forced tool_choice broke the stream, when this failure is recovered from.
+            let mut forced_tool_choice_model = None;
             if !request_shape_recover
                 && !Self::is_local_failure(&message)
                 && !self.state().user_aborted
@@ -15713,7 +15715,7 @@ impl AgentSession {
                 && self.forced_tool_choice_decision(&message)
                     == crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision::Recover
             {
-                forced_tool_choice_recover = true;
+                forced_tool_choice_model = Some(self.model());
             } else {
                 lock(&self.forced_tool_choice_recovery).clear_pending();
             }
@@ -15723,7 +15725,7 @@ impl AgentSession {
                 self.report_model_config_error(&message);
             }
             if !request_shape_recover
-                && !forced_tool_choice_recover
+                && forced_tool_choice_model.is_none()
                 && !heap_future(|| self.retry_can_admit_provider(&message)).await
             {
                 if let Some(error) = message.error_message.clone()
@@ -15929,15 +15931,15 @@ impl AgentSession {
             let transient = !quota_exhausted
                 && (maho_ai::utils::retry::is_retryable_assistant_error(&message)
                     || maho_ai::utils::retry::is_provider_timeout_error(&message));
-            let same_model_immediate = forced_tool_choice_recover;
-            if same_model_immediate {
-                // senpi `_handleRetryableError`: the immediate retry seeds the counter at 1 and the
-                // shared increment below makes this attempt 2, so an unforced failure on the retry
-                // spends the second retry slot (senpi#9386).
-                self.state().retry_attempt = 1;
-                self.reset_hint_tier_state();
-            }
-            let attempt = self.state().retry_attempt.saturating_add(1);
+            let same_model_immediate = forced_tool_choice_model.is_some();
+            // senpi `_handleRetryableError` (`sameModelImmediate`): the one-shot recovery opens the retry
+            // episode at attempt 1 and is never compared with `maxRetries`. Attempts and attempt time that
+            // earlier failures of this turn already spent stay spent.
+            let attempt = if same_model_immediate {
+                self.state().retry_attempt.max(1)
+            } else {
+                self.state().retry_attempt.saturating_add(1)
+            };
             if same_model_remint && attempt > max_attempts {
                 self.state().retry_attempt = 0;
                 self.reset_hint_tier_state();
@@ -15988,22 +15990,17 @@ impl AgentSession {
             let wait_budget_calls_for_fallback = !same_model_immediate
                 && !same_model_remint
                 && self.wait_budget_calls_for_fallback().await;
-            let needs_fallback = if same_model_immediate {
-                // The forced-choice recovery retry is never a transient/hard-error fallback itself:
-                // it stays on the model until its own attempt budget runs out.
-                attempt > max_attempts
-            } else {
-                !same_model_remint
-                    && (refusal
-                        || !transient
-                        || attempt > max_attempts
-                        || wait_budget_calls_for_fallback
-                        || if tier_routed {
-                            hint_delay.is_none()
-                        } else {
-                            hint.is_some_and(|hint| hint > effective_max_retry_delay_ms)
-                        })
-            };
+            let needs_fallback = !same_model_immediate
+                && !same_model_remint
+                && (refusal
+                    || !transient
+                    || attempt > max_attempts
+                    || wait_budget_calls_for_fallback
+                    || if tier_routed {
+                        hint_delay.is_none()
+                    } else {
+                        hint.is_some_and(|hint| hint > effective_max_retry_delay_ms)
+                    });
             let mut switched = false;
             let mut same_model_native_recovery = false;
             let mut probe_selector = None;
@@ -16253,9 +16250,11 @@ impl AgentSession {
                 self.emit(self.take_retry_failure(error));
                 return Ok(TurnRetryOutcome::Settled);
             }
-            if forced_tool_choice_recover {
+            // The refusal belongs to the model that failed: a turn that moved on while the retry waited
+            // (a restored primary, a manual pick) keeps its own forced choice.
+            if let Some(failed_model) = &forced_tool_choice_model {
                 lock(&self.forced_tool_choice_recovery)
-                    .begin(&model, message.error_message.as_deref());
+                    .begin(failed_model, message.error_message.as_deref());
             }
             let plan = crate::provider_timeout_retry::create_provider_timeout_retry_plan(
                 &message,
@@ -16318,7 +16317,7 @@ impl AgentSession {
                 continuation.await
             };
             if let Err(error) = started {
-                if forced_tool_choice_recover {
+                if forced_tool_choice_model.is_some() {
                     lock(&self.forced_tool_choice_recovery).clear_pending();
                 }
                 // senpi#9239: admission failed before the continuation started. A takeover or a

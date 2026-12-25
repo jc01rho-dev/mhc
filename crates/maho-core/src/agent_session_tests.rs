@@ -30416,15 +30416,15 @@ mod model_switch_marker {
         .expect("bounded retry")
         .expect("retry");
         assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
-        assert_eq!(*lock(&starts), vec![(2, 0)]);
+        assert_eq!(*lock(&starts), vec![(1, 0)]);
         assert_eq!(
             session.get_last_assistant_text().as_deref(),
             Some("recovered without fallback")
         );
     }
 
-    /// The immediate forced-choice retry spends the second retry slot: with `maxRetries: 2`, an
-    /// unforced failure on that retry falls back instead of issuing a third same-model request.
+    /// senpi#9386: the unforced retry fails the same way, so the turn neither loops nor remembers
+    /// the model as refusing a forced choice: its hard error walks the chain.
     #[tokio::test]
     async fn a_forced_recovery_then_unforced_failure_switches_to_the_fallback() {
         let (session, calls, core) = fallback_session(
@@ -30432,8 +30432,9 @@ mod model_switch_marker {
             None,
             BTreeMap::new(),
         );
+        let primary = session.model();
         core.set_responses(vec![
-            FauxResponseStep::from(overloaded()),
+            errored("The provider failed to complete the request."),
             FauxResponseStep::from(answered("fallback answer")),
         ]);
         seed_failed_turn(
@@ -30456,6 +30457,207 @@ mod model_switch_marker {
             session.get_last_assistant_text().as_deref(),
             Some("fallback answer")
         );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&primary));
+    }
+
+    /// The `(attempt, delay_ms)` of every `AutoRetryStart`.
+    type RetryStarts = Arc<Mutex<Vec<(u32, u64)>>>;
+
+    fn observed_retry_starts(session: &AgentSession) -> (RetryStarts, AgentSessionSubscription) {
+        let starts = RetryStarts::default();
+        let captured = starts.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryStart {
+                attempt, delay_ms, ..
+            } = event
+            {
+                lock(&captured).push((*attempt, *delay_ms));
+            }
+        }));
+        (starts, subscription)
+    }
+
+    /// senpi `_handleRetryableError` (`sameModelImmediate`): the one-shot recovery is outside
+    /// `maxRetries`, for the predictor as for the handler, and the failure after it is attempt 2.
+    #[tokio::test]
+    async fn a_forced_recovery_runs_whatever_max_retries_allows() {
+        for (max_retries, same_model_requests, attempts) in [
+            (0, 1, &[1, 1][..]),
+            (1, 1, &[1, 1][..]),
+            (2, 2, &[1, 2, 1][..]),
+        ] {
+            let (session, calls, core) = fallback_session(
+                retry_settings(json!({"maxRetries": max_retries})),
+                None,
+                BTreeMap::new(),
+            );
+            let mut responses = vec![FauxResponseStep::from(overloaded()); same_model_requests];
+            responses.push(FauxResponseStep::from(answered("fallback answer")));
+            core.set_responses(responses);
+            let (starts, _subscription) = observed_retry_starts(&session);
+            let failed = forced_stream_error("The provider failed to complete the request.");
+            assert!(session.will_retry(Some(&failed)).await, "{max_retries}");
+            seed_failed_turn(&session, failed);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.finish_provider_turn(),
+            )
+            .await
+            .expect("bounded retry")
+            .expect("retry");
+            let mut expected = vec!["faux-1"; same_model_requests];
+            expected.push("faux-2");
+            assert_eq!(request_models(&lock(&calls)), expected, "{max_retries}");
+            let started: Vec<u32> = lock(&starts).iter().map(|(attempt, _)| *attempt).collect();
+            assert_eq!(started, attempts, "{max_retries}");
+        }
+    }
+
+    /// The recovery refunds none of the attempts earlier failures of the turn spent.
+    #[tokio::test]
+    async fn a_forced_recovery_keeps_the_spent_retry_count() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 3})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        let (starts, _subscription) = observed_retry_starts(&session);
+        prompt(&session, "spend the retry count first").await;
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-1", "faux-1", "faux-1", "faux-2"]
+        );
+        let started: Vec<u32> = lock(&starts).iter().map(|(attempt, _)| *attempt).collect();
+        assert_eq!(started, vec![1, 2, 3, 3, 1]);
+    }
+
+    /// senpi#9420: the forced attempt's own time counts against `maxSameModelWaitMs`.
+    #[tokio::test]
+    async fn a_forced_recovery_keeps_the_spent_same_model_wait_budget() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 5})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::Factory(Arc::new(move |_, _, _, _| {
+                *lock(&now) += 300_000.0;
+                Box::pin(async {
+                    forced_stream_error("The provider failed to complete the request.")
+                })
+            })),
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+        ]);
+        prompt(&session, "spend the wait budget first").await;
+        assert_eq!(
+            request_models(&lock(&calls)),
+            vec!["faux-1", "faux-1", "faux-2"]
+        );
+    }
+
+    /// The model and the `tool_choice` of every request, after the session's payload hook.
+    type SentToolChoices = Arc<Mutex<Vec<(String, Option<serde_json::Value>)>>>;
+
+    /// Makes every request force a tool, as the first-turn `todo` choice does.
+    fn force_tool_choice(session: &AgentSession, core: &Arc<FauxCore>) -> SentToolChoices {
+        let streams = maho_ai::providers::faux::faux_streams(core.clone());
+        let sent = SentToolChoices::default();
+        let captured = sent.clone();
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                let options = options.unwrap_or_default().simple;
+                let payload = json!({"tool_choice": "required"});
+                let forwarded = options
+                    .stream
+                    .request
+                    .on_payload
+                    .as_ref()
+                    .and_then(|hook| hook(&payload, model, None))
+                    .unwrap_or(payload);
+                lock(&captured).push((model.id.clone(), forwarded.get("tool_choice").cloned()));
+                streams.stream_simple(model, context, Some(options))
+            }));
+        sent
+    }
+
+    /// senpi#9386: only the recovery request drops the forced choice, and the model is remembered as
+    /// refusing one once that request answers.
+    #[tokio::test]
+    async fn a_forced_recovery_drops_the_tool_choice_and_remembers_the_answering_model() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let primary = session.model();
+        core.set_responses(vec![
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(answered("recovered without fallback")),
+            FauxResponseStep::from(answered("next turn")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert!(maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&primary));
+        prompt(&session, "and two more").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![
+                ("faux-1".to_owned(), Some(json!("required"))),
+                ("faux-1".to_owned(), None),
+                ("faux-1".to_owned(), Some(json!("required"))),
+            ]
+        );
+    }
+
+    /// The refusal belongs to the model that failed: a model the turn moves to before the retry is sent
+    /// keeps its own forced choice and is not remembered as refusing one.
+    #[tokio::test]
+    async fn a_model_picked_before_the_recovery_request_keeps_its_forced_choice() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let picked = core.get_model(Some("faux-3")).expect("model");
+        let picking = session.clone();
+        let target = picked.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                picking.agent.set_model(target.clone());
+            }
+        }));
+        core.set_responses(vec![
+            FauxResponseStep::from(forced_stream_error(
+                "The provider failed to complete the request.",
+            )),
+            FauxResponseStep::from(answered("answered by the pick")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![
+                ("faux-1".to_owned(), Some(json!("required"))),
+                ("faux-3".to_owned(), Some(json!("required"))),
+            ]
+        );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&picked));
     }
 }
 
