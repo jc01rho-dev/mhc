@@ -435,6 +435,7 @@ impl ExtensionContextActions for PolicyActions {
         ImageSettings {
             auto_resize: false,
             block_images: false,
+            max_historical_images: None,
         }
     }
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {
@@ -2623,6 +2624,12 @@ async fn live_warm_claim_rejects_model_and_prefix_supersession() {
         system_prompt: None,
         tools: Vec::new(),
         origin: Some("speculative".into()),
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let mut job = Some(track_speculative_job(
         1,
@@ -3258,6 +3265,12 @@ async fn context_summary_request_carries_the_session_cwd() {
         system_prompt: None,
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let registry = Arc::new(CwdCaptureRegistry {
         model,
@@ -3313,6 +3326,12 @@ async fn context_summary_request_forwards_the_session_id_for_opencode() {
         system_prompt: None,
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let registry = Arc::new(CwdCaptureRegistry {
         model,
@@ -3533,6 +3552,12 @@ async fn builtin_spent_account_without_usable_model_reports_the_account_limit_wi
         system_prompt: None,
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let mut summary = Box::pin(
         maho_ext_compaction::speculative::run_extension_compaction_for_context(

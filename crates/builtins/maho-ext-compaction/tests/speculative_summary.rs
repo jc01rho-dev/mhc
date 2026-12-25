@@ -202,6 +202,12 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
         system_prompt: Some("agent prompt".into()),
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let runner: SummaryStreamRunner = std::sync::Arc::new(|model, context, options| {
         assert_eq!(model.provider, "extension-provider");
@@ -248,6 +254,8 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
             stream_runner: Some(&runner),
             cwd: Some("/work/session".into()),
             session_id: Some("session-3406".into()),
+            without_images: false,
+            on_images_sent: None,
         },
         &|_| {},
     )
@@ -282,6 +290,12 @@ async fn summary_request_drops_conversation_bound_thinking_blocks() {
         system_prompt: Some("agent prompt".into()),
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let mut assistant = maho_ai::utils::lazy::setup_error_message(&model, "");
     assistant.stop_reason = maho_ai::types::StopReason::Stop;
@@ -338,6 +352,8 @@ async fn summary_request_drops_conversation_bound_thinking_blocks() {
             stream_runner: Some(&runner),
             cwd: None,
             session_id: None,
+            without_images: false,
+            on_images_sent: None,
         },
         &|_| {},
     )
@@ -372,6 +388,12 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
         system_prompt: None,
         tools: Vec::new(),
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let runner: SummaryStreamRunner = std::sync::Arc::new(|model, _, _| {
         let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
@@ -477,6 +499,12 @@ async fn blocking_generation_retries_transient_failure_but_warm_generation_does_
         system_prompt: None,
         tools: Vec::new(),
         origin: Some("blocking".into()),
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
@@ -564,6 +592,12 @@ async fn overflow_budget_stops_paid_requests_before_total_duration_expires() {
         system_prompt: None,
         tools: Vec::new(),
         origin: Some("core-route".into()),
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
@@ -631,6 +665,12 @@ async fn overflow_attempt_cap_stops_paid_requests_with_time_remaining() {
         system_prompt: None,
         tools: Vec::new(),
         origin: Some("core-route".into()),
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     };
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&inputs);
@@ -769,6 +809,12 @@ fn summary_snapshot(
         system_prompt: None,
         tools,
         origin: None,
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
     }
 }
 
@@ -1170,4 +1216,223 @@ fn summary_replay_tools_collects_assistant_tool_calls_even_without_tool_result_n
         .expect("anthropic replay tools");
     let names: Vec<&str> = replay.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(names, vec!["read"]);
+}
+
+#[tokio::test]
+async fn a_refused_request_with_images_retries_without_them() {
+    use maho_core::compaction::{
+        compaction::prepare_compaction, settings::default_compaction_settings,
+    };
+    use std::sync::{Arc, Mutex};
+    let model: Model = serde_json::from_value(json!({"id":"m","name":"m","provider":"faux","api":"faux","baseUrl":"","reasoning":false,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":100000,"maxTokens":1000})).expect("image model");
+    let entries = [
+        json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"text","text":"old ".repeat(2000)}],"timestamp":0}}),
+        json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"next","timestamp":0}}),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    let snapshot = maho_ext_compaction::speculative::SpeculativeCompactionSnapshot {
+        generation: 1,
+        expected_revision: 1,
+        model,
+        context_window: 100000,
+        preparation: prepare_compaction(&entries, &settings, true, false).expect("preparation"),
+        branch_entries: entries.to_vec(),
+        prompt_variant: maho_ext_compaction::prompts::PromptVariant::Default,
+        custom_instructions: None,
+        system_prompt: None,
+        tools: Vec::new(),
+        origin: Some("core-route".into()),
+        without_images: false,
+        image_settings: maho_ext_api::ImageSettings {
+            auto_resize: true,
+            block_images: false,
+            max_historical_images: None,
+        },
+    };
+    let sent_images = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&sent_images);
+    let runner: SummaryStreamRunner = Arc::new(move |model, context, _| {
+        let has_image = context.messages.iter().any(|message| match message {
+            maho_ai::types::Message::User(user) => match &user.content {
+                maho_ai::types::UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .any(|block| matches!(block, maho_ai::types::ContentBlock::Image(_))),
+                maho_ai::types::UserContent::Text(_) => false,
+            },
+            maho_ai::types::Message::ToolResult(result) => result
+                .content
+                .iter()
+                .any(|block| matches!(block, maho_ai::types::ContentBlock::Image(_))),
+            _ => false,
+        });
+        let first = {
+            let mut observed = observed.lock().expect("observed");
+            let first = observed.is_empty();
+            observed.push(has_image);
+            first
+        };
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        if first {
+            stream.push(maho_ai::types::AssistantMessageEvent::Error {
+                reason: maho_ai::types::ErrorReason::Error,
+                error: maho_ai::utils::lazy::setup_error_message(
+                    model,
+                    "maximum context length exceeded",
+                ),
+            });
+        } else {
+            let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
+            response.stop_reason = maho_ai::types::StopReason::Stop;
+            response.error_message = None;
+            response.content = vec![maho_ai::types::ContentBlock::Text(
+                maho_ai::types::TextContent {
+                    text: "summary".into(),
+                    ..Default::default()
+                },
+            )];
+            stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: response,
+            });
+        }
+        stream
+    });
+    let result = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        Some("faux".into()),
+        false,
+        false,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    // senpi#9482: pictures go first, and the text stays whole.
+    assert_eq!(
+        *sent_images.lock().expect("observed"),
+        vec![true, false],
+        "the retried request carries no image"
+    );
+}
+
+/// senpi#9482: the extension's summary request follows the turn's image settings, with no image exempt from
+/// the byte budget.
+#[tokio::test]
+async fn summary_request_follows_the_turns_image_settings_and_budget() {
+    use maho_core::compaction::{
+        compaction::prepare_compaction, settings::default_compaction_settings,
+    };
+    let model: Model = serde_json::from_value(json!({"id":"m","name":"m","provider":"extension-provider","api":"extension-api","baseUrl":"https://example.com","reasoning":false,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap();
+    let entries = [
+        json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"old ".repeat(500),"timestamp":0}}),
+        json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"continue task","timestamp":0}}),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    let preparation = prepare_compaction(&entries, &settings, true, false).unwrap();
+    let mut assistant = maho_ai::utils::lazy::setup_error_message(&model, "");
+    assistant.stop_reason = maho_ai::types::StopReason::Stop;
+    assistant.error_message = None;
+    assistant.content = serde_json::from_value(json!([{"type":"text","text":"seen"}])).unwrap();
+    let picture = |data: String| json!({"role":"user","content":[{"type":"image","data":data,"mimeType":"image/png"}],"timestamp":0});
+    let small = || picture("AAAA".into());
+    let history = vec![
+        small(),
+        small(),
+        small(),
+        serde_json::to_value(&assistant).unwrap(),
+        small(),
+    ];
+    let oversized = vec![picture(
+        "A".repeat(maho_core::messages::TRANSPORT_IMAGE_BUDGET_BYTES + 1),
+    )];
+    for (block_images, max_historical_images, messages, expected) in [
+        (false, None, history.clone(), 4),
+        (true, None, history.clone(), 0),
+        (false, Some(1), history, 2),
+        (false, None, oversized, 0),
+    ] {
+        let snapshot = maho_ext_compaction::speculative::SpeculativeCompactionSnapshot {
+            generation: 1,
+            expected_revision: 1,
+            model: model.clone(),
+            context_window: 10000,
+            preparation: preparation.clone(),
+            branch_entries: entries.to_vec(),
+            prompt_variant: maho_ext_compaction::prompts::PromptVariant::Default,
+            custom_instructions: None,
+            system_prompt: Some("agent prompt".into()),
+            tools: Vec::new(),
+            origin: None,
+            without_images: false,
+            image_settings: maho_ext_api::ImageSettings {
+                auto_resize: true,
+                block_images,
+                max_historical_images,
+            },
+        };
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let observed = std::sync::Arc::clone(&sent);
+        let runner: SummaryStreamRunner = std::sync::Arc::new(move |model, context, _| {
+            let images = context
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    maho_ai::types::Message::User(user) => match &user.content {
+                        maho_ai::types::UserContent::Blocks(blocks) => Some(blocks),
+                        maho_ai::types::UserContent::Text(_) => None,
+                    },
+                    _ => None,
+                })
+                .flatten()
+                .filter(|block| matches!(block, maho_ai::types::ContentBlock::Image(_)))
+                .count();
+            observed.store(images, std::sync::atomic::Ordering::SeqCst);
+            let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+            let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
+            response.stop_reason = maho_ai::types::StopReason::Stop;
+            response.error_message = None;
+            response.content =
+                serde_json::from_value(json!([{"type":"text","text":"summary"}])).unwrap();
+            stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: response,
+            });
+            stream
+        });
+        let prompt = maho_ext_compaction::prompts::CompactionPrompt {
+            system: "summary prompt",
+            user: "summarize".into(),
+        };
+        generate_summary_message(
+            SummaryRequestOptions {
+                snapshot: &snapshot,
+                messages: &messages,
+                prompt: &prompt,
+                api_key: Some("faux".into()),
+                headers: None,
+                extra_body: None,
+                signal: None,
+                max_duration: std::time::Duration::from_secs(5),
+                omit_reasoning_options: false,
+                stream_runner: Some(&runner),
+                cwd: None,
+                session_id: None,
+                without_images: false,
+                on_images_sent: None,
+            },
+            &|_| {},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            expected,
+            "block_images={block_images} max_historical_images={max_historical_images:?}"
+        );
+    }
 }
