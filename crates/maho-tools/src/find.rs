@@ -55,7 +55,7 @@ pub(crate) fn fd_result_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The fd arguments matching `pattern`: a pattern without a separator uses fd's basename `--glob`; one with a
-/// separator matches the whole path (and on Windows uses [`maho_machine_ops::windows_path_args`]).
+/// separator matches the whole path (and on Windows uses `maho_machine_ops::windows_path_args`).
 pub(crate) fn fd_pattern_args(
     pattern: &str,
 ) -> Result<Vec<String>, maho_machine_ops::MachineOpError> {

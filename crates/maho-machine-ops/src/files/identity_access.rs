@@ -1135,7 +1135,7 @@ mod tests {
         std::fs::create_dir_all(&state).expect("create state");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
-        let _restore = RestoreMode(locked.clone());
+        let _restore = RestoreMode(locked);
         if std::fs::metadata(&state).is_ok() {
             return;
         }
