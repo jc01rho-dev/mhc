@@ -28,6 +28,8 @@ const MAX_WALK_RESULTS: usize = 100;
 const RECURSIVE_WALK_LIMIT_MS: u64 = 800;
 // fd starts one thread per core; they contend in the kernel and double the CPU cost of a large tree.
 const RECURSIVE_WALK_THREADS: usize = 3;
+// A killed fd closes its output at once; only a process that inherited it can hold the read longer.
+const KILLED_WALK_READ_LIMIT: Duration = Duration::from_secs(5);
 // fd does not walk in depth order, so a cut walk can miss a shallow file. This depth is read first.
 const SHALLOW_WALK_DEPTH: usize = 4;
 const WALK_REUSE_MS: u64 = 10_000;
@@ -632,7 +634,7 @@ fn walk_directory_with_fd(
         })
     });
 
-    let deadline = limits
+    let mut deadline = limits
         .time_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut timed_out = false;
@@ -657,8 +659,14 @@ fn walk_directory_with_fd(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        if timed_out {
+                            break;
+                        }
+                        // Only stop fd here: the read ends once everything it already wrote has
+                        // arrived. An abort still ends this wait, since its result is discarded.
                         timed_out = true;
-                        break;
+                        kill_walk_child(signal, child_id);
+                        deadline = Some(Instant::now() + KILLED_WALK_READ_LIMIT);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -672,15 +680,8 @@ fn walk_directory_with_fd(
         }
     }
     aborted = aborted || signal.is_aborted();
-    let has_reader = reader.is_some();
-    if timed_out || aborted {
+    if aborted {
         kill_walk_child(signal, child_id);
-        if has_reader
-            && read_result.is_none()
-            && let Ok(result) = receiver.recv_timeout(Duration::from_secs(5))
-        {
-            read_result = Some(result);
-        }
     }
     if let Some(reader) = reader
         && read_result.is_some()

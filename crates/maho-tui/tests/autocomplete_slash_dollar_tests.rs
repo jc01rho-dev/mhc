@@ -1382,6 +1382,80 @@ fn recursive_at_walk_leaves_no_fd_behind_when_the_request_is_aborted() {
     assert!(pid_is_gone(pid), "the aborted walk child was killed");
 }
 
+/// A process that inherited fd's stdout keeps the walk's output open after fd itself is killed. An
+/// aborted request lists nothing, so its worker answers without waiting for that output to end,
+/// also when the abort arrives after the walk's own time limit has stopped fd.
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_answers_an_abort_while_another_process_holds_its_output_open() {
+    for abort_after_time_limit in [false, true] {
+        let root = temp_dir();
+        let base = root.path().join("cwd");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let call_log = root.path().join("calls");
+        let events = root.path().join("events");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&events)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        // The FIFO carries the pid of the process that holds the output, and ends when fd is killed.
+        let walk = format!(
+            "exec 3> '{fifo}'\nsleep 30 3>&- &\necho $! >&3\nexec sleep 30",
+            fifo = events.display()
+        );
+        let fd = fake_fd(root.path(), &call_log, &walk, "");
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+
+        let (holder_sender, holder_receiver) = std::sync::mpsc::channel();
+        let (killed_sender, killed_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Read};
+            let fifo = std::fs::File::open(&events).expect("open the event fifo");
+            let mut fifo = std::io::BufReader::new(fifo);
+            let mut holder = String::new();
+            fifo.read_line(&mut holder).expect("read the holder pid");
+            let _ = holder_sender.send(holder.trim().parse::<u32>().expect("pid number"));
+            let mut rest = Vec::new();
+            fifo.read_to_end(&mut rest)
+                .expect("read the event fifo to its end");
+            let _ = killed_sender.send(());
+        });
+
+        let signal = AutocompleteSignal::new();
+        let SuggestionRequest::Pending(receiver) =
+            provider.request_suggestions(&["@alp".to_string()], 0, 4, false, &signal)
+        else {
+            panic!("the @ file search must run on a worker thread");
+        };
+        let holder = holder_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk started");
+        if abort_after_time_limit {
+            killed_receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the time limit stopped fd");
+        }
+        signal.abort();
+        // Shorter than the five seconds a walk cut by its time limit may wait for that output.
+        let answer = receiver.recv_timeout(std::time::Duration::from_secs(4));
+        let held_open = !pid_is_gone(holder);
+        let _ = std::process::Command::new("kill")
+            .arg(holder.to_string())
+            .status();
+
+        let answer = answer.expect("the aborted walk answers at once");
+        assert!(answer.is_none(), "an aborted walk yields no suggestions");
+        assert!(
+            held_open,
+            "the output was still open when the walk answered"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn recursive_at_walk_narrows_a_complete_walk_in_memory_while_the_query_grows() {

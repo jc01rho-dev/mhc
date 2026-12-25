@@ -133,6 +133,45 @@ fn deferred_frame_is_taken_before_stop() {
     assert!(!base.take_deferred_render_for_stop(31));
 }
 
+/// The writer thread empties its queue on its own, so the terminal can be clear again by the time
+/// the stop asks. The frame that waited for it is still owed (senpi `cancelWriteDrainWait`).
+#[test]
+fn deferred_frame_is_still_owed_when_the_terminal_drained_before_the_stop() {
+    let mut base = TuiBase::new();
+    let mut terminal = BackpressureTerminal::default();
+    render_initial(&mut base, &mut terminal);
+
+    terminal.backpressured = true;
+    base.request_render(true, 20);
+    assert!(!base.take_due_render_for_terminal(20, &terminal));
+    terminal.backpressured = false;
+
+    assert!(base.take_deferred_render_for_stop(21));
+}
+
+/// senpi drops a frame that is only throttled when it stops; just the one backpressure held back
+/// goes out.
+#[test]
+fn a_throttled_frame_is_not_painted_at_the_stop() {
+    let mut base = TuiBase::new();
+    let mut terminal = BackpressureTerminal::default();
+    render_initial(&mut base, &mut terminal);
+
+    base.request_render(false, 1);
+    assert!(!base.take_due_render_for_terminal(1, &terminal));
+    assert!(base.render_requested());
+    assert!(!base.take_deferred_render_for_stop(1));
+
+    // A frame that waited once and was painted after the drain leaves nothing owed either.
+    terminal.backpressured = true;
+    assert!(!base.take_due_render_for_terminal(20, &terminal));
+    terminal.backpressured = false;
+    assert!(base.take_due_render_for_terminal(20, &terminal));
+    base.request_render(false, 21);
+    assert!(base.render_requested());
+    assert!(!base.take_deferred_render_for_stop(21));
+}
+
 #[test]
 fn terminal_wait_for_last_write_delegates_to_io_with_timeout() {
     struct WaitIo {

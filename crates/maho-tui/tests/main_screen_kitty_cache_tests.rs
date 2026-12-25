@@ -67,22 +67,22 @@ impl Component for Lines {
     }
 }
 
-fn kitty_line(image_id: u32, columns: u32, rows: u32, data: &str) -> String {
+fn kitty_line(image_id: u32, virtual_placement: bool) -> String {
     register_kitty_image_metadata(KittyImageMetadata {
         image_id,
-        columns,
-        rows,
+        columns: 2,
+        rows: 1,
         width_px: 100,
         height_px: 100,
     });
     encode_kitty(
-        data,
+        "AAAA",
         &KittyEncodeOptions {
-            columns: Some(columns),
-            rows: Some(rows),
+            columns: Some(2),
+            rows: Some(1),
             image_id: Some(image_id),
             move_cursor: false,
-            virtual_placement: false,
+            virtual_placement,
         },
     )
 }
@@ -100,7 +100,7 @@ fn initial_lines(image: String) -> Vec<String> {
 /// the rows above the viewport alone.
 fn grow_above_viewport(lines: &RefCell<Vec<String>>) {
     let mut current = lines.borrow_mut();
-    current[0] = "top2".to_string();
+    current[0].push('2');
     current.insert(2, "inserted".to_string());
 }
 
@@ -112,7 +112,7 @@ fn scrollback_replay_reuses_uploaded_kitty_images_and_recovers_after_enoent() {
             ..Default::default()
         },
         || {
-            let image = kitty_line(500, 2, 1, "AAAA");
+            let image = kitty_line(500, false);
             let lines = Rc::new(RefCell::new(initial_lines(image)));
             let mut base = maho_tui::tui::TuiBase::new();
             base.set_mux_detector(Box::new(|| false));
@@ -165,6 +165,88 @@ fn scrollback_replay_reuses_uploaded_kitty_images_and_recovers_after_enoent() {
     );
 }
 
+/// As in senpi, only a full render and the replay itself record uploads, so an image a differential
+/// frame painted is sent once more by its first replay and reused by every later one.
+#[test]
+fn an_image_added_by_a_differential_frame_is_reused_from_its_second_replay_on() {
+    with_capabilities(
+        TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            ..Default::default()
+        },
+        || {
+            let lines = Rc::new(RefCell::new(initial_lines("no image yet".to_string())));
+            let mut base = maho_tui::tui::TuiBase::new();
+            base.set_mux_detector(Box::new(|| false));
+            base.add_child(Rc::new(RefCell::new(Lines(Rc::clone(&lines)))));
+            base.prepare_start();
+            let mut terminal = RecordingTerminal::new(40, 6);
+            base.do_render(&mut terminal);
+            terminal.out.clear();
+
+            lines.borrow_mut().push(kitty_line(700, false));
+            base.do_render(&mut terminal);
+            assert_eq!(base.full_redraws(), 1, "the image arrives by a diff");
+            assert!(terminal.out.contains("\x1b_Ga=T"), "{:?}", terminal.out);
+            terminal.out.clear();
+
+            grow_above_viewport(&lines);
+            base.do_render(&mut terminal);
+            let first_replay = std::mem::take(&mut terminal.out);
+            assert!(
+                first_replay.contains("\x1b_Ga=d,d=I,i=700,q=2\x1b\\"),
+                "{first_replay:?}"
+            );
+            assert!(first_replay.contains("\x1b_Ga=T"), "{first_replay:?}");
+
+            grow_above_viewport(&lines);
+            base.do_render(&mut terminal);
+            let second_replay = std::mem::take(&mut terminal.out);
+            assert!(
+                second_replay.contains("\x1b_Ga=d,d=i,i=700,q=2\x1b\\"),
+                "{second_replay:?}"
+            );
+            assert!(
+                second_replay.contains("\x1b_Ga=p,q=1,"),
+                "{second_replay:?}"
+            );
+            assert!(!second_replay.contains("\x1b_Ga=T"), "{second_replay:?}");
+            assert_eq!(base.full_redraws(), 1, "both replays kept the frame");
+        },
+    );
+}
+
+/// A virtual placement is only shown through its placeholder cells. The replay sends it again as it
+/// is; an `a=p` in its place would put a second, visible image at the cursor.
+#[test]
+fn scrollback_replay_never_turns_a_virtual_placement_into_a_reused_one() {
+    with_capabilities(
+        TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            ..Default::default()
+        },
+        || {
+            let image = kitty_line(800, true);
+            assert!(image.contains("U=1"), "{image:?}");
+            let lines = Rc::new(RefCell::new(initial_lines(image.clone())));
+            let mut base = maho_tui::tui::TuiBase::new();
+            base.set_mux_detector(Box::new(|| false));
+            base.add_child(Rc::new(RefCell::new(Lines(Rc::clone(&lines)))));
+            base.prepare_start();
+            let mut terminal = RecordingTerminal::new(40, 6);
+            base.do_render(&mut terminal);
+
+            for _ in 0..2 {
+                terminal.out.clear();
+                grow_above_viewport(&lines);
+                base.do_render(&mut terminal);
+                assert!(terminal.out.contains(&image), "{:?}", terminal.out);
+                assert!(!terminal.out.contains("\x1b_Ga=p"), "{:?}", terminal.out);
+            }
+        },
+    );
+}
+
 #[test]
 fn scrollback_replay_retransmits_without_reuse_in_tmux_passthrough() {
     with_capabilities(
@@ -174,7 +256,7 @@ fn scrollback_replay_retransmits_without_reuse_in_tmux_passthrough() {
             ..Default::default()
         },
         || {
-            let image = kitty_line(600, 2, 1, "AAAA");
+            let image = kitty_line(600, false);
             let lines = Rc::new(RefCell::new(initial_lines(image)));
             let mut base = maho_tui::tui::TuiBase::new();
             base.set_mux_detector(Box::new(|| false));

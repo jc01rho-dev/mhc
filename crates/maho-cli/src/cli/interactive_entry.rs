@@ -995,26 +995,15 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
-    // senpi#9405: a frame deferred while the terminal was backpressured still goes out before the
-    // stop sequences. Its write only queues behind the pending bytes, so `stop` cannot wedge.
-    if !fullscreen && terminal.is_write_backpressured() && screen.base().render_requested() {
-        let now = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if screen.base_mut().take_deferred_render_for_stop(now) {
-            screen.do_render(&mut terminal);
-        }
-    }
-    // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse
-    // leases, disable color-scheme notifications, hand terminal modes back, park the cursor below
-    // the last frame, show it.
+    // senpi `stopInteractiveTui`: release mouse leases, then `ui.stop({ preserveScreen: fullscreen })`.
     mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-    screen.base_mut().begin_stop(&mut terminal);
-    screen.before_terminal_stop(&mut terminal, mouse_enabled);
-    screen
-        .base_mut()
-        .finish_stop_output(&mut terminal, fullscreen);
-    let stopped = terminal.stop().map_err(|error| error.to_string());
-    screen.after_terminal_stop(&mut terminal, fullscreen);
-    screen.base_mut().reset_for_stop();
+    let (stopped, last_write_ok) = stop_terminal_for_exit(
+        &mut screen,
+        &mut terminal,
+        mouse_enabled,
+        fullscreen,
+        u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
     if startup_benchmark {
         // senpi: `interactiveMode.stop(); stopThemeWatcher(); printTimings(); process.exit(0)`.
         maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
@@ -1028,9 +1017,6 @@ pub async fn run(
         result.and(stopped)?;
         std::process::exit(1);
     }
-    // senpi#9545: the cursor/paste reset sequences must reach the terminal before the process
-    // exits, yet an unread terminal must not hold the exit up.
-    let last_write_ok = terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
     // A terminal nobody reads gets no further line (senpi#9545).
     let resume_command = if last_write_ok {
@@ -1058,6 +1044,35 @@ pub async fn run(
 const WRITE_BACKPRESSURE_POLL_MS: u64 = 10;
 /// How long an exit waits for the terminal to take the last output (senpi's `LAST_WRITE_WAIT_MS`).
 const LAST_WRITE_WAIT_MS: u64 = 1_000;
+
+/// senpi `TuiBase.stop({ preserveScreen: fullscreen })`, then `waitForLastWrite`: paint the frame
+/// write backpressure held back (senpi#9405), disable color-scheme notifications, hand terminal
+/// modes back, park the cursor below the last frame and show it.
+///
+/// A process exit drops what the terminal has not taken yet, those sequences included
+/// (senpi#9545), so the wait is part of the stop: every way out of [`run`] comes after it. A
+/// terminal nobody reads holds the exit up for [`LAST_WRITE_WAIT_MS`] at most.
+///
+/// Returns what `Terminal::stop` returned and whether the terminal took the last write.
+fn stop_terminal_for_exit(
+    screen: &mut maho_interactive::tui_renderer::InteractiveTui,
+    terminal: &mut dyn Terminal,
+    mouse_enabled: bool,
+    fullscreen: bool,
+    now_ms: u64,
+) -> (Result<(), String>, bool) {
+    if !fullscreen && screen.base_mut().take_deferred_render_for_stop(now_ms) {
+        screen.do_render(terminal);
+    }
+    screen.base_mut().begin_stop(terminal);
+    screen.before_terminal_stop(terminal, mouse_enabled);
+    screen.base_mut().finish_stop_output(terminal, fullscreen);
+    let stopped = terminal.stop().map_err(|error| error.to_string());
+    screen.after_terminal_stop(terminal, fullscreen);
+    screen.base_mut().reset_for_stop();
+    let last_write_ok = terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
+    (stopped, last_write_ok)
+}
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
 enum StartupNotice {
@@ -1717,6 +1732,132 @@ mod tests {
         let mut released = Some(reporter);
         clear_resume_record_on_exit(false, &mut released);
         assert!(!released.as_ref().expect("reporter").is_reporting());
+    }
+
+    /// What an exit sends to the terminal, in order, with its stop and its last wait.
+    #[derive(Default)]
+    struct ExitTerminal {
+        log: String,
+        backpressured: bool,
+    }
+
+    impl Terminal for ExitTerminal {
+        fn start(
+            &mut self,
+            _on_input: maho_tui::terminal::InputHandler,
+            _on_resize: maho_tui::terminal::ResizeHandler,
+        ) {
+        }
+        fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+            self.log.push_str("<stop>");
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, data: &str) {
+            self.log.push_str(data);
+        }
+        fn columns(&self) -> u16 {
+            40
+        }
+        fn rows(&self) -> u16 {
+            10
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {
+            self.log.push_str("<show cursor>");
+        }
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+        fn is_write_backpressured(&self) -> bool {
+            self.backpressured
+        }
+        fn wait_for_last_write(&mut self, _timeout_ms: u64) -> bool {
+            self.log.push_str("<wait>");
+            true
+        }
+    }
+
+    fn started_screen(
+        mut screen: maho_interactive::tui_renderer::InteractiveTui,
+        lines: &Rc<RefCell<Vec<String>>>,
+        terminal: &mut ExitTerminal,
+    ) -> maho_interactive::tui_renderer::InteractiveTui {
+        screen.set_render_root(Rc::new(RefCell::new(LinesBuffer(Rc::clone(lines)))));
+        screen.base_mut().prepare_start();
+        screen.before_terminal_start(terminal, true, false);
+        screen.base_mut().after_terminal_start(terminal);
+        screen.do_render(terminal);
+        terminal.log.clear();
+        screen
+    }
+
+    /// senpi#9545: an exit drops what the terminal has not taken yet. The wait therefore follows the
+    /// very last restore sequence, and the fullscreen renderer writes its own after the stop.
+    #[test]
+    fn an_exit_waits_for_the_terminal_after_the_last_restore_sequence() {
+        use maho_interactive::tui_renderer::InteractiveTui;
+        for (screen, fullscreen) in [
+            (InteractiveTui::Regular(Box::default()), false),
+            (
+                InteractiveTui::Fullscreen(Box::new(maho_tui::tui_alt_screen::TuiAltScreen::new())),
+                true,
+            ),
+        ] {
+            let lines = Rc::new(RefCell::new(vec!["frame".to_owned()]));
+            let mut terminal = ExitTerminal::default();
+            let mut screen = started_screen(screen, &lines, &mut terminal);
+
+            let (stopped, last_write_ok) =
+                stop_terminal_for_exit(&mut screen, &mut terminal, true, fullscreen, 0);
+
+            assert_eq!(stopped, Ok(()));
+            assert!(last_write_ok);
+            let log = &terminal.log;
+            let (output, after_stop) = log.split_once("<stop>").expect("the terminal stopped");
+            assert!(output.contains("<show cursor>"), "{log:?}");
+            assert_eq!(after_stop.contains("\x1b[?1049l"), fullscreen, "{log:?}");
+            assert!(after_stop.ends_with("<wait>"), "{log:?}");
+            assert_eq!(log.matches("<wait>").count(), 1, "{log:?}");
+        }
+    }
+
+    /// senpi#9405: the writer thread can drain the terminal between the loop's last look and the
+    /// stop. The frame that waited for it still goes out, ahead of the stop sequences.
+    #[test]
+    fn a_frame_held_back_by_backpressure_survives_a_drain_right_before_the_stop() {
+        let lines = Rc::new(RefCell::new(vec!["first frame".to_owned()]));
+        let mut terminal = ExitTerminal::default();
+        let mut screen = started_screen(
+            maho_interactive::tui_renderer::InteractiveTui::Regular(Box::default()),
+            &lines,
+            &mut terminal,
+        );
+
+        *lines.borrow_mut() = vec!["held frame".to_owned()];
+        screen.base_mut().request_render(false, 100);
+        terminal.backpressured = true;
+        assert!(
+            !screen
+                .base_mut()
+                .take_due_render_for_terminal(100, &terminal)
+        );
+        terminal.backpressured = false;
+        let (stopped, _) = stop_terminal_for_exit(&mut screen, &mut terminal, true, false, 101);
+
+        assert_eq!(stopped, Ok(()));
+        let log = &terminal.log;
+        let frame = log.find("held frame").expect("the held frame is painted");
+        assert!(
+            log.find("<show cursor>").is_some_and(|stop| frame < stop),
+            "{log:?}"
+        );
     }
 
     #[test]

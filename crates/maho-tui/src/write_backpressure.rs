@@ -20,6 +20,7 @@ pub fn write_terminal_sequence(data: &str) {
 mod imp {
     use std::collections::VecDeque;
     use std::fs::File;
+    use std::io::IsTerminal;
     use std::os::fd::AsFd;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
@@ -136,6 +137,10 @@ mod imp {
 
     /// The terminal's own path: `/proc/self/fd/1` on Linux, `/dev/ttysNNN` on macOS.
     fn private_stdout_tty() -> Option<File> {
+        // senpi `enableNonBlocking` asks `isTTY` first: `/dev/null` is a character device too.
+        if !std::io::stdout().is_terminal() {
+            return None;
+        }
         let metadata = std::fs::metadata("/dev/stdout").ok()?;
         if !metadata.file_type().is_char_device() {
             return None;
@@ -149,6 +154,10 @@ mod imp {
             return None;
         };
         if !path.starts_with("/dev/") {
+            return None;
+        }
+        // senpi `openVerifiedTtyFd`: a path that names another terminal is never opened.
+        if std::fs::metadata(&path).ok()?.rdev() != rdev {
             return None;
         }
         let flags = (OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32;
@@ -182,7 +191,9 @@ mod imp {
     pub fn write_process_stdout(data: &str) -> Option<bool> {
         let shared = shared()?;
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.failed {
+        // Once an exit gave up on the terminal its pump can still be inside a last write, and a
+        // terminal nobody reads gets nothing further (senpi#9545): the data is dropped.
+        if state.failed || state.abandoned {
             return Some(false);
         }
         if state.flushing {
@@ -232,7 +243,8 @@ mod imp {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if state.failed {
+            // Abandoned output was dropped, not drained.
+            if state.failed || state.abandoned {
                 return false;
             }
             if !state.backpressured {

@@ -209,7 +209,8 @@ mod tests {
     use super::*;
     use crate::terminal_capabilities::ImageProtocol;
     use crate::terminal_image::{
-        KittyImageMetadata, TerminalCapabilities, register_kitty_image_metadata, with_capabilities,
+        KittyEncodeOptions, KittyImageMetadata, TerminalCapabilities, encode_kitty,
+        register_kitty_image_metadata, with_capabilities,
     };
 
     fn placement_line(image_id: u32, generation_payload: &str) -> String {
@@ -236,6 +237,61 @@ mod tests {
         assert_eq!(kitty_error_image_id("\x1b_Gi=501;OK\x1b\\"), None);
         assert_eq!(kitty_error_image_id("\x1b_Gi=abc;ENOENT\x1b\\"), None);
         assert_eq!(kitty_error_image_id("plain"), None);
+    }
+
+    /// The checked `sequence` is the command `get_kitty_image_placement` rebuilds from the image's
+    /// controls, so it carries no payload and opens with `a=p,q=2,`; `encode_kitty` writes `U=1`
+    /// ahead of the image id that every placement has.
+    #[test]
+    fn a_virtual_placement_is_neither_recorded_nor_replaced() {
+        with_capabilities(
+            TerminalCapabilities {
+                images: Some(ImageProtocol::Kitty),
+                ..Default::default()
+            },
+            || {
+                let image = |image_id: u32, virtual_placement: bool| {
+                    register_kitty_image_metadata(KittyImageMetadata {
+                        image_id,
+                        columns: 2,
+                        rows: 1,
+                        width_px: 10,
+                        height_px: 10,
+                    });
+                    encode_kitty(
+                        "AAAA",
+                        &KittyEncodeOptions {
+                            columns: Some(2),
+                            rows: Some(1),
+                            image_id: Some(image_id),
+                            move_cursor: true,
+                            virtual_placement,
+                        },
+                    )
+                };
+                let frame = [image(511, true), image(512, false)];
+                let sequence = |line: &str| {
+                    get_kitty_image_placement(line)
+                        .expect("registered image")
+                        .sequence
+                };
+                assert_eq!(sequence(&frame[0]), "\x1b_Ga=p,q=2,U=1,c=2,r=1,i=511\x1b\\");
+                assert!(is_virtual_placement(&sequence(&frame[0])));
+                assert!(!is_virtual_placement(&sequence(&frame[1])));
+
+                let mut cache = MainScreenKittyCache::default();
+                cache.note_lines(&frame);
+                assert!(!cache.uploaded.contains_key(&511));
+                assert!(cache.uploaded.contains_key(&512));
+                let plan = cache.prepare_scrollback_replay(
+                    &frame,
+                    &[511, 512].into_iter().collect(),
+                    true,
+                );
+                assert_eq!(plan.lines[0], frame[0]);
+                assert!(plan.lines[1].contains("\x1b_Ga=p,q=1,"));
+            },
+        );
     }
 
     #[test]

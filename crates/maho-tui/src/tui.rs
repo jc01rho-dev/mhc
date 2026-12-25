@@ -1047,6 +1047,10 @@ pub struct TuiBaseState {
     last_render_at_ms: u64,
     min_render_interval_ms: u64,
     input_render_pending: bool,
+    /// senpi `cancelWriteDrainWait !== undefined` (senpi#9405): write backpressure held the
+    /// requested frame back. It belongs to the frame, so it stays set when the terminal drains
+    /// before anything looks again.
+    render_awaits_write_drain: bool,
     pub cursor_row: usize,
     pub hardware_cursor_row: usize,
     show_hardware_cursor: bool,
@@ -1113,6 +1117,16 @@ pub enum ScrollbackStale {
     None,
     Live,
     Settled,
+}
+
+/// Where a viewport repaint starts (senpi `renderMuxViewportRepaint`'s `home`).
+#[derive(Clone, Copy)]
+enum RepaintHome {
+    /// Relative to the row the last frame left the cursor on.
+    Relative,
+    /// The top of the screen: a pane that re-wrapped its rows for a new width moved the cursor off
+    /// the row the last frame left it on.
+    Absolute,
 }
 
 #[derive(Clone)]
@@ -1409,6 +1423,7 @@ impl Default for TuiBaseState {
             last_render_at_ms: 0,
             min_render_interval_ms: 16,
             input_render_pending: false,
+            render_awaits_write_drain: false,
             cursor_row: 0,
             hardware_cursor_row: 0,
             show_hardware_cursor: crate::process_env::var("PI_HARDWARE_CURSOR").as_deref()
@@ -1956,6 +1971,7 @@ impl TuiBase {
         state.stopped = false;
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
         state.last_cursor_visibility = None;
         state.hardware_cursor_col = None;
     }
@@ -2117,6 +2133,7 @@ impl TuiBase {
             state.held_stable_rows.clear();
             state.render_requested = false;
             state.input_render_pending = false;
+            state.render_awaits_write_drain = false;
             state.render_due_at_ms = None;
         }
         // Clears the probe timer without resolving the latch.
@@ -3067,6 +3084,7 @@ impl TuiBase {
         let mut state = self.state.borrow_mut();
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
         state.render_due_at_ms = None;
         state.last_render_at_ms = now_ms;
         true
@@ -3082,23 +3100,26 @@ impl TuiBase {
     /// the next call after the drain paints only the latest frame.
     pub fn take_due_render_for_terminal(&mut self, now_ms: u64, terminal: &dyn Terminal) -> bool {
         if terminal.is_write_backpressured() {
+            let mut state = self.state.borrow_mut();
+            state.render_awaits_write_drain = state.render_requested;
             return false;
         }
         self.take_due_render(now_ms)
     }
 
-    /// senpi#9405: a frame deferred by backpressure still goes out before `stop()` tears the
-    /// screen down; the stop sequences then queue behind it.
+    /// senpi `stop()`'s `hadDeferredBackpressuredFrame` (senpi#9405): a frame backpressure held
+    /// back still goes out before the screen is torn down, whether or not the terminal has
+    /// drained since; the stop sequences then queue behind it. A frame that is only throttled is
+    /// dropped, as in senpi.
     pub fn take_deferred_render_for_stop(&mut self, now_ms: u64) -> bool {
-        if !self.state.borrow().render_requested {
-            return false;
+        {
+            let mut state = self.state.borrow_mut();
+            if !(state.render_requested && state.render_awaits_write_drain) {
+                return false;
+            }
+            state.render_due_at_ms = Some(now_ms);
         }
-        let mut state = self.state.borrow_mut();
-        state.render_requested = false;
-        state.input_render_pending = false;
-        state.render_due_at_ms = None;
-        state.last_render_at_ms = now_ms;
-        true
+        self.take_due_render(now_ms)
     }
 
     /// The current throttle interval (16ms unless [`TuiBase::set_max_render_fps`] changed it).
@@ -3171,6 +3192,7 @@ impl TuiBase {
         state.last_cursor_visibility = None;
         state.render_requested = false;
         state.input_render_pending = false;
+        state.render_awaits_write_drain = false;
     }
 
     /// While a reply streams, a frame that changes rows above the viewport would replay the whole
@@ -4127,10 +4149,18 @@ impl TuiBase {
             );
             // In a multiplexer (or native Windows Terminal, senpi#9402) only the re-wrapped viewport
             // is repainted: re-emitting every line scrolls a copy of the whole transcript into the
-            // pane's history on each width change (senpi#1704).
+            // pane's history on each width change (senpi#1704). The pane re-wrapped the screen
+            // itself, so the repaint homes there.
             if preserve_scrollback_on_resize && previous_width > 0 {
                 if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
-                    terminal, new_lines, raw_lines, cursor_pos, width, height, None,
+                    terminal,
+                    new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    None,
+                    RepaintHome::Absolute,
                 ) {
                     self.full_render(
                         terminal,
@@ -4169,7 +4199,14 @@ impl TuiBase {
             );
             if preserve_scrollback_on_resize {
                 if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
-                    terminal, new_lines, raw_lines, cursor_pos, width, height, None,
+                    terminal,
+                    new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    None,
+                    RepaintHome::Relative,
                 ) {
                     self.full_render(
                         terminal, new_lines, raw_lines, cursor_pos, width, height, true, false,
@@ -4380,6 +4417,7 @@ impl TuiBase {
                             width,
                             height,
                             Some(viewport_top),
+                            RepaintHome::Relative,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -4451,6 +4489,7 @@ impl TuiBase {
                             width,
                             height,
                             Some(viewport_top),
+                            RepaintHome::Relative,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -4972,6 +5011,7 @@ impl TuiBase {
         width: usize,
         height: usize,
         viewport_top: Option<usize>,
+        home: RepaintHome,
     ) -> Result<(), (Vec<String>, Vec<String>)> {
         let viewport_top = viewport_top.unwrap_or_else(|| new_lines.len().saturating_sub(height));
         let (previous_viewport_top, hardware_cursor_row) = {
@@ -4988,11 +5028,16 @@ impl TuiBase {
         };
 
         let mut buffer = FRAME_BEGIN.to_string();
-        let current_screen_row = hardware_cursor_row
-            .saturating_sub(previous_viewport_top)
-            .min(height.saturating_sub(1));
-        if current_screen_row > 0 {
-            buffer += &format!("\x1b[{current_screen_row}A");
+        match home {
+            RepaintHome::Absolute => buffer += "\x1b[H",
+            RepaintHome::Relative => {
+                let current_screen_row = hardware_cursor_row
+                    .saturating_sub(previous_viewport_top)
+                    .min(height.saturating_sub(1));
+                if current_screen_row > 0 {
+                    buffer += &format!("\x1b[{current_screen_row}A");
+                }
+            }
         }
 
         for row in 0..height {

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use maho_tui::terminal::{
     ProcessIo, ProcessTerminal, ProcessTerminalOptions, Terminal, TerminalError, TerminalIo,
 };
-use maho_tui::write_backpressure::write_terminal_sequence;
+use maho_tui::write_backpressure::{write_process_stdout, write_terminal_sequence};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
 const CHILD_ENV: &str = "MAHO_TUI_PTY_TEST_CHILD";
@@ -221,15 +222,38 @@ fn run_backpressure_child(mode: &str) {
         terminal.wait_for_last_write(200)
     };
     eprintln!("BACKPRESSURE_WAIT {}", waited);
-    if mode == "noread" {
+    if mode != "drain" {
+        if mode == "reread" {
+            await_writable_stdout();
+        }
         // What an exit may still write (resume line, resume record) must return as well.
         terminal.write("RESUME_LINE");
         write_terminal_sequence("RESUME_RECORD");
         eprintln!("BACKPRESSURE_LATE_WRITES_RETURNED");
+        // The dropped writes queued nothing and started no writer thread, and the output the wait
+        // gave up on never counts as drained.
+        let backpressured = terminal.is_write_backpressured();
+        let drained = terminal.wait_for_write_drain(5_000);
+        eprintln!("BACKPRESSURE_ABANDONED backpressured={backpressured} drained={drained}");
         // Leave as the product does. Returning would make libtest print its result to the full
         // terminal with a blocking write, which waits for a reader that never comes.
         std::process::exit(0);
     }
+}
+
+/// Returns once the terminal on stdout has room again.
+fn await_writable_stdout() {
+    let stdout = std::io::stdout();
+    let mut fds = [PollFd::new(&stdout, PollFlags::OUT)];
+    let timeout = Timespec {
+        tv_sec: 15,
+        tv_nsec: 0,
+    };
+    let ready = poll(&mut fds, Some(&timeout)).expect("poll stdout");
+    assert!(
+        ready > 0 && fds[0].revents().contains(PollFlags::OUT),
+        "the terminal never took output again"
+    );
 }
 
 fn open_pty_pair() -> (File, File) {
@@ -292,40 +316,44 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+/// Reads the terminal until its last writer is gone, then delivers everything that arrived.
+fn read_terminal(mut master: File) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = [0_u8; 16 * 1024];
+        let mut output = Vec::new();
+        // The master fails with EIO once the child has closed the slave.
+        while let Ok(read) = master.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            output.extend_from_slice(&buffer[..read]);
+        }
+        let _ = sender.send(output);
+    });
+    receiver
+}
+
 #[test]
 fn slow_reader_terminal_writes_do_not_block_and_wait_for_last_write_drains_after_stop() {
     if let Some(mode) = std::env::var_os(BACKPRESSURE_CHILD_ENV) {
         run_backpressure_child(&mode.to_string_lossy());
         return;
     }
-    let (mut child, mut master, stderr) = spawn_backpressure_child("drain");
+    let (mut child, master, stderr) = spawn_backpressure_child("drain");
     await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
     await_marker(&stderr, "BACKPRESSURE_STOPPED");
 
     // Start reading only after the terminal filled: the queued frame and stop sequences then drain.
-    let (done_sender, done_receiver) = mpsc::channel();
-    let drain = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buffer = [0_u8; 16 * 1024];
-        let mut output = Vec::new();
-        loop {
-            match master.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => output.extend_from_slice(&buffer[..read]),
-                Err(error) if error.raw_os_error() == Some(5) => break,
-                Err(_) => break,
-            }
-        }
-        let _ = done_sender.send(output);
-    });
+    let output = read_terminal(master);
     await_marker(&stderr, "BACKPRESSURE_WAIT true");
     // stderr closes when the child exits, which bounds the wait below.
     await_marker(&stderr, "BACKPRESSURE_STDERR_EOF");
     assert!(child.0.wait().expect("wait for PTY child").success());
-    let output = done_receiver
+    let output = output
         .recv_timeout(Duration::from_secs(15))
         .expect("PTY output after drain");
-    drain.join().expect("join PTY drain");
     assert!(
         contains_bytes(&output, b"FINAL_FRAME"),
         "deferred frame missing from terminal output"
@@ -353,6 +381,67 @@ fn exit_wait_for_last_write_returns_false_when_nobody_reads_the_terminal() {
     await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
     await_marker(&stderr, "BACKPRESSURE_WAIT false");
     await_marker(&stderr, "BACKPRESSURE_LATE_WRITES_RETURNED");
+    await_marker(
+        &stderr,
+        "BACKPRESSURE_ABANDONED backpressured=false drained=false",
+    );
     await_marker(&stderr, "BACKPRESSURE_STDERR_EOF");
     assert!(child.0.wait().expect("wait for PTY child").success());
+}
+
+/// The wait gave up while its writer thread could still be inside a write, so nothing written later
+/// may reach the terminal, not even when somebody reads it again and there is room for it.
+#[test]
+fn writes_after_an_abandoned_wait_never_reach_a_terminal_that_is_read_again() {
+    if std::env::var_os(BACKPRESSURE_CHILD_ENV).is_some() {
+        return;
+    }
+    let (mut child, master, stderr) = spawn_backpressure_child("reread");
+    await_marker(&stderr, "BACKPRESSURE_BLOCKED 1");
+    await_marker(&stderr, "BACKPRESSURE_WAIT false");
+    let output = read_terminal(master);
+    await_marker(&stderr, "BACKPRESSURE_LATE_WRITES_RETURNED");
+    await_marker(
+        &stderr,
+        "BACKPRESSURE_ABANDONED backpressured=false drained=false",
+    );
+    await_marker(&stderr, "BACKPRESSURE_STDERR_EOF");
+    assert!(child.0.wait().expect("wait for PTY child").success());
+    let output = output
+        .recv_timeout(Duration::from_secs(15))
+        .expect("PTY output after the child exits");
+    assert!(
+        contains_bytes(&output, b"xxxx"),
+        "the terminal was read again"
+    );
+    assert!(
+        !contains_bytes(&output, b"RESUME_"),
+        "a write after the abandoned wait reached the terminal"
+    );
+}
+
+/// `/dev/null` is a character device too. Only a terminal gets a private writer; any other stdout
+/// keeps the ordinary path, with its external-write guard.
+#[test]
+fn stdout_on_dev_null_gets_no_private_terminal_writer() {
+    const NULL_STDOUT_CHILD_ENV: &str = "MAHO_TUI_NULL_STDOUT_CHILD";
+    if std::env::var_os(NULL_STDOUT_CHILD_ENV).is_some() {
+        eprintln!("PRIVATE_WRITER {}", write_process_stdout("probe").is_some());
+        return;
+    }
+    let output = Command::new(std::env::current_exe().expect("current test executable"))
+        .args([
+            "--exact",
+            "terminal_pty::stdout_on_dev_null_gets_no_private_terminal_writer",
+            "--nocapture",
+        ])
+        .env(NULL_STDOUT_CHILD_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the child on /dev/null");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("PRIVATE_WRITER false"), "{stderr}");
 }
