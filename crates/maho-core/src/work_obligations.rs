@@ -275,8 +275,11 @@ impl SessionWorkObligations {
             payload.item_ids = r.payload.as_ref().and_then(|p| p.item_ids.clone());
         }
         let record_id = r.id.clone();
-        // External admission may already have journaled this exact record (senpi#9305).
-        if r.state != State::Queued || r.delivery.is_some() || r.payload.as_ref() != Some(&payload)
+        // External admission may already have journaled this exact record (senpi#9305); a refused write has not.
+        if r.state != State::Queued
+            || r.delivery.is_some()
+            || r.payload.as_ref() != Some(&payload)
+            || self.unpersisted.contains_key(&record_id)
         {
             r.state = State::Queued;
             r.payload = Some(payload);
@@ -758,6 +761,25 @@ mod tests {
             .map(|entry| entry["data"]["payload"].is_object())
             .collect();
         assert_eq!(journaled, [true, false, false]);
+    }
+    #[test]
+    fn queueing_journals_a_record_whose_last_write_was_refused() {
+        let (mut r, data) = registry();
+        let ticket = r.admit_external("delivery:notice:n-1", payload()).unwrap();
+        let mut newer = payload();
+        newer.message["content"] = serde_json::json!("newer");
+        data.lock().unwrap().fail = true;
+        assert!(
+            r.admit_external("delivery:notice:n-1", newer.clone())
+                .is_none()
+        );
+        data.lock().unwrap().fail = false;
+
+        assert!(r.queue(&ticket, newer).unwrap());
+
+        assert!(r.persisted());
+        let journaled = data.lock().unwrap().entries.last().cloned().unwrap();
+        assert_eq!(journaled["data"]["payload"]["message"]["content"], "newer");
     }
     #[test]
     fn retirement_and_notices_close_the_expected_states() {
