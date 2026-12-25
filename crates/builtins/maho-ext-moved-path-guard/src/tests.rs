@@ -397,6 +397,9 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
             "//localhost/share/x",
             "//server/C$/x",
             "//?/UNC/server/share",
+            "//?/GLOBALROOT/Device/Mup/localhost/share/x",
+            "//?/Volume{01234567-89ab-cdef-0123-456789abcdef}/x",
+            "//?//UNC/localhost/share/x",
         ] {
             let reason = fixture.bash(&guard, format!("cat {path}")).await;
             assert_eq!(reason.is_some(), moved, "{path}: {reason:?}");

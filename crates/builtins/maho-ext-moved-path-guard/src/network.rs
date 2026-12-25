@@ -32,7 +32,13 @@ fn separator(letter: char) -> bool {
 fn server_of(path: &str) -> Option<Result<String, String>> {
     let rest = path.strip_prefix(separator)?.strip_prefix(separator)?;
     let lower = rest.to_ascii_lowercase().replace('\\', "/");
-    if lower.starts_with("./") || lower.starts_with("?/unc/") {
+    // SAFETY-DIVERGENCE(senpi moved-path-guard/network-paths.ts): knows `\\.\` and `\\?\UNC\` only; mhc takes
+    // every `\\?\` path for a device path but a plain drive, so `GLOBALROOT` and volume names too.
+    let drive = matches!(
+        lower.as_bytes(),
+        [b'?', b'/', letter, b':', b'/', ..] if letter.is_ascii_alphabetic()
+    );
+    if lower.starts_with("./") || (lower.starts_with("?/") && !drive) {
         return Some(Err(format!("{path} is a device path")));
     }
     let end = rest.find(|letter: char| separator(letter) || letter == '?')?;
