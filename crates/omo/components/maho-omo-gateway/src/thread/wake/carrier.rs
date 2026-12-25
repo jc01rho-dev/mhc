@@ -62,6 +62,10 @@ pub type CwdSwitch = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type Switch = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type MemoryProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 pub type MemoryFloor = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// True while this process's foreground session is still publishing its control endpoint.
+pub type RegistrationPending = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Returns when a pending foreground registration either succeeds or fails.
+pub type WaitForRegistration = Arc<dyn Fn(&str) + Send + Sync>;
 pub type CarrierEventListener = Arc<dyn Fn(&CarrierEvent) + Send + Sync>;
 pub type CarrierErrorListener = Arc<dyn Fn(&CarrierError) + Send + Sync>;
 
@@ -185,6 +189,10 @@ pub struct CarrierOptions {
     pub memory_headroom: Option<MemoryProbe>,
     /// The headroom a wake needs; `WAKE_MEMORY_FLOOR_BYTES` when absent.
     pub memory_floor: Option<MemoryFloor>,
+    /// True while this process's foreground session is still publishing its control endpoint.
+    pub registration_pending: Option<RegistrationPending>,
+    /// Returns when a pending foreground registration either succeeds or fails.
+    pub wait_for_registration: Option<WaitForRegistration>,
     pub schedule: Schedule,
     pub on_event: Option<CarrierEventListener>,
     /// A wake, takeover or look the carrier tends by itself failed; the row stays and the next sweep tries it again.
@@ -802,6 +810,30 @@ impl CarrierInner {
     }
 
     fn wake_now(self: &Arc<Self>, durable_id: &str) -> Result<CarrierWakeOutcome, CarrierError> {
+        // A session_start can queue its first delivery before the foreground has published the
+        // endpoint and recorded the incarnation. Do not open a second host attachment during that
+        // narrow window: wait for registration, then re-evaluate this same durable request under
+        // the normal gates.
+        if self
+            .options
+            .registration_pending
+            .as_ref()
+            .is_some_and(|pending| pending(durable_id))
+        {
+            if let Some(wait) = self.options.wait_for_registration.as_ref() {
+                wait(durable_id);
+            }
+            if self
+                .options
+                .registration_pending
+                .as_ref()
+                .is_some_and(|pending| pending(durable_id))
+            {
+                return Ok(CarrierWakeOutcome::Busy {
+                    code: "registration_pending".to_owned(),
+                });
+            }
+        }
         if let Some(entry) = self.carried_entry(durable_id) {
             return Ok(CarrierWakeOutcome::Open {
                 session_id: entry.session_id.clone(),

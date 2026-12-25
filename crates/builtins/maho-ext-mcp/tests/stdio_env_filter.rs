@@ -144,6 +144,7 @@ async fn diagnosis_rerun_applies_the_same_filter() {
             Some(&host_env()),
             &McpError::new(McpErrorKind::Connect, "failed"),
             logger,
+            &Default::default(),
         ),
     )
     .await

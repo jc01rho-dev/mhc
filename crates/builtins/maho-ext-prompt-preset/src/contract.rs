@@ -180,7 +180,10 @@ pub fn resolve_preset_name(model: ContractModel<'_>) -> Option<PromptPresetName>
     if any_marker(id, &["fable-5", "mythos-5"]) {
         return Some(P::ClaudeFable5);
     }
-    // The dotted release must resolve before the generic opus-5 substring.
+    // The dotted releases must resolve before the generic opus-5 substring.
+    if any_marker(id, &["opus-5-6", "opus-5.6"]) {
+        return Some(P::ClaudeOpus56);
+    }
     if any_marker(id, &["opus-5-5", "opus-5.5"]) {
         return Some(P::ClaudeOpus55);
     }
@@ -243,6 +246,7 @@ pub const FULL_SHARED_SECTION_PRESETS: &[PromptPresetName] = {
         P::ClaudeFable51,
         P::ClaudeFable52,
         P::ClaudeFable55,
+        P::ClaudeOpus56,
         P::ClaudeOpus55,
         P::ClaudeOpus5,
         P::ClaudeOpus48,
@@ -392,6 +396,7 @@ pub const PROMPT_PRESET_MODEL_CASES: &[PromptPresetModelCase] = {
         case("anthropic", "claude-fable-5.1", P::ClaudeFable51),
         case("anthropic", "claude-fable-5.2", P::ClaudeFable52),
         case("anthropic", "claude-fable-5-5", P::ClaudeFable55),
+        case("anthropic", "claude-opus-5.6", P::ClaudeOpus56),
         case("anthropic", "claude-opus-5.5", P::ClaudeOpus55),
         case("anthropic", "claude-opus-5", P::ClaudeOpus5),
         case("anthropic", "claude-sonnet-5.5", P::ClaudeSonnet55),
@@ -437,6 +442,7 @@ pub const AUTO_RESOLVED_PRESET_NAMES: &[PromptPresetName] = {
         P::ClaudeFable51,
         P::ClaudeFable52,
         P::ClaudeFable55,
+        P::ClaudeOpus56,
         P::ClaudeOpus55,
         P::ClaudeOpus5,
         P::ClaudeSonnet55,
@@ -574,6 +580,11 @@ mod tests {
             ("openai", "gpt-5.7-preview", None),
             (
                 "anthropic",
+                "opus-5.6",
+                Some(PromptPresetName::ClaudeOpus56),
+            ),
+            (
+                "anthropic",
                 "opus-5.5",
                 Some(PromptPresetName::ClaudeOpus55),
             ),
@@ -634,6 +645,48 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn opus56_resolves_ahead_of_opus55_and_the_generic_opus5_family() {
+        for id in [
+            "claude-opus-5-6",
+            "claude-opus-5.6",
+            "anthropic/claude-opus-5.6",
+            "us.anthropic.claude-opus-5-6",
+            "Claude Opus 5.6",
+        ] {
+            assert_eq!(
+                runtime("anthropic", id),
+                Some(PromptPresetName::ClaudeOpus56),
+                "{id}"
+            );
+            assert_eq!(
+                contract("anthropic", id),
+                Some(PromptPresetName::ClaudeOpus56),
+                "{id}"
+            );
+        }
+        for id in [
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "anthropic/claude-opus-5.5",
+        ] {
+            assert_eq!(
+                runtime("anthropic", id),
+                Some(PromptPresetName::ClaudeOpus55),
+                "{id}"
+            );
+            assert_eq!(
+                contract("anthropic", id),
+                Some(PromptPresetName::ClaudeOpus55),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            runtime("anthropic", "claude-opus-5"),
+            Some(PromptPresetName::ClaudeOpus5)
+        );
     }
 
     #[test]

@@ -184,6 +184,38 @@ impl SkillInvocationTracker {
             state.requested.insert("ulw-plan".into());
         }
     }
+    fn touch_plan_paths(&self, state: &mut SessionSkills, paths: BTreeSet<String>) {
+        for path in paths {
+            let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
+            *sequence += 1;
+            let reference = state
+                .touches
+                .entry(path.clone())
+                .or_insert(PlanArtifactReference {
+                    path,
+                    count: 0,
+                    last_touched_at: 0,
+                });
+            reference.count += 1;
+            reference.last_touched_at = *sequence;
+        }
+    }
+    /// Plan files an eval cell wrote, from its result's `details.writtenFiles.files`. Only replay reads
+    /// them: a live cell already reports each nested write as its own tool result, so counting them here
+    /// too would count one write twice (omo#17822).
+    fn written_plan_paths(&self, details: &Value) -> BTreeSet<String> {
+        details["writtenFiles"]["files"]
+            .as_array()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|file| self.plan_path.is_match(file))
+                    .map(|file| file.replace('\\', "/"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     pub fn tool_result(&self, session: &str, tool: &str, input: &Value, is_error: bool) {
         if session.is_empty() || is_error {
             return;
@@ -216,20 +248,7 @@ impl SkillInvocationTracker {
         } else {
             BTreeSet::new()
         };
-        for path in paths {
-            let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
-            *sequence += 1;
-            let reference = state
-                .touches
-                .entry(path.clone())
-                .or_insert(PlanArtifactReference {
-                    path,
-                    count: 0,
-                    last_touched_at: 0,
-                });
-            reference.count += 1;
-            reference.last_touched_at = *sequence;
-        }
+        self.touch_plan_paths(state, paths);
     }
     pub fn replay(&self, session: &str, entries: &[maho_ext_api::SessionEntry]) {
         if session.is_empty() {
@@ -293,7 +312,19 @@ impl SkillInvocationTracker {
                     if let Some((name, args)) =
                         message["toolCallId"].as_str().and_then(|id| calls.get(id))
                     {
-                        self.tool_result(session, name, args, message["isError"] == true);
+                        let is_error = message["isError"] == true;
+                        self.tool_result(session, name, args, is_error);
+                        if name == "eval" && !is_error {
+                            let paths = self.written_plan_paths(&message["details"]);
+                            if !paths.is_empty() {
+                                let mut sessions =
+                                    self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                                self.touch_plan_paths(
+                                    sessions.entry(session.to_owned()).or_default(),
+                                    paths,
+                                );
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -358,7 +389,7 @@ impl SkillInvocationTracker {
                     Box::pin(async move {
                         match event {
                             ExtensionEvent::SessionStart(_) => {
-                                tracker.replay(&session, &context.session_manager.get_branch())
+                                tracker.replay(&session, &context.session_manager.get_full_branch())
                             }
                             ExtensionEvent::Input(input) => {
                                 tracker.input(&session, &input.text, input.source)

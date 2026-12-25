@@ -1420,6 +1420,19 @@ pub trait ModelRegistry: Send + Sync {
             "Configured streaming is not supported by this model registry",
         ))
     }
+    /// `streamSimple` with the `ModelsRequestTransforms` senpi passes inside the options object
+    /// (senpi `ctx.modelRegistry.streamSimple`, senpi#9535): the header transform runs on the assembled
+    /// request headers after auth resolution, so a header a `before_provider_headers` handler removed cannot
+    /// return from the provider's own config. The production registry overrides it with the session's runtime.
+    fn stream_simple_with_transforms(
+        &self,
+        model: &Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+        _transforms: maho_ai::models::ModelsRequestTransforms,
+    ) -> Result<maho_ai::utils::event_stream::AssistantMessageEventStream, ExtensionFailure> {
+        self.stream_simple(model, context, options)
+    }
     /// senpi `modelRegistry.modelRuntime.stream`: dispatch through the runtime so providers
     /// registered by extensions resolve. The default is the builtin api-registry stream, matching
     /// senpi's behavior for a context constructed without a registry runtime.
@@ -1639,6 +1652,13 @@ pub trait SessionManager: ToolSessionManager {
         None
     }
     fn get_branch(&self) -> Vec<SessionEntry>;
+    /// senpi `sessionManager.getFullBranch()`: the root-to-current-leaf path over the whole
+    /// persisted history, including entries before a compaction trim. Hosts without a trimmed
+    /// mirror answer with `get_branch()`; callers that must exclude branches the session navigated
+    /// away from use this instead of `get_entries()`.
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.get_branch()
+    }
     /// Whether the live branch still holds `id`. Callers that only validate a remembered leaf must
     /// ask this instead of cloning the branch with `get_branch()`; on long sessions that clone is
     /// megabytes of JSON on the interactive thread (measured part of the post-Enter freeze).
@@ -2393,6 +2413,8 @@ pub struct QuestionRequest {
     pub questions: Vec<Question>,
     pub wait_for_answer: bool,
     pub timeout_ms: u64,
+    /// The question gates an action: without an answer that action is refused (senpi#2949).
+    pub required: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionStatus {

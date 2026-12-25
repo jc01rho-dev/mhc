@@ -337,6 +337,14 @@ impl McpSessionConnection {
     pub fn credentials_current(&self) -> bool {
         (self.credentials_current)()
     }
+    /// Upstream `forgetDiagnosis` on the connection that opens this server's transports: the pool's when shared,
+    /// the session's own otherwise.
+    pub async fn forget_diagnosis(&self) {
+        match &self.shared {
+            Some(shared) => shared.base_connection().forget_diagnosis(),
+            None => self.entry.lock().await.connection.forget_diagnosis(),
+        }
+    }
 }
 pub async fn dispose_entry_connection(
     entry: &McpSessionConnection,

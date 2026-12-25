@@ -492,6 +492,7 @@ mod tests {
             }],
             wait_for_answer: true,
             timeout_ms: 100,
+            required: false,
         }
     }
     #[tokio::test]
