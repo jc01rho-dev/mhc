@@ -786,6 +786,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch_tail_where(keep, satisfied)
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        self.active();
+        self.session.for_each_branch_entry_rev_where(keep, visit)
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
         self.active();
         self.session.visit_branch_unmaterialized(visit)

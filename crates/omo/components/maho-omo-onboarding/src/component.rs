@@ -213,6 +213,26 @@ fn eligible(ctx: &ExtensionContext, session_kind: SessionKind, runtime: &Extensi
         && runtime.get_flag("omo-senpi-onboarding-disabled") != Some(FlagValue::Boolean(true))
 }
 
+const CONTEXT_TYPE: &str = "omo-onboarding:context";
+
+/// Whether the current branch holds the onboarding context message. Walks back from the leaf and
+/// stops at the newest one; no other entry is copied.
+// PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans a copy of the whole branch.
+fn branch_has_context(session: &dyn SessionManager) -> bool {
+    let mut found = false;
+    session.for_each_branch_entry_rev_where(
+        &|data| {
+            data.get("type").and_then(JsonValue::as_str) == Some("custom_message")
+                && data.get("customType").and_then(JsonValue::as_str) == Some(CONTEXT_TYPE)
+        },
+        &mut |_| {
+            found = true;
+            std::ops::ControlFlow::Break(())
+        },
+    );
+    found
+}
+
 fn show_welcome(ctx: &ExtensionContext) {
     ctx.ui.set_widget(
         "omo-onboarding",
@@ -594,14 +614,14 @@ fn register_onboarding(
             } else if !claim(ctx,forced) {return Ok(EventResult::None);}
             if !event.preview && forced { *process_forced.lock().unwrap_or_else(PoisonError::into_inner)=true; }
             if !event.preview && ctx.mode==ExtensionMode::Tui {ctx.ui.set_widget("omo-onboarding",None,ExtensionWidgetOptions::default());}
-            if ctx.session_manager.get_branch().iter().any(|entry| entry.kind=="custom_message" && entry.data.get("customType").and_then(JsonValue::as_str)==Some("omo-onboarding:context")) {
+            if branch_has_context(ctx.session_manager.as_ref()) {
                 return Ok(EventResult::None);
             }
             let tour=session_tour_pointer(&runtime,&skills_root,&ctx.cwd);
             let base=if forced {format!("{tour} Tour using their message.")}
                 else {format!("Answer fully; greet in their language; offer a one-line tour. On request/acceptance: {tour}")};
             let content=if event.preview {inventory_text(base, ctx.agent_dir.clone()).await} else {with_inventory(base, ctx.agent_dir.clone()).await};
-            Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt_parts: None,message:Some(CustomMessage {custom_type:"omo-onboarding:context".into(),content:vec![ToolContent::text(content)],display:false,details:None}),system_prompt:None}))
+            Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt_parts: None,message:Some(CustomMessage {custom_type:CONTEXT_TYPE.into(),content:vec![ToolContent::text(content)],display:false,details:None}),system_prompt:None}))
         })
     }), ExtensionHandlerOptions { preview_safe: true, ..Default::default() });
 
@@ -719,6 +739,80 @@ fn tour_pointer(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn the_onboarding_context_is_found_on_the_branch_by_type_and_custom_type() {
+        let manager = |entries: &[(&str, &str)]| {
+            let mut manager =
+                maho_core::session_manager::SessionManager::in_memory("/tmp", None, None);
+            for (kind, custom_type) in entries {
+                if *kind == "custom" {
+                    manager.append_custom(custom_type, None);
+                } else {
+                    manager.append_custom_message(
+                        custom_type,
+                        serde_json::json!("text"),
+                        false,
+                        None,
+                    );
+                }
+            }
+            BranchOf(Mutex::new(manager))
+        };
+        assert!(!branch_has_context(&manager(&[])));
+        assert!(!branch_has_context(&manager(&[
+            ("custom", CONTEXT_TYPE),
+            ("custom_message", "other"),
+        ])));
+        assert!(branch_has_context(&manager(&[
+            ("custom_message", CONTEXT_TYPE),
+            ("custom_message", "other"),
+        ])));
+    }
+
+    /// The host's one-entry-at-a-time branch read over a real session manager; any other read copies
+    /// the whole branch and fails.
+    struct BranchOf(Mutex<maho_core::session_manager::SessionManager>);
+    impl ToolSessionManager for BranchOf {
+        fn session_id(&self) -> &str {
+            "session"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl SessionManager for BranchOf {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            panic!("copied the whole history")
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            panic!("copied the whole branch")
+        }
+        fn for_each_branch_entry_rev_where(
+            &self,
+            keep: &SessionEntryFilter<'_>,
+            visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+        ) {
+            self.0
+                .lock()
+                .expect("session")
+                .for_each_current_branch_entry_rev(keep, &mut |data| {
+                    visit(SessionEntry {
+                        id: data["id"].as_str().unwrap_or_default().to_owned(),
+                        parent_id: None,
+                        timestamp: String::new(),
+                        kind: data["type"].as_str().unwrap_or_default().to_owned(),
+                        data,
+                    })
+                });
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
 
     fn onboarding_command(owner: Option<&Path>) -> maho_omo_bundled_skills::HostCommandInfo {
         maho_omo_bundled_skills::HostCommandInfo {

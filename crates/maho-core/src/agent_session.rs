@@ -2768,6 +2768,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(maho_ext_api::SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        if let Some(inner) = self.session.upgrade() {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.for_each_current_branch_entry_rev(keep, &mut |entry| {
+                    visit(session_entry_from_value(entry))
+                });
+            });
+        }
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
         let inner = self.session.upgrade()?;
         AgentSession { inner }
@@ -15634,26 +15647,21 @@ impl AgentSession {
                 continue;
             }
             if self.agent.signal().is_none() {
-                let messages = self.messages();
                 let outcome = if self.state().user_aborted {
                     "aborted"
-                } else if messages
-                    .iter()
-                    .rev()
-                    .find_map(AgentMessage::as_assistant)
-                    .is_some_and(|message| {
-                        matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
-                    })
-                {
+                } else if self.last_runtime_assistant().is_some_and(|message| {
+                    matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+                }) {
                     "error"
                 } else {
                     "completed"
                 };
                 let can_continue =
                     self.session_can_continue(ContinuationBoundary::AgentBeforeSettle);
-                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the whole settle payload
-                // before emitting; the branch copy and the JSON tree are only read by a handler, so
-                // they are built when a runner receives the event.
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream's settle payload also holds the
+                // context entries and messages. Here they would be two JSON copies of the
+                // conversation on every turn; a handler reads what it needs from
+                // `ctx.session_manager` instead.
                 let should_continue = self
                     .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
                         maho_ext_api::ExtensionEvent::AgentBeforeSettle {
@@ -15662,9 +15670,6 @@ impl AgentSession {
                             context: json!({
                                 "outcome": outcome,
                                 "canContinue": can_continue,
-                                "contextEntries": self
-                                    .with_session_manager(|manager| manager.branch(None)),
-                                "contextMessages": messages,
                                 "pendingMessages": [],
                             }),
                         }
