@@ -82,8 +82,9 @@ fn listed(count: i32, errno: i32, pids: &[i32]) -> Option<std::collections::BTre
     }
     Some(
         pids.iter()
-            .filter(|pid| **pid > 0)
-            .map(|pid| pid.unsigned_abs())
+            .copied()
+            .filter(|pid| *pid > 0)
+            .map(i32::unsigned_abs)
             .collect(),
     )
 }
