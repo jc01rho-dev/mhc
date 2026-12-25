@@ -67,8 +67,14 @@ impl Fixture {
     }
 
     fn moved_to(&self, rest: &str) -> String {
-        format!("Use {}.", self.new_root().join(rest).display())
+        format!("Use {}.", under(self.new_root(), rest).display())
     }
+}
+
+/// `root` joined name by name: a `/` inside a `\\?\` path, as the real home is spelled on Windows, is no
+/// separator there.
+fn under(root: PathBuf, names: &str) -> PathBuf {
+    names.split('/').fold(root, |path, name| path.join(name))
 }
 
 fn private_dir(path: &Path) {
@@ -93,15 +99,15 @@ fn private_file(path: &Path, text: &str) {
 async fn file_tools_refuse_writes_and_missing_reads_below_a_moved_folder() {
     let fixture = Fixture::moved();
     let guard = fixture.guard();
-    let gone = fixture.old().join("userdata/db");
+    let gone = under(fixture.old(), "userdata/db");
     let read = guard.check_path(&gone, false).await.expect("refused");
     assert!(read.ends_with(&fixture.moved_to("userdata/db")), "{read}");
     private_dir(&fixture.old().join("userdata"));
     private_file(&gone, "old");
     assert_eq!(guard.check_path(&gone, false).await, None);
     assert!(guard.check_path(&gone, true).await.is_some());
-    private_dir(&fixture.old().join("worktrees/project/.git"));
-    let reused = fixture.old().join("worktrees/project/src");
+    private_dir(&under(fixture.old(), "worktrees/project/.git"));
+    let reused = under(fixture.old(), "worktrees/project/src");
     assert_eq!(guard.check_path(&reused, true).await, None);
 }
 
@@ -109,7 +115,7 @@ async fn file_tools_refuse_writes_and_missing_reads_below_a_moved_folder() {
 async fn every_tool_that_names_paths_is_judged() {
     let fixture = Fixture::moved();
     let guard = fixture.guard();
-    let old = fixture.old().join("userdata/db").display().to_string();
+    let old = under(fixture.old(), "userdata/db").display().to_string();
     let unknown = guard
         .check_call("third_party", &json!({"a": {"b": [old]}}), &fixture.home)
         .await;
@@ -188,7 +194,8 @@ async fn long_quoted_text_is_not_refused_but_a_long_moved_path_is() {
         "a/".repeat(5000)
     );
     assert_eq!(fixture.bash(&guard, text).await, None);
-    let moved = format!("echo \"{}/userdata/{long}\"", fixture.old().display());
+    let moved = under(fixture.old(), "userdata").join(&long);
+    let moved = format!("echo \"{}\"", moved.display());
     let reason = fixture.bash(&guard, moved).await.expect("refused");
     assert!(reason.starts_with("This folder moved to "), "{reason}");
 }
@@ -227,12 +234,7 @@ async fn a_moved_path_next_to_a_colon_or_a_bracket_is_refused() {
 async fn a_url_in_nested_quotes_does_not_hide_the_path_after_it() {
     let fixture = Fixture::moved();
     let guard = fixture.guard();
-    let old = fixture
-        .old()
-        .join("userdata")
-        .join("db")
-        .display()
-        .to_string();
+    let old = under(fixture.old(), "userdata/db").display().to_string();
     for command in [
         format!("python -c \"u='https://x';open('{old}','w')\""),
         format!("echo '{{\"url\":\"https://x\",\"path\":\"{old}\"}}'"),
