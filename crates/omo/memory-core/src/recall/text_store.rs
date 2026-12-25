@@ -139,8 +139,12 @@ impl RecallTextStore {
     /// and its notes come from git. A lost segment is opened again, because the refusal may have been
     /// a passing one.
     pub(crate) fn refresh(&mut self) {
+        let names = self.names();
+        // A refusal is of one file and ends with it, whoever removed it. The next file under this
+        // name can have the same identity.
+        self.rejected.retain(|name, _| names.contains(name));
         let mut segments = BTreeMap::new();
-        for name in self.names() {
+        for name in names {
             if !name.ends_with(SEGMENT_SUFFIX) {
                 continue;
             }
@@ -306,11 +310,12 @@ impl RecallTextStore {
 
     /// Windows refuses while a reader has the file open, and a read-only disk always; the next write
     /// tries again.
-    fn remove(&self, name: &str) {
-        if let Err(error) = resilient::remove_file(&self.dir.join(name))
-            && error.kind() != ErrorKind::NotFound
-        {
-            (self.on_error)(&error);
+    fn remove(&mut self, name: &str) {
+        match resilient::remove_file(&self.dir.join(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => (self.on_error)(&error),
+            _ => {
+                self.rejected.remove(name);
+            }
         }
     }
 

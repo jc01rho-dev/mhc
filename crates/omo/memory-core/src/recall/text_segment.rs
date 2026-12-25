@@ -123,8 +123,9 @@ impl FileIdentity {
 struct SegmentState {
     identity: FileIdentity,
     damage: Option<Damage>,
-    /// Offsets of the haystacks whose checksum held since the file was last seen modified.
-    verified: HashSet<u64>,
+    /// Offset and length of the haystacks whose checksum held since the file was last seen
+    /// modified. The length keeps an empty one apart from the text that starts where it does.
+    verified: HashSet<(u64, u64)>,
 }
 
 pub(crate) struct TextSegment {
@@ -293,13 +294,14 @@ impl TextSegment {
     /// Each text is checked once per file: checking all of them on every search would cost as much
     /// as the search.
     fn verify(&self, entry: &SegmentEntry, haystack: &[u8]) -> std::io::Result<()> {
-        if self.state().verified.contains(&entry.haystack_offset) {
+        let key = (entry.haystack_offset, entry.haystack_bytes);
+        if self.state().verified.contains(&key) {
             return Ok(());
         }
         if crc32(haystack) != entry.checksum {
             return Err(self.changed("a normalized text does not match"));
         }
-        self.state().verified.insert(entry.haystack_offset);
+        self.state().verified.insert(key);
         Ok(())
     }
 
@@ -533,3 +535,7 @@ impl Drop for SegmentWriter {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "text_segment_tests.rs"]
+mod tests;

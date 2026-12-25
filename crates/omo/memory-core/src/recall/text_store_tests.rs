@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{RECALL_TEXT_STORE_NAME, SEGMENT_GRACE};
+use super::{RECALL_TEXT_STORE_NAME, RecallTextStore, SEGMENT_GRACE};
 use crate::git::{GitCommitAuthor, GitMemoryRepo, GitSeedFile, InitializeGitRepoOptions};
 use crate::locks::{
     AcquireLockOptions, CreateLockRecordOptions, acquire_lock, create_lock_record, release_lock,
@@ -17,6 +17,7 @@ use crate::recall::provider::{
 };
 use crate::recall::select::{RecallCandidate, SelectRecallOptions, select_recall_candidates};
 use crate::recall::strategy::RecallStrategy;
+use crate::recall::text_segment::SegmentInput;
 
 // The words cover what byte offsets and UTF-16 offsets disagree on: two-, three- and four-byte
 // characters, and a letter whose lowercase form has another length.
@@ -372,7 +373,72 @@ fn a_normalized_text_altered_at_the_same_length_is_noticed() {
     assert_eq!(rank_all(&corpus.documents), expected);
     assert!(!errors.lock().expect("errors").is_empty());
     let reloaded = cache.load(&repo).expect("reload");
+    assert!(all_on_disk(&reloaded.documents));
     assert_eq!(rank_all(&reloaded.documents), expected);
+}
+
+const NOTE: &str = "2222";
+
+fn live() -> HashSet<String> {
+    HashSet::from([NOTE.to_string()])
+}
+
+/// A store over an empty repository directory.
+fn empty_store() -> (tempfile::TempDir, RecallTextStore) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("git dir");
+    let store =
+        RecallTextStore::open(dir.path(), Arc::new(|_: &std::io::Error| {})).expect("store");
+    (dir, store)
+}
+
+fn write_note(store: &mut RecallTextStore) {
+    let wrote = store
+        .write(&live(), 0, |_, sink| {
+            sink.add(SegmentInput::new(NOTE.to_string(), Some(("d", "body"))))
+        })
+        .expect("write");
+    assert!(wrote);
+}
+
+/// Alters the note's text in its only segment and lets the store find that out.
+fn damage_the_note(dir: &Path, store: &RecallTextStore) {
+    let path = segments(dir)[0].clone();
+    let mut bytes = std::fs::read(&path).expect("segment");
+    bytes[8] = b'x';
+    std::fs::write(&path, bytes).expect("alter");
+    let (segment, entry) = store.find(NOTE).expect("note");
+    assert!(segment.input(&entry).is_err());
+}
+
+#[test]
+fn a_refused_file_is_forgotten_when_the_store_removes_it() {
+    let (dir, mut store) = empty_store();
+    write_note(&mut store);
+    damage_the_note(dir.path(), &store);
+
+    store
+        .write(&live(), 0, |_, _| Ok(()))
+        .expect("sweeping write");
+
+    assert!(segments(dir.path()).is_empty());
+    assert!(store.rejected.is_empty());
+    write_note(&mut store);
+    assert!(store.find(NOTE).is_some());
+}
+
+#[test]
+fn a_refused_file_is_forgotten_when_another_process_removes_it() {
+    let (dir, mut store) = empty_store();
+    write_note(&mut store);
+    damage_the_note(dir.path(), &store);
+    store.refresh();
+    assert_eq!(store.rejected.len(), 1);
+
+    std::fs::remove_file(&segments(dir.path())[0]).expect("remove");
+    store.refresh();
+
+    assert!(store.rejected.is_empty());
 }
 
 #[test]
