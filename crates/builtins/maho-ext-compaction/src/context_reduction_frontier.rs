@@ -18,7 +18,18 @@ pub fn projected_reduction_tokens(
     unreduced: &[Message],
     overhead: u64,
 ) -> u64 {
-    let estimate = estimate_total_tokens(&json_messages(messages)).saturating_add(overhead);
+    let messages = estimate_total_tokens(&json_messages(messages));
+    projected_from_estimate(messages, state, unreduced, overhead)
+}
+
+/// [`projected_reduction_tokens`] of messages whose own estimate is already known.
+fn projected_from_estimate(
+    messages: u64,
+    state: &ContextReductionState,
+    unreduced: &[Message],
+    overhead: u64,
+) -> u64 {
+    let estimate = messages.saturating_add(overhead);
     if state
         .anchor_count
         .is_none_or(|count| count > unreduced.len())
@@ -138,12 +149,18 @@ pub fn reduce_context_with_frontier(
     } else {
         messages.to_vec()
     };
-    let projected = projected_reduction_tokens(&reduced, state, unreduced, overhead);
+    let unreduced_tokens = estimate_total_tokens(&json_messages(unreduced));
+    // Not engaged, and the messages are the baseline itself: one estimate serves both.
+    let projected = if !state.engaged && std::ptr::eq(messages, unreduced) {
+        projected_from_estimate(unreduced_tokens, state, unreduced, overhead)
+    } else {
+        projected_reduction_tokens(&reduced, state, unreduced, overhead)
+    };
     let pressure = ((ceiling as f64 * 0.95).max(0.0).floor()) as u64;
     let ceiling_pressure = projected >= pressure;
     let was_engaged = state.engaged;
     let should_reduce = should_apply_context_reduction(
-        Some(estimate_total_tokens(&json_messages(unreduced)).saturating_add(overhead) as f64),
+        Some(unreduced_tokens.saturating_add(overhead) as f64),
         window as f64,
         None,
         false,

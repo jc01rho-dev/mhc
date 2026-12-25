@@ -13,6 +13,7 @@ use super::overflow_retry::{
     estimate_serialized_tokens, shrink_summarization_input_for_overflow_retry,
 };
 use super::summarization_input_text::serialize_summarization_input;
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -264,11 +265,12 @@ pub struct ContextUsageEstimate {
 
 /// senpi dropFailedAssistantTurns as an index mask: failed assistant turns and the tool results
 /// their calls alone declared are not counted.
-fn counted_message_mask(messages: &[Value]) -> Vec<bool> {
+fn counted_message_mask<M: Borrow<Value>>(messages: &[M]) -> Vec<bool> {
     let mut kept_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut failed_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for message in messages {
+        let message: &Value = message.borrow();
         if message_role(message) != Some("assistant") {
             continue;
         }
@@ -297,7 +299,8 @@ fn counted_message_mask(messages: &[Value]) -> Vec<bool> {
 
     messages
         .iter()
-        .map(|message| match message_role(message) {
+        .map(Borrow::borrow)
+        .map(|message: &Value| match message_role(message) {
             Some("assistant") => !matches!(
                 message.get("stopReason").and_then(Value::as_str),
                 Some("error") | Some("aborted")
@@ -312,7 +315,7 @@ fn counted_message_mask(messages: &[Value]) -> Vec<bool> {
 }
 
 /// senpi estimateContextTokens: the last valid assistant usage plus the trailing estimate.
-pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
+pub fn estimate_context_tokens<M: Borrow<Value>>(messages: &[M]) -> ContextUsageEstimate {
     let counted = counted_message_mask(messages);
 
     let mut usage_info: Option<(Usage, usize)> = None;
@@ -320,7 +323,7 @@ pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
         if !counted[index] {
             continue;
         }
-        if let Some(usage) = get_assistant_usage(message) {
+        if let Some(usage) = get_assistant_usage(message.borrow()) {
             usage_info = Some((usage, index));
             break;
         }
@@ -331,7 +334,7 @@ pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
             .iter()
             .enumerate()
             .filter(|(index, _)| counted[*index])
-            .map(|(_, message)| estimate_tokens(message))
+            .map(|(_, message)| estimate_tokens(message.borrow()))
             .sum();
         return ContextUsageEstimate {
             tokens: estimated,
@@ -348,7 +351,7 @@ pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
         .enumerate()
         .skip(index + 1)
         .filter(|(index, _)| counted[*index])
-        .map(|(_, message)| estimate_tokens(message))
+        .map(|(_, message)| estimate_tokens(message.borrow()))
         .sum();
 
     ContextUsageEstimate {
@@ -616,10 +619,11 @@ fn content_media_bytes(content: &Value) -> usize {
 /// Every message counts, including turns `counted_message_mask` drops for the provider: these
 /// bytes stand for memory the session is holding, and a failed turn's screenshot holds just as
 /// much as a kept one.
-pub fn estimate_messages_media_bytes(messages: &[Value]) -> usize {
+pub fn estimate_messages_media_bytes<M: Borrow<Value>>(messages: &[M]) -> usize {
     messages
         .iter()
-        .map(|message| content_media_bytes(message.get("content").unwrap_or(&Value::Null)))
+        .map(Borrow::borrow)
+        .map(|message: &Value| content_media_bytes(message.get("content").unwrap_or(&Value::Null)))
         .sum()
 }
 
@@ -2257,7 +2261,7 @@ mod tests {
         // Text-only messages carry no media, and an empty list is zero.
         let text_only = vec![user(&"x".repeat(900)), assistant_text("answer")];
         assert_eq!(estimate_messages_media_bytes(&text_only), 0);
-        assert_eq!(estimate_messages_media_bytes(&[]), 0);
+        assert_eq!(estimate_messages_media_bytes::<Value>(&[]), 0);
     }
 
     #[test]

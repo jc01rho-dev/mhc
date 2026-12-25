@@ -1629,10 +1629,13 @@ fn carries_image_block(message: &Value) -> bool {
 /// after hydration. `None` when such a field holds a token, or when the store no longer has a
 /// string, which the full build repairs from the session file.
 fn estimate_context_tokens_hydrating(
-    mut messages: Vec<Value>,
+    mut messages: Vec<std::borrow::Cow<'_, Value>>,
     store: &crate::session_resident_store::ResidentStringStore,
 ) -> Option<crate::compaction::ContextUsageEstimate> {
-    if messages.iter().any(estimate_shape_holds_resident_token) {
+    if messages
+        .iter()
+        .any(|message| estimate_shape_holds_resident_token(message))
+    {
         return None;
     }
     let shape = crate::compaction::estimate_context_tokens(&messages);
@@ -1644,13 +1647,13 @@ fn estimate_context_tokens_hydrating(
             continue;
         }
         let missing = std::cell::Cell::new(false);
-        *message = store.materialize_with(
+        *message = std::borrow::Cow::Owned(store.materialize_with(
             message,
             Some(&|_| {
                 missing.set(true);
                 None
             }),
-        );
+        ));
         if missing.get() {
             return None;
         }
@@ -15144,7 +15147,15 @@ impl AgentSession {
         let messages = self.with_session_manager(|manager| {
             manager
                 .current_context_messages_unmaterialized()
-                .unwrap_or_else(|| manager.current_context().messages)
+                .map_or_else(
+                    || manager.current_context().messages,
+                    |messages| {
+                        messages
+                            .into_iter()
+                            .map(std::borrow::Cow::into_owned)
+                            .collect()
+                    },
+                )
         });
         self.boundary_can_continue(
             &crate::llm_context_roles::llm_context_roles(messages),
@@ -24923,16 +24934,12 @@ impl AgentSession {
     // context message (reading spilled blobs) under the session manager lock and serialize-estimate
     // all of them, freezing the footer that takes the same lock every frame.
     fn current_context_estimate(&self) -> crate::compaction::ContextUsageEstimate {
-        let (messages, store) = self.with_session_manager(|manager| {
-            (
-                manager.current_context_messages_unmaterialized(),
-                manager.resident_store().clone(),
-            )
-        });
-        let hydrated = messages.and_then(|messages| {
+        let hydrated = self.with_session_manager(|manager| {
             estimate_context_tokens_hydrating(
-                crate::messages::filter_context_excluded_messages(messages),
-                &store,
+                crate::messages::filter_context_excluded_messages(
+                    manager.current_context_messages_unmaterialized()?,
+                ),
+                manager.resident_store(),
             )
         });
         if let Some(estimate) = hydrated {

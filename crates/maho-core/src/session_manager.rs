@@ -4,6 +4,7 @@
 //! read and re-written is byte-identical (key order preserved, unknown fields kept), which is what
 //! makes maho able to read and resume omo/senpi v3 sessions.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -461,9 +462,9 @@ fn get_session_context_settings(path: &[&Value]) -> ContextSettings {
 /// again, on any model, so no request, compaction or summary may carry it. The refusal is recognized
 /// from the recorded message alone, so a session written before the refusal was marked recovers on
 /// load. Only user/assistant/toolResult roles are exchange messages.
-pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usize> {
-    fn close_turn(
-        messages: &[Value],
+pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collections::HashSet<usize> {
+    fn close_turn<M: Borrow<Value>>(
+        messages: &[M],
         turn_start: usize,
         turn_refused: bool,
         end: usize,
@@ -473,8 +474,8 @@ pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usi
             return;
         }
         for index in turn_start..end {
-            let role = messages
-                .get(index)
+            let message: Option<&Value> = messages.get(index).map(Borrow::borrow);
+            let role = message
                 .and_then(|message| message.get("role"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
@@ -487,6 +488,7 @@ pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usi
     let mut turn_start = 0usize;
     let mut turn_refused = false;
     for (index, message) in messages.iter().enumerate() {
+        let message: &Value = message.borrow();
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -529,6 +531,26 @@ fn is_classifier_refusal_json(message: &Value) -> bool {
             .is_some_and(|text| {
                 maho_ai::utils::stop_details::message_has_policy_refusal_wording(text)
             })
+}
+
+/// [`session_entry_to_context_messages`] of an entry that is borrowed or already owned: the message of an ordinary
+/// message entry is borrowed or moved out instead of copied.
+fn entry_context_messages(entry: Cow<'_, Value>) -> Vec<Cow<'_, Value>> {
+    let ordinary = entry_type(&entry) == "message"
+        && entry
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .is_some_and(|content| !content.is_null());
+    if !ordinary {
+        return session_entry_to_context_messages(&entry)
+            .into_iter()
+            .map(Cow::Owned)
+            .collect();
+    }
+    vec![match entry {
+        Cow::Borrowed(entry) => Cow::Borrowed(&entry["message"]),
+        Cow::Owned(mut entry) => Cow::Owned(entry["message"].take()),
+    }]
 }
 
 pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
@@ -691,10 +713,7 @@ fn context_entry_refs(path: Vec<&Value>) -> Vec<&Value> {
 pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> SessionContext {
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the path once; the previous port built and deep-cloned it twice, this builds it once as references shared by the settings scan and the context-entry selection. Output is identical.
     build_session_context_from_path(session_path_refs(entries, leaf_id), |selected| {
-        selected
-            .into_iter()
-            .map(std::borrow::Cow::Borrowed)
-            .collect()
+        selected.into_iter().map(Cow::Borrowed).collect()
     })
 }
 
@@ -715,9 +734,30 @@ fn is_retained_message_checkpoint(entry: &Value) -> bool {
 /// context entries into full values, in order.
 fn build_session_context_from_path<'a>(
     path: Vec<&'a Value>,
-    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<std::borrow::Cow<'a, Value>>,
+    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<Cow<'a, Value>>,
 ) -> SessionContext {
     let settings = get_session_context_settings(&path);
+    let (entry_ids, messages) = project_session_path(path, materialize)
+        .into_iter()
+        .map(|(entry_id, message)| (entry_id.to_owned(), message.into_owned()))
+        .unzip();
+    SessionContext {
+        messages,
+        entry_ids,
+        thinking_level: settings.thinking_level,
+        thinking_selection: settings.thinking_selection,
+        configuration_update: settings.configuration_update,
+        model: settings.model,
+    }
+}
+
+/// The context messages of `path`, each with the id of its entry.
+// PERF-DIVERGENCE(senpi session-manager.ts buildSessionContext): upstream shares the message objects; here the
+// messages stay borrowed until a caller needs its own, because every model request projects the whole branch.
+fn project_session_path<'a>(
+    path: Vec<&'a Value>,
+    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<Cow<'a, Value>>,
+) -> Vec<(&'a str, Cow<'a, Value>)> {
     // senpi projectSession: only entries retained by an `omit-unsafe-v1` checkpoint are repaired;
     // later messages keep their normal semantics and the source transcript is never edited.
     let retained_ids: Option<std::collections::HashSet<&str>> = path
@@ -730,11 +770,11 @@ fn build_session_context_from_path<'a>(
                 .collect()
         });
     let selected = context_entry_refs(path.clone());
-    let mut projected: Vec<(&Value, Vec<Value>)> = selected
+    let mut projected: Vec<(&'a Value, Vec<Cow<'a, Value>>)> = selected
         .iter()
         .copied()
         .zip(materialize(selected.clone()))
-        .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
+        .map(|(entry, full)| (entry, entry_context_messages(full)))
         .collect();
     crate::compaction_reply_language::annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
@@ -745,7 +785,7 @@ fn build_session_context_from_path<'a>(
                 .and_then(Value::as_str)
                 .is_some_and(|id| retained_ids.contains(id))
             {
-                retained_messages.extend(messages.iter().cloned());
+                retained_messages.extend(messages.iter().cloned().map(Cow::into_owned));
             }
         }
         retained_messages =
@@ -758,44 +798,32 @@ fn build_session_context_from_path<'a>(
     let refused = refused_turn_indexes(
         &projected
             .iter()
-            .flat_map(|(_, messages)| messages.iter().cloned())
+            .flat_map(|(_, messages)| messages.iter().map(|message| &**message))
             .collect::<Vec<_>>(),
     );
-    let (entry_ids, messages) = projected
+    projected
         .into_iter()
         .flat_map(|(entry, messages)| {
-            let entry_id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
             let is_retained = retained_ids
                 .as_ref()
-                .is_some_and(|ids| ids.contains(entry_id.as_str()));
+                .is_some_and(|ids| ids.contains(entry_id));
             messages
                 .into_iter()
                 .map(|message| {
                     let message = if is_retained {
-                        repaired.next().unwrap_or(message)
+                        repaired.next().map_or(message, Cow::Owned)
                     } else {
                         message
                     };
-                    (entry_id.clone(), message)
+                    (entry_id, message)
                 })
                 .collect::<Vec<_>>()
         })
         .enumerate()
         .filter(|(index, _)| !refused.contains(index))
         .map(|(_, pair)| pair)
-        .unzip();
-    SessionContext {
-        messages,
-        entry_ids,
-        thinking_level: settings.thinking_level,
-        thinking_selection: settings.thinking_selection,
-        configuration_update: settings.configuration_update,
-        model: settings.model,
-    }
+        .collect()
 }
 
 pub fn get_default_session_dir_path(cwd: &str, agent_dir: &str) -> String {
@@ -3755,13 +3783,12 @@ impl SessionManager {
     /// string: the resident store is a bounded cache and `release_blobs_dir_unless_shared` may have
     /// dropped its directory, and a write that fell back to the token would persist it as the text.
     /// Borrows the entry unchanged when it holds no token, which is the common case.
-    fn materialize_for_write<'a>(&self, entry: &'a Value) -> std::borrow::Cow<'a, Value> {
-        let std::borrow::Cow::Owned(materialized) = self.resident_store.materialize_cow(entry)
-        else {
-            return std::borrow::Cow::Borrowed(entry);
+    fn materialize_for_write<'a>(&self, entry: &'a Value) -> Cow<'a, Value> {
+        let Cow::Owned(materialized) = self.resident_store.materialize_cow(entry) else {
+            return Cow::Borrowed(entry);
         };
         if !crate::session_resident_store::contains_resident_token(&materialized) {
-            return std::borrow::Cow::Owned(materialized);
+            return Cow::Owned(materialized);
         }
         let missing = std::cell::Cell::new(false);
         let recovered = self.resident_store.materialize_with(
@@ -3772,9 +3799,9 @@ impl SessionManager {
             }),
         );
         if missing.get() {
-            return std::borrow::Cow::Owned(self.materialize_entry(entry));
+            return Cow::Owned(self.materialize_entry(entry));
         }
-        std::borrow::Cow::Owned(recovered)
+        Cow::Owned(recovered)
     }
 
     fn materialize_entry(&self, entry: &Value) -> Value {
@@ -4805,7 +4832,7 @@ impl SessionManager {
     /// `omit-unsafe-v1` checkpoint, whose retained-message repair rewrites message content.
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the whole context; the admission
     // estimate reads text only from its trailing and image-bearing messages, so it hydrates those.
-    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Value>> {
+    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Cow<'_, Value>>> {
         let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
         if path
             .iter()
@@ -4814,13 +4841,12 @@ impl SessionManager {
             return None;
         }
         Some(
-            build_session_context_from_path(path, |selected| {
-                selected
-                    .into_iter()
-                    .map(std::borrow::Cow::Borrowed)
-                    .collect()
+            project_session_path(path, |selected| {
+                selected.into_iter().map(Cow::Borrowed).collect()
             })
-            .messages,
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect(),
         )
     }
 
@@ -4843,7 +4869,7 @@ impl SessionManager {
         build_session_context_from_path(self.resident_path_refs(leaf_id), |selected| {
             self.materialize_refs(selected)
                 .into_iter()
-                .map(std::borrow::Cow::Owned)
+                .map(Cow::Owned)
                 .collect()
         })
     }
@@ -8004,7 +8030,7 @@ mod tests {
         let entry = json!({"message": {"content": ["plain"]}});
         assert!(matches!(
             manager.materialize_for_write(&entry),
-            std::borrow::Cow::Borrowed(value) if std::ptr::eq(value, &entry)
+            Cow::Borrowed(value) if std::ptr::eq(value, &entry)
         ));
     }
 
@@ -10452,6 +10478,34 @@ mod policy_refusal_exchange_tests {
             },
         ))
         .expect("refusal")
+    }
+
+    /// senpi#9702: every model request projects the whole branch, so ordinary messages are lent, not copied.
+    #[test]
+    fn the_unmaterialized_context_borrows_its_messages_and_equals_the_built_context() {
+        let mut manager = SessionManager::in_memory("/workspace", None);
+        for turn in 0..3 {
+            manager.append_message(
+                json!({"role": "user", "content": format!("question {turn}"), "timestamp": turn}),
+            );
+            manager.append_message(json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}], "stopReason": "stop", "timestamp": turn}));
+        }
+        manager.append_message(json!({"role": "user", "content": null, "timestamp": 9}));
+        let lent = manager
+            .current_context_messages_unmaterialized()
+            .expect("no retained-message checkpoint");
+        assert!(
+            lent[..6]
+                .iter()
+                .all(|message| matches!(message, Cow::Borrowed(_)))
+        );
+        assert_eq!(
+            lent[6]["content"],
+            json!([]),
+            "a missing content is patched"
+        );
+        let lent: Vec<Value> = lent.into_iter().map(Cow::into_owned).collect();
+        assert_eq!(lent, manager.current_context().messages);
     }
 
     /// senpi policy-refusal-exchange.ts: a refused turn is its input, everything after it up to the
