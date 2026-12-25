@@ -218,11 +218,8 @@ fn segments(command: &str) -> Vec<String> {
     let mut current = String::new();
     for letter in command.chars() {
         match quote {
-            Some(open) => {
-                if letter == open {
-                    quote = None;
-                }
-            }
+            Some(open) if letter == open => quote = None,
+            Some(_) => {}
             None if matches!(letter, '"' | '\'') => quote = Some(letter),
             None if matches!(letter, ';' | '&' | '|' | '\n') => {
                 parts.push(std::mem::take(&mut current));

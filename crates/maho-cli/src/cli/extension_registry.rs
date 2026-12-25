@@ -261,7 +261,7 @@ fn google_per_user_quota() -> Box<dyn Extension> {
 }
 
 /// Linked builtin factories, in the pinned `builtinExtensions` relative order.
-static BUILTIN_FACTORIES: [NativeExtension; 34] = [
+static BUILTIN_FACTORIES: [NativeExtension; 35] = [
     NativeExtension {
         id: "loop-guard",
         crate_name: "maho-ext-loop-guard",
