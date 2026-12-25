@@ -111,9 +111,9 @@ fn main() {
             // The panic hook already reported it, except a stale extension ctx, which it contains;
             // keep the exit code a main-thread panic has.
             Err(payload) => {
-                if let Some(failure) = payload.downcast_ref::<maho_ext_api::ExtensionFailure>() {
+                if let Some(message) = contained_entry_panic_report(payload.as_ref()) {
                     use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{}", failure.message);
+                    let _ = writeln!(std::io::stderr(), "{message}");
                 }
                 std::process::exit(101)
             }
@@ -134,6 +134,14 @@ fn main() {
         }
     }
 }
+/// What is still unsaid about a panicked entry thread: the panic hook reported every payload except
+/// a stale extension ctx, which it contains.
+fn contained_entry_panic_report(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+    let failure = payload.downcast_ref::<maho_ext_api::ExtensionFailure>()?;
+    maho_core::stale_extension_containment::is_stale_extension_context_error(&failure.message)
+        .then_some(failure.message.as_str())
+}
+
 #[cfg(feature = "omo")]
 const SENPI_INSTALL_USAGE: &str = "Usage: mhc senpi-install <install|uninstall>
   install    register the Senpi companion plugin
@@ -1348,6 +1356,27 @@ fn run_rpc_session_worker_entry() -> Result<(), String> {
     runtime.block_on(maho_rpc::session_worker::run_session_worker(Box::new(
         maho_cli::cli::host_runtime::session_worker_configuration,
     )))
+}
+
+#[cfg(test)]
+mod entry_panic_report_tests {
+    use super::contained_entry_panic_report;
+    use maho_core::stale_extension_containment::STALE_EXTENSION_CONTEXT_ERROR_PREFIX;
+    use maho_ext_api::ExtensionFailure;
+
+    #[test]
+    fn only_a_contained_stale_context_failure_is_reported_again() {
+        let stale = format!("{STALE_EXTENSION_CONTEXT_ERROR_PREFIX} retired");
+        assert_eq!(
+            contained_entry_panic_report(&ExtensionFailure::new(stale.clone())),
+            Some(stale.as_str())
+        );
+        assert_eq!(
+            contained_entry_panic_report(&ExtensionFailure::new("boom")),
+            None
+        );
+        assert_eq!(contained_entry_panic_report(&"plain"), None);
+    }
 }
 
 #[cfg(test)]
