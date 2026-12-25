@@ -276,7 +276,7 @@ async fn timed_out_gate_yields_do_not_act_result() -> Result<(), TestError> {
     let response = timed_out_response(&request);
     assert_eq!(
         result_text(&plain),
-        format_result_text(&response, &request.questions)
+        format_result_text(&response, &request.questions, false)
     );
     assert_ne!(result_text(&plain), result_text(&gated));
     Ok(())
