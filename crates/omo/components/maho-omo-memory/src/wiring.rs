@@ -2005,7 +2005,13 @@ mod tests {
             let controller = maho_ai::utils::abort::AbortController::new();
             let observer = maho_ext_api::SettleObserver::new(controller.signal(), "onSettled");
             maho_ext_api::with_settle_observer(observer.clone(), async {
-                handler(&mut maho_ext_api::ExtensionEvent::AgentSettled, &context).await
+                handler(
+                    &mut maho_ext_api::ExtensionEvent::AgentSettled {
+                        fallback_exhausted: None,
+                    },
+                    &context,
+                )
+                .await
             })
             .await
             .unwrap();
@@ -2036,7 +2042,9 @@ mod tests {
         held.unbind("session");
         // When: the wiring goes to whoever asked first, so the bind lands between the settle's check
         // and its second lock.
-        let mut event = maho_ext_api::ExtensionEvent::AgentSettled;
+        let mut event = maho_ext_api::ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        };
         let mut bind_api = new_test_api();
         let bind = async {
             session
