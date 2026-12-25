@@ -3,6 +3,7 @@
 use omo_computer_core::backend::{InputEvent, Refusal, Route};
 use omo_computer_core::frame::FrameRefusal;
 use omo_computer_core::methods::Method;
+use omo_computer_core::params::Delivery;
 use omo_computer_core::requests::CallAuthority;
 use omo_computer_safety::Call;
 
@@ -15,7 +16,8 @@ pub struct Mutation<'a> {
     /// background call that names no window): the funnel refuses it at stage "Route", after
     /// `NOT_OPEN` and with its audit line, before anything is planned or sent (review M1 of #13788).
     pub route: Result<Route, Refusal>,
-    pub(crate) delivery: Option<omo_computer_core::params::Delivery>,
+    /// The delivery the caller asked for; `None` lets the route selection pick.
+    pub(crate) delivery: Option<Delivery>,
     pub call_id: Option<String>,
     pub run_generation: Option<u64>,
     pub frame_id: Option<String>,
@@ -30,13 +32,15 @@ pub struct Mutation<'a> {
 }
 
 impl<'a> Mutation<'a> {
-    /// An exec request's call, bound to its `callId` and `runGeneration`.
+    /// An exec request's call, bound to its `callId` and `runGeneration`. `delivery` has no
+    /// default: a verb that dropped the caller's `background` pin would escalate under a grant.
     #[must_use]
     pub fn exec(
         method: Method,
         call: Call<'a>,
         events: Vec<InputEvent>,
         route: Result<Route, Refusal>,
+        delivery: Option<Delivery>,
         authority: &CallAuthority,
     ) -> Self {
         Self {
@@ -44,7 +48,7 @@ impl<'a> Mutation<'a> {
             call,
             events,
             route,
-            delivery: None,
+            delivery,
             call_id: authority.call_id.clone(),
             run_generation: authority.run_generation,
             frame_id: None,
@@ -61,6 +65,7 @@ impl<'a> Mutation<'a> {
         method: Method,
         call: Call<'a>,
         route: Result<Route, Refusal>,
+        delivery: Option<Delivery>,
         text: String,
     ) -> Self {
         Self {
@@ -68,7 +73,7 @@ impl<'a> Mutation<'a> {
             call,
             events: vec![InputEvent::Text(text.clone())],
             route,
-            delivery: None,
+            delivery,
             call_id: None,
             run_generation: None,
             frame_id: None,

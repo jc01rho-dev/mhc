@@ -237,7 +237,8 @@ impl Session {
             chord: None,
             force: false,
         };
-        let route = route_for(request.target.as_deref(), request.policy.delivery);
+        let delivery = request.policy.delivery;
+        let route = route_for(request.target.as_deref(), delivery);
         let button = button.unwrap_or(Button::Left);
         let mut events = vec![InputEvent::PointerMove(point)];
         events.extend(modifiers.iter().map(|key| key_event(key, true)));
@@ -249,11 +250,17 @@ impl Session {
             });
         }
         events.extend(modifiers.iter().rev().map(|key| key_event(key, false)));
-        let mut mutation = Mutation::exec(Method::Click, call, events, route, &request.authority)
-            .with_frame(request.frame_id.clone())
-            .with_frame_check(check.0, check.1)
-            .with_keys(modifiers);
-        mutation.delivery = request.policy.delivery;
+        let mutation = Mutation::exec(
+            Method::Click,
+            call,
+            events,
+            route,
+            delivery,
+            &request.authority,
+        )
+        .with_frame(request.frame_id.clone())
+        .with_frame_check(check.0, check.1)
+        .with_keys(modifiers);
         self.traced(dispatched, &key, mutation)
     }
 
@@ -277,16 +284,17 @@ impl Session {
             chord: None,
             force: false,
         };
-        let mut mutation = Mutation::exec(
+        let delivery = request.policy.delivery;
+        let mutation = Mutation::exec(
             Method::Move,
             call,
             vec![InputEvent::PointerMove(point)],
-            route_for(target, request.policy.delivery),
+            route_for(target, delivery),
+            delivery,
             &request.authority,
         )
         .with_frame(request.frame_id)
         .with_frame_check(check.0, check.1);
-        mutation.delivery = request.policy.delivery;
         self.traced(dispatched, &key, mutation)
     }
 
@@ -304,11 +312,13 @@ impl Session {
             chord: None,
             force: false,
         };
-        let route = route_for(Some(target.as_str()), None);
+        // The v1 `typeText` has no `delivery` member on the wire: the engine picks.
+        let delivery = None;
+        let route = route_for(Some(target.as_str()), delivery);
         self.traced(
             dispatched,
             &target,
-            Mutation::typed(Method::TypeText, call, route, text),
+            Mutation::typed(Method::TypeText, call, route, delivery, text),
         )
     }
 }
