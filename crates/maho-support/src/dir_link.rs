@@ -47,12 +47,33 @@ fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
     result
 }
 
+/// `path` without the `\\?\` prefix of a verbatim drive path.
+///
+/// `std::path::absolute` leaves a verbatim path untouched, and its components keep `..` and
+/// treat `/` as an ordinary character, so the prefix is removed before resolving the path.
+#[cfg(windows)]
+fn plain_drive_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf, Prefix};
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                let mut plain = PathBuf::from(format!("{}:", char::from(drive)));
+                plain.push(components.as_path());
+                plain
+            }
+            _ => path.to_owned(),
+        },
+        _ => path.to_owned(),
+    }
+}
+
 /// The absolute `X:\...` form of `target`, without a `\\?` prefix or a trailing separator.
 #[cfg(windows)]
 fn junction_target(target: &Path, link: &Path) -> io::Result<std::path::PathBuf> {
     use std::path::{Component, PathBuf, Prefix};
     let base = link.parent().unwrap_or(Path::new(""));
-    let absolute = std::path::absolute(base.join(target))?;
+    let absolute = std::path::absolute(plain_drive_path(base).join(plain_drive_path(target)))?;
     let mut components = absolute.components();
     let drive = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -71,7 +92,21 @@ fn junction_target(target: &Path, link: &Path) -> io::Result<std::path::PathBuf>
         ));
     };
     let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
-    plain.extend(components.filter(|component| matches!(component, Component::Normal(_))));
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => plain.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "a directory link target is not a plain path: {}",
+                        absolute.display()
+                    ),
+                ));
+            }
+        }
+    }
     Ok(plain)
 }
 
@@ -188,5 +223,39 @@ mod tests {
             16 * 1024
         );
         assert!(mount_point_buffer(&[u16::from(b'a'); 4090]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_target_resolves_a_relative_target_under_a_verbatim_parent() {
+        use std::path::{Path, PathBuf};
+        // `canonicalize` yields a `\\?\` path; `absolute` leaves it untouched and its components
+        // keep `..`, so the parent step must be resolved before the drive check.
+        let link = Path::new(r"\\?\C:\Users\me\.claude\agent\account\link");
+        let target = super::junction_target(Path::new(r"..\shared"), link)
+            .expect("a verbatim parent resolves its relative target");
+        assert_eq!(target, PathBuf::from(r"C:\Users\me\.claude\agent\shared"));
+        assert!(!target.to_string_lossy().contains(".."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_target_resolves_a_verbatim_target_and_refuses_a_network_share() {
+        use std::path::{Path, PathBuf};
+        let link = Path::new(r"C:\agent\link");
+        assert_eq!(
+            super::junction_target(Path::new(r"\\?\D:\data\old\..\new"), link)
+                .expect("a verbatim target resolves"),
+            PathBuf::from(r"D:\data\new")
+        );
+        assert_eq!(
+            super::junction_target(Path::new(r"\\?\D:\data/./new"), link)
+                .expect("a verbatim target resolves its separators"),
+            PathBuf::from(r"D:\data\new")
+        );
+        assert!(
+            super::junction_target(Path::new(r"\\server\share\dir"), link).is_err(),
+            "a junction cannot reach a network share"
+        );
     }
 }
