@@ -9184,6 +9184,46 @@ mod tests {
         assert_eq!(persisted_entries(&fixture.path), whole);
     }
 
+    #[test]
+    fn text_that_reads_like_a_packed_value_stays_text_through_a_load_and_a_rewrite() {
+        use crate::session_resident_store::RESIDENT_STRING_PREFIX;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("flush");
+        let mut history = Vec::new();
+        // Entries before the compaction are packed on load, the ones after it are not.
+        for before_compaction in [true, false] {
+            for value in ["123", "null", "\"a\"", "{}", "[1]", "{\"a\":1}"] {
+                let text = format!("{RESIDENT_STRING_PREFIX}json:{value}");
+                history.push(manager.append_message(json!({
+                    "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": 1
+                })));
+                history.push(manager.append_message(json!({
+                    "role": "toolResult", "toolCallId": "c1", "toolName": "read",
+                    "content": [{ "type": "text", "text": text }], "details": { "raw": text }
+                })));
+                history.push(manager.append_custom("note", Some(json!(text))));
+                history.push(manager.append_custom("note", Some(json!({ "raw": text }))));
+            }
+            if before_compaction {
+                history.push(manager.append_compaction("digest", "gone", 10, None, None, None));
+            }
+        }
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        assert_eq!(persisted_entries(&path), history);
+        let bytes = std::fs::read(&path).expect("session bytes");
+
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(!packed_roles(&reopened).is_empty());
+        assert_eq!(reopened.entries(), history);
+        assert_eq!(reopened.current_branch(), history);
+        reopened.rewrite_file();
+        assert_eq!(reopened.last_persistence_error(), None);
+        assert_eq!(std::fs::read(&path).expect("rewritten bytes"), bytes);
+    }
+
     // senpi#8168: after each compaction the resident mirror kept every delivered custom_message and every
     // per-turn custom state entry from before the kept window, so it grew with the session's age.
     #[test]

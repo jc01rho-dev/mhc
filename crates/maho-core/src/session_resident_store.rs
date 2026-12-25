@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -19,9 +19,15 @@ use crate::session_resident_store_size::{ResidentStoreSize, string_representatio
 
 const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-/// Marks a token that carries a packed JSON value itself instead of a content hash (hashes are hex,
-/// so no hash token starts with it).
-const PACKED_JSON_MARK: &str = "json:";
+/// Starts a token that carries a packed JSON value itself instead of a content hash. Its random part
+/// is new in every process and is never written out, so a text from a session file, a person or a
+/// tool that reads like such a token is still only a text.
+static PACKED_JSON_PREFIX: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{RESIDENT_STRING_PREFIX}json:{}:",
+        uuid::Uuid::new_v4().simple()
+    )
+});
 /// Shared with extensions, whose resident-form keep predicates must recognize a token.
 pub use maho_ext_api::RESIDENT_STRING_PREFIX;
 pub(crate) use maho_ext_api::contains_resident_token;
@@ -731,7 +737,7 @@ fn pack_json(value: &mut Value) {
         _ => false,
     };
     if filled {
-        let mut packed = format!("{RESIDENT_STRING_PREFIX}{PACKED_JSON_MARK}{value}");
+        let mut packed = format!("{}{value}", *PACKED_JSON_PREFIX);
         packed.shrink_to_fit();
         *value = Value::String(packed);
     }
@@ -744,12 +750,14 @@ fn unpack_in_place(value: &mut Value) {
 }
 
 fn packed_json(text: &str) -> Option<&str> {
-    text.strip_prefix(RESIDENT_STRING_PREFIX)?
-        .strip_prefix(PACKED_JSON_MARK)
+    text.strip_prefix(PACKED_JSON_PREFIX.as_str())
 }
 
 fn unpack_json(text: &str) -> Option<Value> {
-    serde_json::from_str(packed_json(text)?).ok()
+    let json = packed_json(text)?;
+    // Cannot fail: only loaded entries are packed, so this parser already read the same value nested
+    // deeper, inside its line.
+    Some(serde_json::from_str(json).expect("a packed value is its own JSON"))
 }
 
 fn transform_json(value: &Value, transform: &dyn Fn(&str) -> Value) -> Value {
