@@ -85,16 +85,18 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             .and_then(Value::as_bool)
             .unwrap_or(false),
         // senpi#9073: a session profile can narrow switch reasons; omitted or null leaves the setting unset.
-        // The fork carries no separate `sessionPolicy` flag here, so a present array is honored as-is.
+        // The fork carries no separate `sessionPolicy` flag here, so a settings file's array counts too. Only an
+        // empty array forbids every switch: one that names no known reason is a typo, not that choice.
         retry_reasons: settings
             .and_then(|s| s.get("retryReasons"))
             .and_then(Value::as_array)
-            .map(|reasons| {
-                reasons
+            .and_then(|reasons| {
+                let known: Vec<_> = reasons
                     .iter()
                     .filter_map(Value::as_str)
                     .filter_map(SessionRetryReason::parse)
-                    .collect::<Vec<_>>()
+                    .collect();
+                (reasons.is_empty() || !known.is_empty()).then_some(known)
             }),
     }
 }
@@ -265,6 +267,16 @@ mod tests {
         );
         let empty = resolve_retry_fallback_settings(Some(&json!({"retryReasons": []})));
         assert_eq!(empty.retry_reasons, Some(Vec::new()));
+        let mistyped =
+            resolve_retry_fallback_settings(Some(&json!({"retryReasons": ["rate-limit"]})));
+        assert_eq!(mistyped.retry_reasons, None);
+        let partly_mistyped = resolve_retry_fallback_settings(Some(
+            &json!({"retryReasons": ["rate-limit", "overloaded"]}),
+        ));
+        assert_eq!(
+            partly_mistyped.retry_reasons,
+            Some(vec![SessionRetryReason::Overloaded])
+        );
         assert_eq!(
             resolve_retry_fallback_settings(Some(&json!({"retryReasons": null}))).retry_reasons,
             None
