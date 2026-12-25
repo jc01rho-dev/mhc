@@ -147,13 +147,13 @@ impl NoteTexts {
             let stored = document.body.stored();
             match self.store.find(oid) {
                 // Also moves a note off an older file that a newer one covers.
-                Some((segment, text)) => {
-                    if stored.is_none_or(|stored| !Arc::ptr_eq(&stored.segment, &segment)) {
-                        document.body = self.stored_text(segment, text);
-                    }
+                Some((segment, text))
+                    if stored.is_none_or(|stored| !Arc::ptr_eq(&stored.segment, &segment)) =>
+                {
+                    document.body = self.stored_text(segment, text);
                 }
                 None if stored.is_some() => orphans.push(oid.clone()),
-                None => {}
+                Some(_) | None => {}
             }
         }
         if !orphans.is_empty() {
