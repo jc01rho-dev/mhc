@@ -536,3 +536,260 @@ async fn logout_clears_stored_credentials_and_reports_it() {
     );
     assert!(store.read().unwrap().is_none());
 }
+
+/// A session whose context goes stale, as after a reload or a replacement, once it answered this many checks.
+struct ReplacedSession(AtomicUsize);
+impl ToolSessionManager for ReplacedSession {
+    fn session_id(&self) -> &str {
+        "session"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+impl SessionManager for ReplacedSession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+        Some(self)
+    }
+}
+impl ExtensionContextActions for ReplacedSession {
+    fn assert_active(&self) -> Result<(), ExtensionFailure> {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |checks| {
+                checks.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| ExtensionFailure::new("stale extension ctx"))
+    }
+    fn get_model(&self) -> Option<Model> {
+        None
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> std::path::PathBuf {
+        Default::default()
+    }
+    fn is_idle(&self) -> bool {
+        true
+    }
+    fn is_project_trusted(&self) -> bool {
+        // The host's read panics once its session is gone.
+        if let Err(error) = self.assert_active() {
+            std::panic::panic_any(error);
+        }
+        true
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, _: Option<AbortSource>) {
+        panic!("unexpected abort")
+    }
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Err("unexpected reload".into()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn shutdown(&self) {
+        panic!("unexpected shutdown")
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        panic!("unexpected settings")
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        0.0
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        panic!("unexpected settings")
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        panic!("unexpected settings")
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        panic!("unexpected settings")
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        panic!("unexpected settings")
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        panic!("unexpected settings")
+    }
+    fn compact(&self, _: CompactOptions) {
+        panic!("unexpected compaction")
+    }
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err("unexpected provider request".into()) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        panic!("unexpected compaction")
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn end_compaction(&self, _: EndCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Err("unexpected compaction".into()) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        Default::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        panic!("unexpected hooks")
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
+    }
+}
+// senpi#9563: a session replaced while a `/mcp` command waits gets no stale-context failure or notice.
+#[tokio::test]
+async fn a_command_whose_session_was_replaced_while_it_waited_ends_quietly() {
+    for command in [
+        "reconnect fx",
+        "test fx",
+        "enable fx",
+        "add other /missing/other",
+        "status",
+        "",
+        "logs fx",
+        "logout fx",
+        "auth-start fx",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let host = host(
+            root.path(),
+            serde_json::json!({"fx": {"command": "/missing/fx", "enabled": false}}),
+        )
+        .await;
+        let ui = Arc::new(RecordingUi {
+            confirm: true,
+            ..Default::default()
+        });
+        let session = Arc::new(ReplacedSession(AtomicUsize::new(usize::MAX)));
+        let mut ctx = context(ui.clone(), root.path(), true);
+        ctx.session_manager = session.clone();
+        let servers = host.service.lock().await.server_names();
+        let held = host.service.clone().lock_owned().await;
+        let running = run(command, &ctx, &host);
+        tokio::pin!(running);
+        assert!(futures::poll!(&mut running).is_pending(), "{command}");
+        session.0.store(0, Ordering::SeqCst);
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), running)
+            .await
+            .unwrap();
+        assert!(ui.notes.lock().unwrap().is_empty(), "{command}");
+        let mut service = host.service.lock().await;
+        assert_eq!(service.server_names(), servers, "{command} attached");
+        service.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_session_replaced_during_the_reconnect_gets_no_status_and_no_notice() {
+    // The first check is the one after the lock; the next one follows the reconnect.
+    for (checks, reported) in [(usize::MAX, 1), (1, 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = host(
+            root.path(),
+            serde_json::json!({"fx": {"command": "/missing/fx"}}),
+        )
+        .await;
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let published = snapshots.clone();
+        host.after_reconnect = Some(Arc::new(move |_| {
+            published.fetch_add(1, Ordering::SeqCst);
+        }));
+        let ui = Arc::new(RecordingUi::default());
+        let mut ctx = context(ui.clone(), root.path(), true);
+        ctx.session_manager = Arc::new(ReplacedSession(AtomicUsize::new(checks)));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run("reconnect fx", &ctx, &host),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshots.load(Ordering::SeqCst), reported);
+        assert_eq!(ui.notes.lock().unwrap().len(), reported);
+        host.service.lock().await.dispose().await.unwrap();
+    }
+}
+
+// senpi#9563: a session replaced during an auth flow gets none of the notices that follow the wait.
+#[tokio::test]
+async fn a_session_replaced_during_an_auth_flow_gets_no_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://example.test/mcp";
+    let host = host(
+        root.path(),
+        serde_json::json!({"remote": {"type": "http", "url": url, "enabled": false}}),
+    )
+    .await;
+    let ui = Arc::new(RecordingUi::default());
+    let session = Arc::new(ReplacedSession(AtomicUsize::new(usize::MAX)));
+    let mut ctx = context(ui.clone(), root.path(), false);
+    ctx.session_manager = session.clone();
+    let held = host.service.clone().lock_owned().await;
+    let running = run("logout remote", &ctx, &host);
+    tokio::pin!(running);
+    assert!(futures::poll!(&mut running).is_pending());
+    // Queued behind the command's read of its target, ahead of the flow's reconnect.
+    let next = host.service.clone().lock_owned();
+    tokio::pin!(next);
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(held);
+    assert!(futures::poll!(&mut running).is_pending());
+    let held = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+        .await
+        .unwrap();
+    session.0.store(0, Ordering::SeqCst);
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), running)
+        .await
+        .unwrap();
+    assert!(ui.notes.lock().unwrap().is_empty());
+    host.service.lock().await.dispose().await.unwrap();
+}

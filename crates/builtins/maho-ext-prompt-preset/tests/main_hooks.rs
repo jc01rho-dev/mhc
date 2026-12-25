@@ -516,3 +516,88 @@ async fn model_prompt_preset_override_selects_the_preset() {
     };
     assert_eq!(result.system_prompt_name.as_deref(), Some("glm-5.3"));
 }
+
+// senpi#9381: an empty custom system prompt (a zero-byte --system-prompt file) still suppresses the
+// model preset on the startup header, the first turn, model selection, and active preset resolution.
+#[tokio::test]
+async fn empty_custom_system_prompt_suppresses_preset_everywhere() {
+    let ui = Arc::new(HeaderUi(std::sync::Mutex::new(None)));
+    let mut ctx = context();
+    ctx.ui = ui.clone();
+    ctx.cwd = "/nonexistent/preset-9381".into();
+    ctx.agent_dir = ctx.cwd.clone();
+    ctx.is_project_trusted_fn = Arc::new(|| false);
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"gpt-5.6","name":"gpt-5.6","api":"openai-responses","provider":"custom","baseUrl":"","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":100000,"maxTokens":1000})).unwrap();
+    ctx.model = Some(model.clone());
+    let empty = BuildSystemPromptOptions {
+        cwd: "<root>".into(),
+        custom_prompt: Some(String::new()),
+        append_system_prompt: Some("APPEND".into()),
+        ..Default::default()
+    };
+    let options = empty.clone();
+    ctx.get_system_prompt_options_fn = Arc::new(move || options.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("preset", ctx.cwd.clone(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_prompt_preset::PromptPreset.register(&mut api);
+
+    // startup header: no preset header for an empty override
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    api.registered.handlers[&EventKind::SessionStart][0](&mut start, &ctx)
+        .await
+        .unwrap();
+    assert!(
+        ui.0.lock()
+            .unwrap()
+            .as_ref()
+            .expect("header set to none")
+            .is_none()
+    );
+    assert!(
+        maho_ext_prompt_preset::active_preset::resolve_active_preset_name(&ctx, None).is_none()
+    );
+
+    // first turn: the hook leaves the base prompt (which already carries the empty override) alone
+    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: String::new(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: String::new(),
+        system_prompt_options: empty.clone(),
+    });
+    assert!(matches!(
+        api.registered.handlers[&EventKind::BeforeAgentStart][0](&mut before, &ctx)
+            .await
+            .unwrap(),
+        EventResult::None
+    ));
+
+    // model switch to a preset model keeps the empty override instead of restoring a preset
+    let mut select = ExtensionEvent::ModelSelect(ModelSelectEvent {
+        model,
+        previous_model: None,
+        source: ModelSelectSource::Set,
+        system_prompt: String::new(),
+        system_prompt_options: empty,
+    });
+    let EventResult::ModelSelect(result) =
+        api.registered.handlers[&EventKind::ModelSelect][0](&mut select, &ctx)
+            .await
+            .unwrap()
+    else {
+        panic!("expected model select result")
+    };
+    assert_eq!(result.system_prompt, Some(None));
+    assert_eq!(result.system_prompt_name, None);
+}

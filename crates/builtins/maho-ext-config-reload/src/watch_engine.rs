@@ -1,4 +1,6 @@
-use super::watch_event_source::{FsWatchEventSource, WatchErrorListener, WatchSubscription};
+use super::watch_event_source::{
+    FsWatchEventSource, WatchErrorListener, WatchSubscribeOptions, WatchSubscription,
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -81,7 +83,8 @@ pub struct ConfigReloadWatchEngine {
 }
 pub struct NativeWatchEngine {
     pub engine: ConfigReloadWatchEngine,
-    subscriptions: BTreeMap<PathBuf, WatchSubscription>,
+    /// Each watched directory with the entries its subscription is limited to.
+    subscriptions: BTreeMap<PathBuf, (Option<Vec<PathBuf>>, WatchSubscription)>,
     receiver: std::sync::mpsc::Receiver<Option<PathBuf>>,
     sender: std::sync::mpsc::Sender<Option<PathBuf>>,
     on_error: WatchErrorListener,
@@ -149,14 +152,26 @@ impl NativeWatchEngine {
             .cloned()
             .collect();
         for path in removed {
-            if let Some(mut subscription) = self.subscriptions.remove(&path) {
+            if let Some((_, mut subscription)) = self.subscriptions.remove(&path) {
                 subscription.close()?;
             }
         }
         let mut added = Vec::new();
         for path in wanted {
-            if self.subscriptions.contains_key(&path) {
-                continue;
+            // senpi#9524: on macOS a target that names its entries is stat-polled on those entries
+            // instead of opening a directory watch that FSEvents makes recursive anyway.
+            let entries = if self.source.polls_entries() {
+                self.engine.named_entries(&path)
+            } else {
+                None
+            };
+            if let Some((current, _)) = self.subscriptions.get(&path) {
+                if *current == entries {
+                    continue;
+                }
+                if let Some((_, mut subscription)) = self.subscriptions.remove(&path) {
+                    subscription.close()?;
+                }
             }
             let sender = self.sender.clone();
             let signal = Arc::clone(&self.signal);
@@ -174,9 +189,12 @@ impl NativeWatchEngine {
                     )
                 })
                 .collect();
-            let subscription = self.source.subscribe(
+            let subscription = self.source.subscribe_with_options(
                 path.clone(),
-                false,
+                WatchSubscribeOptions {
+                    recursive: false,
+                    entries: entries.clone(),
+                },
                 Arc::new(move |_, filename| {
                     let mut affected = None;
                     if let Some(filename) = filename {
@@ -207,7 +225,8 @@ impl NativeWatchEngine {
                 Arc::clone(&self.on_error),
             )?;
             subscription.ready()?;
-            self.subscriptions.insert(path.clone(), subscription);
+            self.subscriptions
+                .insert(path.clone(), (entries, subscription));
             added.push(path);
         }
         Ok(added)
@@ -286,7 +305,7 @@ impl NativeWatchEngine {
     pub fn close(&mut self) -> Result<(), String> {
         self.engine.close();
         let mut errors = Vec::new();
-        for (_, mut subscription) in std::mem::take(&mut self.subscriptions) {
+        for (_, (_, mut subscription)) in std::mem::take(&mut self.subscriptions) {
             if let Err(error) = subscription.close() {
                 errors.push(error);
             }
@@ -306,7 +325,7 @@ impl NativeWatchEngine {
         self.engine.close();
         let closures: Vec<_> = std::mem::take(&mut self.subscriptions)
             .into_values()
-            .map(|mut subscription| subscription.close_async())
+            .map(|(_, mut subscription)| subscription.close_async())
             .collect();
         let completion = async move {
             let mut errors = Vec::new();
@@ -400,6 +419,36 @@ impl ConfigReloadWatchEngine {
                     .chain(state.scanned_directories.iter().cloned())
             })
             .collect()
+    }
+    /// The direct children that matter in `directory` when every target that watches it names its
+    /// own; `None` when one of them needs the whole directory. A target below `directory` relies on
+    /// it to notice its first path component appear, so that component counts as a name too.
+    /// Upstream subscribes per target, so there a target's own names never limit what another
+    /// target sees.
+    fn named_entries(&self, directory: &Path) -> Option<Vec<PathBuf>> {
+        let mut entries = Vec::new();
+        let mut named = false;
+        for (target, state) in self.targets.iter().zip(&self.states) {
+            let names = if target.path == directory {
+                named = true;
+                target.allow_list.clone()?
+            } else if state.scanned_directories.contains(directory) {
+                return None;
+            } else if let Ok(below) = target.path.strip_prefix(directory) {
+                let Some(std::path::Component::Normal(name)) = below.components().next() else {
+                    return None;
+                };
+                vec![PathBuf::from(name)]
+            } else {
+                continue;
+            };
+            for entry in names {
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+        (named && !entries.is_empty()).then_some(entries)
     }
     pub fn evaluate(&mut self) -> Result<RealChange, std::io::Error> {
         self.evaluate_paths(None)

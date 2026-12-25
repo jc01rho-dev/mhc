@@ -4,11 +4,17 @@ use maho_ext_mcp::{
     connection::*,
     errors::{McpError, McpErrorKind},
     health::with_mcp_session_expiry_retry,
+    host_registry::HostMcpRegistry,
     log::McpLogger,
+    reconnect::McpReconnect,
+    service::McpService,
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 fn config() -> McpServerConfig {
@@ -44,6 +50,7 @@ async fn diagnostic_overflow_kills_the_child_even_when_the_other_stream_stays_op
                 None,
                 &McpError::new(McpErrorKind::Connect, "failed"),
                 logger,
+                &Default::default(),
             ),
         )
         .await
@@ -147,4 +154,261 @@ async fn second_session_expiry_suspends_after_exactly_one_renewal() {
         .await
         .unwrap()
         .unwrap();
+}
+/// senpi#4377: a server that dies on startup is started once more for its message only once per connection.
+#[tokio::test]
+async fn a_crashing_server_is_rerun_for_diagnostics_once_per_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let mut config = config();
+    config.protocol = Some(ProtocolSetting::Legacy);
+    // Exits silently once it has read the first request; on the rerun's closed stdin it names its start.
+    config.args = Some(vec![
+        "-e".into(),
+        "const fs=require('node:fs');const starts=process.argv[1];fs.appendFileSync(starts,'x');process.stdin.once('data',()=>process.exit(1));process.stdin.once('end',()=>{console.error('died on start '+fs.readFileSync(starts,'utf8').length);process.exit(1);});".into(),
+        starts.display().to_string(),
+    ]);
+    let connection = ServerConnection::new(
+        "crashing",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("crashing", root.path(), None).unwrap(),
+        )),
+    );
+    let count = || std::fs::read_to_string(&starts).unwrap().len();
+    let fail = || async {
+        tokio::time::timeout(Duration::from_secs(10), connection.renew())
+            .await
+            .unwrap()
+            .err()
+            .expect("crashing server fails")
+            .message
+    };
+    let first = fail().await;
+    assert_eq!(count(), 2, "the launch and its diagnostic rerun");
+    assert!(first.contains("died on start 2"), "{first}");
+    assert_eq!(fail().await, first, "a repeated failure keeps the reason");
+    assert_eq!(count(), 3, "a repeated failure reuses the diagnosis");
+    connection.forget_diagnosis();
+    let current = fail().await;
+    assert_eq!(count(), 5, "a forgotten diagnosis reruns");
+    assert!(current.contains("died on start 5"), "{current}");
+    // Allowed once, so the failure of the manual attempt schedules no automatic one.
+    let allowed = AtomicBool::new(true);
+    let renewed = connection.clone();
+    let reconnect = McpReconnect::configure(
+        connection.clone(),
+        Arc::new(move || {
+            let connection = renewed.clone();
+            Box::pin(async move { connection.renew().await.map(|_| ()) })
+        }),
+        Arc::new(move || allowed.swap(false, Ordering::SeqCst)),
+        Arc::new(|| 0.0),
+    );
+    let manual = tokio::time::timeout(Duration::from_secs(10), reconnect.reconnect_now())
+        .await
+        .unwrap()
+        .expect_err("crashing server fails")
+        .message;
+    assert!(manual.contains("died on start 7"), "{manual}");
+    reconnect.dispose();
+    connection.dispose().await.unwrap();
+}
+
+/// Fails on its first request; on the diagnostic rerun (stdin closed before any request) it counts itself.
+const RERUN_COUNTER: &str = "const fs=require('node:fs');process.stdin.once('data',()=>process.exit(1));process.stdin.once('end',()=>{fs.appendFileSync(process.argv[1],'x');console.error('boom');process.exit(1);});";
+
+fn marks(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |marks| marks.len())
+}
+
+fn logger(name: &str, root: &std::path::Path) -> Arc<Mutex<McpLogger>> {
+    Arc::new(Mutex::new(McpLogger::new(name, root, None).unwrap()))
+}
+
+/// senpi#4377: the diagnosis is kept per failure cause, so a new cause reruns the server.
+#[tokio::test]
+async fn each_failure_cause_gets_its_own_diagnostic_rerun() {
+    let root = tempfile::tempdir().unwrap();
+    let reruns = root.path().join("reruns");
+    let mut config = config();
+    config.args = Some(vec![
+        "-e".into(),
+        RERUN_COUNTER.into(),
+        reruns.display().to_string(),
+    ]);
+    let diagnoses = maho_ext_mcp::diagnose::McpDiagnosticReruns::default();
+    for (cause, expected) in [("first", 1), ("first", 1), ("second", 2), ("first", 2)] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
+                "causes",
+                &config,
+                None,
+                &McpError::new(McpErrorKind::Connect, cause),
+                logger("causes", root.path()),
+                &diagnoses,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(error.message.contains("boom"), "{}", error.message);
+        assert_eq!(marks(&reruns), expected, "{cause}");
+    }
+}
+
+/// senpi#4377: a successful connect forgets the diagnosis, so the next failure reruns the server.
+#[tokio::test]
+async fn a_successful_connect_allows_a_new_diagnosis() {
+    let root = tempfile::tempdir().unwrap();
+    let reruns = root.path().join("reruns");
+    let healthy = root.path().join("healthy");
+    let mut config = config();
+    config.protocol = Some(ProtocolSetting::Legacy);
+    config.args = Some(vec![
+        "-e".into(),
+        format!(
+            "if(require('node:fs').existsSync(process.argv[2])){{{}}}else{{{RERUN_COUNTER}}}",
+            support::legacy_template_server("[]")
+        ),
+        reruns.display().to_string(),
+        healthy.display().to_string(),
+    ]);
+    let connection = ServerConnection::new("flaky", config, None, logger("flaky", root.path()));
+    let renew = || async {
+        tokio::time::timeout(Duration::from_secs(10), connection.renew())
+            .await
+            .unwrap()
+    };
+    assert!(renew().await.is_err());
+    assert!(renew().await.is_err());
+    assert_eq!(marks(&reruns), 1, "a repeated failure reuses the diagnosis");
+    std::fs::write(&healthy, "").unwrap();
+    renew().await.expect("healthy server connects");
+    std::fs::remove_file(&healthy).unwrap();
+    assert!(renew().await.is_err());
+    assert_eq!(
+        marks(&reruns),
+        2,
+        "a failure after a connect is diagnosed again"
+    );
+    tokio::time::timeout(Duration::from_secs(10), connection.dispose())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// senpi#4377: an attempt that was superseded or disposed before it failed reports nothing, so it starts no rerun.
+#[tokio::test]
+async fn a_disposed_attempt_starts_no_diagnostic_rerun() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config();
+    config.protocol = Some(ProtocolSetting::Legacy);
+    // Reports that it holds the first request and never answers it.
+    config.args = Some(vec![
+        "-e".into(),
+        "require('node:fs').appendFileSync(process.argv[1],'x');process.stdin.once('data',()=>require('node:net').connect(Number(process.argv[2]),'127.0.0.1'));process.stdin.once('end',()=>process.exit(1));".into(),
+        starts.display().to_string(),
+        listener.local_addr().unwrap().port().to_string(),
+    ]);
+    let connection = ServerConnection::new("held", config, None, logger("held", root.path()));
+    let pending = tokio::spawn(connection.connect());
+    let _held = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), connection.dispose())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .expect("disposed attempt fails");
+    assert!(error.message.contains("superseded"), "{}", error.message);
+    assert_eq!(marks(&starts), 1, "the launch only");
+}
+
+async fn connect_fails(service: &McpService) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), service.connect_server("crashing"))
+        .await
+        .unwrap()
+        .is_err()
+}
+
+/// senpi#4377: `/mcp test` and `/mcp reconnect` ask for the current reason, for a pooled server and a session's own.
+#[tokio::test]
+async fn test_and_reconnect_rerun_a_diagnosed_server() {
+    for session_scoped in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        // Apart from the config's paths, so the pooled server is not bound to this directory.
+        let cwd = tempfile::tempdir().unwrap();
+        let reruns = root.path().join("reruns");
+        let mut server = serde_json::json!({
+            "command": support::node(),
+            "args": ["-e", RERUN_COUNTER, reruns],
+            "protocol": "legacy",
+        });
+        if session_scoped {
+            server["env"] = serde_json::json!({"SESSION_MARK": "x"});
+        }
+        std::fs::write(
+            root.path().join("mcp.json"),
+            serde_json::json!({"mcpServers": {"crashing": server}}).to_string(),
+        )
+        .unwrap();
+        let registry = Arc::new(HostMcpRegistry::default());
+        let mut service = McpService::new(registry.clone(), 1);
+        service
+            .attach_session(cwd.path(), root.path(), &BTreeMap::new(), true, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            service.connections["crashing"].shared.is_none(),
+            session_scoped
+        );
+        let limit = Duration::from_secs(20);
+        assert!(connect_fails(&service).await);
+        let settled = marks(&reruns);
+        assert!(connect_fails(&service).await);
+        assert_eq!(marks(&reruns), settled, "a plain attempt reuses it");
+
+        assert!(
+            tokio::time::timeout(limit, service.reconnect_server("crashing"))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(marks(&reruns), settled + 1, "reconnect: {session_scoped}");
+
+        // No automatic retry from here on: every attempt below is the call's own.
+        if let Some(reconnect) = &service.connections["crashing"].reconnect {
+            reconnect.dispose();
+        }
+        assert!(
+            tokio::time::timeout(limit, service.test_server("crashing"))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(marks(&reruns), settled + 2, "test: {session_scoped}");
+
+        // A connection with neither a pool nor a reconnect manager still forgets on a manual reconnect.
+        if session_scoped {
+            service.connections.get_mut("crashing").unwrap().reconnect = None;
+            tokio::time::timeout(limit, service.reconnect_server("crashing"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(connect_fails(&service).await);
+            assert_eq!(marks(&reruns), settled + 3, "bare reconnect");
+        }
+        service.dispose().await.unwrap();
+        registry.dispose().await.unwrap();
+    }
 }
