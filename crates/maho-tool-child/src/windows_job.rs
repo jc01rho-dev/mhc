@@ -169,8 +169,9 @@ impl WindowsJob {
         WindowsJob::limited(kernel, handle, extended_limit_information())
     }
 
-    /// An unnamed job for a whole process tree: every descendant of a member is a member, unlike
-    /// [`Self::create`], whose members' own children leave the job.
+    /// An unnamed job for a whole process tree: a member's children join it too, unlike those under
+    /// [`Self::create`]. Only a launch that asks to be detached (`CREATE_BREAKAWAY_FROM_JOB`) leaves,
+    /// as `BREAKAWAY_OK` allows here as well.
     pub fn create_tree(kernel: Arc<dyn Kernel32Job>) -> Result<WindowsJob, WindowsJobError> {
         let handle = kernel.create_job_object_w(None);
         if handle == 0 {
