@@ -521,6 +521,16 @@ async fn a_bare_cd_and_cd_options_are_followed() {
     }
 }
 
+#[tokio::test]
+async fn on_windows_a_bare_cd_may_also_stay_where_it_was() {
+    let fixture = Fixture::moved();
+    let mut guard = fixture.guard();
+    guard.windows = true;
+    let command = json!({ "command": "cd && cat userdata/db" });
+    let reason = guard.check_call("bash", &command, &fixture.old()).await;
+    assert!(reason.is_some());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn own_standard_streams_are_not_looked_up() {

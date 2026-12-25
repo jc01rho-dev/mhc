@@ -207,7 +207,7 @@ fn embedded_paths(text: &str, home: &str, windows: bool) -> Vec<PathBuf> {
         )
         .then_some(start + 5);
         if let Some(cut) = (start + length..end)
-            .find(|&at| matches!(letters[at], ':' | ']') && Some(at) != device_drive)
+            .find(|&index| matches!(letters[index], ':' | ']') && Some(index) != device_drive)
         {
             end = cut;
             paths.extend(anchored_path(
@@ -423,18 +423,24 @@ pub(crate) fn command_paths(
         }
     }
     let mut current = cwd.to_path_buf();
+    // Not every Windows shell goes home on a bare `cd` (cmd prints the folder), so there the folder before it
+    // stays in question too.
+    let mut stayed = None;
     for segment in segments(&text) {
         if let Some(moved) = cd_target(&segment, &current, &home, windows) {
+            let bare = !segment.trim().contains(char::is_whitespace);
+            stayed = (windows && bare).then(|| current.clone());
             current = moved.clone();
             note(&mut paths, moved, false);
             continue;
         }
         for word in words(&segment) {
-            let relative = word.contains(['/', '\\']) || word.starts_with('.');
-            let path = anchored_path(&word, &home, windows)
-                .or_else(|| relative.then(|| absolute_as_written(&current, &word)));
-            if let Some(path) = path {
+            if let Some(path) = anchored_path(&word, &home, windows) {
                 note(&mut paths, path, true);
+            } else if word.contains(['/', '\\']) || word.starts_with('.') {
+                for folder in std::iter::once(&current).chain(&stayed) {
+                    note(&mut paths, absolute_as_written(folder, &word), true);
+                }
             }
         }
     }
