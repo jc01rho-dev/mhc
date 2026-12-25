@@ -107,6 +107,17 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
                         "github-copilot",
                         "opencode",
                     ],
+                    "claude-opus-5-6",
+                    Some("max"),
+                ),
+                entry(
+                    &[
+                        "anthropic-subscription",
+                        "anthropic",
+                        "anthropic-api",
+                        "github-copilot",
+                        "opencode",
+                    ],
                     "claude-opus-5-5",
                     Some("max"),
                 ),
@@ -335,6 +346,17 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
         (
             "unspecified-high",
             vec![
+                entry(
+                    &[
+                        "anthropic-subscription",
+                        "anthropic",
+                        "anthropic-api",
+                        "github-copilot",
+                        "opencode",
+                    ],
+                    "claude-opus-5-6",
+                    Some("medium"),
+                ),
                 entry(
                     &[
                         "anthropic-subscription",
@@ -972,7 +994,7 @@ fn without_the_subscription_lane_selection_matches_the_pre_lane_table() {
             .requested_model
             .as_ref()
             .map(|record| record.display.as_str()),
-        Some("anthropic/claude-opus-5-5")
+        Some("anthropic/claude-opus-5-6")
     );
     let agent = expect_resolved_agent(resolve_builtin_agent(
         "plan-consultant",

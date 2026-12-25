@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use super::host_session::{
-    HostGenerationView, HostSessionProbe, HostSessionProbePorts, create_host_session_probe,
+    HostGenerationView, HostSessionProbe, HostSessionProbePorts, LiveSessionListing,
+    create_host_session_probe,
 };
 use super::host_session_close::{
     HostSessionCloseError, HostSessionCloseRequest, HostSessionCloser,
@@ -42,6 +43,18 @@ pub trait HostTransport: Send + Sync {
         self.live_session_paths(socket)
     }
     fn live_session_paths(&self, socket: &str) -> Result<Vec<String>, String>;
+    /// `rpc-host/liveness.liveSessionListing` (omo#17632): the listing plus the answering daemon's
+    /// instance id, both read off one connection. The default names no instance.
+    fn live_session_listing(
+        &self,
+        socket: &str,
+        agent_dir: Option<&std::path::Path>,
+    ) -> Result<LiveSessionListing, String> {
+        Ok(LiveSessionListing {
+            paths: self.live_session_paths_with_agent_dir(socket, agent_dir)?,
+            instance_id: None,
+        })
+    }
     /// `rpc-host/close.closeHostSession(request)`: abort + close_session. Resolves only when the
     /// daemon confirmed the close; a refused attach or close_session is `Err`.
     fn close_host_session(
@@ -90,8 +103,8 @@ pub fn default_host_session_probe_with_agent_dir(
     let listing = transport;
     create_host_session_probe(HostSessionProbePorts {
         daemon_reachable: Arc::new(move |socket| daemon.daemon_reachable(socket)),
-        live_session_paths: Arc::new(move |socket| {
-            listing.live_session_paths_with_agent_dir(socket, agent_dir.as_deref())
+        live_session_listing: Arc::new(move |socket| {
+            listing.live_session_listing(socket, agent_dir.as_deref())
         }),
     })
 }

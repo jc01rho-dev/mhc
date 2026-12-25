@@ -3,8 +3,8 @@
 //! `<builtin:browser>`: the `browser` tool (Chromium over the DevTools protocol: navigation,
 //! accessibility snapshots with element refs, clicks, typing, screenshots, JavaScript) and the
 //! `computer` tool (coordinate-level control of a browser viewport or, through the vendored desktop
-//! daemon, the host desktop or a Cua sandbox). The browser and the daemon start on first use and
-//! stop at session shutdown. The `omo` build does not mount these tools.
+//! daemon, a Cua sandbox or, after the user runs `/computer on`, the host desktop). The browser and
+//! the daemon start on first use and stop at session shutdown.
 use maho_browser::BrowserExtension;
 
 /// The browser/computer extension configured from the environment (`$MAHO_BROWSER_PATH`,

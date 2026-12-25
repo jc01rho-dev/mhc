@@ -19,6 +19,12 @@ pub enum ProviderAccountEvent {
         reason: String,
         background: bool,
     },
+    /// An account's sign-in ends at `ends_at` (epoch milliseconds); only a new sign-in renews it (senpi#5350).
+    SignInEnding {
+        provider: String,
+        account: String,
+        ends_at: u64,
+    },
 }
 
 type Listener = Arc<dyn Fn(ProviderAccountEvent) + Send + Sync>;
@@ -109,6 +115,15 @@ pub fn emit_provider_account_failover(
         to: to.to_owned(),
         reason: reason.to_owned(),
         background,
+    });
+}
+
+/// `emitProviderAccountSignInEnding(provider, account, endsAt)`.
+pub fn emit_provider_account_sign_in_ending(provider: &str, account: &str, ends_at: u64) {
+    provider_account_events().emit(ProviderAccountEvent::SignInEnding {
+        provider: provider.to_owned(),
+        account: account.to_owned(),
+        ends_at,
     });
 }
 

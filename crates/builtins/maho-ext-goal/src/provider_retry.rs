@@ -6,6 +6,10 @@ pub const PROVIDER_RETRY_BASE_MS: i64 = 15_000;
 pub const PROVIDER_RETRY_CAP_MS: i64 = 30 * 60_000;
 pub const PROVIDER_RETRY_WAKE_CAP_MS: i64 = 6 * 60 * 60_000;
 const WAKE_MARGIN_MS: i64 = 1_000;
+/// `setTimeout` fires at once for any delay above a signed 32-bit millisecond count; the wait stays under it.
+const MAX_TIMER_DELAY_MS: i64 = 2_147_483_647;
+/// Re-checks of a limit that never clears before the goal parks until input (senpi#4085).
+pub const GOAL_LIMIT_WAIT_WAKE_LIMIT: u32 = 48;
 
 fn iso_instant() -> Option<&'static regex::Regex> {
     static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
@@ -84,6 +88,18 @@ pub fn is_limit_refusal(messages: &[AgentMessage]) -> bool {
 pub fn limit_wait_floor_ms(attempt: u32) -> i64 {
     PROVIDER_RETRY_CAP_MS
         .min(PROVIDER_RETRY_BASE_MS.saturating_mul(1_i64 << (attempt.max(1) - 1).min(40)))
+}
+
+/// The wait before the one resume after an exhausted fallback ladder (senpi#3709). Unlike
+/// `provider_retry_delay_ms` it is not capped at the wake cap: an earlier wake would only hit the same limits
+/// again.
+pub fn exhausted_ladder_resume_delay_ms(resume_at: i64, now: i64) -> i64 {
+    MAX_TIMER_DELAY_MS.min(
+        resume_at
+            .saturating_sub(now)
+            .max(0)
+            .saturating_add(WAKE_MARGIN_MS),
+    )
 }
 
 /// A stable per-session offset in [0, `PROVIDER_RETRY_BASE_MS`): FNV-1a over the session id, so sessions that
