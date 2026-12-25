@@ -124,7 +124,7 @@ pub(crate) fn canonical_path_with(
         });
     }
     // The walk also follows a dangling link; the system then spells the existing part (case, short names).
-    let physical = maho_tools::path_utils::realpath_without_open_strict(&opened)?;
+    let physical = probe.follow_links(&opened)?;
     for ancestor in physical.ancestors() {
         match probe.canonicalize(ancestor) {
             Ok(real) => {

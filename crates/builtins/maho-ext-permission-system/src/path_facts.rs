@@ -166,6 +166,8 @@ pub trait PathProbe: Send + Sync {
     fn is_symlink(&self, path: &Path) -> std::io::Result<bool>;
     /// What sits at the path (`lstat`, not its target).
     fn kind(&self, path: &Path) -> std::io::Result<TargetKind>;
+    /// The path with every link followed, a dangling one too, and a missing tail kept as written.
+    fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf>;
 }
 
 /// The real probe: `std::fs` only.
@@ -205,6 +207,9 @@ impl PathProbe for SystemProbe {
                 TargetKind::Other
             }
         })
+    }
+    fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+        maho_tools::path_utils::realpath_without_open_strict(path)
     }
 }
 
@@ -614,6 +619,8 @@ mod tests {
     struct Scripted {
         canonical: BTreeMap<PathBuf, Result<PathBuf, ErrorKind>>,
         names: BTreeMap<PathBuf, Vec<String>>,
+        /// Where a path leads once its links are followed; any other path leads to itself.
+        links: BTreeMap<PathBuf, PathBuf>,
         stat_unsupported: bool,
     }
 
@@ -625,6 +632,7 @@ mod tests {
             Self {
                 canonical,
                 names,
+                links: BTreeMap::new(),
                 stat_unsupported: false,
             }
         }
@@ -687,6 +695,13 @@ mod tests {
             } else {
                 TargetKind::Missing
             })
+        }
+        fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+            Ok(self
+                .links
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf()))
         }
     }
 
@@ -758,6 +773,29 @@ mod tests {
         ));
     }
 
+    /// The canonical form is read over the probe alone: no link of these names exists outside the script.
+    #[test]
+    fn a_canonical_form_follows_the_links_its_probe_reports() {
+        let real = PathBuf::from("/vol/real");
+        let mut probe = Scripted::new(
+            BTreeMap::from([
+                (PathBuf::from("/mnt/real"), Ok(real.clone())),
+                (real.clone(), Ok(real)),
+            ]),
+            BTreeMap::new(),
+        );
+        probe.links = BTreeMap::from([(
+            PathBuf::from("/mnt/link/new.txt"),
+            PathBuf::from("/mnt/real/new.txt"),
+        )]);
+        let form = |path: &str| match answer(&probe, &Ask::Canonical(PathBuf::from(path))) {
+            Answer::Canonical(Ok(form)) => form,
+            other => panic!("{path}: {other:?}"),
+        };
+        assert_eq!(form("/mnt/link/new.txt"), form("/vol/real/new.txt"));
+        assert_ne!(form("/mnt/link/new.txt"), form("/vol/real/other.txt"));
+    }
+
     /// Worker-unavailable errors carry a dedicated marker distinct from platform `Unsupported`, and
     /// real probe errors preserve their `raw_os_error`.
     #[test]
@@ -819,6 +857,9 @@ mod tests {
             }
             fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
                 Ok(TargetKind::File)
+            }
+            fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+                Ok(path.to_path_buf())
             }
         }
         struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -886,6 +927,9 @@ mod tests {
             }
             fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
                 Ok(TargetKind::File)
+            }
+            fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+                Ok(path.to_path_buf())
             }
         }
 
