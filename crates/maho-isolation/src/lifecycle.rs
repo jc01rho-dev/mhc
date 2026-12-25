@@ -756,24 +756,54 @@ impl WriteBack {
         ))
     }
 
+    /// How far the parent of `target` is reached from `root` through real directories only, and the
+    /// symlink or file in the way of going further. A symlink is never followed: it may lead out
+    /// of the workspace.
+    fn real_parent(root: &Path, target: &Path) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+        let parent = target.parent().unwrap_or(root);
+        let below = parent.strip_prefix(root).map_err(std::io::Error::other)?;
+        let mut dir = root.to_path_buf();
+        for part in below.components() {
+            let next = dir.join(part);
+            match std::fs::symlink_metadata(&next) {
+                Ok(metadata) if metadata.is_dir() => dir = next,
+                Ok(_) => return Ok((dir, Some(next))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((dir, None))
+    }
+
     fn run(
         &mut self,
         prepared: &Prepared,
         manifest: &Manifest,
         changes: &[Change],
     ) -> Result<(), String> {
+        let removed: std::collections::HashSet<PathBuf> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Removed(rel) => Some(prepared.source.join(rel)),
+                Change::Added(_) | Change::Modified(_) => None,
+            })
+            .collect();
         for change in changes {
             let (Change::Added(rel) | Change::Modified(rel)) = change else {
                 continue;
             };
             let target = prepared.source.join(rel);
-            // The nearest directory there is: on the target's filesystem, so a rename works.
-            let dir = target
-                .ancestors()
-                .skip(1)
-                .find(|dir| dir.is_dir())
-                .unwrap_or(&prepared.source);
-            let staged = Self::sibling(dir);
+            // The nearest real directory there is: on the target's filesystem, so a rename works.
+            // Something else in the way is an error unless this result removes it.
+            let (dir, blocker) = Self::real_parent(&prepared.source, &target)
+                .map_err(|e| format!("write {rel}: {e}"))?;
+            if let Some(blocker) = blocker.filter(|blocker| !removed.contains(blocker)) {
+                return Err(format!(
+                    "write {rel}: {} is not a directory",
+                    blocker.display()
+                ));
+            }
+            let staged = Self::sibling(&dir);
             self.staged.push((staged.clone(), target));
             install_entry(&prepared.merged.join(rel), &staged)
                 .map_err(|e| format!("write {rel}: {e}"))?;
@@ -783,7 +813,17 @@ impl WriteBack {
                 continue;
             };
             let target = prepared.source.join(rel);
-            let aside = Self::sibling(target.parent().unwrap_or(&prepared.source));
+            // The manifest entry was reached through directories only; it has to be still.
+            let parent = target.parent().unwrap_or(&prepared.source);
+            let (dir, _) = Self::real_parent(&prepared.source, &target)
+                .map_err(|e| format!("replace {rel}: {e}"))?;
+            if dir.as_path() != parent {
+                return Err(format!(
+                    "replace {rel}: {} is no longer a directory",
+                    parent.display()
+                ));
+            }
+            let aside = Self::sibling(&dir);
             std::fs::rename(&target, &aside).map_err(|e| format!("replace {rel}: {e}"))?;
             self.originals.push((target, aside.clone()));
             // Nobody can change it any more at its old name; an edit since the conflict check shows.
@@ -792,7 +832,7 @@ impl WriteBack {
             }
         }
         while let Some((staged, target)) = self.staged.last().cloned() {
-            self.make_parents(&target)
+            self.make_parents(&prepared.source, &target)
                 .and_then(|()| match std::fs::symlink_metadata(&target) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         std::fs::rename(&staged, &target)
@@ -807,15 +847,19 @@ impl WriteBack {
         Ok(())
     }
 
-    fn make_parents(&mut self, target: &Path) -> std::io::Result<()> {
+    fn make_parents(&mut self, root: &Path, target: &Path) -> std::io::Result<()> {
+        let (dir, blocker) = Self::real_parent(root, target)?;
+        if blocker.is_some() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
         let mut missing: Vec<&Path> = target
             .ancestors()
             .skip(1)
-            .take_while(|dir| !dir.is_dir())
+            .take_while(|parent| *parent != dir.as_path())
             .collect();
-        while let Some(dir) = missing.pop() {
-            std::fs::create_dir(dir)?;
-            self.made_dirs.push(dir.to_path_buf());
+        while let Some(next) = missing.pop() {
+            std::fs::create_dir(next)?;
+            self.made_dirs.push(next.to_path_buf());
         }
         Ok(())
     }
@@ -1242,6 +1286,91 @@ mod tests {
             std::fs::read_link(target).expect("link"),
             PathBuf::from("new-target")
         );
+    }
+
+    /// Writes `changes` back the way `finish_plain` does after its conflict check.
+    fn apply(prepared: &Prepared, changes: &[Change]) -> Result<(), String> {
+        let Baseline::Plain {
+            source: manifest, ..
+        } = &prepared.baseline
+        else {
+            panic!("plain baseline");
+        };
+        let mut write_back = WriteBack::default();
+        let result = write_back.run(prepared, manifest, changes);
+        if result.is_err() {
+            write_back.undo().expect("undo");
+        } else {
+            write_back.discard_originals();
+        }
+        result
+    }
+
+    #[test]
+    fn a_directory_link_turned_into_a_directory_is_written_inside_the_workspace() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("inner.txt"), "kept").expect("inner");
+        let (_dir, source, wt) = dirs();
+        dir_symlink(outside.path(), &source.join("link")).expect("symlink");
+        let prepared = prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let link = prepared.merged.join("link");
+        remove_entry(&link).expect("remove copy");
+        std::fs::create_dir(&link).expect("mkdir");
+        std::fs::write(link.join("file.txt"), "new").expect("write");
+        let Baseline::Plain { copy, .. } = &prepared.baseline else {
+            panic!("plain baseline");
+        };
+        let changes = plain_changes(&prepared, copy).expect("changes");
+        assert_eq!(
+            changes,
+            [
+                Change::Added("link/file.txt".into()),
+                Change::Removed("link".into()),
+            ]
+        );
+
+        apply(&prepared, &changes).expect("write back");
+
+        let written = source.join("link");
+        assert!(std::fs::symlink_metadata(&written).expect("link").is_dir());
+        assert_eq!(names(&written), ["file.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(written.join("file.txt")).expect("read"),
+            "new"
+        );
+        assert_eq!(names(outside.path()), ["inner.txt"]);
+    }
+
+    #[test]
+    fn a_directory_the_parent_turned_into_a_link_is_not_written_through() {
+        for change in [
+            Change::Added("sub/inner/new.txt".into()),
+            Change::Modified("sub/inner/a.txt".into()),
+            Change::Removed("sub/inner/a.txt".into()),
+        ] {
+            let outside = tempfile::tempdir().expect("tempdir");
+            let (_dir, source, wt) = dirs();
+            std::fs::create_dir_all(source.join("sub/inner")).expect("mkdir");
+            std::fs::write(source.join("sub/inner/a.txt"), "old").expect("write");
+            let prepared =
+                prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+            std::fs::write(prepared.merged.join("sub/inner/a.txt"), "new").expect("write");
+            std::fs::write(prepared.merged.join("sub/inner/new.txt"), "made").expect("write");
+            // The parent moves `sub` out and leaves a link to it: same files, same times.
+            let moved = outside.path().join("sub");
+            std::fs::rename(source.join("sub"), &moved).expect("move");
+            dir_symlink(&moved, &source.join("sub")).expect("symlink");
+
+            let error = apply(&prepared, std::slice::from_ref(&change)).expect_err("linked");
+
+            assert!(error.contains("sub/inner/"), "{error}");
+            assert_eq!(names(&moved.join("inner")), ["a.txt"], "{change:?}");
+            assert_eq!(
+                std::fs::read_to_string(moved.join("inner/a.txt")).expect("read"),
+                "old"
+            );
+            assert_eq!(names(&source), ["a.txt", "b.txt", "sub"]);
+        }
     }
 
     #[test]
