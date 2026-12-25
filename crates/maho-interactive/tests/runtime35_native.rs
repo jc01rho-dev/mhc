@@ -6971,6 +6971,7 @@ async fn alt_enter_while_streaming_queues_a_follow_up() {
 /// senpi#3549: input typed while a turn runs names the session it was typed into, under an id of its own.
 #[tokio::test]
 async fn typed_inputs_carry_an_id_of_the_session_they_were_typed_into() {
+    use maho_tui::tui::Component;
     let mut gated = gated_native_mode();
     gated.mode.handle_input("hi");
     gated.mode.handle_input("\r");

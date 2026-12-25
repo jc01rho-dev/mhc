@@ -35982,7 +35982,7 @@ async fn a_host_shutdown_during_a_continuing_compaction_cancels_it_and_keeps_its
     let (session, _provider, started, gate) = held_compaction_session().await;
     let (options, mut rx) = continuing_compaction();
     SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
         .await
         .expect("the compaction reached its hook")
         .expect("hook permit");
@@ -36021,7 +36021,7 @@ async fn a_person_end_during_a_continuing_compaction_cancels_it() {
     let (session, _provider, started, gate) = held_compaction_session().await;
     let (options, mut rx) = continuing_compaction();
     SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
         .await
         .expect("the compaction reached its hook")
         .expect("hook permit");
@@ -36077,7 +36077,7 @@ async fn a_completed_continuing_compaction_drops_its_marker_when_nothing_goes_on
     let (session, _provider, started, gate) = held_compaction_session().await;
     let (options, mut rx) = continuing_compaction();
     SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
         .await
         .expect("the compaction reached its hook")
         .expect("hook permit");
