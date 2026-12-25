@@ -5,6 +5,7 @@ use std::time::Duration;
 use omo_computer_core::backend::foreground::Origin;
 use omo_computer_core::backend::{Backend, Refusal, WindowFilter};
 use omo_computer_core::error::EngineCode;
+use omo_computer_core::params::Point;
 use omo_computer_core::report::FocusRestoration as Status;
 use omo_computer_safety::gate::verdicts::LeaseRefusal;
 
@@ -106,7 +107,7 @@ impl Control {
         self.lease_hook.lease_ended(backend, why);
     }
 
-    pub(crate) fn pointer_sent(&mut self, point: omo_computer_core::params::Point) {
+    pub(crate) fn pointer_sent(&mut self, point: Point) {
         let lease = self.lease.as_mut();
         if let Some(desktop) = lease.and_then(|lease| lease.desktop.as_mut()) {
             desktop.expected.pointer = Some(point);
@@ -144,7 +145,7 @@ impl Control {
             return window.map_or(Ok(()), |window| in_front(backend, window));
         };
         let surface = backend.foreground().ok_or(UNSUPPORTED)?;
-        if surface.origin()? != desktop.expected {
+        if !unmoved(&surface.origin()?, &desktop.expected) {
             return Err(Refusal::bare(EngineCode::UserIntervened));
         }
         let Some(window) = window else {
@@ -169,12 +170,35 @@ impl Control {
         } else if !current.spaces.is_empty() {
             return Err(UNSUPPORTED);
         }
-        if current.pointer != desktop.expected.pointer || current.spaces != desktop.expected.spaces
+        if !same_pointer(current.pointer, desktop.expected.pointer)
+            || current.spaces != desktop.expected.spaces
         {
             return Err(Refusal::bare(EngineCode::UserIntervened));
         }
         Ok(())
     }
+}
+
+/// Whether the cursor reads where it was expected. The engine expects the point it asked for,
+/// which an OS that places the cursor on whole pixels reads back under one unit away.
+fn same_pointer(read: Option<Point>, expected: Option<Point>) -> bool {
+    match (read, expected) {
+        (Some(read), Some(expected)) => {
+            (read.x - expected.x).abs() < 1.0 && (read.y - expected.y).abs() < 1.0
+        }
+        (read, expected) => read == expected,
+    }
+}
+
+/// Whether nothing but the engine's own writes changed the desktop.
+fn unmoved(read: &Origin, expected: &Origin) -> bool {
+    let pointer = read.pointer;
+    same_pointer(pointer, expected.pointer)
+        && *read
+            == Origin {
+                pointer,
+                ..expected.clone()
+            }
 }
 
 /// The visit of a backend that cannot activate a window: the window must hold the focus already,
@@ -219,7 +243,7 @@ impl Lease {
         } else {
             focus_moved = true;
         }
-        if observed.pointer == expected.pointer && original.pointer.is_some() {
+        if same_pointer(observed.pointer, expected.pointer) && original.pointer.is_some() {
             desired.pointer = original.pointer;
         }
         let mut space_moved = false;

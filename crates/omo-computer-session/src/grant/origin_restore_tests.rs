@@ -3,6 +3,7 @@
 use omo_computer_core::backend::foreground::{Foreground, Origin, Visit};
 use omo_computer_core::backend::{Backend, BackendResult};
 use omo_computer_core::error::EngineCode;
+use omo_computer_core::params::Point;
 use omo_computer_core::report::FocusRestoration as Status;
 
 use super::origin::Lease;
@@ -161,5 +162,39 @@ fn a_space_restore_is_reported_when_another_display_was_user_moved() {
         let (_, desired) = backend.0.restored.expect("surface restore ran");
         assert_eq!(desired.spaces["1"], "C", "the user's space stays");
         assert_eq!(desired.spaces["2"], "D", "the owned space is restored");
+    }
+}
+
+/// The engine expects the fractional point it asked for; a whole-pixel read of it is its own
+/// write, and a cursor a unit or more away is the user's.
+#[test]
+fn a_pointer_read_back_on_a_whole_pixel_is_still_the_engines() {
+    let at = |x: f64, y: f64| Origin {
+        pointer: Some(Point { x, y }),
+        ..origin(Some("1"), Some(4242), &[])
+    };
+    let original = at(1.0, 2.0);
+    let expected = at(10.5, 20.75);
+    for (observed, owned) in [(at(10.0, 20.0), true), (at(12.0, 20.75), false)] {
+        let mut visiting = Control {
+            lease: Some(Lease::for_test(original.clone(), expected.clone())),
+            ..Control::default()
+        };
+        let visited = visiting.visit(&mut backend(observed.clone(), Ok(observed.clone())), None);
+        assert_eq!(
+            visited.map_err(|refusal| refusal.code),
+            if owned {
+                Ok(())
+            } else {
+                Err(EngineCode::UserIntervened)
+            }
+        );
+
+        let mut restoring = backend(observed.clone(), Ok(original.clone()));
+        let _ = Lease::for_test(original.clone(), expected.clone()).restore(&mut restoring);
+        assert_eq!(
+            restoring.0.restored.map(|(_, desired)| desired.pointer),
+            owned.then_some(original.pointer)
+        );
     }
 }
