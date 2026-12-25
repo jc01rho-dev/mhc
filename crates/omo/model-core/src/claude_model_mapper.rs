@@ -41,7 +41,7 @@ mod tests {
     fn maps_claude_code_aliases_to_current_models() {
         assert_eq!(
             map_claude_model_to_provider(Some("opus"), None),
-            Some(("anthropic".into(), "claude-opus-5-5".into()))
+            Some(("anthropic".into(), "claude-opus-5-6".into()))
         );
         assert_eq!(
             map_claude_model_to_provider(Some("HAIKU"), Some("anthropic-subscription")),

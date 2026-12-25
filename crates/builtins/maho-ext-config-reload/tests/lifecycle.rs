@@ -1975,7 +1975,11 @@ async fn agent_settled_with_nothing_pending_neither_waits_nor_flushes() {
     let _handoff = CLASSIC_HANDOFF.lock().await;
     let mut fixture = SettledFixture::start().await;
 
-    fixture.emit(ExtensionEvent::AgentSettled).await;
+    fixture
+        .emit(ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        })
+        .await;
     fixture.quit().await;
 
     assert!(fixture.seen.try_recv().is_err());
@@ -1992,7 +1996,11 @@ async fn agent_settled_flushes_a_pending_change_after_the_settled_delivery() {
     assert_eq!(fixture.next().await, "idle check");
     assert_eq!(fixture.next().await, "idle check");
 
-    fixture.emit(ExtensionEvent::AgentSettled).await;
+    fixture
+        .emit(ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        })
+        .await;
     assert_eq!(fixture.next().await, "awaiting");
     tokio::task::yield_now().await;
     assert!(fixture.seen.try_recv().is_err());

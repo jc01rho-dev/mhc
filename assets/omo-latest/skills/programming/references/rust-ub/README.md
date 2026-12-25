@@ -244,15 +244,15 @@ let x: T = unsafe {
 };
 ```
 
-### Provenance → Use `expose_provenance` / `with_exposed_provenance`
+### Provenance → Preserve the original pointer provenance
 ```rust
 // BEFORE (UB: provenance lost)
 let addr = ptr as usize;
 let recovered = addr as *const T;
 
 // AFTER
-let addr = ptr.expose_provenance();
-let recovered = std::ptr::with_exposed_provenance::<T>(addr);
+let addr = ptr.addr();
+let recovered = ptr.with_addr(addr);
 ```
 
 ### Send/Sync → Remove manual impl, use PhantomData

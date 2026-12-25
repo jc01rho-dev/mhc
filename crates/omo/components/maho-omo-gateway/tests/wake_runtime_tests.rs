@@ -443,6 +443,8 @@ fn wake_start(
             minimum_engine: Some(ENGINE.into()),
             chain_count_limit: None,
             memory_headroom: Some(no_memory_reading()),
+            registration_pending: None,
+            wait_for_registration: None,
             schedule: Some(schedule.schedule()),
             on_wake: None,
         },
@@ -944,4 +946,50 @@ fn given_a_local_session_the_startup_sweep_woke_when_its_carry_ends_then_the_dra
     assert_eq!(consumer.drained_reports.load(Ordering::SeqCst), 2);
     assert!(r.h.store.woken().list().expect("list").is_empty());
     r.running.stop();
+}
+
+#[test]
+fn given_wake_options_with_a_pending_registration_when_the_running_wake_wakes_that_session_then_the_carrier_waits_and_opens_nothing()
+ {
+    let h = WakeHarness::new();
+    h.path("s1");
+    let fake = engine_host();
+    let schedule = ManualSchedule::new();
+    let latch: Arc<ThreadWakeLatch> = Arc::default();
+    let waited: Arc<Mutex<Vec<String>>> = Arc::default();
+    let outcomes: Arc<Mutex<Vec<CarrierWakeOutcome>>> = Arc::default();
+    let mut start = wake_start(
+        &h,
+        &fake,
+        &schedule,
+        BTreeMap::new(),
+        h.dir.path().to_path_buf(),
+        ENGINE,
+        &latch,
+    );
+    start.options.registration_pending = Some(Arc::new(|durable_id: &str| durable_id == "s1"));
+    let wait_log = waited.clone();
+    start.options.wait_for_registration = Some(Arc::new(move |durable_id: &str| {
+        wait_log.lock().expect("waited").push(durable_id.to_owned());
+    }));
+    let outcome_log = outcomes.clone();
+    start.options.on_wake = Some(Arc::new(
+        move |_durable_id: &str, outcome: &CarrierWakeOutcome| {
+            outcome_log.lock().expect("outcomes").push(outcome.clone());
+        },
+    ));
+    let running = start_thread_wake_at_session("tui", start).expect("the wake starts");
+    running.wake("s1").expect("wake");
+    assert_eq!(
+        waited.lock().expect("waited").clone(),
+        vec!["s1".to_owned()]
+    );
+    assert_eq!(
+        outcomes.lock().expect("outcomes").clone(),
+        vec![CarrierWakeOutcome::Busy {
+            code: "registration_pending".to_owned()
+        }]
+    );
+    assert!(fake.frames("open_session").is_empty());
+    running.stop();
 }

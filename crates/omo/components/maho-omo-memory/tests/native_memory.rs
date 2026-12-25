@@ -94,7 +94,13 @@ impl Extension for IdleDreamExtension {
                 Box::pin(async move {
                     assert!(!context.is_idle());
                     reset(&mut ExtensionEvent::AgentStart, context).await?;
-                    arm(&mut ExtensionEvent::AgentSettled, context).await?;
+                    arm(
+                        &mut ExtensionEvent::AgentSettled {
+                            fallback_exhausted: None,
+                        },
+                        context,
+                    )
+                    .await?;
                     let latest = timers
                         .lock()
                         .unwrap_or_else(|error| panic!("timer capture: {error}"))
