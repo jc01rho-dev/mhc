@@ -61,6 +61,24 @@ pub struct WorkCustodyRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
 }
+/// Journal form of a custody transition (senpi#9305): only a `queued` delivery replays from `payload`, so a record
+/// in any other state leaves it out instead of writing the delivery body again.
+pub fn persisted_custody(mut record: WorkCustodyRecord) -> WorkCustodyRecord {
+    if record.state != CustodyState::Queued {
+        record.payload = None;
+    }
+    record
+}
+
+/// `persisted_custody` for a transition made on a record still in its journal form.
+pub fn strip_custody_payload(data: &mut Value) {
+    if data["state"] != "queued"
+        && let Some(object) = data.as_object_mut()
+    {
+        object.remove("payload");
+    }
+}
+
 pub fn is_record(value: &Value) -> bool {
     value.is_object()
 }
