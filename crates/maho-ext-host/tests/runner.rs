@@ -5941,6 +5941,7 @@ fn native_bus_retains_context_identity_and_registration_lifecycle() {
             questions: Vec::new(),
             wait_for_answer: false,
             timeout_ms: 10,
+            required: false,
         }),
     };
     let request = payload.request.clone();
@@ -7595,6 +7596,7 @@ async fn question_without_ui_returns_unavailable_and_preserves_unanswered_ids() 
                 }],
                 wait_for_answer: false,
                 timeout_ms: 1000,
+                required: false,
             },
             QuestionOptions::default(),
         )

@@ -136,9 +136,9 @@ pub fn safe_reg_exp(pattern: &str) -> Option<fancy_regex::Regex> {
 
 #[cfg(test)]
 pub fn test_sh_options(command: &str) -> maho_pty::PtySessionOptions {
-    crate::tools::spawn::command_options(command, None, None)
-        .unwrap()
-        .0
+    crate::tools::spawn::command_options(command, None, &crate::settings::ShellPolicy::default())
+        .expect("test shell")
+        .options
 }
 
 #[cfg(test)]
