@@ -3,6 +3,7 @@
 //! The pool state file's lock, lock-free read, and atomic replace. Lock acquisition is the workspace
 //! lockfile policy (`acquire_lock_async`), which already queues and retries within the budget.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Instant;
 
@@ -73,13 +74,23 @@ async fn write_state_file_atomic_with(
     let content = content.to_owned();
     tokio::task::spawn_blocking(move || {
         let target = Path::new(&target);
-        guard.assert_held().map_err(std::io::Error::other)?;
-        replace_file_with(target, content.as_bytes(), Some(0o600), &hook)
+        let renaming = Cell::new(false);
+        guard
+            .assert_held()
+            .map_err(std::io::Error::other)
+            .and_then(|()| {
+                replace_file_with(target, content.as_bytes(), Some(0o600), &|step| {
+                    renaming.set(step == AtomicStep::Rename);
+                    hook(step)
+                })
+            })
+            .map_err(|error| (renaming.get(), error))
     })
     .await
-    .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-    .map_err(|error| {
-        if is_sharing_violation(&error) {
+    .unwrap_or_else(|error| Err((false, std::io::Error::other(error))))
+    .map_err(|(renaming, error)| {
+        // Only the rename is retried. The same code from an earlier step is a real failure.
+        if renaming && is_sharing_violation(&error) {
             let waited = started.elapsed().as_millis() as u64;
             StateFileWriteError::Busy(CredentialStoreBusyError::new(
                 format!("{path}: {error}"),
@@ -137,6 +148,33 @@ mod tests {
                 .map(|m| m.permissions().mode() & 0o777)
                 .unwrap_or(0);
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_rename_reads_as_a_busy_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json").to_string_lossy().into_owned();
+        for (refused, busy) in [
+            (AtomicStep::CreateTemp, false),
+            (AtomicStep::Rename, cfg!(windows)),
+        ] {
+            let guard = acquire_state_file_lock(&path, 1_000).await.expect("lock");
+            // ERROR_ACCESS_DENIED on Windows, EIO elsewhere.
+            let error = write_state_file_atomic_with(&path, "new", guard, move |step| {
+                if step == refused {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("refused");
+            assert_eq!(
+                matches!(error, StateFileWriteError::Busy(_)),
+                busy,
+                "{refused:?}: {error}"
+            );
         }
     }
 
