@@ -350,18 +350,29 @@ impl Drop for ClosingGuard {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
-/// Drops the secret-looking variables from a session's environment and names them in `env_remove`, so a
-/// backend that merges the host environment does not put them back.
+/// Drops the secret-looking variables from a session's environment and names them in `env_remove`, along with
+/// the host's own, so a backend that merges the host environment does not put them back.
 fn scrub_session_env(options: &mut PtySessionOptions, passthrough: &[String]) {
-    let mut removed = Vec::new();
-    options.env.retain(|(name, _)| {
-        let secret = maho_tools::env_scrub::is_secret_key(name, passthrough);
-        if secret {
-            removed.push(name.clone());
+    let inherited = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    scrub_session_env_of(options, passthrough, inherited);
+}
+/// [`scrub_session_env`] with the host's variable names passed in, so a test needs no process environment.
+fn scrub_session_env_of(
+    options: &mut PtySessionOptions,
+    passthrough: &[String],
+    inherited: impl IntoIterator<Item = String>,
+) {
+    let explicit: Vec<String> = options.env.iter().map(|(name, _)| name.clone()).collect();
+    for name in explicit.into_iter().chain(inherited) {
+        if maho_tools::env_scrub::is_secret_key(&name, passthrough)
+            && !options.env_remove.contains(&name)
+        {
+            options.env_remove.push(name);
         }
-        !secret
-    });
-    options.env_remove.append(&mut removed);
+    }
+    options
+        .env
+        .retain(|(name, _)| !maho_tools::env_scrub::is_secret_key(name, passthrough));
 }
 impl Default for TerminalManager {
     fn default() -> Self {
@@ -1159,10 +1170,19 @@ pub(crate) mod tests {
             .env("DEPLOY_TOKEN", "withheld")
             .env("NPM_TOKEN", "kept")
             .env("PLAIN", "kept");
-        scrub_session_env(&mut options, &["NPM_TOKEN".to_owned()]);
+        scrub_session_env_of(&mut options, &["NPM_TOKEN".to_owned()], []);
         let names: Vec<&str> = options.env.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["NPM_TOKEN", "PLAIN"]);
         assert_eq!(options.env_remove, ["DEPLOY_TOKEN"]);
+    }
+
+    #[test]
+    fn a_scrubbing_manager_names_the_hosts_secrets_the_caller_never_copied() {
+        let mut options = PtySessionOptions::new("/bin/sh").env("DEPLOY_TOKEN", "withheld");
+        let inherited = ["HOST_API_KEY", "DEPLOY_TOKEN", "NPM_TOKEN", "HOME"].map(str::to_owned);
+        scrub_session_env_of(&mut options, &["NPM_TOKEN".to_owned()], inherited);
+        assert!(options.env.is_empty());
+        assert_eq!(options.env_remove, ["DEPLOY_TOKEN", "HOST_API_KEY"]);
     }
 
     #[test]
