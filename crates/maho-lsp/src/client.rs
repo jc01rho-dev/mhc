@@ -948,17 +948,29 @@ mod tests {
         }
     }
 
-    /// A wrapper whose own child holds the inherited stdout open; the first output says it runs.
+    /// A wrapper whose own child holds the inherited stdout open; the first output says it runs. A
+    /// server joins its Windows job only after it started, so there `cmd` waits for a line on stdin
+    /// before it starts the child.
     fn wrapper_command() -> tokio::process::Command {
         let argv: &[&str] = if cfg!(windows) {
-            &["cmd", "/d", "/c", "ping", "-n", "600", "127.0.0.1"]
+            &[
+                "cmd",
+                "/d",
+                "/c",
+                "set",
+                "/p",
+                "go=&ping",
+                "-n",
+                "600",
+                "127.0.0.1",
+            ]
         } else {
             &["sh", "-c", "sleep 600 & echo started; wait"]
         };
         let mut command = tokio::process::Command::new(argv[0]);
         command
             .args(&argv[1..])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         command
     }
@@ -967,8 +979,11 @@ mod tests {
     // shutdown). The end of stdout is the event that says no process holds it any more.
     #[tokio::test]
     async fn given_a_wrapper_started_server_when_killed_or_dropped_then_its_child_ends_too() {
+        use tokio::io::AsyncWriteExt;
         for dropped in [false, true] {
             let mut tree = ServerTree::spawn(&mut wrapper_command()).expect("spawn");
+            let mut stdin = tree.child.stdin.take().expect("stdin");
+            stdin.write_all(b"go\r\n").await.expect("release");
             let mut stdout = tree.child.stdout.take().expect("stdout");
             stdout.read_u8().await.expect("the wrapper's child runs");
             let owner = if dropped {
