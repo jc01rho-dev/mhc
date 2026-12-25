@@ -607,17 +607,24 @@ mod tests {
     fn lines_generation_tracks_direct_line_replacement() {
         let screen = super::TuiMainScreen::new();
         let initial = screen.base.lines_generation();
+        assert_eq!(
+            initial, screen.committed_mouse_generation,
+            "an untouched empty frame is not a line change"
+        );
         assert_eq!(screen.base.lines_generation(), initial);
         screen.base.state.borrow_mut().previous_lines = vec!["a".into(), "b".into()];
         let replaced = screen.base.lines_generation();
         assert_ne!(replaced, initial);
         assert_eq!(screen.base.lines_generation(), replaced);
+        screen.base.state.borrow_mut().previous_lines = vec!["a".into(), "c".into()];
+        let substituted = screen.base.lines_generation();
+        assert_ne!(substituted, replaced);
         screen
             .base
             .state
             .borrow_mut()
             .previous_lines
             .push("c".into());
-        assert_ne!(screen.base.lines_generation(), replaced);
+        assert_ne!(screen.base.lines_generation(), substituted);
     }
 }

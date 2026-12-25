@@ -1066,6 +1066,9 @@ pub struct TuiBaseState {
     /// senpi `#paintedLines`: `previous_lines` is the frame this TUI painted, not one restored
     /// from another renderer.
     pub(crate) previous_lines_painted: bool,
+    /// `previous_lines` was committed while overlays were composited into it, so its rows above
+    /// the dock may differ from what the root renders.
+    previous_lines_overlaid: bool,
     /// senpi `#hardwareCursorCol`: the column the cursor sequence last moved the terminal cursor
     /// to; `None` once anything else may have moved it.
     hardware_cursor_col: Option<usize>,
@@ -1406,7 +1409,7 @@ impl Default for TuiBaseState {
             previous_image_rows: Vec::new(),
             previous_kitty_rows: Vec::new(),
             lines_generation: 0,
-            line_cache_stamp: None,
+            line_cache_stamp: Some((std::ptr::NonNull::<String>::dangling().as_ptr() as usize, 0)),
             previous_width: 0,
             previous_height: 0,
             focused_component: None,
@@ -1429,6 +1432,7 @@ impl Default for TuiBaseState {
             stopped: false,
             last_cursor_visibility: None,
             previous_lines_painted: false,
+            previous_lines_overlaid: false,
             hardware_cursor_col: None,
             title: None,
             pending_title: None,
@@ -1890,6 +1894,7 @@ impl TuiBase {
         state.previous_lines = lines;
         state.index_rows_from(prefix);
         state.previous_lines_painted = true;
+        state.previous_lines_overlaid = !state.overlay_stack.is_empty();
     }
 
     pub fn previous_lines_bytes(&self) -> usize {
@@ -5275,6 +5280,7 @@ impl TuiBase {
             let mut state = self.state.borrow_mut();
             state.ensure_line_caches();
             if !state.overlay_stack.is_empty()
+                || state.previous_lines_overlaid
                 || state.previous_lines.is_empty()
                 || state.previous_lines.len() < doc_len
                 || state.previous_raw_lines.len() != state.previous_lines.len()
