@@ -27512,6 +27512,7 @@ impl AgentSession {
                         options,
                         receipt.clone(),
                         turn_flight,
+                        continues,
                     ) {
                         if let Some(receipt) = &receipt {
                             receipt.resolve_failed(error.message.clone());
