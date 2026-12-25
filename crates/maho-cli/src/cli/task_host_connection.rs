@@ -18,7 +18,6 @@ fn failure(error: impl std::fmt::Display) -> HostError {
         message: error.to_string(),
     }
 }
-<<<<<<< HEAD
 #[cfg(unix)]
 fn host_command_error(error: maho_rpc::rpc_client::RpcClientError) -> HostError {
     let message = error.to_string();
@@ -73,7 +72,7 @@ fn settle_queued_input(
         }
         Err(error) => Err(error),
     }
-=======
+}
 /// The ids of a session listing. Absence from it ends a child, so a row that names no session is an
 /// error, never a session that is not there.
 #[cfg(unix)]
@@ -87,7 +86,6 @@ fn listed_session_ids(rows: &[Value]) -> Result<Vec<String>, HostError> {
                 .ok_or_else(|| failure("list_sessions answered a row without a session id"))
         })
         .collect()
->>>>>>> origin/main
 }
 #[derive(Default)]
 pub struct TurnData {
@@ -446,7 +444,6 @@ impl Drop for LiveClient {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-<<<<<<< HEAD
     use maho_rpc::rpc_client::{RpcClient, RpcClientError, RpcCommandError};
     use senpi_task::manager::child_handle::ManagedChildEvent;
     use senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere;
@@ -579,7 +576,6 @@ mod tests {
             .expect("listener ran")
             .expect("the steer was written");
     }
-=======
 
     #[test]
     fn a_listing_row_without_a_session_id_is_an_error_not_an_absent_session() {
@@ -593,5 +589,4 @@ mod tests {
             );
         }
     }
->>>>>>> origin/main
 }
