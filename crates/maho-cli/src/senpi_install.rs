@@ -378,8 +378,10 @@ for(let index=2;index<process.argv.length&&process.argv[index]!=='--';){
 }
 const pin=['OMO_CODING_AGENT_DIR','SENPI_CODING_AGENT_DIR','PI_CODING_AGENT_DIR'].map(name=>process.env[name]?.trim()).find(Boolean);
 const home=process.env.HOME||process.env.USERPROFILE||homedir();
+// The engine expands `~` in an agent dir pin (senpi `normalizePath`); `resolve` alone would not.
+const expandTilde=path=>path==='~'?home:path.startsWith('~/')||(process.platform==='win32'&&path.startsWith('~\\'))?join(home,path.slice(2)):path;
 const omoHome=process.env.OMO_HOME?.trim();
-const agentDir=pin?resolve(pin):join(omoHome?resolve(omoHome):join(home,'.omo'),'agent');
+const agentDir=pin?resolve(expandTilde(pin)):join(omoHome?resolve(omoHome):join(home,'.omo'),'agent');
 "#;
 const LAUNCHER_CMD_SHIM: &str = "@echo off\r\nnode \"%~dp0omo\" %*\r\n";
 const MAX_SHIM_BYTES: u64 = 64 * 1024;
@@ -753,38 +755,49 @@ mod tests {
         let module = root.path().join("launcher.mjs");
         fs::copy(launcher, &module).expect("copy");
         let cwd = fs::canonicalize(root.path()).expect("cwd");
-        let run = |args: &[&str], pin: &str| {
+        let home = cwd.join("user");
+        let run = |args: &[&str], vars: &[(&str, &str)]| {
             std::process::Command::new("node")
                 .arg(&module)
                 .args(args)
                 .current_dir(&cwd)
-                .env("HOME", &cwd)
+                .env("HOME", &home)
                 .env("OMO_HOME", "from-env")
-                .env("OMO_CODING_AGENT_DIR", pin)
+                .env_remove("OMO_CODING_AGENT_DIR")
                 .env_remove("SENPI_CODING_AGENT_DIR")
                 .env_remove("PI_CODING_AGENT_DIR")
+                .envs(vars.iter().copied())
                 .output()
                 .expect("node")
         };
-        let seen = |args: &[&str], pin: &str| -> Value {
-            serde_json::from_slice(&run(args, pin).stdout).expect("probe json")
+        let seen = |args: &[&str], vars: &[(&str, &str)]| -> Value {
+            serde_json::from_slice(&run(args, vars).stdout).expect("probe json")
         };
+        let pinned = |pin| [("OMO_CODING_AGENT_DIR", pin)];
 
-        let flagged = seen(&["--omo-home", "picked", "a", "--", "--omo-home"], " ");
+        let flagged = seen(
+            &["--omo-home", "picked", "a", "--", "--omo-home"],
+            &pinned(" "),
+        );
         assert_eq!(flagged["dir"], serde_json::json!(cwd.join("picked/agent")));
         assert_eq!(
             flagged["args"],
             serde_json::json!(["a", "--", "--omo-home"])
         );
         assert_eq!(
-            seen(&[], "")["dir"],
+            seen(&[], &pinned(""))["dir"],
             serde_json::json!(cwd.join("from-env/agent"))
         );
         assert_eq!(
-            seen(&["--omo-home=picked"], "pinned")["dir"],
+            seen(&["--omo-home=picked"], &pinned("pinned"))["dir"],
             serde_json::json!(cwd.join("pinned"))
         );
-        assert_eq!(run(&["--omo-home"], "").status.code(), Some(2));
+        assert_eq!(
+            seen(&[], &pinned("~/pinned"))["dir"],
+            serde_json::json!(home.join("pinned"))
+        );
+        assert_eq!(seen(&[], &pinned("~"))["dir"], serde_json::json!(home));
+        assert_eq!(run(&["--omo-home"], &[]).status.code(), Some(2));
     }
 
     #[test]
