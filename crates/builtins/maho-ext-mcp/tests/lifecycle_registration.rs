@@ -49,7 +49,7 @@ impl ModelRegistry for TestRegistry {
         Box::pin(async { Ok(Some("faux".into())) })
     }
 }
-struct TestUi;
+pub(crate) struct TestUi;
 impl ExtensionUi for TestUi {
     fn select<'a>(
         &'a self,

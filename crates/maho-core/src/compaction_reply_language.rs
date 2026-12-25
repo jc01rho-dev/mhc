@@ -6,6 +6,8 @@
 //! gone, so a chained compaction (every deterministic checkpoint of one long tool-heavy turn)
 //! could not read it.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::session_manager::entry_type;
@@ -61,7 +63,10 @@ fn compaction_reply_language(entry: &Value, path: &[&Value]) -> Option<ReplyLang
 /// The summary replaces the user's own turns, so it carries the reply language they established:
 /// the one the entry recorded, else (an entry written before the record existed) the one the user
 /// messages still on the path establish.
-pub fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
+pub fn annotate_compaction_user_language(
+    projected: &mut [(&Value, Vec<Cow<'_, Value>>)],
+    path: &[&Value],
+) {
     let Some((head_entry, head_messages)) = projected.first_mut() else {
         return;
     };
@@ -75,7 +80,7 @@ pub fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)],
         let is_compaction_summary =
             message.get("role").and_then(Value::as_str) == Some("compactionSummary");
         let object = if is_compaction_summary {
-            message.as_object_mut()
+            message.to_mut().as_object_mut()
         } else {
             None
         };

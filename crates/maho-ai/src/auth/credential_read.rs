@@ -4,16 +4,31 @@ use crate::auth::pool::slots::{PooledCredential, project_slot};
 use crate::auth::resolve::{ModelsError, with_cause_detail};
 use crate::auth::types::{AuthOperationOptions, Credential, CredentialStore};
 use crate::utils::abort::AbortSignal;
-use crate::utils::config_reference_error::{ConfigReferenceError, ConfigReferenceReason};
+use crate::utils::config_reference_error::{
+    ConfigReferenceError, ConfigReferenceReason, config_reference_reason_of_anyhow,
+};
 use serde_json::Value;
 
-fn read_failed(provider_id: &str, cause: &str) -> ModelsError {
+fn read_failed(
+    provider_id: &str,
+    cause: &str,
+    reason: Option<ConfigReferenceReason>,
+) -> ModelsError {
     ModelsError::new(
         "auth",
         with_cause_detail(
             &format!("Credential store read failed for {provider_id}"),
             Some(cause),
         ),
+    )
+    .with_config_reference_reason(reason)
+}
+
+fn read_error(provider_id: &str, error: &anyhow::Error) -> ModelsError {
+    read_failed(
+        provider_id,
+        &error.to_string(),
+        config_reference_reason_of_anyhow(error),
     )
 }
 
@@ -31,7 +46,7 @@ pub async fn read_credential(
     credentials
         .read(provider_id, options(signal))
         .await
-        .map_err(|error| read_failed(provider_id, &error.to_string()))
+        .map_err(|error| read_error(provider_id, &error))
 }
 
 /// The raw stored `key` of `slot_name` when it is still an object: the typed slot model cannot
@@ -63,7 +78,7 @@ pub async fn read_slot_credential(
         return credentials
             .read_slot(provider_id, slot_name, options(signal))
             .await
-            .map_err(|error| read_failed(provider_id, &error.to_string()));
+            .map_err(|error| read_error(provider_id, &error));
     }
     let stored = read_credential(credentials, provider_id, signal).await?;
     if let Some(key) = stored
@@ -75,7 +90,11 @@ pub async fn read_slot_credential(
             key,
             ConfigReferenceReason::Forbidden,
         );
-        return Err(read_failed(provider_id, &cause.to_string()));
+        return Err(read_failed(
+            provider_id,
+            &cause.to_string(),
+            Some(ConfigReferenceReason::Forbidden),
+        ));
     }
     Ok(stored
         .map(PooledCredential::from)

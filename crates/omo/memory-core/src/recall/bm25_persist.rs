@@ -7,14 +7,14 @@
 //!   - a missing, unreadable, corrupt or foreign store reads as empty and is rewritten;
 //!   - written atomically (temp file + rename) after a build that had to tokenize, off the prompt path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use super::bm25::{
-    RECALL_TERM_ACCESS, RecallTermAccess, StoredDocumentTerms, document_key,
+    DocumentKey, RECALL_TERM_ACCESS, RecallTermAccess, StoredDocumentTerms, document_key,
     on_recall_documents_encoded, recall_document_terms, sha1_digest,
 };
 use super::bm25_persist_gate::{is_recall_term_save_excluded, track_recall_term_save};
@@ -31,6 +31,10 @@ pub const RECALL_TERM_STORE_NAME: &str = "omo-recall-bm25-terms.bin";
 const TOKENIZER_VERSION: u32 = 1;
 /// A temp file this old belongs to a save whose process died before its rename.
 const STALE_TEMP_MS: u64 = 10 * 60_000;
+/// A save encodes and writes every document, and each memory commit made every live process do that
+/// for one changed note. Up to one document in this many may be missing from the store; a new process
+/// tokenizes those itself.
+const UNSAVED_SHARE_DIVISOR: usize = 100;
 
 /// Texts whose terms cover every tokenizer rule: CJK runs and bigrams, stand-alone Han characters,
 /// NFD Hangul and full-width Latin under NFKC, and English suffix folding.
@@ -56,7 +60,7 @@ fn tokenizer_fingerprint() -> &'static str {
                 let terms = recall_document_terms(&RecallDocument {
                     path: String::new(),
                     description: String::new(),
-                    body: (*body).to_string(),
+                    body: (*body).into(),
                 });
                 serde_json::json!({ "terms": terms.terms, "length": terms.length })
             })
@@ -91,6 +95,8 @@ struct Inner {
     on_error: RecallTermErrorHandler,
     access: RecallTermAccess,
     primed: Mutex<bool>,
+    /// Keys of the documents whose terms the store holds, as far as this process read or wrote it.
+    saved: Mutex<HashSet<DocumentKey>>,
     save: Mutex<SaveState>,
     settled: Condvar,
 }
@@ -112,6 +118,7 @@ impl RecallTermPersistence {
                 on_error,
                 access: RECALL_TERM_ACCESS,
                 primed: Mutex::new(false),
+                saved: Mutex::new(HashSet::new()),
                 save: Mutex::new(SaveState::default()),
                 settled: Condvar::new(),
             }),
@@ -177,8 +184,10 @@ impl Inner {
         }
         let mut entries: Vec<(&RecallDocument, StoredDocumentTerms)> = Vec::new();
         for document in documents {
-            if let Some(stored) = store.documents.get(&document_key(document)) {
+            let key = document_key(document);
+            if let Some(stored) = store.documents.get(&key) {
                 entries.push((document, stored.clone()));
+                lock(&self.saved).insert(key);
             }
         }
         seed_recall_document_terms(&self.access, &store.terms, entries);
@@ -188,6 +197,20 @@ impl Inner {
         if is_recall_term_save_excluded(&self.dir) {
             return;
         }
+        let Some(held) = corpus.upgrade() else {
+            return;
+        };
+        let unsaved = {
+            let saved = lock(&self.saved);
+            held.documents
+                .iter()
+                .filter(|document| !saved.contains(&document_key(document)))
+                .count()
+        };
+        if unsaved * UNSAVED_SHARE_DIVISOR <= held.documents.len() {
+            return;
+        }
+        drop(held);
         {
             let mut state = lock(&self.save);
             state.queued = Some(corpus);
@@ -267,14 +290,19 @@ impl Inner {
         let landed = resilient::write(&temp, &bytes).and_then(|()| {
             if is_recall_term_save_excluded(&self.dir) {
                 remove_quietly(&temp);
-                return Ok(());
+                return Ok(false);
             }
-            resilient::rename(&temp, &path)
+            resilient::rename(&temp, &path).map(|()| true)
         });
-        if landed.is_err() {
-            remove_quietly(&temp);
+        match landed {
+            Ok(true) => *lock(&self.saved) = documents.iter().map(document_key).collect(),
+            Ok(false) => {}
+            Err(error) => {
+                remove_quietly(&temp);
+                return Err(error);
+            }
         }
-        landed
+        Ok(())
     }
 }
 

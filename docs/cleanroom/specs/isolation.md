@@ -32,32 +32,43 @@ repository root and task id (oh-my-pi layout).
 Backends: `auto`/`rcopy`/`worktree` → git worktree when the source is inside a git repository,
 recursive copy otherwise. `copy` → recursive copy (of the repository root including `.git` when it
 is a git repository whose `.git` is a directory; refused for a linked worktree). The copy-on-write
-backends of oh-my-pi are not implemented: choosing one falls back to the `auto` choice and the
-result note says so ("fell back").
+backends of oh-my-pi clone the whole repository root the same way; one that is unavailable, or a
+linked worktree as the source, falls back to the `auto` choice and the result note says so ("fell
+back"). `auto` never picks one of them.
 
 ## 3. Prepare
 
 1. Resolve the root: `git rev-parse --show-toplevel` from `cwd`; outside git, `cwd` itself is the
    root (copy backend only). The child's cwd is the same relative position inside the isolation.
-2. Remove anything at the task's base dir, create it and write the owner marker
+2. Refuse when the base dir's owner marker names another live process. Otherwise remove anything
+   there, create it and write the owner marker
    `.mhc-isolation-owner.json` = `{pid, id, startToken?}` (Linux `/proc/<pid>/stat` field 22) before
-   materialising.
+   materialising. This step and each removal of §5 hold the OS lock on `<base>/.slots.lock`, so a
+   slot cannot change owner between the check and the claim.
 3. Git worktree: `git -C <root> worktree add --detach <m> HEAD`, then mirror the parent's live
    state: staged diff (`--binary --cached`) applied to index and tree, unstaged diff applied to the
    tree, and every untracked, non-ignored path copied (symlinks recreated, mtimes kept). Copy: copy
-   every entry recursively, keeping file modes and mtimes; symlinks are recreated, not followed.
+   every entry recursively, keeping file modes and mtimes; symlinks are recreated, not followed;
+   sockets, fifos and devices are left out. Copy and copy-on-write trees also carry the parent's
+   ignored files. When one of them holds a Cargo target directory, every `.rs` file outside it gets
+   the current time, so Cargo rebuilds the workspace crates instead of running binaries that were
+   compiled with the parent's absolute paths; registry dependencies stay fresh.
 4. Baseline: git mode records the isolation's own snapshot tree — a temporary index seeded from
    `HEAD` (`read-tree`), `add -A`, `write-tree` — so later drift in the parent is never counted as
-   the task's work. Plain mode records a manifest `path → (size, mtime)` of the copy.
+   the task's work. Plain mode records two manifests `path → (size, mtime)` of the copy: as copied
+   (compared with the parent before writing back) and as handed to the child (change detection).
 5. Any failure removes the base dir and is reported as `isolation failed: <reason>` (the task fails
    without running).
 
 ## 4. Finish
 
-- Failed or cancelled child: nothing is captured or applied; the isolation is removed; note
-  `Isolation: the task did not succeed; its isolated changes were discarded.`
+- Failed or cancelled child: the delta is captured as for a successful child but never applied or
+  committed; note `Isolation: the task did not succeed; <n> files changed; not applied. Patch:
+  <path>`. The isolation is removed, except in plain mode when a binary file changed: the text diff
+  cannot hold it, so the isolation is kept.
 - Successful child, git mode: snapshot the isolation the same way and diff baseline tree → current
-  tree (`git diff --binary --full-index`). Write the delta to `<base>/patches/t<digest>-<id>.patch` (NEW location). Empty delta → note `Isolation: no changes.`
+  tree (`git diff --binary --full-index`). Write the delta to `<base>/patches/t<digest>-<id>.patch`
+  (NEW location; `-2`, `-3`, ... is added when a resumed task already left one). Empty delta → note `Isolation: no changes.`
   - `merge: patch`, `apply: true`: if the reverse patch applies and the forward does not, the work
     is already present (no-op). Else if the forward patch applies (`git apply --check`), apply it
     to the parent's working tree → `Isolation: applied the task's changes (<n> files).` Else note
@@ -73,9 +84,13 @@ result note says so ("fell back").
   the manifest and content differs from the parent; removed = in the manifest, missing in the copy.
   The patch artifact is a unified text diff (binary files listed by name). With `apply: true`, a
   file is written back (or removed) only when the parent's file still matches the manifest entry;
-  otherwise it is reported as a conflict and the isolation is kept.
+  otherwise it is reported as a conflict and the isolation is kept. New contents are written beside
+  their targets and originals are renamed aside before anything is replaced; when a step fails, or
+  an original turns out to have changed since the check, everything is put back and the isolation is
+  kept. This undoes failures, not a crash of mhc itself: that can leave `.mhc-write-back-*` files.
 - When the capture itself fails (cannot write the patch, git error), the isolation is retained:
-  the base dir is renamed to `<base>.retained-<time>-<rand>` and the note names it.
+  the base dir is renamed to `<base>.retained-<time>-<rand>` and the note names it. A view that
+  cannot be renamed (overlay mount, ZFS clone, ProjFS root) is copied there and then released.
 - Otherwise the isolation is removed (`git worktree remove --force` + `worktree prune` for git
   worktrees, then the base dir).
 
@@ -112,7 +127,7 @@ Outside a git repository each tool returns an error result `not a git repository
 
 ## 7. Not covered (gaps)
 
-Copy-on-write backends, nested (non-submodule) repositories and submodule detaching, AI commit
+Nested (non-submodule) repositories and submodule detaching, AI commit
 messages, kept-alive (parked) children, a `worktree` CLI/slash command, and agentic commit
 splitting.
 

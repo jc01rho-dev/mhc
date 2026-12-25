@@ -60,25 +60,34 @@ pub fn aborted_error_label(
 /// Result text for a tool call the model emitted but that never ran because the turn ended (senpi#5064).
 pub const UNRUN_AFTER_ERROR: &str = "Not run: the request failed.";
 pub const UNRUN_AFTER_COMPACTION_PAUSE: &str = "Not run: paused to compact the conversation.";
+pub const UNRUN_AFTER_STREAM_RULE: &str = "Not run: a stream rule interrupted the output.";
 
-/// Compaction stopped the turn on purpose: its unrun tool calls are not failures (senpi#4172).
-pub fn is_compaction_pause(message: &serde_json::Value) -> bool {
-    message
+/// The session stopped the turn on purpose, to compact (senpi#4172) or for a stream rule: its unrun
+/// tool calls are not failures. Returns the result text those calls get, or `None` for any other turn.
+pub fn unrun_after_own_stop(message: &serde_json::Value) -> Option<&'static str> {
+    if message
         .get("stopReason")
         .and_then(serde_json::Value::as_str)
-        == Some("aborted")
-        && message
-            .get("abortSource")
-            .and_then(serde_json::Value::as_str)
-            == Some("compaction")
+        != Some("aborted")
+    {
+        return None;
+    }
+    match message
+        .get("abortSource")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("compaction") => Some(UNRUN_AFTER_COMPACTION_PAUSE),
+        Some("stream_rule") => Some(UNRUN_AFTER_STREAM_RULE),
+        _ => None,
+    }
 }
 
 /// `rendered` has been through [`aborted_message_for_rendering`]. An abort keeps its label: when the
 /// turn ends in a tool call, the card is the abort's only notice. An error stop shows its classified
 /// notice once elsewhere, so the card never repeats the raw provider error.
 pub fn unrun_tool_call_text(rendered: &serde_json::Value) -> String {
-    if is_compaction_pause(rendered) {
-        return UNRUN_AFTER_COMPACTION_PAUSE.to_owned();
+    if let Some(text) = unrun_after_own_stop(rendered) {
+        return text.to_owned();
     }
     let aborted = rendered
         .get("stopReason")
@@ -101,7 +110,7 @@ pub fn aborted_message_for_rendering(
     source: Option<AgentAbortSource>,
 ) -> serde_json::Value {
     let mut rendered = message.clone();
-    if is_compaction_pause(message) {
+    if unrun_after_own_stop(message).is_some() {
         return rendered;
     }
     if message
@@ -133,10 +142,22 @@ mod tests {
         });
         let rendered = aborted_message_for_rendering(&message, 0, None);
         assert_eq!(rendered, message);
-        assert!(is_compaction_pause(&rendered));
         assert_eq!(
             unrun_tool_call_text(&rendered),
             UNRUN_AFTER_COMPACTION_PAUSE
         );
+    }
+
+    #[test]
+    fn a_stream_rule_interruption_is_not_labelled_a_provider_failure() {
+        let message = serde_json::json!({
+            "stopReason": "aborted",
+            "abortSource": "stream_rule",
+            "errorMessage": "Output interrupted by the collapse-repetition stream rule"
+        });
+        for source in [None, Some(AgentAbortSource::System)] {
+            assert_eq!(aborted_message_for_rendering(&message, 0, source), message);
+        }
+        assert_eq!(unrun_tool_call_text(&message), UNRUN_AFTER_STREAM_RULE);
     }
 }

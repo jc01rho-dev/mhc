@@ -31,9 +31,9 @@ Five members, one line of attack each. Category names are mhc config keys; a pro
 |---|---|---|---|
 | `minimalist` | simplicity critic | scope that is not needed, abstractions built for imagined futures, polish nobody asked for; wants things cut or shrunk | `unspecified-low` |
 | `breakage` | failure-mode critic | edge cases, effects across modules, state changes, error paths, tests that would break, how far a mistake spreads | `unspecified-high` |
-| `evidence` | evidence auditor | any claim without proof: wants `file:line` for code, a doc URL for libraries, otherwise writes "no evidence found" | `deep-low` |
-| `structure` | architecture critic | coupling, leaky interfaces, mixed responsibilities, debt — and equally, needless patterns; wants the simplest design that meets real requirements | `ultrabrain` |
-| `alternatives` | reframing critic | anchoring on the first idea; must put forward concrete other approaches or reframe toward what the user actually needs; the obvious answer only stands if it beats them | `artistry` |
+| `evidence` | evidence auditor | any claim without proof: wants `file:line` for code, a doc URL for libraries, otherwise writes "no evidence found" | `deep` |
+| `structure` | architecture critic | coupling, leaky interfaces, mixed responsibilities, debt — and equally, needless patterns; wants the simplest design that meets real requirements | `unspecified-high` |
+| `alternatives` | reframing critic | anchoring on the first idea; must put forward concrete other approaches or reframe toward what the user actually needs; the obvious answer only stands if it beats them | `visual-engineering` |
 
 `minimalist`, `breakage`, `structure`, `alternatives` are required. `evidence` is dropped only under the retry rule in §3.
 
@@ -69,9 +69,9 @@ team_create({
     "members": [
       { "name": "minimalist",   "category": "unspecified-low",  "prompt": "<from template>", "summary": "simplicity critic" },
       { "name": "breakage",     "category": "unspecified-high", "prompt": "<from template>", "summary": "failure-mode critic" },
-      { "name": "evidence",     "category": "deep-low",         "prompt": "<from template>", "summary": "evidence auditor" },
-      { "name": "structure",    "category": "ultrabrain",       "prompt": "<from template>", "summary": "architecture critic" },
-      { "name": "alternatives", "category": "artistry",         "prompt": "<from template>", "summary": "reframing critic" }
+      { "name": "evidence",     "category": "deep",             "prompt": "<from template>", "summary": "evidence auditor" },
+      { "name": "structure",    "category": "unspecified-high", "prompt": "<from template>", "summary": "architecture critic" },
+      { "name": "alternatives", "category": "visual-engineering", "prompt": "<from template>", "summary": "reframing critic" }
     ]
   }
 })
@@ -79,7 +79,7 @@ team_create({
 
 - Do not add a lead member; you are the lead automatically.
 - Save the returned `team_run_id`. Every later `task_send` and `team_delete` needs it.
-- **Retry rule:** if the call fails because `deep-low` does not resolve, retry **once** with the same spec minus `evidence`, and tell the user the panel is down to four. Any other failure: report it and stop.
+- **Retry rule:** if the call fails because `deep` does not resolve, retry **once** with the same spec minus `evidence`, and tell the user the panel is down to four. Any other failure: report it and stop.
 
 ## 4. How waiting works
 
@@ -173,7 +173,7 @@ One foreground `task` call:
 
 ```json
 task({
-  "category": "ultrabrain",
+  "category": "unspecified-high",
   "load_skills": ["<the plan skill, e.g. ulw-plan>"],
   "run_in_background": false,
   "description": "Plan from adversarially reviewed insights",

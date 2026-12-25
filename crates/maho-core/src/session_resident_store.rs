@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -21,6 +21,15 @@ const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
 /// No owner tokenizes a shorter string, so `restore` does not hash it (senpi#1631).
 const RESTORABLE_STRING_MIN_LENGTH: usize = 1024;
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Starts a token that carries a packed JSON value itself instead of a content hash. Its random part
+/// is new in every process and is never written out, so a text from a session file, a person or a
+/// tool that reads like such a token is still only a text.
+static PACKED_JSON_PREFIX: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{RESIDENT_STRING_PREFIX}json:{}:",
+        uuid::Uuid::new_v4().simple()
+    )
+});
 /// Shared with extensions, whose resident-form keep predicates must recognize a token.
 pub use maho_ext_api::RESIDENT_STRING_PREFIX;
 pub(crate) use maho_ext_api::contains_resident_token;
@@ -344,7 +353,7 @@ impl ResidentStringStore {
         if !contains_string(value, &|text| text.len() >= RESIDENT_STRING_MIN_BYTES) {
             return value.clone();
         }
-        transform_json(value, &|text| self.externalize_string(text))
+        transform_json(value, &|text| Value::String(self.externalize_string(text)))
     }
 
     /// PERF-DIVERGENCE(senpi session-resident-store.ts): upstream externalizes by building a new object; this takes the value by move and rewrites large strings in place, avoiding a deep clone of every appended entry. The resulting value is identical.
@@ -375,7 +384,10 @@ impl ResidentStringStore {
         if !contains_resident_token(value) {
             return value.clone();
         }
-        transform_json(value, &|text| self.materialize_string(text, on_missing))
+        transform_json(value, &|text| match unpack_json(text) {
+            Some(unpacked) => self.materialize_with(&unpacked, on_missing),
+            None => Value::String(self.materialize_string(text, on_missing)),
+        })
     }
 
     pub fn externalize_in_place(&self, value: &mut Value) {
@@ -685,9 +697,9 @@ enum TransformStep<'a> {
 }
 
 impl<'a> TransformFrame<'a> {
-    fn step(value: &'a Value, transform: &dyn Fn(&str) -> String) -> TransformStep<'a> {
+    fn step(value: &'a Value, transform: &dyn Fn(&str) -> Value) -> TransformStep<'a> {
         TransformStep::Leaf(match value {
-            Value::String(text) => Value::String(transform(text)),
+            Value::String(text) => transform(text),
             Value::Number(number) => {
                 if number.as_f64().map(f64::is_finite).unwrap_or(false) {
                     value.clone()
@@ -735,7 +747,116 @@ impl<'a> TransformFrame<'a> {
     }
 }
 
-fn transform_json(value: &Value, transform: &dyn Fn(&str) -> String) -> Value {
+/// Replaces the object and array fields of a `message` entry's message, and a `custom` entry's
+/// `data`, with one string of their JSON each. A parsed JSON tree costs several times its text (a
+/// separate allocation for every key, string and map), which old entries pay without being read.
+/// The packed string starts with `RESIDENT_STRING_PREFIX`, so readers treat it as any other
+/// resident token; every `materialize` path restores the value, tokens inside it included.
+///
+/// Left whole: short scalar fields (`role`, `toolName`, ...), which resident readers compare; user
+/// messages, whose content the session brief is read from; and ownership entries, which every write
+/// is checked against.
+pub(crate) fn pack_entry(entry: &mut Value) {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            let Some(message) = entry.get_mut("message").and_then(Value::as_object_mut) else {
+                return;
+            };
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                message.values_mut().for_each(pack_json);
+            }
+        }
+        Some("custom") => {
+            let custom_type = entry.get("customType").and_then(Value::as_str);
+            if crate::session_move::ownership::is_ownership_entry_type(custom_type) {
+                return;
+            }
+            if let Some(data) = entry.get_mut("data") {
+                pack_json(data);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Restores what `pack_entry` packed; other resident tokens stay.
+pub(crate) fn unpack_entry(entry: &mut Value) {
+    if let Some(message) = entry.get_mut("message").and_then(Value::as_object_mut) {
+        message.values_mut().for_each(unpack_in_place);
+    }
+    if let Some(data) = entry.get_mut("data") {
+        unpack_in_place(data);
+    }
+}
+
+/// `entry` as it was before `pack_entry`, borrowed when nothing in it is packed.
+pub(crate) fn unpacked_entry(entry: &Value) -> Cow<'_, Value> {
+    let is_packed = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|text| packed_json(text).is_some())
+    };
+    let packed = entry.get("data").is_some_and(is_packed)
+        || entry
+            .get("message")
+            .and_then(Value::as_object)
+            .is_some_and(|message| message.values().any(is_packed));
+    if !packed {
+        return Cow::Borrowed(entry);
+    }
+    let mut entry = entry.clone();
+    unpack_entry(&mut entry);
+    Cow::Owned(entry)
+}
+
+/// `entry` with the packed message fields named in `fields` restored and every other packed value
+/// left as its token; borrowed when none of them is packed.
+pub(crate) fn with_unpacked_fields<'a>(entry: &'a Value, fields: &[&str]) -> Cow<'a, Value> {
+    let mut entry = Cow::Borrowed(entry);
+    for field in fields {
+        let unpacked = entry
+            .get("message")
+            .and_then(|message| message.get(field))
+            .and_then(Value::as_str)
+            .and_then(unpack_json);
+        if let Some(unpacked) = unpacked {
+            entry.to_mut()["message"][*field] = unpacked;
+        }
+    }
+    entry
+}
+
+fn pack_json(value: &mut Value) {
+    let filled = match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(object) => !object.is_empty(),
+        _ => false,
+    };
+    if filled {
+        let mut packed = format!("{}{value}", *PACKED_JSON_PREFIX);
+        packed.shrink_to_fit();
+        *value = Value::String(packed);
+    }
+}
+
+fn unpack_in_place(value: &mut Value) {
+    if let Some(unpacked) = value.as_str().and_then(unpack_json) {
+        *value = unpacked;
+    }
+}
+
+fn packed_json(text: &str) -> Option<&str> {
+    text.strip_prefix(PACKED_JSON_PREFIX.as_str())
+}
+
+fn unpack_json(text: &str) -> Option<Value> {
+    let json = packed_json(text)?;
+    // Cannot fail: only loaded entries are packed, so this parser already read the same value nested
+    // deeper, inside its line.
+    Some(serde_json::from_str(json).expect("a packed value is its own JSON"))
+}
+
+fn transform_json(value: &Value, transform: &dyn Fn(&str) -> Value) -> Value {
     let mut current = match TransformFrame::step(value, transform) {
         TransformStep::Leaf(leaf) => return leaf,
         TransformStep::Open(frame) => frame,
@@ -1351,6 +1472,70 @@ mod tests {
         let externalized = store.externalize(&value);
         let round_tripped = store.materialize(&externalized);
         assert_eq!(round_tripped, value);
+    }
+
+    #[test]
+    fn a_packed_entry_round_trips_with_its_order_unknown_fields_and_resident_strings() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let original = serde_json::json!({
+            "type": "message", "id": "e1", "parentId": "e0", "zeta": { "kept": true },
+            "message": {
+                "role": "toolResult", "toolCallId": "c1", "isError": false,
+                "content": [{ "type": "text", "text": "r".repeat(40 * KB) }],
+                "details": { "z": 0.1, "a": [1e300, -0.0, 18_446_744_073_709_551_615_u64, null, "\u{0}\u{1f600}\""] },
+                "empty": []
+            }
+        });
+        let mut packed = store.externalize(&original);
+        let resident = packed.clone();
+        pack_entry(&mut packed);
+        assert!(packed["message"]["content"].is_string());
+        assert!(packed["message"]["details"].is_string());
+        assert_eq!(packed["message"]["toolCallId"], "c1");
+        assert_eq!(packed["message"]["empty"], serde_json::json!([]));
+        assert_eq!(packed["zeta"], original["zeta"]);
+        assert!(contains_resident_token(&packed));
+
+        // Parking and re-externalizing leave the packed text alone.
+        assert_eq!(store.externalize(&packed), packed);
+        let mut parked = packed.clone();
+        store.externalize_in_place_with_min(&mut parked, 16);
+        assert_eq!(parked["message"]["content"], packed["message"]["content"]);
+
+        assert_eq!(unpacked_entry(&packed).to_string(), resident.to_string());
+        assert_eq!(store.materialize(&packed).to_string(), original.to_string());
+        unpack_entry(&mut packed);
+        assert_eq!(packed.to_string(), resident.to_string());
+        assert!(matches!(unpacked_entry(&packed), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_string_missing_inside_a_packed_value_is_reported_to_the_caller() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions::default());
+        let lost = format!("{RESIDENT_STRING_PREFIX}gone");
+        let mut entry =
+            serde_json::json!({ "type": "custom", "customType": "x", "data": { "text": lost } });
+        pack_entry(&mut entry);
+        let recovered =
+            store.materialize_with(&entry, Some(&|id| Some(format!("from file: {id}"))));
+        assert_eq!(recovered["data"]["text"], "from file: gone");
+        assert_eq!(store.materialize(&entry)["data"]["text"], Value::from(lost));
+    }
+
+    #[test]
+    fn user_messages_and_ownership_entries_are_not_packed() {
+        for mut entry in [
+            serde_json::json!({ "type": "message", "message": { "role": "user", "content": [{ "type": "text", "text": "hi" }] } }),
+            serde_json::json!({ "type": "compaction", "details": { "a": 1 } }),
+            serde_json::json!({ "type": "custom", "customType": crate::session_move::ownership::SESSION_MOVED, "data": { "a": 1 } }),
+        ] {
+            let before = entry.clone();
+            pack_entry(&mut entry);
+            assert_eq!(entry, before);
+        }
     }
 
     const DEEP: usize = 65_536;

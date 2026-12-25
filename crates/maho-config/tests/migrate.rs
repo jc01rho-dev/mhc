@@ -3,7 +3,7 @@ mod common;
 use common::Tree;
 use maho_config::migrate::lock::LockRecord;
 use maho_config::migrate::plans::{
-    CATEGORY_DEEP_MERGE, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
+    CATEGORY_RETIREMENT, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
     SUBSCRIPTION_PROVIDER_RENAME, run_startup_migration_with,
 };
 use maho_config::migrate::transforms::provider_rename;
@@ -93,7 +93,7 @@ fn predicates_skip_plans_without_legacy_content() {
     assert_eq!(result.error, None);
     assert_eq!(read(&path)["_migrations"], json!([REASONING_UNIFICATION]));
     for id in [
-        CATEGORY_DEEP_MERGE,
+        CATEGORY_RETIREMENT,
         HARNESS_NATIVE_RENAME,
         SUBSCRIPTION_PROVIDER_RENAME,
     ] {
@@ -131,10 +131,44 @@ fn legacy_names_are_rewritten_on_disk() {
         value["_migrations"],
         json!([
             REASONING_UNIFICATION,
-            CATEGORY_DEEP_MERGE,
+            CATEGORY_RETIREMENT,
             HARNESS_NATIVE_RENAME,
             SUBSCRIPTION_PROVIDER_RENAME
         ])
+    );
+}
+
+#[test]
+fn retired_categories_are_rewritten_after_the_deep_merge_marker() {
+    let t = Tree::new();
+    let path = t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"categories": {"writing": {"model": "a/b"}, "ultrabrain": {"model": "c/d"}},
+            "teams": {"t": {"members": [
+                {"name": "a", "kind": "category", "category": "artistry", "prompt": "p"},
+                {"name": "b", "kind": "category", "category": "git", "prompt": "p"}]}},
+            "_migrations": ["2026-12-category-deep-merge"]}"#,
+    );
+    let result = run(&t, &t.home, process());
+    assert_eq!(result.error, None, "{result:?}");
+    let value = read(&path);
+    assert_eq!(
+        value["categories"],
+        json!({"unspecified-low": {"model": "a/b"}, "deep": {"model": "c/d"}})
+    );
+    assert_eq!(
+        value["teams"]["t"]["members"][0]["category"],
+        json!("visual-engineering")
+    );
+    assert_eq!(
+        value["teams"]["t"]["members"][1]["category"],
+        json!("quick")
+    );
+    assert!(
+        value["_migrations"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&json!(CATEGORY_RETIREMENT))),
+        "{value}"
     );
 }
 

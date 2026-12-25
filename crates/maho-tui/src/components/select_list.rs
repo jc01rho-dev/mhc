@@ -416,6 +416,7 @@ impl Component for SelectList {
 
     fn handle_input(&mut self, key_data: &str) {
         let kb = get_keybindings();
+        let page_up = kb.matches(key_data, "tui.select.pageUp");
         if kb.matches(key_data, "tui.select.up") {
             if self.filtered_items.is_empty() {
                 return;
@@ -436,6 +437,17 @@ impl Component for SelectList {
                 self.selected_index + 1
             };
             self.notify_selection_change();
+        } else if page_up || kb.matches(key_data, "tui.select.pageDown") {
+            let previous_index = self.selected_index;
+            let target = if page_up {
+                previous_index.saturating_sub(self.max_visible)
+            } else {
+                previous_index.saturating_add(self.max_visible)
+            };
+            self.set_selected_index(target);
+            if self.selected_index != previous_index {
+                self.notify_selection_change();
+            }
         } else if kb.matches(key_data, "tui.select.confirm") {
             if let Some(selected_item) = self.filtered_items.get(self.selected_index).cloned()
                 && let Some(on_select) = &mut self.on_select
@@ -450,6 +462,10 @@ impl Component for SelectList {
     }
 
     fn has_input_handler(&self) -> bool {
+        true
+    }
+
+    fn captures_viewport_input(&self) -> bool {
         true
     }
 }

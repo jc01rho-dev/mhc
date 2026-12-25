@@ -14,6 +14,18 @@ use std::{
 pub trait EditOperations: Send + Sync {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>>;
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()>;
+    /// Writes a file in its own encoding. Operations that do not override this store only UTF-8 text.
+    fn write_file_bytes<'a>(&'a self, path: &'a Path, content: &'a [u8]) -> ToolFuture<'a, ()> {
+        Box::pin(async move {
+            let text = std::str::from_utf8(content).map_err(|_| {
+                ToolError::Message(format!(
+                    "Could not edit file: {}. It is not stored as UTF-8, and these file operations write only UTF-8 text.",
+                    path.display()
+                ))
+            })?;
+            self.write_file(path, text).await
+        })
+    }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()>;
 }
 pub struct LocalEditOperations;
@@ -35,8 +47,11 @@ impl EditOperations for LocalEditOperations {
         })
     }
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
+        self.write_file_bytes(path, content.as_bytes())
+    }
+    fn write_file_bytes<'a>(&'a self, path: &'a Path, content: &'a [u8]) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            maho_machine_ops::files::identity_access::write_whole(path, content.as_bytes())
+            maho_machine_ops::files::identity_access::write_whole(path, content)
                 .await
                 .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
             Ok(())
@@ -160,23 +175,9 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
             call.signal.check()?;
             let buffer = ops.read_file(&path).await?;
             call.signal.check()?;
-            let raw = String::from_utf8_lossy(&buffer);
-            let (bom, content) = match raw.strip_prefix('\u{feff}') {
-                Some(text) => ("\u{feff}", text),
-                None => ("", raw.as_ref()),
-            };
-            let ending = detect_line_ending(content);
-            let applied = apply_edits_to_normalized_content(
-                &normalize_to_lf(content),
-                &input.edits,
-                &input.path,
-            )?;
+            let (applied, edited) = edit_file_bytes(&input.path, &buffer, &input.edits)?;
             call.signal.check()?;
-            let final_content = format!(
-                "{bom}{}",
-                restore_line_endings(&applied.new_content, ending)
-            );
-            ops.write_file(&path, &final_content).await?;
+            ops.write_file_bytes(&path, &edited).await?;
             call.signal.check()?;
             let rows = diff_lines(&applied.base_content, &applied.new_content);
             let diff = generate_diff_string_from_rows(

@@ -150,11 +150,6 @@ fn assert_fast_agent_chain(agent: &str) {
 }
 
 #[test]
-fn librarian_runs_no_thinking_kimi_highspeed_luna_fast_deepseek_flash_qwen_m2_7_then_haiku() {
-    assert_fast_agent_chain("librarian");
-}
-
-#[test]
 fn explore_runs_no_thinking_kimi_highspeed_luna_fast_deepseek_flash_qwen_m2_7_then_haiku() {
     assert_fast_agent_chain("explore");
 }

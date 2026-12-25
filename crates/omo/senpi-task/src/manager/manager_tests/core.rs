@@ -290,7 +290,7 @@ fn given_resolved_model_plan_when_started_then_metadata_persists_resolved_model_
 }
 
 #[test]
-fn given_resolved_ultrabrain_plan_whose_runner_throws_when_start_fails_then_resolved_context_without_prompt()
+fn given_resolved_unspecified_low_plan_whose_runner_throws_when_start_fails_then_resolved_context_without_prompt()
  {
     let resolved_model = model_record("openai", "gpt-5.6-sol", "GPT-5.6 Sol", None, Some("xhigh"));
     let plan_model = resolved_model.clone();
@@ -298,7 +298,7 @@ fn given_resolved_ultrabrain_plan_whose_runner_throws_when_start_fails_then_reso
         Ok(ResolvedChildPlan {
             model: "openai/gpt-5.6-sol".to_string(),
             resolved_model: Some(plan_model.clone()),
-            category: Some("ultrabrain".to_string()),
+            category: Some("unspecified-low".to_string()),
             ..ResolvedChildPlan::default()
         })
     });
@@ -313,7 +313,7 @@ fn given_resolved_ultrabrain_plan_whose_runner_throws_when_start_fails_then_reso
 
     let result = harness.manager.start(&ManagerStartSpec {
         prompt: private_prompt.to_string(),
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         run_in_background: true,
         ..base_spec()
     });
@@ -322,7 +322,7 @@ fn given_resolved_ultrabrain_plan_whose_runner_throws_when_start_fails_then_reso
         panic!("expected start_failed, got {result:?}");
     };
     assert_eq!(failure.name, failure.task_id);
-    assert_eq!(failure.category.as_deref(), Some("ultrabrain"));
+    assert_eq!(failure.category.as_deref(), Some("unspecified-low"));
     assert_eq!(failure.execution_mode, ExecutionMode::InProcess);
     assert_eq!(failure.model, "openai/gpt-5.6-sol");
     assert_eq!(failure.resolved_model.as_ref(), Some(&resolved_model));

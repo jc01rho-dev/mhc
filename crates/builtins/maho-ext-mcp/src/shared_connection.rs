@@ -412,6 +412,7 @@ impl SharedMcpConnection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut unsubscribe = None;
+        let mut released_ui = None;
         if let Some(count) = state.leases.get_mut(&owner) {
             *count -= 1;
             if *count == 0 {
@@ -420,10 +421,15 @@ impl SharedMcpConnection {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&owner);
-                self.lease_options
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .retain(|(id, _)| *id != owner);
+                {
+                    let mut options = self
+                        .lease_options
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(index) = options.iter().position(|(id, _)| *id == owner) {
+                        released_ui = options.remove(index).1.elicitation_ui;
+                    }
+                }
                 unsubscribe = self
                     .readiness_subscriptions
                     .lock()
@@ -436,10 +442,29 @@ impl SharedMcpConnection {
         if let Some(unsubscribe) = unsubscribe {
             unsubscribe();
         }
+        if let Some(released) = released_ui {
+            self.withdraw_elicitation_ui(&released);
+        }
         if remaining {
             self.notify_readiness();
         }
         self.arm_idle();
+    }
+    /// senpi#9235: a released session's UI answers no form and the pooled connection no longer keeps it. The
+    /// newest remaining lease's UI takes over, never a private presenter: those stay with their own identity.
+    /// The options stay locked through the swap: a concurrent release cannot remove the chosen lease and
+    /// withdraw its UI before that UI is installed.
+    fn withdraw_elicitation_ui(&self, released: &Arc<dyn maho_ext_api::ExtensionUi>) {
+        let options = self
+            .lease_options
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = options
+            .iter()
+            .rev()
+            .filter(|(_, options)| !options.enforced())
+            .find_map(|(_, options)| options.elicitation_ui.clone());
+        self.connection.replace_elicitation_ui(released, next);
     }
     fn arm_idle(self: &Arc<Self>) {
         let mut state = self

@@ -180,6 +180,39 @@ pub fn resolve_member_scoped_tool_names(
     Ok(resolved)
 }
 
+/// `floor`: a curated read-only agent never gets a tool outside its builtin allowlist, whatever its session's
+/// own extensions register. Member-scoped tools are the sanctioned bypass.
+fn curated_tool_allowlist(spec: &ChildSpec) -> Vec<String> {
+    let floor: Vec<&str> = spec
+        .agent_type
+        .as_deref()
+        .and_then(crate::agents::builtin_agent)
+        .and_then(|agent| agent.tools.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|rule| rule.allow)
+        .map(|rule| rule.pattern.as_str())
+        .collect();
+    let member_scoped = spec.member_scoped_tools.as_deref().unwrap_or_default();
+    match &spec.tool_allowlist {
+        None => floor
+            .into_iter()
+            .chain(member_scoped.iter().map(|tool| tool.name()))
+            .map(str::to_string)
+            .collect(),
+        Some(allowed) => allowed
+            .iter()
+            .filter(|name| {
+                floor.contains(&name.as_str())
+                    || member_scoped
+                        .iter()
+                        .any(|tool| tool.name() == name.as_str())
+            })
+            .cloned()
+            .collect(),
+    }
+}
+
 pub fn build_child_session_options(
     spec: &ChildSpec,
     session_manager: ChildSessionManager,
@@ -204,6 +237,11 @@ pub fn build_child_session_options(
     if curated {
         custom_tools.push(Arc::new(CuratedReadonlyBashTool::new(&spec.cwd, None)));
     }
+    let tools = if curated {
+        Some(curated_tool_allowlist(spec))
+    } else {
+        spec.tool_allowlist.clone()
+    };
     Ok(ChildSessionOptions {
         cwd: spec.cwd.clone(),
         session_manager: Arc::new(session_manager),
@@ -232,7 +270,7 @@ pub fn build_child_session_options(
             spec.fallback_models.as_deref(),
             spec.retry.as_ref(),
         ),
-        tools: spec.tool_allowlist.clone(),
+        tools,
         exclude_tools: spec.tool_denylist.clone(),
     })
 }

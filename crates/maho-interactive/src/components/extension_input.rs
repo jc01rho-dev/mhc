@@ -105,8 +105,7 @@ impl ExtensionInputComponent {
             }));
         }
         if let Some(initial_value) = opts.initial_value {
-            // Typed in, not assigned: set_value() would leave the cursor at column 0,
-            // ahead of the prefill the caller wants the user to edit.
+            // Keep the same control-character filtering as typed input.
             input.handle_input(&initial_value);
         }
         Self {

@@ -22,8 +22,9 @@ use maho_ext_host::loader::{LoadExtensionsResult, NativeExtensionFactory, load_e
 pub const GLOBAL_DEFAULT_EXTENSION_IDS: [&str; 4] = ["diff", "files", "prompt-url-widget", "tps"];
 
 /// Builtin order, with search fallback routing before provider payload injection.
-pub const BUILTIN_EXTENSION_IDS: [&str; 52] = [
+pub const BUILTIN_EXTENSION_IDS: [&str; 53] = [
     "loop-guard",
+    "moved-path-guard",
     "kill-guard",
     "hooks",
     "permission-system",
@@ -93,6 +94,9 @@ pub struct DeferredExtension {
 
 fn loop_guard() -> Box<dyn Extension> {
     Box::new(maho_ext_loop_guard::LoopGuardExtension)
+}
+fn moved_path_guard() -> Box<dyn Extension> {
+    Box::new(maho_ext_moved_path_guard::MovedPathGuardExtension)
 }
 fn kill_guard() -> Box<dyn Extension> {
     Box::new(maho_ext_kill_guard::KillGuardExtension)
@@ -257,11 +261,16 @@ fn google_per_user_quota() -> Box<dyn Extension> {
 }
 
 /// Linked builtin factories, in the pinned `builtinExtensions` relative order.
-static BUILTIN_FACTORIES: [NativeExtension; 34] = [
+static BUILTIN_FACTORIES: [NativeExtension; 35] = [
     NativeExtension {
         id: "loop-guard",
         crate_name: "maho-ext-loop-guard",
         factory: loop_guard,
+    },
+    NativeExtension {
+        id: "moved-path-guard",
+        crate_name: "maho-ext-moved-path-guard",
+        factory: moved_path_guard,
     },
     NativeExtension {
         id: "kill-guard",

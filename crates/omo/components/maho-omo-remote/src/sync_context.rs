@@ -153,7 +153,7 @@ pub struct ReqwestSyncClient {
 impl ReqwestSyncClient {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
-            client: reqwest::Client::builder()
+            client: maho_support::http::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(30))
                 .build()

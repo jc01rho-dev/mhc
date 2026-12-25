@@ -18,6 +18,61 @@ fn failure(error: impl std::fmt::Display) -> HostError {
         message: error.to_string(),
     }
 }
+#[cfg(unix)]
+fn host_command_error(error: maho_rpc::rpc_client::RpcClientError) -> HostError {
+    let message = error.to_string();
+    if senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere_code(
+        error.error_code(),
+    ) || senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere_message(&message)
+    {
+        return senpi_task::runners::rpc_host::session_wire::session_held_elsewhere_error(&message);
+    }
+    failure(message)
+}
+#[cfg(unix)]
+std::thread_local! {
+    static DELIVERING_HOST_EVENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Marks this thread as delivering a host event while it lives. The client's reader runs listeners inline,
+/// so a command sent from one cannot wait for an answer only that reader can read.
+#[cfg(unix)]
+struct DeliveringHostEvent(bool);
+#[cfg(unix)]
+impl DeliveringHostEvent {
+    fn enter() -> Self {
+        Self(DELIVERING_HOST_EVENT.replace(true))
+    }
+}
+#[cfg(unix)]
+impl Drop for DeliveringHostEvent {
+    fn drop(&mut self) {
+        DELIVERING_HOST_EVENT.set(self.0);
+    }
+}
+/// The answer to a steer or follow-up matters for its refusal. An unanswered one stays delivered, as a written
+/// one did before: this connection sends no `clientMessageId`, so reporting it uncertain would let the retry
+/// queue the same message twice.
+#[cfg(unix)]
+fn settle_queued_input(
+    answer: Result<
+        maho_rpc::rpc_client::QueuedInputDisposition,
+        maho_rpc::rpc_client::RpcClientError,
+    >,
+) -> Result<(), maho_rpc::rpc_client::RpcClientError> {
+    match answer {
+        Ok(_) => Ok(()),
+        Err(maho_rpc::rpc_client::RpcClientError::Transport(error))
+            if error.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            omo_utils::logger::log(
+                "senpi-task host input unanswered",
+                Some(&json!({ "error": error.to_string() })),
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
 /// The ids of a session listing. Absence from it ends a child, so a row that names no session is an
 /// error, never a session that is not there.
 #[cfg(unix)]
@@ -49,6 +104,9 @@ pub type TurnState = Arc<(Mutex<TurnData>, Condvar)>;
 pub struct LiveClient {
     pub client: Arc<maho_rpc::rpc_client::RpcClient>,
     pub runtime: tokio::runtime::Handle,
+    /// The runtime this client was built on, which drives its socket. A response deadline fires there even
+    /// while the thread of `runtime` is the one blocked on the command.
+    io: tokio::runtime::Handle,
     turn: TurnState,
     subscription: Mutex<Option<maho_rpc::rpc_client::RpcClientUnsubscribe>>,
 }
@@ -95,6 +153,7 @@ impl LiveClient {
         Arc::new(Self {
             client,
             runtime,
+            io: tokio::runtime::Handle::current(),
             turn,
             subscription: Mutex::new(Some(subscription)),
         })
@@ -105,11 +164,20 @@ impl LiveClient {
         + Send
         + 'static,
     ) -> Result<T, HostError> {
-        let runtime = self.runtime.clone();
+        self.call_with(self.runtime.clone(), future, failure)
+    }
+    fn call_with<T: Send + 'static>(
+        &self,
+        runtime: tokio::runtime::Handle,
+        future: impl std::future::Future<Output = Result<T, maho_rpc::rpc_client::RpcClientError>>
+        + Send
+        + 'static,
+        map_error: impl FnOnce(maho_rpc::rpc_client::RpcClientError) -> HostError + Send + 'static,
+    ) -> Result<T, HostError> {
         std::thread::spawn(move || runtime.block_on(future))
             .join()
             .map_err(|_| failure("host client thread panicked"))?
-            .map_err(failure)
+            .map_err(map_error)
     }
     pub fn outcome(&self) -> RunnerOutcome {
         let mut state = self.turn.0.lock().expect("host turn state lock poisoned");
@@ -192,46 +260,66 @@ impl HostRpcClient for LiveClient {
                 .outcome = None;
         }
         let client = self.client.clone();
-        self.call(async move {
-            match command["type"].as_str().unwrap_or_default() {
-                "prompt" => client
-                    .prompt(command["message"].as_str().unwrap_or_default(), json!({}))
-                    .await
-                    .map(|_| ()),
-                "steer" => {
-                    client
-                        .steer(
-                            command["message"].as_str().unwrap_or_default(),
-                            None,
-                            None,
-                            None,
-                        )
+        // The answer carries the host's refusal, so a steer or follow-up waits for it (senpi `steer`/`followUp`).
+        let await_answer = !DELIVERING_HOST_EVENT.get();
+        let runtime = match command["type"].as_str() {
+            Some("steer" | "followUp") => self.io.clone(),
+            _ => self.runtime.clone(),
+        };
+        self.call_with(
+            runtime,
+            async move {
+                match command["type"].as_str().unwrap_or_default() {
+                    "prompt" => client
+                        .prompt(command["message"].as_str().unwrap_or_default(), json!({}))
                         .await
-                }
-                "followUp" => {
-                    client
-                        .follow_up(command["message"].as_str().unwrap_or_default(), None, None)
-                        .await
-                }
-                "abort" => client.abort().await,
-                "set_session_context" => {
-                    let patch = serde_json::from_value(command["patch"].clone()).map_err(|e| {
-                        maho_rpc::rpc_client::RpcClientError::Transport(std::io::Error::other(e))
-                    })?;
-                    client.set_session_context(patch).await.map(|_| ())
-                }
-                "set_scoped_models" => {
-                    match command.get("models").filter(|models| models.is_array()) {
-                        Some(models) => client.set_scoped_models(models.clone()).await,
-                        None => Err(std::io::Error::other(
-                            "set_scoped_models needs a models array",
-                        )
-                        .into()),
+                        .map(|_| ()),
+                    "steer" => {
+                        let message = command["message"].as_str().unwrap_or_default();
+                        if await_answer {
+                            settle_queued_input(
+                                client
+                                    .steer_with_disposition(message, None, None, None)
+                                    .await,
+                            )
+                        } else {
+                            client.steer(message, None, None, None).await
+                        }
                     }
+                    "followUp" => {
+                        let message = command["message"].as_str().unwrap_or_default();
+                        if await_answer {
+                            settle_queued_input(
+                                client.follow_up_with_disposition(message, None, None).await,
+                            )
+                        } else {
+                            client.follow_up(message, None, None).await
+                        }
+                    }
+                    "abort" => client.abort().await,
+                    "set_session_context" => {
+                        let patch =
+                            serde_json::from_value(command["patch"].clone()).map_err(|e| {
+                                maho_rpc::rpc_client::RpcClientError::Transport(
+                                    std::io::Error::other(e),
+                                )
+                            })?;
+                        client.set_session_context(patch).await.map(|_| ())
+                    }
+                    "set_scoped_models" => {
+                        match command.get("models").filter(|models| models.is_array()) {
+                            Some(models) => client.set_scoped_models(models.clone()).await,
+                            None => Err(std::io::Error::other(
+                                "set_scoped_models needs a models array",
+                            )
+                            .into()),
+                        }
+                    }
+                    _ => Err(std::io::Error::other("unsupported hosted command").into()),
                 }
-                _ => Err(std::io::Error::other("unsupported hosted command").into()),
-            }
-        })
+            },
+            host_command_error,
+        )
     }
     fn get_state(&self) -> Result<Value, HostError> {
         let client = self.client.clone();
@@ -243,6 +331,7 @@ impl HostRpcClient for LiveClient {
     ) -> senpi_task::manager::child_handle::Unsubscribe {
         let subscription = self.client.on_event(Arc::new(move |event| {
             let event = senpi_task::runners::rpc::handle::managed_event(event);
+            let _delivering = DeliveringHostEvent::enter();
             listener(&event);
         }));
         Box::new(move || drop(subscription))
@@ -355,6 +444,138 @@ impl Drop for LiveClient {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use maho_rpc::rpc_client::{RpcClient, RpcClientError, RpcCommandError};
+    use senpi_task::manager::child_handle::ManagedChildEvent;
+    use senpi_task::runners::rpc_host::session_wire::is_session_held_elsewhere;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    fn refusal(message: &str, code: Option<&str>) -> RpcClientError {
+        RpcCommandError {
+            message: message.into(),
+            error_code: code.map(str::to_owned),
+            error_data: None,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_held_refusal_is_typed_by_its_code_or_by_its_detail_alone() {
+        let held = |message: &str, code: Option<&str>| {
+            is_session_held_elsewhere(&host_command_error(refusal(message, code)))
+        };
+        assert!(held("the session is in use", Some("session_held")));
+        assert!(held("the session is in use", Some("session_path_in_use")));
+        assert!(held("session_path_in_use: session /tmp/s is held", None));
+        assert!(held("session_held", None));
+        assert!(!held("unknown_session", Some("unknown_session")));
+        assert!(!held("the session is in use", None));
+        assert!(!is_session_held_elsewhere(&host_command_error(
+            RpcClientError::Transport(std::io::Error::other("broken pipe"))
+        )));
+    }
+
+    #[test]
+    fn only_an_unanswered_input_is_still_counted_as_delivered() {
+        let lost = |kind| RpcClientError::Transport(std::io::Error::new(kind, "lost"));
+        assert!(settle_queued_input(Err(lost(std::io::ErrorKind::TimedOut))).is_ok());
+        assert!(settle_queued_input(Err(lost(std::io::ErrorKind::BrokenPipe))).is_err());
+        assert!(settle_queued_input(Err(refusal("held", Some("session_held")))).is_err());
+    }
+
+    /// A live client on a scripted host: every command is answered with `reply`, and `events` are written
+    /// to the client as the test sends them.
+    fn live_client(
+        reply: Value,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) -> Arc<LiveClient> {
+        let (client_stream, host) = tokio::net::UnixStream::pair().expect("socket pair");
+        let client = Arc::new(RpcClient::from_stream(client_stream, Default::default()));
+        tokio::spawn(async move {
+            let (read, mut write) = host.into_split();
+            let mut lines = BufReader::new(read).lines();
+            loop {
+                let frame = tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { return };
+                        let command: Value = serde_json::from_str(&line).expect("command frame");
+                        let mut response = reply.clone();
+                        response["type"] = "response".into();
+                        response["id"] = command["id"].clone();
+                        response
+                    }
+                    Some(event) = events.recv() => event,
+                };
+                if write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        LiveClient::new(
+            client,
+            tokio::runtime::Handle::current(),
+            TurnState::default(),
+        )
+    }
+
+    async fn send(live: Arc<LiveClient>, kind: &'static str) -> Result<(), HostError> {
+        tokio::time::timeout(
+            DEADLINE,
+            tokio::task::spawn_blocking(move || {
+                live.command(json!({"type": kind, "message": "keep going"}))
+            }),
+        )
+        .await
+        .expect("command deadline")
+        .expect("command thread")
+    }
+
+    #[tokio::test]
+    async fn a_steer_or_follow_up_the_host_refuses_as_held_comes_back_as_held() {
+        for kind in ["steer", "followUp"] {
+            let (_events, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let live = live_client(
+                json!({"success": false, "error": "held by another process", "errorCode": "session_held"}),
+                receiver,
+            );
+            let refused = send(live, kind).await.expect_err("the host refused it");
+            assert!(is_session_held_elsewhere(&refused), "{}", refused.message);
+
+            let (_events, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let live = live_client(
+                json!({"success": true, "data": {"disposition": "queued"}}),
+                receiver,
+            );
+            send(live, kind).await.expect("the host accepted it");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_sent_from_a_host_event_listener_does_not_wait_on_its_own_reader() {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let live = live_client(json!({"success": true}), receiver);
+        let (sent, mut answered) = tokio::sync::mpsc::unbounded_channel();
+        let sender = Arc::downgrade(&live);
+        let _subscription = live.on_event(Arc::new(move |_: &ManagedChildEvent| {
+            if let Some(live) = sender.upgrade() {
+                let result = live.command(json!({"type": "steer", "message": "queued"}));
+                // The receiver is gone only once the test has already finished.
+                let _ = sent.send(result);
+            }
+        }));
+        events.send(json!({"type": "agent_start"})).expect("host");
+        tokio::time::timeout(DEADLINE, answered.recv())
+            .await
+            .expect("the listener's steer must not block the reader")
+            .expect("listener ran")
+            .expect("the steer was written");
+    }
 
     #[test]
     fn a_listing_row_without_a_session_id_is_an_error_not_an_absent_session() {

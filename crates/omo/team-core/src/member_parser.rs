@@ -106,7 +106,7 @@ fn translate_member_error(input: &serde_json::Map<String, Value>) -> MemberParse
         if !known {
             return validation(
                 format!(
-                    "Unknown subagent_type '{}'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, librarian, explore, metis, momus, multimodal-looker.",
+                    "Unknown subagent_type '{}'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, explore, metis, momus, multimodal-looker.",
                     js_string(raw)
                 ),
                 name,
@@ -162,7 +162,7 @@ mod tests {
         };
         assert_eq!(
             message,
-            "Unknown subagent_type ''. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, librarian, explore, metis, momus, multimodal-looker."
+            "Unknown subagent_type ''. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, explore, metis, momus, multimodal-looker."
         );
         assert_eq!(member_name.as_deref(), Some("worker"));
         assert_eq!(issue.as_deref(), Some("unknown-subagent"));

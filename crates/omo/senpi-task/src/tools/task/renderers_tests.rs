@@ -178,7 +178,7 @@ fn long_multiline_korean_english_prompt_is_normalized_and_width_safe() {
     // when
     let line = first_line(task_call_lines(&TaskCallArgs {
         prompt: Some(prompt),
-        category: Some("ultrabrain".to_string()),
+        category: Some("architect".to_string()),
         run_in_background: Some(true),
         ..Default::default()
     }));
@@ -329,7 +329,7 @@ fn resolved_category_metadata_shows_target_model_mode_status_id_queue() {
         task_id: "st_0000000c".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         model: Some("openai/gpt-5.6-sol".to_string()),
         resolved_model: Some(model_record(
             "openai",
@@ -349,7 +349,7 @@ fn resolved_category_metadata_shows_target_model_mode_status_id_queue() {
 
     // then
     assert!(
-        row.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        row.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{row}"
     );
     assert_eq!(row.matches("xhigh").count(), 1, "{row}");
@@ -367,7 +367,7 @@ fn resolved_category_metadata_with_variant_only_shows_variant() {
         task_id: "st_0000000c".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         resolved_model: Some(model_record(
             "openai",
             "gpt-5.6-sol",
@@ -383,7 +383,7 @@ fn resolved_category_metadata_with_variant_only_shows_variant() {
 
     // then
     assert!(
-        row.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        row.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{row}"
     );
     assert!(!row.contains(":sol"), "{row}");
@@ -396,7 +396,7 @@ fn resolved_category_metadata_with_reasoning_effort_only_shows_effort() {
         task_id: "st_0000000c".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         resolved_model: Some(model_record(
             "openai",
             "gpt-5.6-sol",
@@ -412,7 +412,7 @@ fn resolved_category_metadata_with_reasoning_effort_only_shows_effort() {
 
     // then
     assert!(
-        row.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        row.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{row}"
     );
 }
@@ -424,7 +424,7 @@ fn resolved_category_metadata_without_effort_or_variant_has_no_suffix() {
         task_id: "st_0000000c".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         resolved_model: Some(model_record(
             "openai",
             "gpt-5.6-sol",
@@ -440,7 +440,7 @@ fn resolved_category_metadata_without_effort_or_variant_has_no_suffix() {
 
     // then
     assert!(
-        row.contains("category:ultrabrain(openai/gpt-5.6-sol)"),
+        row.contains("category:unspecified-low(openai/gpt-5.6-sol)"),
         "{row}"
     );
     assert!(!row.contains(":xhigh"), "{row}");
@@ -476,7 +476,7 @@ fn provider_prefixed_display_is_not_duplicated_in_full_and_compact_rows() {
         task_id: "st_0000000e".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         resolved_model: Some(model_record(
             "openai",
             "gpt-5.6-sol",
@@ -496,11 +496,11 @@ fn provider_prefixed_display_is_not_duplicated_in_full_and_compact_rows() {
 
     // then
     assert!(
-        plain.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        plain.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{plain}"
     );
     assert!(
-        compact.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        compact.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{compact}"
     );
 }
@@ -512,7 +512,7 @@ fn result_component_at_width_80_keeps_model_and_reasoning_within_bounds() {
         task_id: "st_0000000e".to_string(),
         status: "pending".to_string(),
         mode: TaskToolMode::Spawn,
-        category: Some("ultrabrain".to_string()),
+        category: Some("unspecified-low".to_string()),
         resolved_model: Some(model_record(
             "openai",
             "gpt-5.6-sol",
@@ -534,7 +534,7 @@ fn result_component_at_width_80_keeps_model_and_reasoning_within_bounds() {
     // then
     let joined = rendered.join(" ");
     assert!(
-        joined.contains("category:ultrabrain(openai/gpt-5.6-sol:xhigh)"),
+        joined.contains("category:unspecified-low(openai/gpt-5.6-sol:xhigh)"),
         "{joined}"
     );
     for line in &rendered {

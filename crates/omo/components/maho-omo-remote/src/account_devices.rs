@@ -72,7 +72,7 @@ pub fn reqwest_account_request(api: impl Into<String>) -> AccountRequestFn {
             )
             .map_err(|error| error.to_string())?;
             let client = client.get_or_init(|| {
-                reqwest::Client::builder()
+                maho_support::http::client_builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .https_only(true)
                     .timeout(REQUEST_TIMEOUT)

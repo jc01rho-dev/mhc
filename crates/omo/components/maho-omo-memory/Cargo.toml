@@ -8,7 +8,7 @@ autotests = false
 
 [dependencies]
 maho-memory-core.workspace = true
-maho-support = { path = "../../../maho-support" }
+maho-support = { path = "../../../maho-support", features = ["http"] }
 maho-mcp-stdio-core.workspace = true
 maho-model-core = { path = "../../model-core", version = "=0.0.0" }
 regex.workspace = true

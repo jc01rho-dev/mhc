@@ -15,7 +15,7 @@ pub fn create_immediate_sender(
     api_key: &str,
     options: &TelemetryTransportOptions,
 ) -> Result<ImmediateSender, TelemetryError> {
-    let http = reqwest::Client::builder()
+    let http = maho_support::http::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|error| TelemetryError::new(error.to_string()))?;

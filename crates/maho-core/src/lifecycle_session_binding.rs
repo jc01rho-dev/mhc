@@ -190,6 +190,7 @@ impl LifecycleSessionBinding {
             });
             let mut record = record["data"].clone();
             record["state"] = json!("consumed");
+            crate::work_custody_record::strip_custody_payload(&mut record);
             record["runId"] = json!(run_id);
             record["transcriptEntryId"] = json!(transcript);
             manager.append_custom("work-custody", Some(record));
@@ -249,7 +250,7 @@ impl LifecycleSessionBinding {
                 let transcript = entries.iter().find(|entry| entry["type"] == "custom_message" && entry.pointer("/details/ticketId").and_then(Value::as_str) == Some(ticket));
                 if record["state"] != "consumed" && transcript.is_none() { continue; }
                 let transcript_id = transcript.and_then(|entry| entry["id"].as_str()).or_else(|| record["transcriptEntryId"].as_str());
-                if record["state"] != "consumed" { let mut consumed = record.clone(); consumed["state"] = json!("consumed"); consumed["transcriptEntryId"] = json!(transcript_id); manager.append_custom("work-custody", Some(consumed)); }
+                if record["state"] != "consumed" { let mut consumed = record.clone(); consumed["state"] = json!("consumed"); crate::work_custody_record::strip_custody_payload(&mut consumed); consumed["transcriptEntryId"] = json!(transcript_id); manager.append_custom("work-custody", Some(consumed)); }
                 if !entries.iter().any(|entry| entry["customType"] == "interrupted-run" && entry.pointer("/data/ticketId").and_then(Value::as_str) == Some(ticket)) { manager.append_custom("interrupted-run", Some(json!({"ticketId":ticket,"runId":record["runId"],"status":"INTERRUPTED","reason":"host_restart","at":chrono::Utc::now().to_rfc3339()}))); }
                 if let Some(transcript_id) = transcript_id { let latest = manager.entries(); record_interrupted_tools(manager, &latest, transcript_id); }
             }

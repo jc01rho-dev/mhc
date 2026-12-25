@@ -199,7 +199,7 @@ pub async fn acquire_claude_code_with(
 /// The public npm registry fetch: streams the tarball so `progress` sees each chunk.
 pub fn default_fetch(url: String, progress: DownloadProgress) -> FetchFuture {
     Box::pin(async move {
-        let mut response = reqwest::Client::builder()
+        let mut response = maho_support::http::client_builder()
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|error| error.to_string())?

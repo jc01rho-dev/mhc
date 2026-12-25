@@ -32,16 +32,8 @@ pub fn corpus_cjk_share(documents: &[RecallDocument]) -> f64 {
     )
 }
 
-/// [`corpus_cjk_share`] over haystacks the caller already normalized with `normalized_haystack`.
-pub(crate) fn haystack_cjk_share(haystacks: &[String]) -> f64 {
-    cjk_share(
-        haystacks
-            .iter()
-            .map(|haystack| count_cjk_letters(haystack.as_str())),
-    )
-}
-
-fn count_cjk_letters(text: &str) -> (usize, usize) {
+/// `(CJK, letter)` code point counts of one normalized haystack.
+pub(crate) fn count_cjk_letters(text: &str) -> (usize, usize) {
     let mut cjk = 0usize;
     let mut letters = 0usize;
     for ch in text.chars() {
@@ -55,7 +47,7 @@ fn count_cjk_letters(text: &str) -> (usize, usize) {
     (cjk, letters)
 }
 
-fn cjk_share(counts: impl Iterator<Item = (usize, usize)>) -> f64 {
+pub(crate) fn cjk_share(counts: impl Iterator<Item = (usize, usize)>) -> f64 {
     let (cjk, letters) = counts.fold(
         (0usize, 0usize),
         |(cjk, letters), (more_cjk, more_letters)| (cjk + more_cjk, letters + more_letters),

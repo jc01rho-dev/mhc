@@ -80,7 +80,7 @@ pub async fn handle_mcp_auth_command(
         on_reconnect: ctx.on_reconnect,
         pending,
         interactive_guard: Some(guard),
-        client: reqwest::Client::new(),
+        client: maho_ai::utils::http_client::client(),
     };
     let result = match subcommand {
         // `login` is pi's name for the same flow.

@@ -1,6 +1,8 @@
 use super::args::Args;
 use super::auth_command::{AuthCommandKind, get_auth_credential};
+use maho_core::api_key_reference_refusal::{ApiKeyReferenceOptions, KeyReferenceProblem};
 use maho_core::model_runtime::ModelRuntime;
+use maho_core::status_reference_reader::AUTH_CHECK_FILE_WAIT_MS;
 use serde::Serialize;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -28,6 +30,12 @@ pub struct AuthCheckResult {
     pub reason: Option<AuthCheckReason>,
     #[serde(rename = "authType", skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
+    /// With `invalid_state`: why the config reference that holds the API key is not usable.
+    #[serde(
+        rename = "configReferenceReason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub config_reference_reason: Option<KeyReferenceProblem>,
 }
 
 pub fn mark_registration_failure(result: &mut AuthCheckResult, failures: &[(String, String)]) {
@@ -145,6 +153,7 @@ pub async fn check_provider_auth(
             provider,
             reason: Some(AuthCheckReason::InvalidState),
             auth_type: None,
+            config_reference_reason: None,
         });
     }
     if runtime.get_provider(&provider).is_none() {
@@ -153,6 +162,25 @@ pub async fn check_provider_auth(
             provider,
             reason: Some(AuthCheckReason::ProviderNotFound),
             auth_type: None,
+            config_reference_reason: None,
+        });
+    }
+    let config_reference_reason = runtime
+        .api_key_reference_refusal(
+            &provider,
+            ApiKeyReferenceOptions {
+                file_wait_ms: Some(AUTH_CHECK_FILE_WAIT_MS),
+                ..Default::default()
+            },
+        )
+        .await;
+    if let Some(config_reference_reason) = config_reference_reason {
+        return Ok(AuthCheckResult {
+            status: AuthCheckStatus::Invalid,
+            provider,
+            reason: Some(AuthCheckReason::InvalidState),
+            auth_type: None,
+            config_reference_reason: Some(config_reference_reason),
         });
     }
     match runtime.check_auth(&provider, None).await {
@@ -169,6 +197,7 @@ pub async fn check_provider_auth(
                     provider,
                     reason: Some(AuthCheckReason::CredentialsNotConfigured),
                     auth_type: None,
+                    config_reference_reason: None,
                 });
             }
             let auth_type = match auth.auth_type {
@@ -180,6 +209,7 @@ pub async fn check_provider_auth(
                 provider,
                 reason: None,
                 auth_type: Some(auth_type.to_owned()),
+                config_reference_reason: None,
             })
         }
         // deviation (docs/divergences.md P2-AUTH): the provider's check reads the flat credential, which a pool
@@ -190,6 +220,7 @@ pub async fn check_provider_auth(
                 provider,
                 reason: None,
                 auth_type: Some("oauth".to_owned()),
+                config_reference_reason: None,
             })
         }
         Ok(None) => Ok(AuthCheckResult {
@@ -197,12 +228,14 @@ pub async fn check_provider_auth(
             provider,
             reason: Some(AuthCheckReason::CredentialsNotConfigured),
             auth_type: None,
+            config_reference_reason: None,
         }),
         Err(_) => Ok(AuthCheckResult {
             status: AuthCheckStatus::Invalid,
             provider,
             reason: Some(AuthCheckReason::InvalidState),
             auth_type: None,
+            config_reference_reason: None,
         }),
     }
 }
@@ -275,6 +308,7 @@ pub(super) mod tests {
     #[test]
     fn provider_registration_failure_is_an_invalid_auth_state() {
         let mut result = AuthCheckResult {
+            config_reference_reason: None,
             status: AuthCheckStatus::NotReady,
             provider: "fixture".into(),
             reason: Some(AuthCheckReason::ProviderNotFound),
@@ -584,6 +618,148 @@ pub(super) mod tests {
             Some(AuthCheckReason::CredentialsNotConfigured)
         );
     }
+    fn fixture_runtime(
+        dir: &std::path::Path,
+        provider: serde_json::Value,
+        auth: serde_json::Value,
+    ) -> ModelRuntime {
+        let models_path = dir.join("models.json");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({ "providers": { "fixture": provider } }).to_string(),
+        )
+        .expect("models.json");
+        std::fs::write(&auth_path, auth.to_string()).expect("auth.json");
+        ModelRuntime::create_sync(maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            auth_path: Some(auth_path),
+            ..Default::default()
+        })
+        .expect("model runtime")
+    }
+
+    fn fixture_provider(api_key: Option<serde_json::Value>) -> serde_json::Value {
+        let mut provider = serde_json::json!({
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "api": "openai-completions",
+            "models": [{ "id": "fixture-model" }]
+        });
+        if let Some(api_key) = api_key {
+            provider["apiKey"] = api_key;
+        }
+        provider
+    }
+
+    async fn fixture_check(runtime: &ModelRuntime) -> AuthCheckResult {
+        check_provider_auth(
+            &Args {
+                provider: Some("fixture".into()),
+                ..Default::default()
+            },
+            runtime,
+            false,
+        )
+        .await
+        .expect("check")
+    }
+
+    #[tokio::test]
+    async fn a_missing_stored_file_reference_is_invalid_and_a_repaired_file_is_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = fixture_runtime(
+            dir.path(),
+            fixture_provider(None),
+            serde_json::json!({
+                "fixture": { "type": "api_key", "key": { "$file": "key.txt" } }
+            }),
+        );
+        let result = fixture_check(&runtime).await;
+        assert_eq!(result.status, AuthCheckStatus::Invalid);
+        assert_eq!(result.reason, Some(AuthCheckReason::InvalidState));
+        assert_eq!(
+            result.config_reference_reason,
+            Some(KeyReferenceProblem::Reason(
+                maho_ai::utils::config_reference_error::ConfigReferenceReason::Missing
+            ))
+        );
+        assert!(
+            !serde_json::to_string(&result)
+                .expect("serialize")
+                .contains("key.txt")
+        );
+
+        std::fs::write(dir.path().join("key.txt"), "fixture-key").expect("key file");
+        let result = fixture_check(&runtime).await;
+        assert_eq!(result.status, AuthCheckStatus::Ready, "{result:?}");
+        assert_eq!(result.auth_type.as_deref(), Some("api_key"));
+        assert_eq!(result.config_reference_reason, None);
+    }
+
+    #[tokio::test]
+    async fn a_missing_configured_file_is_named_when_the_stored_key_variable_is_unset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = fixture_runtime(
+            dir.path(),
+            fixture_provider(Some(serde_json::json!({ "$file": "missing.txt" }))),
+            serde_json::json!({
+                "fixture": {
+                    "type": "api_key",
+                    "key": "$MAHO_AUTH_CHECK_9465_UNSET_KEY"
+                }
+            }),
+        );
+        let result = fixture_check(&runtime).await;
+        assert_eq!(result.status, AuthCheckStatus::Invalid);
+        assert_eq!(result.reason, Some(AuthCheckReason::InvalidState));
+        assert_eq!(
+            result.config_reference_reason,
+            Some(KeyReferenceProblem::Reason(
+                maho_ai::utils::config_reference_error::ConfigReferenceReason::Missing
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unset_configured_environment_reference_is_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = fixture_runtime(
+            dir.path(),
+            fixture_provider(Some(serde_json::json!({
+                "$env": "MAHO_AUTH_CHECK_9465_UNSET_CONFIG_ENV"
+            }))),
+            serde_json::json!({}),
+        );
+        let result = fixture_check(&runtime).await;
+        assert_eq!(result.status, AuthCheckStatus::Invalid);
+        assert_eq!(
+            result.config_reference_reason,
+            Some(KeyReferenceProblem::Reason(
+                maho_ai::utils::config_reference_error::ConfigReferenceReason::Unset
+            ))
+        );
+    }
+
+    #[test]
+    fn a_config_reference_reason_serializes_in_auth_check_json() {
+        let result = AuthCheckResult {
+            status: AuthCheckStatus::Invalid,
+            provider: "fixture".into(),
+            reason: Some(AuthCheckReason::InvalidState),
+            auth_type: None,
+            config_reference_reason: Some(KeyReferenceProblem::TimedOut),
+        };
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize"),
+            serde_json::json!({
+                "status": "invalid",
+                "provider": "fixture",
+                "reason": "invalid_state",
+                "configReferenceReason": "timed-out"
+            })
+        );
+    }
+
     #[test]
     fn status_serializes_to_cli_names() {
         assert_eq!(

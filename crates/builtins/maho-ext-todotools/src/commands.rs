@@ -1,10 +1,9 @@
+use crate::todo_call_apply::apply_todo_command;
+use crate::todo_call_command::TodoCommand;
+use crate::todo_types::TodoOperation;
 use crate::{
     markdown::phases_to_markdown,
     todo_types::{DEFAULT_INIT_PHASE, TodoAsk, TodoItem, TodoPhase, TodoStatus},
-};
-use crate::{
-    todo_operations::apply_ops_to_phases,
-    todo_types::{TodoOpEntry, TodoOperation},
 };
 pub struct TodoCommandMutation {
     pub phases: Vec<TodoPhase>,
@@ -320,54 +319,98 @@ pub fn status_command(
         if rest.is_empty() {
             return Err("Usage: /todo start <task>".into());
         }
-        if find_task_fuzzy(phases, rest).is_none() {
+        let Some((p, t)) = find_task_fuzzy(phases, rest) else {
             return Err(format!(
                 "No task matched \"{rest}\". Use /todo to list current tasks."
             ));
-        }
-    }
-    let trimmed = rest.trim_matches(js_whitespace);
-    let (task, phase, label) = if trimmed.is_empty() {
-        (None, None, None)
-    } else if let Some((p, t)) = find_task_fuzzy(phases, trimmed) {
-        (
-            Some(phases[p].tasks[t].content.clone()),
-            None,
-            Some(phases[p].tasks[t].content.clone()),
-        )
-    } else if op != TodoOperation::Start {
-        match find_phase_fuzzy(phases, trimmed) {
-            Some(phase) => (None, Some(phase.name.clone()), Some(phase.name.clone())),
-            None => return Err(format!("No task or phase matched \"{trimmed}\".")),
-        }
-    } else {
-        return Err(format!(
-            "No task matched \"{rest}\". Use /todo to list current tasks."
-        ));
-    };
-    if op == TodoOperation::Rm && trimmed.is_empty() {
+        };
+        let content = phases[p].tasks[t].content.clone();
+        let next = apply_todo_command(
+            phases,
+            &TodoCommand::Start {
+                task: content.clone(),
+            },
+        );
         return Ok(TodoCommandMutation {
-            phases: vec![],
+            phases: next,
             ask: None,
-            action: "/todo rm (all)".into(),
-            notification: "Cleared all todos.".into(),
-            removed: true,
+            action: format!("/todo start {content}"),
+            notification: format!("Started: {content}"),
+            removed: false,
         });
     }
-    let is_phase = phase.is_some();
-    let result = apply_ops_to_phases(
-        phases,
-        &[TodoOpEntry {
-            op,
-            list: None,
-            task,
-            phase,
-            items: None,
-        }],
-    );
-    if !result.errors.is_empty() {
-        return Err(result.errors.join("; "));
+    let trimmed = rest.trim_matches(js_whitespace);
+    if trimmed.is_empty() {
+        if op == TodoOperation::Rm {
+            return Ok(TodoCommandMutation {
+                phases: vec![],
+                ask: None,
+                action: "/todo rm (all)".into(),
+                notification: "Cleared all todos.".into(),
+                removed: true,
+            });
+        }
+        let targets: Vec<String> = phases
+            .iter()
+            .flat_map(|phase| phase.tasks.iter().map(|task| task.content.clone()))
+            .collect();
+        let command = if op == TodoOperation::Done {
+            TodoCommand::Done { targets }
+        } else {
+            TodoCommand::Drop { targets }
+        };
+        let next = apply_todo_command(phases, &command);
+        let verb = if op == TodoOperation::Done {
+            "done"
+        } else {
+            "drop"
+        };
+        let target = if op == TodoOperation::Done {
+            "completed"
+        } else {
+            "abandoned"
+        };
+        return Ok(TodoCommandMutation {
+            phases: next,
+            ask: None,
+            action: format!("/todo {verb} (all)"),
+            notification: format!("Marked all tasks {target}."),
+            removed: false,
+        });
     }
+    let (label, is_phase, command) = if let Some((p, t)) = find_task_fuzzy(phases, trimmed) {
+        let content = phases[p].tasks[t].content.clone();
+        let command = match op {
+            TodoOperation::Done => TodoCommand::Done {
+                targets: vec![content.clone()],
+            },
+            TodoOperation::Drop => TodoCommand::Drop {
+                targets: vec![content.clone()],
+            },
+            TodoOperation::Rm => TodoCommand::Rm {
+                targets: vec![content.clone()],
+            },
+            _ => return Err(format!("Unsupported operation for \"{trimmed}\".")),
+        };
+        (content, false, command)
+    } else if let Some(phase) = find_phase_fuzzy(phases, trimmed) {
+        let name = phase.name.clone();
+        let command = match op {
+            TodoOperation::Done => TodoCommand::DonePhase {
+                phase: name.clone(),
+            },
+            TodoOperation::Drop => TodoCommand::DropPhase {
+                phase: name.clone(),
+            },
+            TodoOperation::Rm => TodoCommand::RmPhase {
+                phase: name.clone(),
+            },
+            _ => return Err(format!("Unsupported operation for \"{trimmed}\".")),
+        };
+        (name, true, command)
+    } else {
+        return Err(format!("No task or phase matched \"{trimmed}\"."));
+    };
     let verb = match op {
         TodoOperation::Start => "start",
         TodoOperation::Done => "done",
@@ -375,23 +418,23 @@ pub fn status_command(
         TodoOperation::Rm => "rm",
         _ => unreachable!("status command accepts start/done/drop/rm"),
     };
+    let next = apply_todo_command(phases, &command);
     let target = if op == TodoOperation::Done {
         "completed"
     } else {
         "abandoned"
     };
-    let notification = match (op, label.as_deref(), is_phase) {
-        (TodoOperation::Start, Some(label), _) => format!("Started: {label}"),
-        (TodoOperation::Rm, Some(label), true) => format!("Removed phase: {label}"),
-        (TodoOperation::Rm, Some(label), false) => format!("Removed: {label}"),
-        (_, Some(label), true) => format!("Marked phase {label} {target}."),
-        (_, Some(label), false) => format!("Marked {target}: {label}"),
-        _ => format!("Marked all tasks {target}."),
+    let notification = match (op, label.as_str(), is_phase) {
+        (TodoOperation::Start, label, _) => format!("Started: {label}"),
+        (TodoOperation::Rm, label, true) => format!("Removed phase: {label}"),
+        (TodoOperation::Rm, label, false) => format!("Removed: {label}"),
+        (_, label, true) => format!("Marked phase {label} {target}."),
+        (_, label, false) => format!("Marked {target}: {label}"),
     };
     Ok(TodoCommandMutation {
-        phases: result.phases,
+        phases: next,
         ask: None,
-        action: format!("/todo {verb} {}", label.as_deref().unwrap_or("(all)")),
+        action: format!("/todo {verb} {label}"),
         notification,
         removed: op == TodoOperation::Rm,
     })

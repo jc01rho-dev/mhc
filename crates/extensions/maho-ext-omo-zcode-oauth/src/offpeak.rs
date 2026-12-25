@@ -165,10 +165,10 @@ pub struct TicketClient {
 impl TicketClient {
     pub fn new(headers: BTreeMap<String, String>) -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: maho_ai::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default(),
+                .unwrap_or_else(|_| maho_ai::utils::http_client::client()),
             base: TICKET_BASE_URL.into(),
             headers,
             now: std::sync::Arc::new(crate::oauth::now_ms),

@@ -33,6 +33,11 @@ impl ExtensionActions for GatedActions {
             self.inner.send_message(message, options)
         }
     }
+    fn continue_interrupted_turn(&self, message: CustomMessage) -> Result<(), ExtensionFailure> {
+        let inner = Arc::clone(&self.inner);
+        self.gate
+            .admit(Box::new(move || inner.continue_interrupted_turn(message)))
+    }
     fn send_user_message(
         &self,
         content: UserMessageContent,
@@ -786,6 +791,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch_tail_where(keep, satisfied)
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        self.active();
+        self.session.for_each_branch_entry_rev_where(keep, visit)
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
         self.active();
         self.session.visit_branch_unmaterialized(visit)
@@ -996,6 +1009,10 @@ impl ExtensionContextActions for ContextSessionManager {
     fn abort(&self, source: Option<AbortSource>) {
         self.active();
         self.actions.abort(source);
+    }
+    fn interrupt_for_stream_rule(&self, rule: &str) {
+        self.active();
+        self.actions.interrupt_for_stream_rule(rule);
     }
     fn has_pending_messages(&self) -> bool {
         self.active();
@@ -1851,6 +1868,16 @@ impl ExtensionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode = Some((mode, has_ui));
         Ok(())
+    }
+    /// The mode half of upstream `setUIContext(uiContext, mode)` for a holder of a clone: every clone of this
+    /// runner shows `mode` in the contexts it creates from here on. The bound UI and its presence stay.
+    pub fn switch_live_mode(&self, mode: ExtensionMode) {
+        let mut live = self
+            .live_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_ui = live.mode.map_or(self.context.has_ui, |(_, has_ui)| has_ui);
+        live.mode = Some((mode, has_ui));
     }
     pub fn bind_session_actions(
         &self,
@@ -4805,6 +4832,7 @@ mod stop_session_tests {
             ImageSettings {
                 auto_resize: false,
                 block_images: false,
+                max_historical_images: None,
             }
         }
         fn session_settings(&self) -> &dyn ExtensionSessionSettings {

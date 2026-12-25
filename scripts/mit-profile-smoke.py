@@ -943,7 +943,7 @@ def home_setup_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pa
     socket = str(home / "gate-tmux.sock")
     tmux_cmd = lambda *args: subprocess.run([tmux, "-S", socket, *args], capture_output=True, text=True, env=gate_env)
     script = home / "gate.sh"
-    script.write_text(f"#!/bin/sh\ncd {shlex.quote(str(work))}\nexec {shlex.quote(mhc)} --offline\n")
+    script.write_text(f"#!/bin/sh\ncd {shlex.quote(str(work))}\nexec {shlex.quote(mhc)} --offline --tui-mode regular\n")
     os.chmod(script, 0o755)
     tmux_cmd("new-session", "-d", "-s", "gate", "-x", "160", "-y", "50", str(script))
 

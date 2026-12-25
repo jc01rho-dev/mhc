@@ -92,7 +92,7 @@ pub async fn start_credential_proxy(
         .iter()
         .map(|credential| credential.declaration.env.clone())
         .collect();
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(std::io::Error::other)?;

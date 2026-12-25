@@ -1,6 +1,6 @@
 use crate::{definition::ToolError, filesystem_policy::canonicalize_filesystem_path};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     path::{Path, PathBuf},
     sync::{
@@ -124,12 +124,17 @@ impl Drop for Slot {
     }
 }
 
-async fn register_slot(path: &Path) -> Result<Slot, ToolError> {
+async fn mutation_queue_key(path: &Path) -> Result<PathBuf, ToolError> {
     // Resolve before taking the registration lock: `canonicalize` hits the filesystem and would
     // otherwise serialize every concurrent mutation behind one blocking walk.
-    let key = crate::bounded_realpath::fold_path_for_case_insensitive_filesystem(
-        canonicalize_filesystem_path(path).await?,
-    );
+    Ok(
+        crate::bounded_realpath::fold_path_for_case_insensitive_filesystem(
+            canonicalize_filesystem_path(path).await?,
+        ),
+    )
+}
+
+async fn register_slot(key: PathBuf) -> Slot {
     let _order = REGISTRATION.get_or_init(|| Mutex::new(())).lock().await;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (done, tail) = watch::channel(false);
@@ -152,13 +157,13 @@ async fn register_slot(path: &Path) -> Result<Slot, ToolError> {
             None
         }
     };
-    Ok(Slot {
+    Slot {
         key,
         id,
         prev,
         done: Some(done),
         held: false,
-    })
+    }
 }
 
 async fn cancelled(cancel: Option<CancelSignal>) -> String {
@@ -243,7 +248,16 @@ pub async fn acquire_file_mutation_lock(
     path: &Path,
     cancel: Option<CancelSignal>,
 ) -> Result<FileMutationLock, FileMutationLockError> {
-    let mut slot = register_slot(path).await?;
+    let key = mutation_queue_key(path).await?;
+    acquire_key(key, path, cancel).await
+}
+
+async fn acquire_key(
+    key: PathBuf,
+    path: &Path,
+    cancel: Option<CancelSignal>,
+) -> Result<FileMutationLock, FileMutationLockError> {
+    let mut slot = register_slot(key).await;
     wait_turn(&mut slot, cancel).await?;
     Ok(FileMutationLock {
         slot,
@@ -253,6 +267,22 @@ pub async fn acquire_file_mutation_lock(
 
 pub async fn lock_file_mutation(path: &Path) -> Result<FileMutationLock, ToolError> {
     Ok(acquire_file_mutation_lock(path, None).await?)
+}
+
+/// Takes the mutation slots of several files in sorted canonical key order, so callers naming the same files in another
+/// order cannot wait for each other. Two spellings of one file share a slot, which is taken once.
+pub async fn lock_file_mutations(paths: &[PathBuf]) -> Result<Vec<FileMutationLock>, ToolError> {
+    let mut by_key: BTreeMap<PathBuf, &Path> = BTreeMap::new();
+    for path in paths {
+        by_key
+            .entry(mutation_queue_key(path).await?)
+            .or_insert(path);
+    }
+    let mut locks = Vec::with_capacity(by_key.len());
+    for (key, path) in by_key {
+        locks.push(acquire_key(key, path, None).await?);
+    }
+    Ok(locks)
 }
 
 /// Serialize file mutation operations targeting the same file; other files still run in parallel.
@@ -290,6 +320,25 @@ mod tests {
             .expect("bounded")
             .expect("join")
             .expect("second acquired");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_spellings_of_one_file_take_its_slot_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("link");
+        let spellings = [
+            real.join("a.txt"),
+            dir.path().join("link/a.txt"),
+            real.join("b.txt"),
+        ];
+        let locks = timeout(BOUND, lock_file_mutations(&spellings))
+            .await
+            .expect("bounded")
+            .expect("locks");
+        assert_eq!(locks.len(), 2);
     }
 
     #[tokio::test]

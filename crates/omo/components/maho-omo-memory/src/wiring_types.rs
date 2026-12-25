@@ -4,7 +4,7 @@ use crate::{context::MemoryIdentityContext, wiring_runtime::MemoryRuntimeWiring}
 pub struct MemoryAfterBindInput<'a> {
     pub session_id: &'a str,
     pub identity: MemoryIdentityContext,
-    pub entries: &'a [serde_json::Value],
+    pub conversation: crate::journal_wiring::BranchConversation,
     pub now_ms: i64,
 }
 pub struct MemoryWiringOptions {

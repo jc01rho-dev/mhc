@@ -82,18 +82,5 @@ pub struct TodoStateEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<TodoAsk>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoPhaseInput {
-    pub phase: String,
-    pub items: Vec<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoOpEntry {
-    pub op: TodoOperation,
-    pub list: Option<Vec<TodoPhaseInput>>,
-    pub task: Option<String>,
-    pub phase: Option<String>,
-    pub items: Option<Vec<String>>,
-}
 pub const TODO_STATE_ENTRY_TYPE: &str = "senpi.todo-state";
 pub const DEFAULT_INIT_PHASE: &str = "Tasks";

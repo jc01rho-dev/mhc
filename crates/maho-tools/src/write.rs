@@ -18,8 +18,27 @@ pub struct WriteToolDetails {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteBaseline {
     Missing,
-    Present { content: String },
+    Present {
+        content: String,
+        /// `None` when the old bytes are no text the tools can decode.
+        encoding: Option<crate::text_encoding::TextEncoding>,
+    },
     Unavailable,
+}
+
+impl WriteBaseline {
+    pub(crate) fn present(bytes: &[u8]) -> Self {
+        match crate::text_encoding::decode_text(bytes) {
+            Ok(decoded) => Self::Present {
+                content: decoded.text.into_owned(),
+                encoding: Some(decoded.encoding),
+            },
+            Err(_) => Self::Present {
+                content: String::from_utf8_lossy(bytes).into_owned(),
+                encoding: None,
+            },
+        }
+    }
 }
 pub async fn read_local_write_baseline(path: &Path) -> WriteBaseline {
     match read_local_write_baseline_checked(path).await {
@@ -53,9 +72,7 @@ pub async fn read_local_write_baseline_checked(path: &Path) -> Result<WriteBasel
     use tokio::io::AsyncReadExt;
     let mut buffer = Vec::new();
     match file.read_to_end(&mut buffer).await {
-        Ok(_) => Ok(WriteBaseline::Present {
-            content: String::from_utf8_lossy(&buffer).into_owned(),
-        }),
+        Ok(_) => Ok(WriteBaseline::present(&buffer)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WriteBaseline::Missing),
         Err(_) => Ok(WriteBaseline::Unavailable),
     }
@@ -70,7 +87,7 @@ pub fn create_write_details(
             operation: "add",
             patch: crate::unified_diff::create_unified_patch("/dev/null", path, "", content, 4),
         }),
-        WriteBaseline::Present { content: old } => {
+        WriteBaseline::Present { content: old, .. } => {
             if old == content {
                 None
             } else {
@@ -92,9 +109,9 @@ pub async fn write_parse_break_warning(
 ) -> Option<String> {
     match baseline {
         WriteBaseline::Missing => parse_break_warning(checker, path, None, content).await,
-        WriteBaseline::Present { content: before } => {
-            parse_break_warning(checker, path, Some(before.as_str()), content).await
-        }
+        WriteBaseline::Present {
+            content: before, ..
+        } => parse_break_warning(checker, path, Some(before.as_str()), content).await,
         WriteBaseline::Unavailable => None,
     }
 }
@@ -182,12 +199,23 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
             call.signal.check()?;
             ops.write_file(&path, &input.content).await?;
             call.signal.check()?;
+            let mut message = format!("Successfully wrote to {}", input.path);
+            if let WriteBaseline::Present {
+                encoding: Some(encoding),
+                ..
+            } = &baseline
+                && *encoding != crate::text_encoding::TextEncoding::Utf8
+            {
+                message.push_str(&format!(
+                    ". The replaced file was {}; the new one is UTF-8.",
+                    encoding.detected_name()
+                ));
+            }
             let warning =
                 write_parse_break_warning(&checker, &input.path, &baseline, &input.content).await;
             Ok(ToolResult {
                 content: vec![ToolContent::text(with_parse_break_warning(
-                    format!("Successfully wrote to {}", input.path),
-                    warning,
+                    message, warning,
                 ))],
                 details: create_write_details(&input.path, &input.content, baseline)
                     .map(serde_json::to_value)

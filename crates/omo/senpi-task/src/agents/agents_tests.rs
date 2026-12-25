@@ -147,32 +147,21 @@ fn interaction_policy_lookup_plan_reviewer() {
 }
 
 #[test]
-fn builtin_agents_route_x_search_by_role() {
+fn builtin_explore_owns_research_tools_and_librarian_is_retired() {
     let explore = builtin_agent("explore").expect("explore");
-    let librarian = builtin_agent("librarian").expect("librarian");
-    assert!(
-        explore
-            .tools
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|rule| rule.pattern == "x_search" && !rule.allow)
-    );
-    assert!(
-        librarian
-            .tools
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|rule| rule.pattern == "x_search" && rule.allow)
-    );
-    assert!(
-        librarian
-            .prompt
-            .as_deref()
-            .unwrap()
-            .contains("call x_search")
-    );
+    let rules = explore.tools.as_ref().unwrap();
+    assert!(rules.iter().all(|rule| rule.allow));
+    for tool in [
+        "x_search",
+        "web_search",
+        "webfetch",
+        "web_fetch",
+        "mcp_context7_resolve-library-id",
+        "mcp_context7_query-docs",
+    ] {
+        assert!(rules.iter().any(|rule| rule.pattern == tool), "{tool}");
+    }
+    assert!(builtin_agent("librarian").is_none());
 }
 
 #[test]
@@ -234,7 +223,7 @@ fn deny_message(verdict: InvocationGuardVerdict) -> String {
 fn invocation_conditions_plan_agents_are_gated() {
     let gated = plan_gated_agent_names();
     assert!(gated.contains("plan-consultant") && gated.contains("plan-reviewer"));
-    assert!(!gated.contains("explore") && !gated.contains("librarian"));
+    assert!(!gated.contains("explore"));
     for name in ["plan-consultant", "plan-reviewer"] {
         let condition = invocation_condition_for_agent(name).expect("condition");
         assert_eq!(condition.requires_skills, ["ulw-plan"]);
@@ -403,10 +392,10 @@ fn guard_terminal_denial_does_not_advertise_unlock() {
 
 // ---- agents/builtin/builtin-agents.test.ts ----
 
-const CURATED_AGENT_NAMES: [&str; 4] = ["explore", "librarian", "plan-consultant", "plan-reviewer"];
+const CURATED_AGENT_NAMES: [&str; 3] = ["explore", "plan-consultant", "plan-reviewer"];
 
 #[test]
-fn builtin_defaults_are_the_four_curated_agents() {
+fn builtin_defaults_are_the_three_curated_agents() {
     let mut names: Vec<&str> = BUILTIN_AGENT_DEFAULTS
         .iter()
         .map(|definition| definition.name.as_str())
@@ -424,12 +413,13 @@ fn builtin_record_maps_names_to_definitions() {
         );
     }
     assert_eq!(builtin_agent("sisyphus"), None);
+    assert_eq!(builtin_agent("librarian"), None);
 }
 
 #[test]
-fn curated_name_set_has_exactly_four_names() {
+fn curated_name_set_has_exactly_three_names() {
     let names = curated_readonly_agent_names();
-    assert_eq!(names.len(), 4);
+    assert_eq!(names.len(), 3);
     for name in CURATED_AGENT_NAMES {
         assert!(names.contains(name));
     }
@@ -444,8 +434,8 @@ fn builtin_definitions_are_in_process_subagents() {
 }
 
 #[test]
-fn builtin_definitions_carry_role_specific_x_search_rules() {
-    let mut expected = vec![
+fn builtin_explore_gets_research_tools_and_others_get_read_only_tools() {
+    let mut read_only = vec![
         "read",
         "find",
         "grep",
@@ -456,48 +446,27 @@ fn builtin_definitions_carry_role_specific_x_search_rules() {
         "lsp_find_references",
         "lsp_symbols",
     ];
-    expected.sort_unstable();
+    read_only.sort_unstable();
+    let mut explore = read_only.clone();
+    explore.extend([
+        "x_search",
+        "web_search",
+        "webfetch",
+        "web_fetch",
+        "mcp_context7_resolve-library-id",
+        "mcp_context7_query-docs",
+    ]);
+    explore.sort_unstable();
     for definition in BUILTIN_AGENT_DEFAULTS.iter() {
         let rules = definition.tools.as_deref().unwrap_or_default();
-        assert_eq!(
-            rules.len(),
-            if definition.name == "explore" || definition.name == "librarian" {
-                10
-            } else {
-                9
-            }
-        );
-        let mut patterns: Vec<&str> = rules
-            .iter()
-            .map(|rule| rule.pattern.as_str())
-            .filter(|pattern| *pattern != "x_search")
-            .collect();
+        let mut patterns: Vec<&str> = rules.iter().map(|rule| rule.pattern.as_str()).collect();
         patterns.sort_unstable();
-        assert_eq!(patterns, expected);
-        assert!(
-            rules
-                .iter()
-                .filter(|rule| rule.pattern != "x_search")
-                .all(|rule| rule.allow)
-        );
         if definition.name == "explore" {
-            assert_eq!(
-                rules
-                    .iter()
-                    .find(|rule| rule.pattern == "x_search")
-                    .map(|rule| rule.allow),
-                Some(false)
-            );
+            assert_eq!(patterns, explore);
+        } else {
+            assert_eq!(patterns, read_only);
         }
-        if definition.name == "librarian" {
-            assert_eq!(
-                rules
-                    .iter()
-                    .find(|rule| rule.pattern == "x_search")
-                    .map(|rule| rule.allow),
-                Some(true)
-            );
-        }
+        assert!(rules.iter().all(|rule| rule.allow));
     }
 }
 
@@ -547,12 +516,7 @@ fn fallback_chain_lengths_match_transcription() {
         .collect();
     assert_eq!(
         lengths,
-        vec![
-            ("explore", 6),
-            ("librarian", 6),
-            ("plan-consultant", 6),
-            ("plan-reviewer", 9)
-        ]
+        vec![("explore", 6), ("plan-consultant", 6), ("plan-reviewer", 9)]
     );
 }
 
@@ -589,8 +553,7 @@ fn fallback_chain_table_is_pinned() {
         "opencode",
     ];
     let expected = vec![
-        ("explore", fast.clone()),
-        ("librarian", fast),
+        ("explore", fast),
         (
             "plan-consultant",
             vec![
@@ -682,26 +645,23 @@ fn quick_places_non_reasoning_deepseek_after_luna() {
 }
 
 #[test]
-fn explore_and_librarian_place_max_deepseek_after_luna() {
-    for agent in ["explore", "librarian"] {
-        let chain = agent_fallback_chain(agent).expect("chain");
-        assert_eq!(
-            chain[0..2].to_vec(),
-            vec![
-                entry(
-                    &["kimi-coding", "kimi-for-coding"],
-                    "kimi-for-coding-highspeed",
-                    Some("off")
-                ),
-                entry(
-                    &["chatgpt-subscription", "openai"],
-                    "gpt-6-luna-fast",
-                    Some("low")
-                ),
-            ],
-            "{agent}"
-        );
-    }
+fn explore_places_max_deepseek_after_luna() {
+    let chain = agent_fallback_chain("explore").expect("chain");
+    assert_eq!(
+        chain[0..2].to_vec(),
+        vec![
+            entry(
+                &["kimi-coding", "kimi-for-coding"],
+                "kimi-for-coding-highspeed",
+                Some("off")
+            ),
+            entry(
+                &["chatgpt-subscription", "openai"],
+                "gpt-6-luna-fast",
+                Some("low")
+            ),
+        ]
+    );
 }
 
 // ---- agents/omo-config-agents.test.ts ----
@@ -772,6 +732,35 @@ fn omo_config_minimal_agent_keeps_optional_keys_absent() {
 #[test]
 fn omo_config_without_agents_is_empty() {
     assert_eq!(map_omo_config_agents(&json!({})), vec![]);
+}
+
+#[test]
+fn retired_librarian_override_cannot_register_an_agent_or_override_explore() {
+    let source = json!({ "agents": {
+        "librarian": { "model": "legacy/model", "tools": { "bash": true } },
+        "explore": { "model": "preferred/model" },
+        "researcher": { "prompt": "Check the docs." },
+    } });
+    let agents = map_omo_config_agents(&source);
+    let names: Vec<&str> = agents.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, vec!["explore", "researcher"]);
+    assert_eq!(agents[0].1.model.as_deref(), Some("preferred/model"));
+    assert_eq!(
+        source["agents"]["librarian"]["model"].as_str(),
+        Some("legacy/model")
+    );
+}
+
+#[test]
+fn retired_librarian_override_in_any_case_cannot_register_an_agent() {
+    let source = json!({ "agents": {
+        "Librarian": { "model": "legacy/model", "tools": { "bash": true } },
+        " LIBRARIAN ": { "model": "legacy/spaced" },
+        "researcher": { "prompt": "Check the docs." },
+    } });
+    let agents = map_omo_config_agents(&source);
+    let names: Vec<&str> = agents.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, vec!["researcher"]);
 }
 
 // ---- agents/agent-model-effort.test.ts ----
@@ -884,10 +873,10 @@ fn effort_top_level_applies_to_primary_model() {
         models: Some(vec![AgentModelEntry::Model(
             "quotio-openai/gpt-5.6-luna-fast".to_string(),
         )]),
-        ..AgentDefinition::named("librarian")
+        ..AgentDefinition::named("explore")
     }]);
     let models = registry(vec![model("quotio-openai", "gpt-5.6-luna-fast")]);
-    let result = expect_resolved(resolve("librarian", &agents, &models));
+    let result = expect_resolved(resolve("explore", &agents, &models));
     assert_eq!(
         result
             .resolved_model

@@ -4,6 +4,7 @@
 //! read and re-written is byte-identical (key order preserved, unknown fields kept), which is what
 //! makes maho able to read and resume omo/senpi v3 sessions.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -461,9 +462,9 @@ fn get_session_context_settings(path: &[&Value]) -> ContextSettings {
 /// again, on any model, so no request, compaction or summary may carry it. The refusal is recognized
 /// from the recorded message alone, so a session written before the refusal was marked recovers on
 /// load. Only user/assistant/toolResult roles are exchange messages.
-pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usize> {
-    fn close_turn(
-        messages: &[Value],
+pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collections::HashSet<usize> {
+    fn close_turn<M: Borrow<Value>>(
+        messages: &[M],
         turn_start: usize,
         turn_refused: bool,
         end: usize,
@@ -473,8 +474,8 @@ pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usi
             return;
         }
         for index in turn_start..end {
-            let role = messages
-                .get(index)
+            let message: Option<&Value> = messages.get(index).map(Borrow::borrow);
+            let role = message
                 .and_then(|message| message.get("role"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
@@ -487,6 +488,7 @@ pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usi
     let mut turn_start = 0usize;
     let mut turn_refused = false;
     for (index, message) in messages.iter().enumerate() {
+        let message: &Value = message.borrow();
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -529,6 +531,26 @@ fn is_classifier_refusal_json(message: &Value) -> bool {
             .is_some_and(|text| {
                 maho_ai::utils::stop_details::message_has_policy_refusal_wording(text)
             })
+}
+
+/// [`session_entry_to_context_messages`] of an entry that is borrowed or already owned: the message of an ordinary
+/// message entry is borrowed or moved out instead of copied.
+fn entry_context_messages(entry: Cow<'_, Value>) -> Vec<Cow<'_, Value>> {
+    let ordinary = entry_type(&entry) == "message"
+        && entry
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .is_some_and(|content| !content.is_null());
+    if !ordinary {
+        return session_entry_to_context_messages(&entry)
+            .into_iter()
+            .map(Cow::Owned)
+            .collect();
+    }
+    vec![match entry {
+        Cow::Borrowed(entry) => Cow::Borrowed(&entry["message"]),
+        Cow::Owned(mut entry) => Cow::Owned(entry["message"].take()),
+    }]
 }
 
 pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
@@ -691,10 +713,7 @@ fn context_entry_refs(path: Vec<&Value>) -> Vec<&Value> {
 pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> SessionContext {
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the path once; the previous port built and deep-cloned it twice, this builds it once as references shared by the settings scan and the context-entry selection. Output is identical.
     build_session_context_from_path(session_path_refs(entries, leaf_id), |selected| {
-        selected
-            .into_iter()
-            .map(std::borrow::Cow::Borrowed)
-            .collect()
+        selected.into_iter().map(Cow::Borrowed).collect()
     })
 }
 
@@ -715,9 +734,30 @@ fn is_retained_message_checkpoint(entry: &Value) -> bool {
 /// context entries into full values, in order.
 fn build_session_context_from_path<'a>(
     path: Vec<&'a Value>,
-    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<std::borrow::Cow<'a, Value>>,
+    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<Cow<'a, Value>>,
 ) -> SessionContext {
     let settings = get_session_context_settings(&path);
+    let (entry_ids, messages) = project_session_path(path, materialize)
+        .into_iter()
+        .map(|(entry_id, message)| (entry_id.to_owned(), message.into_owned()))
+        .unzip();
+    SessionContext {
+        messages,
+        entry_ids,
+        thinking_level: settings.thinking_level,
+        thinking_selection: settings.thinking_selection,
+        configuration_update: settings.configuration_update,
+        model: settings.model,
+    }
+}
+
+/// The context messages of `path`, each with the id of its entry.
+// PERF-DIVERGENCE(senpi session-manager.ts buildSessionContext): upstream shares the message objects; here the
+// messages stay borrowed until a caller needs its own, because every model request projects the whole branch.
+fn project_session_path<'a>(
+    path: Vec<&'a Value>,
+    materialize: impl FnOnce(Vec<&'a Value>) -> Vec<Cow<'a, Value>>,
+) -> Vec<(&'a str, Cow<'a, Value>)> {
     // senpi projectSession: only entries retained by an `omit-unsafe-v1` checkpoint are repaired;
     // later messages keep their normal semantics and the source transcript is never edited.
     let retained_ids: Option<std::collections::HashSet<&str>> = path
@@ -730,11 +770,11 @@ fn build_session_context_from_path<'a>(
                 .collect()
         });
     let selected = context_entry_refs(path.clone());
-    let mut projected: Vec<(&Value, Vec<Value>)> = selected
+    let mut projected: Vec<(&'a Value, Vec<Cow<'a, Value>>)> = selected
         .iter()
         .copied()
         .zip(materialize(selected.clone()))
-        .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
+        .map(|(entry, full)| (entry, entry_context_messages(full)))
         .collect();
     crate::compaction_reply_language::annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
@@ -745,7 +785,7 @@ fn build_session_context_from_path<'a>(
                 .and_then(Value::as_str)
                 .is_some_and(|id| retained_ids.contains(id))
             {
-                retained_messages.extend(messages.iter().cloned());
+                retained_messages.extend(messages.iter().cloned().map(Cow::into_owned));
             }
         }
         retained_messages =
@@ -758,44 +798,32 @@ fn build_session_context_from_path<'a>(
     let refused = refused_turn_indexes(
         &projected
             .iter()
-            .flat_map(|(_, messages)| messages.iter().cloned())
+            .flat_map(|(_, messages)| messages.iter().map(|message| &**message))
             .collect::<Vec<_>>(),
     );
-    let (entry_ids, messages) = projected
+    projected
         .into_iter()
         .flat_map(|(entry, messages)| {
-            let entry_id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
             let is_retained = retained_ids
                 .as_ref()
-                .is_some_and(|ids| ids.contains(entry_id.as_str()));
+                .is_some_and(|ids| ids.contains(entry_id));
             messages
                 .into_iter()
                 .map(|message| {
                     let message = if is_retained {
-                        repaired.next().unwrap_or(message)
+                        repaired.next().map_or(message, Cow::Owned)
                     } else {
                         message
                     };
-                    (entry_id.clone(), message)
+                    (entry_id, message)
                 })
                 .collect::<Vec<_>>()
         })
         .enumerate()
         .filter(|(index, _)| !refused.contains(index))
         .map(|(_, pair)| pair)
-        .unzip();
-    SessionContext {
-        messages,
-        entry_ids,
-        thinking_level: settings.thinking_level,
-        thinking_selection: settings.thinking_selection,
-        configuration_update: settings.configuration_update,
-        model: settings.model,
-    }
+        .collect()
 }
 
 pub fn get_default_session_dir_path(cwd: &str, agent_dir: &str) -> String {
@@ -872,7 +900,7 @@ pub(crate) fn load_entries_from_file_prepared(
 /// `visit` returns `Break` to stop reading.
 fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> ControlFlow<()>) {
     // A history read keeps what it read before a failure.
-    let _ = crate::session_entry_file::visit_session_entry_pages(
+    let read = crate::session_entry_file::visit_session_entry_pages(
         session_file,
         crate::session_entry_file::SESSION_ENTRY_PAGE_BYTES,
         &mut |page| {
@@ -884,6 +912,11 @@ fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> C
             ControlFlow::Continue(())
         },
     );
+    if !matches!(read, Ok(true)) {
+        crate::hidden_stdout_log::append_debug_note(&format!(
+            "cannot read the session history from {session_file}: the file is missing, unreadable or has no session header"
+        ));
+    }
 }
 
 /// Brings strings whose blob is gone back into `store`, from the session file: it is the authority for every string
@@ -2079,6 +2112,11 @@ impl SessionManager {
             if trim_at_load && !migration_deferred {
                 self.trim_mirror_at_load();
             }
+            // A load that keeps the whole mirror (a window the trim refuses, a deferred migration, a
+            // reload) still holds every entry the compaction superseded.
+            if !self.mirror_trimmed {
+                self.pack_superseded_entries();
+            }
         } else {
             // A caller-chosen id (or the id the file name carries) is already held in the caller's own
             // records: the file has to answer to it now, or a reopen before the first reply would mint another.
@@ -2093,6 +2131,42 @@ impl SessionManager {
             }
         }
         Ok(())
+    }
+
+    /// Packs (`pack_entry`) the loaded entries before the kept window of the latest compaction on
+    /// the current branch. No context reads them again while the leaf stays after that window, but
+    /// the branch, tree, export and state-restoring readers do, so they are packed, not dropped.
+    // PERF-DIVERGENCE(senpi session-manager.ts): upstream keeps every loaded entry as an object;
+    // here the entries a compaction superseded are held as JSON text until they are read. Same
+    // values.
+    fn pack_superseded_entries(&mut self) {
+        let context = context_entry_refs(self.resident_path_refs(self.leaf_id.as_deref()));
+        if context
+            .first()
+            .is_none_or(|entry| entry_type(entry) != "compaction")
+        {
+            return;
+        }
+        // The earliest context entry, which is the compaction itself when it keeps none, so a file
+        // that lists a child before its parent never has a context entry packed.
+        let Some(kept_from) = context
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .filter_map(|id| self.by_id.get(id).copied())
+            .min()
+        else {
+            return;
+        };
+        for entry in &mut self.file_entries[..kept_from] {
+            crate::session_resident_store::pack_entry(entry);
+        }
+    }
+
+    /// Undoes `pack_superseded_entries` before the leaf moves to where packed entries may be context.
+    fn unpack_entries(&mut self) {
+        self.file_entries
+            .iter_mut()
+            .for_each(crate::session_resident_store::unpack_entry);
     }
 
     pub fn new_session(&mut self, options: Option<NewSessionOptions>) -> Option<String> {
@@ -2202,7 +2276,8 @@ impl SessionManager {
         self.leaf_id = None;
         self.session_name_cache = None;
         self.usage_totals = UsageTotals::default();
-        let entries = self.file_entries.clone();
+        // Nothing in the loop reads the mirror, so it is lent to it instead of cloned.
+        let entries = std::mem::take(&mut self.file_entries);
         let mut full_entry_count = 0;
         for (order, entry) in entries.iter().enumerate() {
             if entry_type(entry) == "session" {
@@ -2214,9 +2289,10 @@ impl SessionManager {
             };
             self.by_id.insert(id.clone(), order);
             self.leaf_id = Some(id.clone());
-            self.accumulate_usage(entry);
+            let unpacked = crate::session_resident_store::unpacked_entry(entry);
+            self.accumulate_usage(&unpacked);
             if !self.mirror_trimmed {
-                self.note_session_flags(entry);
+                self.note_session_flags(&unpacked);
             }
             if entry_type(entry) == "session_info" {
                 // A name of 1 KiB or more is a resident-store token at this point; caching the token
@@ -2254,6 +2330,7 @@ impl SessionManager {
                 }
             }
         }
+        self.file_entries = entries;
         // A trimmed mirror cannot replace the full-history count.
         if !self.mirror_trimmed {
             self.full_entry_count = full_entry_count;
@@ -3797,13 +3874,12 @@ impl SessionManager {
     /// string: the resident store is a bounded cache and `release_blobs_dir_unless_shared` may have
     /// dropped its directory, and a write that fell back to the token would persist it as the text.
     /// Borrows the entry unchanged when it holds no token, which is the common case.
-    fn materialize_for_write<'a>(&self, entry: &'a Value) -> std::borrow::Cow<'a, Value> {
-        let std::borrow::Cow::Owned(materialized) = self.resident_store.materialize_cow(entry)
-        else {
-            return std::borrow::Cow::Borrowed(entry);
+    fn materialize_for_write<'a>(&self, entry: &'a Value) -> Cow<'a, Value> {
+        let Cow::Owned(materialized) = self.resident_store.materialize_cow(entry) else {
+            return Cow::Borrowed(entry);
         };
         if !crate::session_resident_store::contains_resident_token(&materialized) {
-            return std::borrow::Cow::Owned(materialized);
+            return Cow::Owned(materialized);
         }
         let missing = std::cell::Cell::new(false);
         let recovered = self.resident_store.materialize_with(
@@ -3814,9 +3890,9 @@ impl SessionManager {
             }),
         );
         if missing.get() {
-            return std::borrow::Cow::Owned(self.materialize_entry(entry));
+            return Cow::Owned(self.materialize_entry(entry));
         }
-        std::borrow::Cow::Owned(recovered)
+        Cow::Owned(recovered)
     }
 
     fn materialize_entry(&self, entry: &Value) -> Value {
@@ -3844,7 +3920,7 @@ impl SessionManager {
 
     /// The resident mirror's entries, materialized; after a compaction trim this is the bounded
     /// post-compaction view rather than the full history.
-    /// Materialized once per mutation and shared; readers borrow the same `Arc`.
+    /// Materialized once per mutation and shared by `get_tree` calls, which borrow the same `Arc`.
     fn compact_entries(&self) -> Arc<Vec<Value>> {
         let mut cache = self
             .entries_cache
@@ -4017,7 +4093,8 @@ impl SessionManager {
 
     /// The entries of `entries()` that `keep` accepts, in the same order, each materialized only for
     /// its own visit, so a scan never holds a copy of the whole history. `keep` sees the resident
-    /// form, where strings of 32 KiB and more are tokens: it must read only short identifying fields
+    /// form, where strings of 32 KiB and more are tokens, and so may be the objects and arrays of an
+    /// entry before the latest compaction (`pack_entry`): it must read only short identifying fields
     /// (`type`, `customType`, `id`, `message.role`).
     pub fn for_each_entry(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
         if self.mirror_trimmed
@@ -4082,14 +4159,18 @@ impl SessionManager {
 
     pub fn entries(&self) -> Vec<Value> {
         if self.mirror_trimmed && self.session_file.is_some() {
-            return self
-                .load_full_history_entries()
-                .into_iter()
-                .filter(|entry| entry_type(entry) != "session")
-                .map(|entry| self.resident_store.materialize(&entry))
-                .collect();
+            let mut entries = Vec::with_capacity(self.full_entry_count);
+            self.for_each_entry(&|_| true, &mut |entry| entries.push(entry));
+            return entries;
         }
-        self.compact_entries().as_ref().clone()
+        // PERF-DIVERGENCE(senpi session-manager.ts): upstream copies a list of shared entry objects;
+        // the port filled the shared materialized view and cloned it, leaving a second full history
+        // resident until the next append. The caller gets the only copy.
+        self.materialize_refs(
+            self.file_entries
+                .iter()
+                .filter(|entry| entry_type(entry) != "session"),
+        )
     }
 
     /// The last `count` entries of `entries()`, in the same order (senpi#8731 `entries({ tail })`): a recent-entries
@@ -4099,26 +4180,45 @@ impl SessionManager {
         if let Some(tail) = self.entries_after(self.full_entry_count.saturating_sub(count)) {
             return tail;
         }
-        if self.mirror_trimmed && self.session_file.is_some() {
-            let mut history: Vec<Value> = self
-                .load_full_history_entries()
-                .into_iter()
-                .filter(|entry| entry_type(entry) != "session")
-                .collect();
-            let suffix = history.split_off(history.len().saturating_sub(count));
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            let mut suffix = std::collections::VecDeque::new();
+            visit_persisted_entries(session_file, &mut |entry| {
+                if entry_type(&entry) != "session" {
+                    suffix.push_back(entry);
+                    if suffix.len() > count {
+                        suffix.pop_front();
+                    }
+                }
+                ControlFlow::Continue(())
+            });
             return suffix
                 .iter()
                 .map(|entry| self.resident_store.materialize(entry))
                 .collect();
         }
-        let entries = self.compact_entries();
-        entries[entries.len().saturating_sub(count)..].to_vec()
+        let resident: Vec<&Value> = self
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .collect();
+        let start = resident.len().saturating_sub(count);
+        self.materialize_refs(resident.into_iter().skip(start))
     }
 
     /// Visits the same entries as `entries()`, in the same order, without materializing them:
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
     pub fn visit_history_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        self.visit_history_fields(None, visit);
+    }
+
+    /// `visit_history_unmaterialized` for a visitor that reads only short scalar fields (`type`,
+    /// `customType`, `message.role`, ...) and the message fields named in `fields`: any other object
+    /// or array may still be a packed token, so old entries are not parsed again for it. `None`
+    /// restores every field.
+    pub fn visit_history_fields(&self, fields: Option<&[&str]>, visit: &mut dyn FnMut(&Value)) {
         if self.mirror_trimmed
             && let Some(session_file) = &self.session_file
         {
@@ -4132,7 +4232,13 @@ impl SessionManager {
         }
         for entry in &self.file_entries {
             if entry_type(entry) != "session" {
-                visit(entry);
+                let entry = match fields {
+                    Some(fields) => {
+                        crate::session_resident_store::with_unpacked_fields(entry, fields)
+                    }
+                    None => crate::session_resident_store::unpacked_entry(entry),
+                };
+                visit(&entry);
             }
         }
     }
@@ -4141,7 +4247,7 @@ impl SessionManager {
     /// entries (`type` and `customType` are short fields), so the history is not copied.
     pub fn has_custom_entry(&self, custom_type: &str) -> bool {
         let mut found = false;
-        self.visit_history_unmaterialized(&mut |entry| {
+        self.visit_history_fields(Some(&[]), &mut |entry| {
             found = found
                 || (entry_type(entry) == "custom"
                     && entry.get("customType").and_then(Value::as_str) == Some(custom_type));
@@ -4246,7 +4352,7 @@ impl SessionManager {
                 entry_type(entry) != "session"
                     && entry.get("parentId").and_then(Value::as_str) == Some(parent_id)
             })
-            .cloned()
+            .map(|entry| crate::session_resident_store::unpacked_entry(entry).into_owned())
             .collect()
     }
 
@@ -4451,7 +4557,7 @@ impl SessionManager {
             return false;
         };
         for entry in self.resident_ancestors(self.file_entries.get(order)) {
-            if stop(entry) {
+            if stop(&crate::session_resident_store::unpacked_entry(entry)) {
                 break;
             }
         }
@@ -4528,10 +4634,12 @@ impl SessionManager {
         }
         let mut tail = Vec::new();
         for entry in self.resident_path_refs(Some(leaf)).into_iter().rev() {
-            if !keep(entry) {
+            // Callers read block fields in `keep` too, so it never sees the packed form.
+            let entry = crate::session_resident_store::unpacked_entry(entry);
+            if !keep(&entry) {
                 continue;
             }
-            let materialized = self.materialize_entry(entry);
+            let materialized = self.materialize_entry(&entry);
             let done = satisfied(&materialized);
             tail.push(materialized);
             if done {
@@ -4540,6 +4648,32 @@ impl SessionManager {
         }
         tail.reverse();
         tail
+    }
+
+    /// The entries of `current_branch()` that `keep` accepts, newest first, each materialized only
+    /// for its own visit, until `visit` breaks. `keep` sees the resident form, as in
+    /// `for_each_entry`.
+    pub fn for_each_current_branch_entry_rev(
+        &self,
+        keep: &dyn Fn(&Value) -> bool,
+        visit: &mut dyn FnMut(Value) -> ControlFlow<()>,
+    ) {
+        let Some(leaf) = self.leaf_id.as_deref() else {
+            return;
+        };
+        if self.entry_order(leaf).is_none() {
+            for entry in self.current_branch().into_iter().rev() {
+                if keep(&entry) && visit(entry).is_break() {
+                    return;
+                }
+            }
+            return;
+        }
+        for entry in self.resident_path_refs(Some(leaf)).into_iter().rev() {
+            if keep(entry) && visit(self.materialize_entry(entry)).is_break() {
+                return;
+            }
+        }
     }
 
     pub fn label(&self, id: &str) -> Option<&str> {
@@ -4639,7 +4773,7 @@ impl SessionManager {
         {
             return build_session_path(&self.entries(), leaf_id);
         }
-        build_session_path(&self.compact_entries(), leaf_id)
+        self.materialize_refs(self.resident_path_refs(leaf_id))
     }
 
     /// senpi `getFullBranch(leafId)`: the root-to-`leaf_id` path over the whole persisted history,
@@ -4778,7 +4912,7 @@ impl SessionManager {
             return;
         };
         for entry in self.resident_path_refs(Some(leaf_id)) {
-            visit(entry);
+            visit(&crate::session_resident_store::unpacked_entry(entry));
         }
     }
 
@@ -4847,7 +4981,7 @@ impl SessionManager {
     /// `omit-unsafe-v1` checkpoint, whose retained-message repair rewrites message content.
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the whole context; the admission
     // estimate reads text only from its trailing and image-bearing messages, so it hydrates those.
-    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Value>> {
+    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Cow<'_, Value>>> {
         let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
         if path
             .iter()
@@ -4856,13 +4990,12 @@ impl SessionManager {
             return None;
         }
         Some(
-            build_session_context_from_path(path, |selected| {
-                selected
-                    .into_iter()
-                    .map(std::borrow::Cow::Borrowed)
-                    .collect()
+            project_session_path(path, |selected| {
+                selected.into_iter().map(Cow::Borrowed).collect()
             })
-            .messages,
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect(),
         )
     }
 
@@ -4885,7 +5018,7 @@ impl SessionManager {
         build_session_context_from_path(self.resident_path_refs(leaf_id), |selected| {
             self.materialize_refs(selected)
                 .into_iter()
-                .map(std::borrow::Cow::Owned)
+                .map(Cow::Owned)
                 .collect()
         })
     }
@@ -4904,6 +5037,7 @@ impl SessionManager {
         if !self.by_id.contains_key(id) {
             return Err(format!("Entry {id} not found"));
         }
+        self.unpack_entries();
         self.leaf_id = Some(id.to_owned());
         self.journal_leaf();
         Ok(())
@@ -4931,6 +5065,7 @@ impl SessionManager {
             return Err(format!("Entry {id} not found"));
         }
         let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".to_owned());
+        self.unpack_entries();
         self.leaf_id = branch_from_id.map(str::to_owned);
         Ok(self.append_branch_summary(&from_id, summary, details, usage, from_hook))
     }
@@ -8046,7 +8181,7 @@ mod tests {
         let entry = json!({"message": {"content": ["plain"]}});
         assert!(matches!(
             manager.materialize_for_write(&entry),
-            std::borrow::Cow::Borrowed(value) if std::ptr::eq(value, &entry)
+            Cow::Borrowed(value) if std::ptr::eq(value, &entry)
         ));
     }
 
@@ -8856,6 +8991,332 @@ mod tests {
             "entries before the second compaction are trimmed from the resident mirror"
         );
         assert_eq!(reopened.entries(), whole);
+    }
+
+    #[test]
+    fn whole_history_reads_leave_no_second_copy_resident() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 }));
+        assert_eq!(manager.entries(), manager.branch(None));
+        assert_eq!(manager.current_branch().len(), 1);
+        assert_eq!(manager.entries_tail(5).len(), 1);
+        assert!(!manager.has_materialized_view());
+    }
+
+    struct PackedFixture {
+        _tmp: tempfile::TempDir,
+        dir: String,
+        path: String,
+        call_id: String,
+        /// The persisted entries, header excluded.
+        history: Vec<Value>,
+    }
+
+    /// A closed session file whose compaction window holds a side branch off an older entry, so a
+    /// load cannot trim the mirror and keeps every entry.
+    fn untrimmable_compacted_session() -> PackedFixture {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let id_of = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let call_id = id_of(&manager.append_message(json!({
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "t".repeat(4 * 1024) },
+                { "type": "toolCall", "id": "c1", "name": "todo", "arguments": { "z": 1, "a": 0.1 } }
+            ],
+            "provider": "p",
+            "model": "m",
+            "usage": { "input": 3, "output": 2, "cost": { "total": 0.3 } },
+            "unknownField": { "later": [null, "\u{1f600}\n"], "earlier": {} }
+        })));
+        manager.append_message(json!({
+            "role": "toolResult", "toolCallId": "c1", "toolName": "todo",
+            "content": [{ "type": "text", "text": "ok" }], "details": { "phases": [] }
+        }));
+        manager.append_custom("note", Some(json!({ "n": 1 })));
+        manager.set_leaf(Some(&call_id)).expect("leaf");
+        manager.append_message(json!({ "role": "user", "content": "retry", "timestamp": 2 }));
+        let kept_id = id_of(
+            &manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 })),
+        );
+        manager.set_leaf(Some(&call_id)).expect("side leaf");
+        manager.append_message(json!({ "role": "user", "content": "side", "timestamp": 4 }));
+        manager.set_leaf(Some(&kept_id)).expect("kept leaf");
+        manager.append_message(json!({
+            "role": "assistant", "content": [{ "type": "text", "text": "reply" }],
+            "provider": "p", "model": "m"
+        }));
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        let history = persisted_entries(&path);
+        assert_eq!(history.len(), 9);
+        PackedFixture {
+            _tmp: tmp,
+            dir,
+            path,
+            call_id,
+            history,
+        }
+    }
+
+    fn persisted_entries(path: &str) -> Vec<Value> {
+        load_entries_from_file(path)
+            .into_iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .collect()
+    }
+
+    fn packed_roles(manager: &SessionManager) -> Vec<&str> {
+        manager
+            .file_entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    crate::session_resident_store::unpacked_entry(entry),
+                    std::borrow::Cow::Owned(_)
+                )
+            })
+            .map(|entry| entry["message"]["role"].as_str().unwrap_or("custom"))
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_mirror_packs_the_entries_before_the_compaction_and_reads_them_unchanged() {
+        let fixture = untrimmable_compacted_session();
+        let history = &fixture.history;
+        let bytes = std::fs::read(&fixture.path).expect("session bytes");
+        let mut reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(
+            packed_roles(&reopened),
+            ["assistant", "toolResult", "custom"]
+        );
+
+        // Ids, parent ids, unknown fields and key order are the file's own.
+        let lines = |entries: &[Value]| entries.iter().map(serialize_entry).collect::<Vec<_>>();
+        assert_eq!(lines(&reopened.entries()), lines(history));
+        assert_eq!(
+            lines(&reopened.current_branch()),
+            lines(&build_session_path(history, reopened.leaf_id()))
+        );
+        for entry in history {
+            let id = entry["id"].as_str().expect("id");
+            assert_eq!(reopened.entry(id).as_ref(), Some(entry));
+        }
+        assert_eq!(reopened.usage_totals().input, 3);
+        assert_eq!(
+            reopened.find_latest_custom_data("note", &mut |data: &Value| Some(data.clone())),
+            Some(json!({ "n": 1 }))
+        );
+        // Readers of the resident form see the blocks, not the packed text.
+        let has_call = |entry: &Value| entry["message"]["content"][1]["name"] == "todo";
+        let (mut in_history, mut in_branch) = (0, 0);
+        reopened
+            .visit_history_unmaterialized(&mut |entry| in_history += usize::from(has_call(entry)));
+        reopened
+            .visit_branch_unmaterialized(&mut |entry| in_branch += usize::from(has_call(entry)));
+        assert_eq!((in_history, in_branch), (1, 1));
+        // A visitor that names its fields gets those, and leaves the rest packed.
+        let mut calls = Vec::new();
+        reopened.visit_history_fields(Some(&["usage"]), &mut |entry| {
+            if entry["id"] == history[1]["id"] {
+                calls.push(entry["message"].clone());
+            }
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["usage"], history[1]["message"]["usage"]);
+        assert_eq!(calls[0]["model"], "m");
+        assert!(calls[0]["content"].is_string());
+        assert!(reopened.has_custom_entry("note"));
+        assert_eq!(
+            reopened.current_branch_tail_where(&has_call, &mut |_| true),
+            vec![history[1].clone()]
+        );
+
+        reopened.rewrite_file();
+        assert_eq!(reopened.last_persistence_error(), None);
+        assert_eq!(
+            std::fs::read(&fixture.path).expect("rewritten bytes"),
+            bytes
+        );
+
+        // An index rebuilt over the packed mirror still counts the older usage.
+        reopened.build_index();
+        assert_eq!(reopened.usage_totals().input, 3);
+        assert_eq!(reopened.entries(), *history);
+    }
+
+    #[test]
+    fn a_compaction_that_keeps_no_entry_packs_every_entry_before_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [{ "type": "text", "text": "reply" }],
+            "provider": "p", "model": "m"
+        }));
+        manager.append_custom("note", Some(json!({ "n": 1 })));
+        manager.append_compaction("digest", "gone", 10, None, None, None);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(reopened.current_context_entries().len(), 1);
+        assert_eq!(packed_roles(&reopened), ["assistant", "custom"]);
+        assert_eq!(reopened.entries(), persisted_entries(&path));
+    }
+
+    #[test]
+    fn a_reversed_branch_visit_reads_the_kept_entries_until_it_breaks() {
+        let fixture = untrimmable_compacted_session();
+        let reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        assert!(!packed_roles(&reopened).is_empty());
+        let is_message = |entry: &Value| entry_type(entry) == "message";
+        let mut expected: Vec<Value> = reopened
+            .current_branch()
+            .into_iter()
+            .filter(is_message)
+            .collect();
+        expected.reverse();
+        let mut visited = Vec::new();
+        reopened.for_each_current_branch_entry_rev(&is_message, &mut |entry| {
+            visited.push(entry);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(visited, expected);
+
+        let looked_at = std::cell::Cell::new(0);
+        let mut first = None;
+        reopened.for_each_current_branch_entry_rev(
+            &|entry| {
+                looked_at.set(looked_at.get() + 1);
+                is_message(entry)
+            },
+            &mut |entry| {
+                first = Some(entry);
+                ControlFlow::Break(())
+            },
+        );
+        assert_eq!(first.as_ref(), Some(&expected[0]));
+        assert_eq!(looked_at.get(), 2, "the compaction, then the newest reply");
+        assert!(!reopened.has_materialized_view());
+    }
+
+    #[test]
+    fn navigating_to_a_packed_entry_restores_its_context_and_continues_from_it() {
+        let fixture = untrimmable_compacted_session();
+        let history = &fixture.history;
+        let mut reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        reopened.set_leaf(Some(&fixture.call_id)).expect("old leaf");
+        assert!(packed_roles(&reopened).is_empty());
+        let expected = [history[0]["message"].clone(), history[1]["message"].clone()];
+        assert_eq!(reopened.current_context().messages, expected);
+        let resident = reopened
+            .current_context_messages_unmaterialized()
+            .expect("no retained checkpoint");
+        assert!(resident[1]["content"].is_array());
+        let next =
+            reopened.append_message(json!({ "role": "user", "content": "again", "timestamp": 9 }));
+        assert_eq!(next["parentId"], history[1]["id"]);
+        let mut whole = history.clone();
+        whole.push(next);
+        assert_eq!(persisted_entries(&fixture.path), whole);
+
+        let fixture = untrimmable_compacted_session();
+        let expected = [
+            fixture.history[0]["message"].clone(),
+            fixture.history[1]["message"].clone(),
+        ];
+        let mut summarized =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        assert!(!packed_roles(&summarized).is_empty());
+        summarized
+            .branch_with_summary(Some(&fixture.call_id), "left", None, None, None)
+            .expect("branch");
+        assert!(packed_roles(&summarized).is_empty());
+        assert_eq!(
+            summarized.current_context().messages[..2],
+            expected,
+            "the summary follows the restored path"
+        );
+    }
+
+    #[test]
+    fn a_session_branched_from_a_packed_entry_holds_the_original_entries() {
+        let fixture = untrimmable_compacted_session();
+        let mut reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        assert!(!packed_roles(&reopened).is_empty());
+        let branched = reopened
+            .create_branched_session(&fixture.call_id)
+            .expect("branch")
+            .expect("branched file");
+        assert_eq!(persisted_entries(&branched), fixture.history[..2]);
+        assert_eq!(reopened.entries(), fixture.history[..2]);
+        assert_eq!(persisted_entries(&fixture.path), fixture.history);
+    }
+
+    #[test]
+    fn a_packed_mirror_rewrites_its_whole_history_when_the_file_is_gone() {
+        let fixture = untrimmable_compacted_session();
+        let mut reopened =
+            SessionManager::open(&fixture.path, Some(&fixture.dir), None, None).expect("open");
+        std::fs::remove_file(&fixture.path).expect("remove session file");
+        assert_eq!(reopened.entries(), fixture.history);
+        let next =
+            reopened.append_message(json!({ "role": "user", "content": "later", "timestamp": 9 }));
+        assert_eq!(reopened.last_persistence_error(), None);
+        let mut whole = fixture.history.clone();
+        whole.push(next);
+        assert_eq!(persisted_entries(&fixture.path), whole);
+    }
+
+    #[test]
+    fn text_that_reads_like_a_packed_value_stays_text_through_a_load_and_a_rewrite() {
+        use crate::session_resident_store::RESIDENT_STRING_PREFIX;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("flush");
+        let mut history = Vec::new();
+        // Entries before the compaction are packed on load, the ones after it are not.
+        for before_compaction in [true, false] {
+            for value in ["123", "null", "\"a\"", "{}", "[1]", "{\"a\":1}"] {
+                let text = format!("{RESIDENT_STRING_PREFIX}json:{value}");
+                history.push(manager.append_message(json!({
+                    "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": 1
+                })));
+                history.push(manager.append_message(json!({
+                    "role": "toolResult", "toolCallId": "c1", "toolName": "read",
+                    "content": [{ "type": "text", "text": text }], "details": { "raw": text }
+                })));
+                history.push(manager.append_custom("note", Some(json!(text))));
+                history.push(manager.append_custom("note", Some(json!({ "raw": text }))));
+            }
+            if before_compaction {
+                history.push(manager.append_compaction("digest", "gone", 10, None, None, None));
+            }
+        }
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        assert_eq!(persisted_entries(&path), history);
+        let bytes = std::fs::read(&path).expect("session bytes");
+
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(!packed_roles(&reopened).is_empty());
+        assert_eq!(reopened.entries(), history);
+        assert_eq!(reopened.current_branch(), history);
+        reopened.rewrite_file();
+        assert_eq!(reopened.last_persistence_error(), None);
+        assert_eq!(std::fs::read(&path).expect("rewritten bytes"), bytes);
     }
 
     // senpi#8168: after each compaction the resident mirror kept every delivered custom_message and every
@@ -10494,6 +10955,34 @@ mod policy_refusal_exchange_tests {
             },
         ))
         .expect("refusal")
+    }
+
+    /// senpi#9702: every model request projects the whole branch, so ordinary messages are lent, not copied.
+    #[test]
+    fn the_unmaterialized_context_borrows_its_messages_and_equals_the_built_context() {
+        let mut manager = SessionManager::in_memory("/workspace", None, None);
+        for turn in 0..3 {
+            manager.append_message(
+                json!({"role": "user", "content": format!("question {turn}"), "timestamp": turn}),
+            );
+            manager.append_message(json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}], "stopReason": "stop", "timestamp": turn}));
+        }
+        manager.append_message(json!({"role": "user", "content": null, "timestamp": 9}));
+        let lent = manager
+            .current_context_messages_unmaterialized()
+            .expect("no retained-message checkpoint");
+        assert!(
+            lent[..6]
+                .iter()
+                .all(|message| matches!(message, Cow::Borrowed(_)))
+        );
+        assert_eq!(
+            lent[6]["content"],
+            json!([]),
+            "a missing content is patched"
+        );
+        let lent: Vec<Value> = lent.into_iter().map(Cow::into_owned).collect();
+        assert_eq!(lent, manager.current_context().messages);
     }
 
     /// senpi policy-refusal-exchange.ts: a refused turn is its input, everything after it up to the

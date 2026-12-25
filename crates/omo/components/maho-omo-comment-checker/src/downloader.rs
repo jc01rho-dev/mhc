@@ -216,7 +216,7 @@ pub async fn download_archive_with_timeouts(
     expected_sha256: &str,
     timeouts: DownloadTimeouts,
 ) -> io::Result<()> {
-    let client = reqwest::Client::builder()
+    let client = maho_support::http::client_builder()
         .connect_timeout(timeouts.connect)
         .read_timeout(timeouts.idle)
         .timeout(timeouts.total)

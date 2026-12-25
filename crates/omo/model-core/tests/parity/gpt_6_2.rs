@@ -13,9 +13,9 @@ use pretty_assertions::assert_eq;
 use crate::support::bundled_snapshot;
 use crate::support::set;
 
-fn resolve_category(category: &str, models: &[&str]) -> Option<ModelResolutionResult> {
+fn resolve_deep(models: &[&str]) -> Option<ModelResolutionResult> {
     resolve_model_with_fallback(&ExtendedModelResolutionInput {
-        fallback_chain: Some(CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain.clone()),
+        fallback_chain: Some(CATEGORY_MODEL_REQUIREMENTS["deep"].fallback_chain.clone()),
         available_models: set(models),
         system_default_model: Some("system/default".to_string()),
         ..Default::default()
@@ -79,59 +79,48 @@ fn gpt_6_2_astra_is_the_astra_tier_and_gpt_6_2_sol_is_not() {
 }
 
 #[test]
-fn deep_gpt_6_2_lanes_resolve_only_their_exact_model() {
-    for (category, model, variant) in [
-        ("ultrabrain", "gpt-6.3-astra", "max"),
-        ("deep", "gpt-6.3-astra", "medium"),
-    ] {
-        let registry = [
-            format!("chatgpt-subscription/{model}"),
-            "chatgpt-subscription/gpt-6-astra".to_string(),
-            "openai/gpt-6.1-sol".to_string(),
-        ];
-        let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
-        assert_eq!(
-            model_and_variant(resolve_category(category, &refs)),
-            pair(&format!("chatgpt-subscription/{model}"), variant),
-            "{category}"
-        );
-    }
+fn deep_resolves_only_its_exact_astra_model() {
+    let model = "gpt-6.3-astra";
+    let registry = [
+        format!("chatgpt-subscription/{model}"),
+        "chatgpt-subscription/gpt-6-astra".to_string(),
+        "openai/gpt-6.1-sol".to_string(),
+    ];
+    let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
+    assert_eq!(
+        model_and_variant(resolve_deep(&refs)),
+        pair(&format!("chatgpt-subscription/{model}"), "medium")
+    );
 }
 
 #[test]
-fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
-    for (category, variant) in [("ultrabrain", "max"), ("deep", "medium")] {
-        let registry = [
-            "chatgpt-subscription/gpt-6.2-astra".to_string(),
-            "chatgpt-subscription/gpt-6-astra".to_string(),
-            "openai/gpt-6.1-sol".to_string(),
-        ];
-        let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
-        assert_eq!(
-            model_and_variant(resolve_category(category, &refs)),
-            pair("chatgpt-subscription/gpt-6.2-astra", variant),
-            "{category}"
-        );
-    }
+fn deep_falls_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
+    let registry = [
+        "chatgpt-subscription/gpt-6.2-astra".to_string(),
+        "chatgpt-subscription/gpt-6-astra".to_string(),
+        "openai/gpt-6.1-sol".to_string(),
+    ];
+    let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
+    assert_eq!(
+        model_and_variant(resolve_deep(&refs)),
+        pair("chatgpt-subscription/gpt-6.2-astra", "medium")
+    );
 }
 
 #[test]
-fn deep_gpt_6_2_lanes_find_no_rung_on_older_gpt_and_copilot_models() {
+fn deep_finds_no_rung_on_older_gpt_and_copilot_models() {
     let registry = [
         "openai/gpt-6-astra",
         "openai/gpt-6.1-sol",
         "openai/gpt-5.6-sol",
         "github-copilot/gpt-6-astra",
     ];
-    for category in ["ultrabrain", "deep"] {
-        assert_eq!(
-            resolve_category(category, &registry),
-            Some(ModelResolutionResult {
-                model: "system/default".to_string(),
-                source: ModelResolutionProvenance::SystemDefault,
-                variant: None,
-            }),
-            "{category}"
-        );
-    }
+    assert_eq!(
+        resolve_deep(&registry),
+        Some(ModelResolutionResult {
+            model: "system/default".to_string(),
+            source: ModelResolutionProvenance::SystemDefault,
+            variant: None,
+        })
+    );
 }

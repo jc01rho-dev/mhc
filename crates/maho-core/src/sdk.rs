@@ -1095,7 +1095,8 @@ mod tests {
                 result,
                 Err(StreamError {
                     message: "lookup-failure".to_owned(),
-                    kind
+                    kind,
+                    config_reference_reason: None,
                 })
             );
         }

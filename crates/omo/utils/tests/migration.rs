@@ -392,3 +392,22 @@ fn applied_migrations_round_trip() {
     write_applied_migrations(&config_path, &original);
     assert_eq!(read_applied_migrations(&config_path), original);
 }
+
+#[test]
+fn migrate_agent_config_to_category_uses_canonical_category_names() {
+    for (model, category) in [
+        ("google/gemini-3-flash", "unspecified-low"),
+        ("openai/gpt-5.4", "deep"),
+    ] {
+        let result = migrate_agent_config_to_category(&obj(json!({
+            "model": model,
+            "temperature": 0.2,
+        })));
+        assert!(result.changed, "{model}");
+        assert_eq!(
+            Value::Object(result.migrated),
+            json!({ "category": category, "temperature": 0.2 }),
+            "{model}"
+        );
+    }
+}

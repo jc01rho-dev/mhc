@@ -19,6 +19,12 @@ impl ExtensionTuiHost for InteractiveUiHost {
     fn full_redraws(&self) -> u64 {
         self.0.full_redraws()
     }
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
+    fn request_full_redraw(&self) {
+        self.0.request_full_redraw();
+    }
 }
 
 pub struct InteractiveFooterData {
@@ -79,6 +85,9 @@ impl maho_tui::tui::Component for BoxedComponent {
     }
     fn wants_key_release(&self) -> bool {
         self.0.wants_key_release()
+    }
+    fn captures_viewport_input(&self) -> bool {
+        self.0.captures_viewport_input()
     }
     fn is_animating(&self) -> bool {
         self.0.is_animating()

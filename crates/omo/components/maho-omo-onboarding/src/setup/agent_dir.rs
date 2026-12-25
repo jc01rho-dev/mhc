@@ -1,6 +1,6 @@
 //! Where omo keeps engine state (upstream `omo-native/bin/lib/agent-dir.js`, the part the setup
 //! stream reads: `canonicalAgentDir`, `defaultAgentDir`, `runtimeHome`). The legacy flat-layout
-//! adoption runs in the launcher, not in setup, and is not part of this port.
+//! adoption runs at launch, not in setup: it is ported in `maho-cli` `legacy_flat_adoption`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

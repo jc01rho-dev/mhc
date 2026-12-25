@@ -20,6 +20,7 @@
 
 pub mod account_list_view;
 pub mod anthropic_legacy_sign_out;
+pub mod api_key_reference_refusal;
 pub mod auth_credential_values;
 pub mod auth_guidance;
 pub mod auth_notices;
@@ -100,6 +101,7 @@ pub mod skill_source_cache;
 mod skill_stat_once_tests;
 pub mod skills;
 pub mod source_info;
+pub mod status_reference_reader;
 pub mod structured_session_lane;
 pub mod system_prompt;
 pub mod text;
@@ -135,6 +137,7 @@ pub mod engine_turn_input;
 pub mod engine_turn_limit;
 pub mod engine_turn_release;
 pub mod entry_id_set;
+pub mod error_settle_wake_hold;
 pub mod experimental;
 pub mod export_html;
 pub mod footer_data_provider;

@@ -1,6 +1,7 @@
 //! Port of senpi `anthropic-subscription/usage-limit-block.ts` (pin 903b8336).
 use maho_core::credential_pool::reset_time::usage_limit_reset_ms;
 use maho_core::subscription_limits::limit_store::{SubscriptionLimitStore, subscription_limits};
+use maho_core::subscription_limits::limit_windows::is_account_window;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -105,6 +106,9 @@ fn spent_window(
         .find(|entry| entry.provider == PROVIDER && entry.account == account_name)?;
     let mut spent: Option<SpentWindow> = None;
     for window in &limits.windows {
+        if !is_account_window(window) {
+            continue;
+        }
         let Some(resets_at) = window.resets_at.as_deref() else {
             continue;
         };
@@ -280,6 +284,53 @@ mod tests {
         assert_eq!(
             usage_limit_block_ms_in(&store, "network error", "a", NOW),
             None
+        );
+    }
+
+    #[test]
+    fn a_model_window_never_lends_its_reset_to_an_account_limit() {
+        let store = SubscriptionLimitStore::new();
+        let now = chrono::DateTime::from_timestamp_millis(NOW).unwrap();
+        store.record(
+            PROVIDER,
+            "mixed",
+            &[
+                LimitWindow {
+                    id: "claude:5h".into(),
+                    label: "5h".into(),
+                    window_minutes: Some(300),
+                    used_percent: 100.0,
+                    resets_at: Some(iso(NOW + HOUR_MS)),
+                },
+                LimitWindow {
+                    id: "claude:7d_fable".into(),
+                    label: "7d fable".into(),
+                    window_minutes: Some(10080),
+                    used_percent: 100.0,
+                    resets_at: Some(iso(NOW + 6 * 24 * HOUR_MS)),
+                },
+            ],
+            now,
+        );
+        store.record(
+            PROVIDER,
+            "model-only",
+            &[LimitWindow {
+                id: "claude:7d_fable".into(),
+                label: "7d fable".into(),
+                window_minutes: Some(10080),
+                used_percent: 100.0,
+                resets_at: Some(iso(NOW + 6 * 24 * HOUR_MS)),
+            }],
+            now,
+        );
+        let text = "Claude AI usage limit reached";
+        assert_eq!(
+            [
+                usage_limit_block_ms_in(&store, text, "mixed", NOW),
+                usage_limit_block_ms_in(&store, text, "model-only", NOW),
+            ],
+            [Some(HOUR_MS), None]
         );
     }
 

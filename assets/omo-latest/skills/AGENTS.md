@@ -11,6 +11,7 @@ Native Senpi skills authored directly against the Senpi tool surface (not ported
 | `ulw-loop/` | Goal/QA lifecycle loop; component-owned native source, shipped verbatim. |
 | `ulw-research/` | Claim-graph research orchestration: claims enter `claim-graph.md` as `verified-claims`; unsupported claims stay unresolved/refuted. |
 | `adversarial-plan/` | Adversarial cross-critique planning: five critics argue for three rounds through a team, and only surviving points reach the planner that writes the plan; rounds and handoff must not be skipped. |
+| `test-audit/` | Decides which tests to keep, repair, merge or delete; ported from openclaw (MIT). `CAMPAIGN.md` is for pruning a whole subsystem. |
 | `hyperplan/` | Adversarial 5-member cross-critique planning via `team_create`/`task_send`/`team_delete`, followed by a mandatory `ulw-plan` planner handoff. |
 | `omo-relay/` | Work on the account's other devices from a js eval cell: typed helpers in `scripts/sdk/` over the fleet client and thread tools, with `references/` for machine calls, parallel waves, and error codes. |
 | `visualize/` | Builds a self-contained HTML page to show inline next to a reply, routing data to `data-scientist` and design to `frontend` under strict offline/theme/4-view rules. |

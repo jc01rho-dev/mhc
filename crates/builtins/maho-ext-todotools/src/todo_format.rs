@@ -191,12 +191,25 @@ pub fn format_handoff_cue_with_kind(moment: Option<HandoffMoment>, kind: Handoff
 pub fn format_handoff_cue(moment: Option<HandoffMoment>) -> String {
     format_handoff_cue_with_kind(moment, HandoffCueKind::Default)
 }
-pub fn format_ask_now_next_header(phases: &[TodoPhase], ask: Option<&TodoAsk>) -> String {
-    let (ask, now, next) = describe_ask_now_next(phases, ask);
+fn header_of(ask: &str, now: &str, next: &str) -> String {
     format!("Ask: {ask}\nNow: {now}\nNext: {next}\n\n")
 }
-/// senpi `formatTodoSummaries`: the full summary, and the receipt a mutation sends the model in its
-/// place (the Ask/Now/Next header, the progress lines and a pointer to `todo view`).
+pub fn format_ask_now_next_header(phases: &[TodoPhase], ask: Option<&TodoAsk>) -> String {
+    let (ask, now, next) = describe_ask_now_next(phases, ask);
+    header_of(&ask, &now, &next)
+}
+/// senpi `formatTodoSummaries` options: whether the compact receipt keeps the `Ask:` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TodoSummaryOptions {
+    pub include_ask: bool,
+}
+impl Default for TodoSummaryOptions {
+    fn default() -> Self {
+        Self { include_ask: true }
+    }
+}
+/// senpi `formatTodoSummaries`: the full summary, and the compact receipt a mutation sends the model
+/// in its place (`NOW:`, `NEXT:`, one progress line, and `Ask:` only when an option keeps it).
 pub struct TodoSummaries {
     pub full: String,
     pub receipt: String,
@@ -206,12 +219,52 @@ pub fn format_todo_summaries(
     errors: &[String],
     read_only: bool,
     ask: Option<&TodoAsk>,
+    options: TodoSummaryOptions,
 ) -> TodoSummaries {
-    let header = format_ask_now_next_header(phases, ask);
-    let (list, progress) = list_summary(phases, errors, read_only);
+    let (ask_anchor, now, next) = describe_ask_now_next(phases, ask);
+    let header = header_of(&ask_anchor, &now, &next);
+    let receipt_ask = if options.include_ask {
+        format!("Ask: {ask_anchor}\n")
+    } else {
+        String::new()
+    };
+    let total = phases.iter().map(|p| p.tasks.len()).sum::<usize>();
+    if total == 0 {
+        let body = if !errors.is_empty() {
+            format!("Errors: {}", errors.join("; "))
+        } else if read_only {
+            "Todo list is empty.".to_owned()
+        } else {
+            "Todo list cleared.".to_owned()
+        };
+        let full = format!("{header}{body}");
+        let receipt = if !errors.is_empty() || read_only {
+            full.clone()
+        } else {
+            format!("{receipt_ask}NOW: {now}\nNEXT: {next}\n{body}")
+        };
+        return TodoSummaries { full, receipt };
+    }
+    let (list, meta) = list_summary(phases, errors, read_only);
     let full = format!("{header}{list}");
-    let receipt = match progress {
-        Some(progress) => format!("{header}{progress}\nUse todo view for the full list."),
+    // As for an empty list: errors and a view are never shortened.
+    let receipt = match meta.filter(|_| errors.is_empty() && !read_only) {
+        Some(meta) => {
+            let rewind = if meta.worked_ahead {
+                " (pointer rewound)"
+            } else {
+                ""
+            };
+            format!(
+                "{receipt_ask}NOW: {now}\nNEXT: {next}\n{}/{total} DONE · PHASE {}/{} \"{}\" {}/{}{rewind}",
+                meta.closed_all,
+                meta.current_idx + 1,
+                phases.len(),
+                meta.current_name,
+                meta.done,
+                meta.current_len
+            )
+        }
         None => full.clone(),
     };
     TodoSummaries { full, receipt }
@@ -219,11 +272,19 @@ pub fn format_todo_summaries(
 pub fn format_summary(phases: &[TodoPhase], errors: &[String], read_only: bool) -> String {
     list_summary(phases, errors, read_only).0
 }
+struct SummaryMeta {
+    closed_all: usize,
+    current_idx: usize,
+    current_name: String,
+    done: usize,
+    current_len: usize,
+    worked_ahead: bool,
+}
 fn list_summary(
     phases: &[TodoPhase],
     errors: &[String],
     read_only: bool,
-) -> (String, Option<String>) {
+) -> (String, Option<SummaryMeta>) {
     let total = phases.iter().map(|p| p.tasks.len()).sum::<usize>();
     if total == 0 {
         let text = if !errors.is_empty() {
@@ -264,15 +325,20 @@ fn list_summary(
             }),
         );
     }
-    let progress_start = lines.len();
+    let closed_all = phases.iter().map(closed).sum::<usize>();
+    let worked_ahead = phases
+        .iter()
+        .enumerate()
+        .skip(current_idx + 1)
+        .any(|(_, p)| closed(p) > 0);
     lines.push(format!(
         "Overall: {}/{} done, {} open.",
-        phases.iter().map(closed).sum::<usize>(),
+        closed_all,
         total,
         remaining.len()
     ));
-    let suffix = if phases.iter().skip(current_idx + 1).any(|p| closed(p) > 0) {
-        " — earliest phase with open tasks; the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
+    let suffix = if worked_ahead {
+        ": earliest phase with open tasks; the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
     } else {
         "."
     };
@@ -285,7 +351,14 @@ fn list_summary(
         current.tasks.len(),
         suffix
     ));
-    let progress = lines[progress_start..].join("\n");
+    let meta = SummaryMeta {
+        closed_all,
+        current_idx,
+        current_name: current.name.clone(),
+        done: closed(current),
+        current_len: current.tasks.len(),
+        worked_ahead,
+    };
     for p in phases {
         lines.push(format!("  {}:", p.name));
         for t in &p.tasks {
@@ -302,7 +375,7 @@ fn list_summary(
             lines.push(format!("    - {checkbox} {}{tag}", t.content));
         }
     }
-    (lines.join("\n"), Some(progress))
+    (lines.join("\n"), Some(meta))
 }
 
 #[cfg(test)]
@@ -506,6 +579,55 @@ mod tests {
         assert_eq!(
             format_ask_now_next_header(&phases, Some(&ask)),
             "Ask: Ship it\nNow: Compile (Build)\nNext: Test (Build)\n\n"
+        );
+    }
+    #[test]
+    fn receipt_reports_worked_ahead_pointer_rewind_and_optional_ask() {
+        let phases = vec![
+            TodoPhase {
+                name: "P1".into(),
+                tasks: vec![TodoItem {
+                    content: "Closed one".into(),
+                    status: TodoStatus::Completed,
+                }],
+            },
+            TodoPhase {
+                name: "P2".into(),
+                tasks: vec![TodoItem {
+                    content: "Open".into(),
+                    status: TodoStatus::Pending,
+                }],
+            },
+            TodoPhase {
+                name: "P3".into(),
+                tasks: vec![TodoItem {
+                    content: "Closed two".into(),
+                    status: TodoStatus::Completed,
+                }],
+            },
+        ];
+        let summaries = format_todo_summaries(
+            &phases,
+            &[],
+            false,
+            None,
+            TodoSummaryOptions { include_ask: false },
+        );
+        assert_eq!(
+            summaries.receipt,
+            "NOW: Open (P2)\nNEXT: none\n2/3 DONE · PHASE 2/3 \"P2\" 0/1 (pointer rewound)"
+        );
+        assert!(
+            summaries
+                .full
+                .starts_with("Ask: (no user request captured)\nNow: Open (P2)\nNext: none\n\n")
+        );
+        let with_ask =
+            format_todo_summaries(&phases, &[], false, None, TodoSummaryOptions::default());
+        assert!(
+            with_ask
+                .receipt
+                .starts_with("Ask: (no user request captured)\nNOW: Open (P2)\nNEXT: none\n")
         );
     }
 }

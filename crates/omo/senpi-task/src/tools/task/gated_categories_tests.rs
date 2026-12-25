@@ -33,9 +33,13 @@ fn given_builtin_only_gated_category_when_listed_then_architect_carries_required
 }
 
 #[test]
-fn given_builtin_only_gated_category_when_listed_then_ultrabrain_carries_required_model_annotation()
-{
-    assert!(description_of("ultrabrain", &json!({})).contains(&required_annotation("ultrabrain")));
+fn given_retired_category_aliases_when_listed_then_none_are_advertised() {
+    for alias in ["artistry", "writing", "git", "ultrabrain"] {
+        assert!(
+            entry_for(alias, &json!({})).is_none(),
+            "{alias} should not be advertised"
+        );
+    }
 }
 
 #[test]

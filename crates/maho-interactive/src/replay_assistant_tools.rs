@@ -1,5 +1,5 @@
 use crate::{
-    aborted_error_label::{is_compaction_pause, unrun_tool_call_text},
+    aborted_error_label::{unrun_after_own_stop, unrun_tool_call_text},
     components::{
         tool_execution::ToolExecutionComponent, tool_execution_types::ToolExecutionResult,
     },
@@ -69,7 +69,7 @@ pub fn replay_assistant_tools(message: &AssistantMessage, host: &mut impl Replay
                     ToolExecutionResult {
                         content: vec![ToolContent::text(unrun_tool_call_text(&rendered))],
                         details: None,
-                        is_error: !is_compaction_pause(&rendered),
+                        is_error: unrun_after_own_stop(&rendered).is_none(),
                     },
                     false,
                 );

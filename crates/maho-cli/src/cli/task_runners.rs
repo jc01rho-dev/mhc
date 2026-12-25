@@ -428,6 +428,83 @@ pub fn native_child_settings_with_project_trust(
         Box::<maho_core::settings_manager::InMemorySettingsStorage>::default(),
         project_trusted,
     );
+    settings.apply_overrides(&child_retry_overrides(retry));
+    settings
+}
+
+/// `createRuntimeFallbackSettings`: a task child's settings are a private in-memory copy of its caller's
+/// global and project settings, with only the fallback policy replaced by the child's own. Its builtin
+/// extensions read them; nothing the child writes reaches the caller's files.
+pub fn task_child_settings(
+    retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
+    caller: Option<&maho_core::agent_session::AgentSession>,
+) -> maho_core::settings_manager::SettingsManager {
+    use maho_core::settings_manager::{
+        InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
+    };
+    let storage = InMemorySettingsStorage::default();
+    let mut project_trusted = false;
+    if let Some(caller) = caller {
+        let (global, project) = caller.with_settings_manager(|manager| {
+            project_trusted = manager.is_project_trusted();
+            (
+                without_child_owned_retry(manager.get_global(), retry),
+                without_child_owned_retry(manager.get_project(), retry),
+            )
+        });
+        for (scope, settings) in [
+            (SettingsScope::Global, global),
+            (SettingsScope::Project, project),
+        ] {
+            let content = serde_json::Value::Object(settings).to_string();
+            if let Err(error) = storage.with_lock(scope, &mut |_| Some(content.clone())) {
+                maho_ext_api::diagnostic(&format!("Task child settings copy failed: {error}"));
+            }
+        }
+    }
+    let mut settings = SettingsManager::from_storage(Box::new(storage), project_trusted);
+    settings.apply_overrides(&child_retry_overrides(retry));
+    // From its first run on the child is "rpc", where a run that ends with its context half full also prepares a
+    // summary: one more paid request, which a finished child does not need (omo#17785).
+    settings.apply_overrides(&serde_json::Map::from_iter([(
+        "compaction".to_owned(),
+        serde_json::json!({"idleCompactionEnabled": false}),
+    )]));
+    settings
+}
+
+/// `withoutChildOwnedRetry`: a project layer merges over global, so a key the child owns that stayed in either
+/// layer could beat the child's value.
+fn without_child_owned_retry(
+    settings: &maho_core::settings_manager::Settings,
+    retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
+) -> maho_core::settings_manager::Settings {
+    let mut settings = settings.clone();
+    if let Some(block) = settings
+        .get_mut("retry")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in [
+            "modelFallback",
+            "fallbackChains",
+            "fallbackRevertPolicy",
+            "modelConfigFallback",
+        ] {
+            block.remove(key);
+        }
+        if retry.max_retries.is_some() {
+            block.remove("maxRetries");
+        }
+        if retry.base_delay_ms.is_some() {
+            block.remove("baseDelayMs");
+        }
+    }
+    settings
+}
+
+fn child_retry_overrides(
+    retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
+) -> maho_core::settings_manager::Settings {
     let mut retry_block = serde_json::Map::new();
     retry_block.insert(
         "modelFallback".into(),
@@ -446,11 +523,42 @@ pub fn native_child_settings_with_project_trust(
     if let Some(base_delay_ms) = retry.base_delay_ms {
         retry_block.insert("baseDelayMs".into(), serde_json::Value::from(base_delay_ms));
     }
-    settings.apply_overrides(&serde_json::Map::from_iter([(
-        "retry".into(),
-        serde_json::Value::Object(retry_block),
-    )]));
-    settings
+    serde_json::Map::from_iter([("retry".into(), serde_json::Value::Object(retry_block))])
+}
+
+/// The permission flags a task child starts with: the parent's `--permission` rules and its preset. An explicit
+/// `--permission-preset` goes on as given, the default preset included: the child reads the settings files too, and
+/// without the flag a settings preset would replace the parent's choice. Without one, the settings preset goes on
+/// when it is not the default.
+pub fn inherited_permission_flags(
+    parent: &maho_core::agent_session::AgentSession,
+) -> Vec<(&'static str, maho_ext_api::FlagValue)> {
+    let mut flags = Vec::new();
+    if let Some(rules) = parent.flag_value("permission") {
+        flags.push(("permission", rules));
+    }
+    let cli = match parent.flag_value("permission-preset") {
+        Some(maho_ext_api::FlagValue::String(value)) => {
+            maho_ext_permission_system::cli::parse_permission_preset_flag(&value)
+        }
+        _ => None,
+    };
+    let preset = cli.or_else(|| {
+        parent.with_settings_manager(|manager| {
+            maho_ext_permission_system::settings::explicit_non_default_preset(
+                manager,
+                None,
+                manager.is_project_trusted(),
+            )
+        })
+    });
+    if let Some(name) = preset
+        .and_then(|preset| serde_json::to_value(preset).ok())
+        .and_then(|value| value.as_str().map(str::to_owned))
+    {
+        flags.push(("permission-preset", maho_ext_api::FlagValue::String(name)));
+    }
+    flags
 }
 
 pub fn native_shared_parent_tool_definition(

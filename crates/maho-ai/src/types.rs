@@ -1062,6 +1062,9 @@ pub enum AbortSource {
     Provider,
     /// The session's compaction stopped the turn to rebuild its context (senpi#4172).
     Compaction,
+    /// A stream rule (TTSR) cut the output off to correct it.
+    #[serde(rename = "stream_rule")]
+    StreamRule,
 }
 
 #[path = "utils/tool_name_match.rs"]
@@ -1373,6 +1376,11 @@ pub enum AssistantErrorCause {
     SignInRequired {
         #[serde(rename = "accountNames", default)]
         account_names: Vec<String>,
+    },
+    /// No request was sent because a config reference the request needs was refused (senpi#9465).
+    #[serde(rename = "config_reference")]
+    ConfigReference {
+        reason: crate::utils::config_reference_error::ConfigReferenceReason,
     },
 }
 

@@ -3106,6 +3106,18 @@ fn set_extension_mode_reflects_mode_and_ui_presence_in_created_context() {
 }
 
 #[test]
+fn a_live_mode_switch_through_a_clone_keeps_the_bound_ui_presence() {
+    let mut runner = runner(vec![]);
+    runner
+        .set_extension_mode(ExtensionMode::Print, true)
+        .expect("active runtime");
+    runner.clone().switch_live_mode(ExtensionMode::Rpc);
+    let context = runner.create_context().expect("context");
+    assert_eq!(context.mode, ExtensionMode::Rpc);
+    assert!(context.has_ui);
+}
+
+#[test]
 fn clone_taken_before_binding_observes_later_mode_and_ui() {
     let mut runner = runner(vec![]);
     let tool_runner = runner.clone();
@@ -5633,6 +5645,7 @@ impl ExtensionContextActions for ContextActions {
         ImageSettings {
             auto_resize: true,
             block_images: false,
+            max_historical_images: None,
         }
     }
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {
@@ -8173,6 +8186,13 @@ impl SessionManager for ForwardProbe {
         self.hit("get_latest_branch_entry_of_kind");
         None
     }
+    fn for_each_branch_entry_rev_where(
+        &self,
+        _: &SessionEntryFilter<'_>,
+        _: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        self.hit("for_each_branch_entry_rev_where");
+    }
     fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
         self.hit("visit_branch_unmaterialized");
     }
@@ -8255,6 +8275,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             .get_latest_branch_entry_of_kind("compaction")
             .is_none()
     );
+    session.for_each_branch_entry_rev_where(&|_| true, &mut |_| std::ops::ControlFlow::Break(()));
     session.visit_branch_unmaterialized(&mut |_| {});
     assert!(
         session
@@ -8284,6 +8305,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "get_usage_totals",
             "get_branch_tail",
             "get_latest_branch_entry_of_kind",
+            "for_each_branch_entry_rev_where",
             "visit_branch_unmaterialized",
             "get_context_agent_messages",
             "get_leaf_id",

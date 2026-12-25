@@ -492,6 +492,7 @@ impl OwnedRotationSources {
             strategy: self.policy.account_strategy,
             round_robin_offset: turn.map_or(0, |turn| turn.offset),
             headroom: Some(HeadroomPreference {
+                model: None,
                 provider: self.provider_id.clone(),
                 limits: state.limits.snapshot(),
                 now: now_ms() as i64,
@@ -724,7 +725,14 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         match next {
             Ok(Some(event)) => Some(Ok(event)),
             Ok(None) => None,
-            Err(error) => Some(Err(serde_json::json!({ "message": error.message }))),
+            Err(error) => {
+                let mut value = serde_json::json!({ "message": error.message });
+                if let Some(reason) = error.config_reference_reason {
+                    value["configReferenceReason"] =
+                        serde_json::Value::String(reason.as_str().to_owned());
+                }
+                Some(Err(value))
+            }
         }
     }
 
@@ -754,9 +762,18 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
     /// senpi `rotationErrorFromEvent`: `new Error(errorMessage)`.
     fn error_from_event(&self, event: &Self::Event) -> Option<Value> {
         match event {
-            maho_ai::types::AssistantMessageEvent::Error { error, .. } => Some(serde_json::json!({
-                "message": error.error_message.clone().unwrap_or_else(|| "provider stream error".to_owned())
-            })),
+            maho_ai::types::AssistantMessageEvent::Error { error, .. } => {
+                let mut value = serde_json::json!({
+                    "message": error.error_message.clone().unwrap_or_else(|| "provider stream error".to_owned())
+                });
+                if let Some(maho_ai::types::AssistantErrorCause::ConfigReference { reason }) =
+                    &error.error_cause
+                {
+                    value["configReferenceReason"] =
+                        serde_json::Value::String(reason.as_str().to_owned());
+                }
+                Some(value)
+            }
             _ => None,
         }
     }
@@ -981,22 +998,32 @@ pub fn stream_with_credential_rotation(
             Ok(()) => host.target.end(None),
             Err(error) => {
                 // The failure detail is the provider error value; surface its own message.
-                let message = serde_json::from_str::<Value>(&error.detail)
-                    .ok()
+                let failure = serde_json::from_str::<Value>(&error.detail).ok();
+                let message = failure
+                    .as_ref()
                     .and_then(|value| {
                         value
                             .get("message")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     })
-                    .unwrap_or(error.detail);
+                    .unwrap_or_else(|| error.detail.clone());
+                let reason = failure
+                    .as_ref()
+                    .and_then(|value| value.get("configReferenceReason"))
+                    .and_then(Value::as_str)
+                    .and_then(
+                        maho_ai::utils::config_reference_error::ConfigReferenceReason::from_name,
+                    );
                 let pool_diagnostic = host
                     .pool_limited_until
                     .and_then(|until| i64::try_from(until).ok())
                     .and_then(
                         maho_ai::utils::provider_diagnostic_vocabulary::credential_pool_blocked_diagnostic,
                     );
-                let failed = maho_ai::utils::lazy::error_stream(&model, &message);
+                let failed = maho_ai::utils::lazy::error_stream_with_config_reference(
+                    &model, &message, reason,
+                );
                 while let Ok(Some(mut event)) = failed.next().await {
                     if let (
                         Some(diagnostic),
@@ -1536,6 +1563,53 @@ mod tests {
                 .map(|slot| slot.slot.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["good"]
+        );
+    }
+
+    /// senpi#9465: a pool whose slots fail because their key references are missing keeps the typed cause on the
+    /// terminal error after rotation exhausts every slot.
+    #[tokio::test]
+    async fn failed_rotation_slots_keep_the_config_reference_cause() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"providerRiskConsent":{"p:rotation":"2026-01-01T00:00:00.000Z"}}"#,
+        )
+        .expect("settings");
+        let model = maho_ai::providers::faux::faux_provider(Default::default())
+            .expect("faux provider")
+            .get_model(None)
+            .expect("model");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = attempts.clone();
+        let run: RunRotationAttempt = std::sync::Arc::new(move |slot| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let name = slot.slot.name;
+            Box::pin(async move {
+                Err(json!({
+                    "message": format!("invalid api key for {name}"),
+                    "configReferenceReason": "missing"
+                }))
+            })
+        });
+        let sources = OwnedRotationSources {
+            provider_id: "p".into(),
+            credential: Some(credential(&[("a", "first"), ("b", "second")], None)),
+            env: std::sync::Arc::new(|_| None),
+            repository: std::sync::Arc::new(repository(&tmp)),
+            policy: RotationPolicy::default(),
+        };
+        let stream = stream_with_credential_rotation(&model, sources, Some("affinity".into()), run);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
+            .await
+            .expect("bounded result")
+            .expect("result");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            result.error_cause,
+            Some(maho_ai::types::AssistantErrorCause::ConfigReference {
+                reason: maho_ai::utils::config_reference_error::ConfigReferenceReason::Missing,
+            })
         );
     }
 

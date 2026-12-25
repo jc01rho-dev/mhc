@@ -155,8 +155,8 @@ fn notification_messages_report_unserved_devin_selectors_with_their_config_paths
         json!({
             "categories": {
                 "quick": { "model": "devin/swe-2-low" },
-                "deep-low": { "models": ["devin/swe-2-max", { "model": "devin/swe-2-high-lite" }] },
-                "writing": { "model": "devin/swe-2-high", "fallback_models": ["devin/swe-2"] },
+                "deep": { "models": ["devin/swe-2-max", { "model": "devin/swe-2-high-lite" }] },
+                "unspecified-low": { "model": "devin/swe-2-high", "fallback_models": ["devin/swe-2"] },
             },
             "agents": { "scout": { "model": "devin/swe-2-medium" } },
         }),
@@ -168,7 +168,7 @@ fn notification_messages_report_unserved_devin_selectors_with_their_config_paths
     assert_eq!(
         notices,
         vec![maho_omo_config_startup::StartupNotice {
-            message: "OmO Native: Devin does not serve devin/swe-2-low (categories.quick.model), devin/swe-2-high-lite (categories.deep-low.models[1]), devin/swe-2 (categories.writing.fallback_models[0]); SWE-2 runs as devin/swe-2-medium, devin/swe-2-high or devin/swe-2-max".into(),
+            message: "OmO Native: Devin does not serve devin/swe-2-low (categories.quick.model), devin/swe-2-high-lite (categories.deep.models[1]), devin/swe-2 (categories.unspecified-low.fallback_models[0]); SWE-2 runs as devin/swe-2-medium, devin/swe-2-high or devin/swe-2-max".into(),
             kind: StartupNoticeKind::Warning,
         }]
     );
