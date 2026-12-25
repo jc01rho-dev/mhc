@@ -8257,7 +8257,8 @@ async fn a_delivery_waiting_for_the_running_prompt_times_the_existing_work() {
         ]);
         keep_custom_messages(&session);
         let busy = session.prompt_admission.lock().await;
-        let turn = session.trigger_custom_message_turn(queued_delivery_carrier("d1"), None, 0);
+        let turn =
+            session.trigger_custom_message_turn(queued_delivery_carrier("d1"), None, 0, None);
         tokio::pin!(turn);
         assert!(futures::poll!(&mut turn).is_pending());
         drop(busy);
@@ -18840,6 +18841,7 @@ async fn custom_turn_before_agent_start_preserves_validated_delivery_source() {
                 message,
                 None,
                 session.user_abort_generation.load(Ordering::SeqCst),
+                None,
             ),
         )
         .await
@@ -24759,6 +24761,7 @@ async fn custom_message_turn_that_fails_after_run_started_still_settles() {
             message,
             None,
             session.user_abort_generation.load(Ordering::SeqCst),
+            None,
         ),
     )
     .await
