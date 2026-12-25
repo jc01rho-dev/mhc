@@ -126,18 +126,20 @@ impl Lookups {
         let (send, receive) = tokio::sync::oneshot::channel();
         #[cfg(test)]
         let before = self.before.clone();
+        // The record goes with this closure, also when it unwinds: before the caller sees an answer, or the
+        // lack of one, and asks again.
+        let work = move || {
+            #[cfg(test)]
+            if let Some(before) = before {
+                before(&waiting.path);
+            }
+            lookup(&waiting.path)
+        };
         let spawned = std::thread::Builder::new()
             .name("moved-path-lookup".to_owned())
             .spawn(move || {
-                #[cfg(test)]
-                if let Some(before) = before {
-                    before(&waiting.path);
-                }
-                let answer = lookup(&waiting.path);
-                // Over before the caller sees the answer and asks again.
-                drop(waiting);
                 // The receiver is gone when the call already gave up on this lookup.
-                drop(send.send(answer));
+                drop(send.send(work()));
             });
         // A thread that did not start dropped its closure, and with it the record.
         if let Err(error) = spawned {
