@@ -10,15 +10,19 @@ use maho_ai::providers::faux::{
     faux_provider, faux_tool_call,
 };
 use maho_ai::types::{AssistantMessage, Context, StopReason, Tool};
-use maho_cli::cli::default_extensions::{TASK_CHILD_EXCLUDED_BUILTINS, task_child_factories};
+use maho_cli::cli::default_extensions::{
+    TASK_CHILD_EXCLUDED_BUILTINS, async_factories, task_child_factories,
+};
 use maho_cli::cli::task_runners::{
-    NativeChildModelRegistry, live_parent_tools, native_child_sdk_options, native_child_settings,
-    task_child_settings,
+    NativeChildModelRegistry, inherited_permission_flags, live_parent_tools,
+    native_child_sdk_options, native_child_settings, task_child_settings,
 };
 use maho_core::agent_session::AgentSession;
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
 use maho_core::session_manager::SessionManager;
 use maho_core::settings_manager::SettingsManager;
+use maho_ext_api::FlagValue;
+use maho_ext_host::loader::NativeAsyncExtensionFactory;
 use senpi_task::runners::RunnerOutcome;
 use senpi_task::runners::in_process::child_handle::{ChildSession, InProcessChildHandle};
 use senpi_task::runners::in_process::child_options::{
@@ -134,11 +138,23 @@ impl Machine {
 
     /// A parent session with its own builtin extensions, the terminal among them.
     async fn parent(&self, settings: serde_json::Value) -> Arc<AgentSession> {
+        self.parent_with(settings, Vec::new(), Vec::new()).await
+    }
+
+    /// [`Self::parent`] that also loads `user_extensions` after the builtins and takes `custom_tools`.
+    async fn parent_with(
+        &self,
+        settings: serde_json::Value,
+        user_extensions: Vec<NativeAsyncExtensionFactory>,
+        custom_tools: Vec<maho_ext_api::ToolDefinition>,
+    ) -> Arc<AgentSession> {
         let settings = SettingsManager::in_memory(
             settings.as_object().expect("settings object").clone(),
             true,
         );
-        let extensions = task_child_factories(Arc::new(OnceLock::new()), &settings, None, false);
+        let mut extensions =
+            task_child_factories(Arc::new(OnceLock::new()), &settings, None, false);
+        extensions.extend(user_extensions);
         let created = create_agent_session(CreateAgentSessionOptions {
             cwd: Some(self.cwd()),
             agent_dir: Some(self.agent_dir()),
@@ -147,6 +163,7 @@ impl Machine {
             session_manager: Some(SessionManager::in_memory(&self.cwd(), None, None)),
             settings_manager: Some(settings),
             extension_factories: extensions,
+            custom_tools,
             ..Default::default()
         })
         .await
@@ -229,6 +246,44 @@ async fn dispose(child: Arc<dyn ChildSession>) {
     on_thread("child teardown", move || child.dispose()).await;
 }
 
+async fn park(child: &Arc<dyn ChildSession>) {
+    let child = Arc::clone(child);
+    on_thread("child park", move || child.park_idle_memory()).await;
+}
+
+fn own_bash(description: &str) -> maho_ext_api::ToolDefinition {
+    maho_ext_api::ToolDefinition::new(
+        "bash",
+        description,
+        serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}),
+        Arc::new(|_| Box::pin(async { Err(maho_tools::ToolError::Message("not run".to_owned())) })),
+    )
+}
+
+/// A user extension that overrides `bash`.
+struct UsersBash;
+
+impl maho_ext_api::Extension for UsersBash {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        api.register_tool(own_bash("the user's bash"));
+    }
+}
+
+fn users_bash_extension() -> Vec<NativeAsyncExtensionFactory> {
+    let path = "<inline:users-bash>".to_owned();
+    async_factories(vec![maho_ext_host::loader::NativeExtensionFactory {
+        source_info: maho_ext_api::SourceInfo {
+            path: path.clone(),
+            source: "local".to_owned(),
+            scope: maho_ext_api::SourceScope::User,
+            origin: maho_ext_api::SourceOrigin::TopLevel,
+            base_dir: None,
+        },
+        path,
+        extension: Box::new(UsersBash),
+    }])
+}
+
 fn factory_ids(settings: serde_json::Value, bash_sandboxed: bool) -> Vec<String> {
     let settings =
         SettingsManager::in_memory(settings.as_object().expect("settings").clone(), false);
@@ -253,6 +308,7 @@ fn a_child_loads_the_builtins_and_none_of_the_excluded_ones() {
         "goal",
         "codemode",
         "permission-system",
+        "ask-user",
     ] {
         assert_eq!(
             ids.iter().filter(|candidate| *candidate == id).count(),
@@ -340,7 +396,9 @@ async fn a_curated_child_keeps_the_read_only_bash_and_gains_no_builtin_tool() {
         None,
     )
     .expect("child options");
-    let child = machine.child(options, None);
+    // The caller's own terminal `bash` must not reach the curated one.
+    let parent = machine.parent(serde_json::json!({})).await;
+    let child = machine.child(options, Some(&parent));
     prompt(&child, "look around").await;
 
     let request = machine.request(0);
@@ -350,6 +408,187 @@ async fn a_curated_child_keeps_the_read_only_bash_and_gains_no_builtin_tool() {
         assert!(!names.contains(name), "{name} in {names:?}");
     }
     dispose(child).await;
+    parent.dispose().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_callers_own_tool_wins_over_an_extension_tool_of_the_same_name() {
+    let machine = Machine::new(Arc::new(|_, _| say("unused")));
+    let session = machine
+        .parent_with(
+            serde_json::json!({}),
+            Vec::new(),
+            vec![own_bash("the caller's bash")],
+        )
+        .await;
+
+    assert_eq!(
+        session
+            .get_tool_definition("bash")
+            .map(|definition| definition.description),
+        Some("the caller's bash".to_owned())
+    );
+    assert!(session.get_tool_definition("bash_output").is_some());
+    session.dispose().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_keeps_its_terminal_bash_when_the_caller_overrode_bash() {
+    let machine = Machine::new(Arc::new(|_, _| say("looked")));
+    let parent = machine
+        .parent_with(serde_json::json!({}), users_bash_extension(), Vec::new())
+        .await;
+    assert_eq!(
+        parent
+            .get_tool_definition("bash")
+            .map(|definition| definition.description),
+        Some("the user's bash".to_owned())
+    );
+    let mut options = machine.options(Some(vec!["bash"]));
+    options.custom_tools =
+        live_parent_tools(parent.weak_accessor(), tokio::runtime::Handle::current())()
+            .into_iter()
+            .filter(|tool| tool.name() == "bash")
+            .collect();
+    assert_eq!(options.custom_tools.len(), 1);
+    let child = machine.child(options, Some(&parent));
+    prompt(&child, "look around").await;
+
+    let request = machine.request(0);
+    assert!(tool(&request, "bash").parameters["properties"]["run_in_background"].is_object());
+    dispose(child).await;
+    parent.dispose().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_of_a_sandboxing_caller_keeps_the_plain_bash_and_gets_no_monitor() {
+    let machine = Machine::new(Arc::new(|_, _| say("looked")));
+    let parent = machine
+        .parent(serde_json::json!({"bashSandbox":"auto"}))
+        .await;
+    let mut options = machine.options(Some(vec!["bash", "bash_output", "monitor"]));
+    options.custom_tools =
+        live_parent_tools(parent.weak_accessor(), tokio::runtime::Handle::current())()
+            .into_iter()
+            .filter(|tool| tool.name() == "bash")
+            .collect();
+    let child = machine.child(options, Some(&parent));
+    prompt(&child, "look around").await;
+
+    let request = machine.request(0);
+    assert_eq!(tool_names(&request), BTreeSet::from(["bash".to_owned()]));
+    assert!(tool(&request, "bash").parameters["properties"]["run_in_background"].is_null());
+    dispose(child).await;
+    parent.dispose().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_is_handed_the_callers_permission_rules_and_preset() {
+    let machine = Machine::new(Arc::new(|_, _| say("unused")));
+    let plain = machine.parent(serde_json::json!({})).await;
+    assert!(inherited_permission_flags(&plain).is_empty());
+    plain.dispose().await;
+
+    let parent = machine
+        .parent(serde_json::json!({"permissionPreset":"ask"}))
+        .await;
+    assert_eq!(
+        inherited_permission_flags(&parent),
+        vec![("permission-preset", FlagValue::String("ask".to_owned()))]
+    );
+    // The explicit default preset goes on too, or the child would fall back to the settings preset.
+    parent
+        .set_extension_flag_value("permission", FlagValue::String("bash=deny".to_owned()))
+        .await;
+    parent
+        .set_extension_flag_value(
+            "permission-preset",
+            FlagValue::String("full-access".to_owned()),
+        )
+        .await;
+    assert_eq!(
+        inherited_permission_flags(&parent),
+        vec![
+            ("permission", FlagValue::String("bash=deny".to_owned())),
+            (
+                "permission-preset",
+                FlagValue::String("full-access".to_owned())
+            ),
+        ]
+    );
+    parent.dispose().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_has_no_ui_so_a_call_that_would_ask_is_refused() {
+    let machine = Machine::new(Arc::new(|index, _| match index {
+        0 => call("bash", serde_json::json!({"command":"touch asked-marker"})),
+        _ => say("done"),
+    }));
+    let parent = machine.parent(serde_json::json!({})).await;
+    parent
+        .set_extension_flag_value("permission-preset", FlagValue::String("ask".to_owned()))
+        .await;
+    let child = machine.child(machine.options(Some(vec!["bash"])), Some(&parent));
+    prompt(&child, "make the marker").await;
+
+    assert!(
+        !std::path::Path::new(&machine.cwd())
+            .join("asked-marker")
+            .exists()
+    );
+    let messages = serde_json::to_string(&machine.request(1).messages).expect("messages");
+    assert!(messages.contains("\"isError\":true"), "{messages}");
+    dispose(child).await;
+    parent.dispose().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_is_offered_no_question_tool() {
+    let machine = Machine::new(Arc::new(|_, _| say("looked")));
+    let child = machine.child(machine.options(None), None);
+    prompt(&child, "look around").await;
+
+    let names = tool_names(&machine.request(0));
+    for name in maho_ext_ask_user::family::TOOL_NAMES {
+        assert!(!names.contains(name), "{name} in {names:?}");
+    }
+    dispose(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_idle_child_closes_its_session_and_reopens_for_the_next_prompt() {
+    let machine = Machine::new(Arc::new(|_, _| say("answered")));
+    let child = machine.child(machine.options(Some(Vec::new())), None);
+    prompt(&child, "first").await;
+    park(&child).await;
+    assert_eq!(child.is_idle(), None);
+
+    prompt(&child, "second").await;
+    assert_eq!(child.is_idle(), Some(true));
+    assert_eq!(machine.requests.lock().expect("requests").len(), 2);
+    dispose(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_with_background_work_is_not_parked() {
+    let machine = Machine::new(Arc::new(|index, _| match index {
+        0 => call(
+            "bash",
+            serde_json::json!({"command":"read released","run_in_background":true}),
+        ),
+        _ => say("started"),
+    }));
+    let parent = machine.parent(serde_json::json!({})).await;
+    let child = machine.child(machine.options(Some(vec!["bash"])), Some(&parent));
+    prompt(&child, "start the command").await;
+    park(&child).await;
+
+    assert_eq!(child.is_idle(), Some(true));
+    assert!(child.pending_async_work().is_some());
+    dispose(child).await;
+    parent.dispose().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -398,11 +637,13 @@ async fn sessions_built_outside_the_task_child_factory_stay_extension_free() {
 }
 
 /// A child starts work with `first_call`, ends its turn with a progress note, and answers `woken: true` once a
-/// request carries the text the work printed. The work reads the fifo `go`, which the test writes only after the
-/// child's turn has ended.
+/// request carries `expected`, a text the work printed. The work reads the fifo `go`, which the test writes only
+/// after the child's turn has ended.
 #[cfg(unix)]
 async fn outcome_after_the_work_finishes(
     tool: &str,
+    settings: serde_json::Value,
+    expected: &'static str,
     first_call: impl Fn(&str) -> serde_json::Value,
 ) -> RunnerOutcome {
     let name = tool.to_owned();
@@ -416,10 +657,7 @@ async fn outcome_after_the_work_finishes(
         1 => say("I started it and will report when it finishes"),
         _ => {
             let messages = serde_json::to_string(&context.messages).expect("messages");
-            say(&format!(
-                "woken: {}",
-                messages.contains("released-by-the-test")
-            ))
+            say(&format!("woken: {}", messages.contains(expected)))
         }
     }));
     let fifo = std::path::Path::new(&machine.cwd()).join("go");
@@ -432,7 +670,7 @@ async fn outcome_after_the_work_finishes(
         .expect("mkfifo");
     assert!(made.success());
 
-    let parent = machine.parent(serde_json::json!({})).await;
+    let parent = machine.parent(settings).await;
     let child = machine.child(machine.options(Some(vec![tool])), Some(&parent));
     let (ended, mut turn_ended) = tokio::sync::mpsc::unbounded_channel();
     let unsubscribe = child.subscribe(Arc::new(move |event| {
@@ -464,6 +702,8 @@ async fn outcome_after_the_work_finishes(
 async fn a_finished_background_command_wakes_the_child_and_its_answer_is_the_outcome() {
     let outcome = outcome_after_the_work_finishes(
         "bash",
+        serde_json::json!({}),
+        "released-by-the-test",
         |fifo| serde_json::json!({"command":format!("cat {fifo}"),"run_in_background":true}),
     )
     .await;
@@ -475,6 +715,8 @@ async fn a_finished_background_command_wakes_the_child_and_its_answer_is_the_out
 async fn a_monitor_line_wakes_the_child_and_its_answer_is_the_outcome() {
     let outcome = outcome_after_the_work_finishes(
         "monitor",
+        serde_json::json!({}),
+        "released-by-the-test",
         |fifo| serde_json::json!({"description":"the release","command":format!("cat {fifo}")}),
     )
     .await;
@@ -484,18 +726,46 @@ async fn a_monitor_line_wakes_the_child_and_its_answer_is_the_outcome() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_finished_detached_eval_cell_wakes_the_child_and_its_answer_is_the_outcome() {
-    let outcome = outcome_after_the_work_finishes("eval", |fifo| {
-        serde_json::json!({
-            "language": "js",
-            "summary": "Wait for the release",
-            "code": format!(
-                "const {{ promisify }} = await import('node:util'); const {{ execFile }} = await import('node:child_process'); (await promisify(execFile)('cat', ['{fifo}'])).stdout"
-            ),
-            "on_timeout": "detach"
-        })
-    })
+    let outcome = outcome_after_the_work_finishes(
+        "eval",
+        serde_json::json!({}),
+        "released-by-the-test",
+        |fifo| {
+            serde_json::json!({
+                "language": "js",
+                "summary": "Wait for the release",
+                "code": format!(
+                    "const {{ promisify }} = await import('node:util'); const {{ execFile }} = await import('node:child_process'); (await promisify(execFile)('cat', ['{fifo}'])).stdout"
+                ),
+                "on_timeout": "detach"
+            })
+        },
+    )
     .await;
     assert_eq!(outcome, RunnerOutcome::completed("woken: true"));
+}
+
+/// Background commands and monitors get the environment the caller's `bashEnvScrub` allows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_childs_terminal_commands_are_scrubbed_like_the_callers_bash() {
+    maho_ext_api::process_env::set("MAHO_TEST_CHILD_DEPLOY_TOKEN", "withheld-value");
+    maho_ext_api::process_env::set("MAHO_TEST_CHILD_KEPT_TOKEN", "kept-value");
+    let settings = serde_json::json!({"bashEnvPassthrough":["MAHO_TEST_CHILD_KEPT_TOKEN"]});
+    let expected = "[|kept-value] released-by-the-test";
+    let tag = r#"sed "s/^/[$MAHO_TEST_CHILD_DEPLOY_TOKEN|$MAHO_TEST_CHILD_KEPT_TOKEN] /""#;
+
+    let background = outcome_after_the_work_finishes("bash", settings.clone(), expected, |fifo| {
+        serde_json::json!({"command":format!("cat {fifo} | {tag}"),"run_in_background":true})
+    })
+    .await;
+    assert_eq!(background, RunnerOutcome::completed("woken: true"));
+
+    let monitored = outcome_after_the_work_finishes("monitor", settings, expected, |fifo| {
+        serde_json::json!({"description":"the release","command":format!("cat {fifo} | {tag}")})
+    })
+    .await;
+    assert_eq!(monitored, RunnerOutcome::completed("woken: true"));
 }
 
 fn open_one_task() -> AssistantMessage {
@@ -550,6 +820,82 @@ async fn a_child_that_closed_its_todo_is_not_continued() {
 
     assert_eq!(outcome, RunnerOutcome::completed("all done"));
     assert_eq!(machine.requests.lock().expect("requests").len(), 3);
+}
+
+/// The prompt itself returns only once every reminder turn has run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_childs_prompt_returns_after_its_continuations() {
+    let machine = Machine::new(Arc::new(|index, _| match index {
+        0 => open_one_task(),
+        1 => say("first answer"),
+        2 => say("second answer"),
+        3 => say("third answer"),
+        _ => say("an answer nobody asked for"),
+    }));
+    let child = machine.child(machine.options(Some(vec!["todo"])), None);
+    prompt(&child, "fix it").await;
+
+    assert_eq!(machine.requests.lock().expect("requests").len(), 4);
+    assert_eq!(
+        child.get_last_assistant_text().as_deref(),
+        Some("third answer")
+    );
+    dispose(child).await;
+}
+
+/// A stopped child's own background work still wakes it, and that run sends no open-todo reminder either.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_child_is_not_continued_when_its_own_work_wakes_it() {
+    let arguments = Arc::new(OnceLock::<serde_json::Value>::new());
+    let first_arguments = Arc::clone(&arguments);
+    let machine = Machine::new(Arc::new(move |index, _| match index {
+        0 => call(
+            "bash",
+            first_arguments.get().expect("first call arguments").clone(),
+        ),
+        1 => say("started"),
+        2 => open_one_task(),
+        3 => say("noted"),
+        _ => say("an answer nobody asked for"),
+    }));
+    let fifo = std::path::Path::new(&machine.cwd()).join("go");
+    arguments
+        .set(serde_json::json!({
+            "command": format!("cat {}", fifo.to_string_lossy()),
+            "run_in_background": true
+        }))
+        .expect("first call arguments set once");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let parent = machine.parent(serde_json::json!({})).await;
+    let child = machine.child(machine.options(Some(vec!["bash", "todo"])), Some(&parent));
+    prompt(&child, "start the command").await;
+    child.clear_queued_input();
+    let (ended, mut turn_ended) = tokio::sync::mpsc::unbounded_channel();
+    let unsubscribe = child.subscribe(Arc::new(move |event| {
+        if event["type"] == "agent_end" {
+            let _ = ended.send(());
+        }
+    }));
+    on_thread("release", move || std::fs::write(&fifo, "released\n"))
+        .await
+        .expect("release the work");
+    tokio::time::timeout(BOUND, turn_ended.recv())
+        .await
+        .expect("bounded woken turn")
+        .expect("woken turn end");
+    let settling = Arc::clone(&child);
+    on_thread("settle", move || settling.wait_until_settled()).await;
+
+    assert_eq!(machine.requests.lock().expect("requests").len(), 4);
+    unsubscribe();
+    dispose(child).await;
+    parent.dispose().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -519,8 +519,10 @@ fn child_retry_overrides(
     serde_json::Map::from_iter([("retry".into(), serde_json::Value::Object(retry_block))])
 }
 
-/// The permission flags a task child starts with: the parent's `--permission` rules, and its effective preset
-/// when that is explicitly not the default (a default parent leaves the child on the default).
+/// The permission flags a task child starts with: the parent's `--permission` rules and its preset. An explicit
+/// `--permission-preset` goes on as given, the default preset included: the child reads the settings files too, and
+/// without the flag a settings preset would replace the parent's choice. Without one, the settings preset goes on
+/// when it is not the default.
 pub fn inherited_permission_flags(
     parent: &maho_core::agent_session::AgentSession,
 ) -> Vec<(&'static str, maho_ext_api::FlagValue)> {
@@ -534,12 +536,14 @@ pub fn inherited_permission_flags(
         }
         _ => None,
     };
-    let preset = parent.with_settings_manager(|manager| {
-        maho_ext_permission_system::settings::explicit_non_default_preset(
-            manager,
-            cli,
-            manager.is_project_trusted(),
-        )
+    let preset = cli.or_else(|| {
+        parent.with_settings_manager(|manager| {
+            maho_ext_permission_system::settings::explicit_non_default_preset(
+                manager,
+                None,
+                manager.is_project_trusted(),
+            )
+        })
     });
     if let Some(name) = preset
         .and_then(|preset| serde_json::to_value(preset).ok())

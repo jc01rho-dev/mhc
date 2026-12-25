@@ -620,6 +620,8 @@ impl ChildSession for NativeChild {
     }
     fn prompt(&self, text: &str) -> Result<(), HostError> {
         let session = self.ensure_session()?;
+        // A prompt starts or revives the child, which is "rpc" from that run on; a stop left it "print".
+        session.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
         let result = self
             .executor
             .block_on(async {
@@ -709,10 +711,9 @@ impl ChildSession for NativeChild {
             .clone();
         if let Some(session) = session {
             session.clear_queue(false);
-            // The turn in flight is a stopped child's last one, so its end must not send an open-todo reminder:
-            // "print" sends none. A child revived later is "rpc" again from its next run.
+            // The turn in flight is a stopped child's last one, so neither its end nor that of a run its own late
+            // background work starts may send an open-todo reminder: "print" sends none. Only a prompt revives it.
             session.switch_extension_mode(maho_ext_api::ExtensionMode::Print);
-            session.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
         }
     }
     fn get_last_assistant_text(&self) -> Option<String> {
@@ -896,7 +897,7 @@ fn create_native_child_session(
     );
     // Upstream shares only omo's own tools; every builtin tool is the child's own instance. A parent tool that
     // comes from an extension the child loads itself is therefore not shared.
-    let own_tools: std::collections::BTreeSet<String> = caller
+    let mut own_tools: std::collections::BTreeSet<String> = caller
         .as_ref()
         .map(|session| {
             session
@@ -911,6 +912,14 @@ fn create_native_child_session(
                 .collect()
         })
         .unwrap_or_default();
+    // The terminal's `bash` is the child's own even when the caller overrode that name: the shared stub would be
+    // re-created as the plain builtin `bash`, which would then hide the terminal's.
+    if builtin_extensions
+        .iter()
+        .any(|factory| factory.path == "<builtin:terminal>")
+    {
+        own_tools.insert("bash".to_owned());
+    }
     let mut child_options = options.clone();
     child_options
         .custom_tools

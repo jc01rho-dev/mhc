@@ -743,9 +743,16 @@ pub fn task_child_factories(
         .iter()
         .map(|factory| factory.path.clone())
         .collect();
+    let selection = BuiltinExtensionSelection::from_settings(settings);
+    let loads = |id: &str| {
+        !TASK_CHILD_EXCLUDED_BUILTINS.contains(&id)
+            && !super::extension_registry::GLOBAL_DEFAULT_EXTENSION_IDS.contains(&id)
+            && selection.is_active(id)
+    };
+    // An extension the child does not load is not even constructed.
     let mut native: Vec<NativeExtensionFactory> = super::extension_registry::builtin_extensions()
         .iter()
-        .filter(|entry| entry.id != "terminal")
+        .filter(|entry| entry.id != "terminal" && loads(entry.id))
         .filter_map(|entry| {
             let path = format!("<builtin:{}>", entry.id);
             (!mounted.contains(&path)).then(|| NativeExtensionFactory {
@@ -755,21 +762,14 @@ pub fn task_child_factories(
             })
         })
         .collect();
-    if !bash_sandboxed {
+    if !bash_sandboxed && loads("terminal") {
         native.push(factory(
             "terminal",
             maho_ext_terminal::extension::TaskChildTerminalExtension { env_passthrough },
         ));
     }
     assembled.extend(async_factories(native));
-    let selection = BuiltinExtensionSelection::from_settings(settings);
-    assembled.retain(|factory| {
-        builtin_id(&factory.path).is_some_and(|id| {
-            !TASK_CHILD_EXCLUDED_BUILTINS.contains(&id)
-                && !super::extension_registry::GLOBAL_DEFAULT_EXTENSION_IDS.contains(&id)
-                && selection.is_active(id)
-        })
-    });
+    assembled.retain(|factory| builtin_id(&factory.path).is_some_and(loads));
     assembled.sort_by_key(|factory| {
         let order = &super::extension_registry::BUILTIN_EXTENSION_IDS;
         builtin_id(&factory.path)
