@@ -129,7 +129,7 @@
               "coordinateWidth": 800,
               "coordinateHeight": 600,
               "scale": 1,
-              "cursor": "os",
+              "cursor": "none",
               "session": {
                 "screenLocked": "unknown",
                 "displayAsleep": "unknown",
