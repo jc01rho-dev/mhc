@@ -209,6 +209,10 @@ maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "net"] }
 
+# mhc_launcher.rs compiles its signal relay, which only macOS ships, on every Unix for its tests.
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
 [[bin]]
 name = "mhc"
 path = "src/main.rs"

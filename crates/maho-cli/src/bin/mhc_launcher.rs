@@ -6,15 +6,16 @@
 //! bundle-less helper such as the one a remote session runs under, whose grants tccd cannot match.
 //! So the launcher first makes itself responsible: it restarts its own executable with the disclaim
 //! spawn attribute (`responsibility_spawnattrs_setdisclaim`, see the `responsibility` module), waits
-//! for that copy and returns its exit code. The copy, now responsible for itself, does not exec the
-//! payload: it stays the running process as the payload's parent, waits for it and returns its exit
-//! code. The payload is a plain child and inherits the launcher as its responsible process, so tccd
-//! charges the stable launcher at the install root, which normal updates never replace, rather than
-//! `versions/<v>/mhc`, whose path changes every release. A grant given to `mhc` therefore survives
-//! updates. Both waiting launchers pass on the signals sent to them (see `signal_relay`).
+//! for that copy and ends as it did. The copy, now responsible for itself, does not exec the
+//! payload: it stays the running process as the payload's parent, waits for it and ends as it did:
+//! with its exit code, or by the signal that ended it. The payload is a plain child and inherits the
+//! launcher as its responsible process, so tccd charges the stable launcher at the install root,
+//! which normal updates never replace, rather than `versions/<v>/mhc`, whose path changes every
+//! release. A grant given to `mhc` therefore survives updates. Both waiting launchers pass on the
+//! signals sent to them (see `signal_relay`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use serde::Deserialize;
 
@@ -79,7 +80,7 @@ fn payload(root: &Path) -> Result<PathBuf, String> {
 /// Other Unix systems have no TCC, so the launcher hands its process over to the payload: a
 /// running session's image stays the payload it started with across later updates.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
+fn launch(mut command: Command, target: &Path) -> Result<ExitStatus, String> {
     use std::os::unix::process::CommandExt;
     if let Some(argv0) = std::env::args_os().next() {
         command.arg0(argv0);
@@ -91,10 +92,10 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     ))
 }
 
-/// macOS keeps the launcher running as the payload's parent (see the module docs) and returns the
-/// payload's exit code; a payload killed by a signal has none and is reported as 1.
+/// macOS keeps the launcher running as the payload's parent (see the module docs) and returns how
+/// the payload ended.
 #[cfg(all(unix, target_os = "macos"))]
-fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
+fn launch(mut command: Command, target: &Path) -> Result<ExitStatus, String> {
     use std::os::unix::process::CommandExt;
 
     if let Some(argv0) = std::env::args_os().next() {
@@ -104,9 +105,7 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     signal_relay::wait_relaying(move || {
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
-        Ok((pid, move || {
-            child.wait().map(|status| status.code().unwrap_or(1))
-        }))
+        Ok((pid, move || child.try_wait()))
     })
     .map_err(|error| format!("cannot run {}: {error}", target.display()))
 }
@@ -116,20 +115,24 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
 #[cfg(all(unix, any(target_os = "macos", test)))]
 mod signal_relay {
     use std::io;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
-    use nix::errno::Errno;
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::{SigSet, Signal, kill};
     use nix::unistd::Pid;
-    use tokio::signal::unix::{SignalKind, signal};
+    use tokio::signal::unix::{Signal as Listener, SignalKind, signal};
 
-    /// Runs `start`, which returns a child's pid and the blocking wait for it, and returns what
-    /// that wait returns. Meanwhile SIGTERM, SIGHUP, SIGUSR1 and SIGUSR2, which are sent to one
+    /// Runs `start`, which returns a child's pid and a non-blocking reap of it, and returns how
+    /// that child ended. Meanwhile SIGTERM, SIGHUP, SIGUSR1 and SIGUSR2, which are sent to one
     /// process, are passed on to the child; SIGINT and SIGQUIT, which the terminal sends to the
     /// whole process group, are only outlived. The launcher listens before `start` runs, so an
-    /// early signal is not lost, and a caught signal is back to its default in the child.
-    pub(super) fn wait_relaying<W>(start: impl FnOnce() -> io::Result<(i32, W)>) -> io::Result<i32>
+    /// early signal is not lost, and a caught signal is back to its default in the child. A signal
+    /// inherited ignored is left alone, so the child inherits that too.
+    pub(super) fn wait_relaying<W>(
+        start: impl FnOnce() -> io::Result<(i32, W)>,
+    ) -> io::Result<ExitStatus>
     where
-        W: FnOnce() -> io::Result<i32> + Send + 'static,
+        W: FnMut() -> io::Result<Option<ExitStatus>>,
     {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -137,36 +140,88 @@ mod signal_relay {
             .block_on(relay(start))
     }
 
-    async fn relay<W>(start: impl FnOnce() -> io::Result<(i32, W)>) -> io::Result<i32>
+    async fn relay<W>(start: impl FnOnce() -> io::Result<(i32, W)>) -> io::Result<ExitStatus>
     where
-        W: FnOnce() -> io::Result<i32> + Send + 'static,
+        W: FnMut() -> io::Result<Option<ExitStatus>>,
     {
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut hangup = signal(SignalKind::hangup())?;
-        let mut user1 = signal(SignalKind::user_defined1())?;
-        let mut user2 = signal(SignalKind::user_defined2())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut quit = signal(SignalKind::quit())?;
-        let (pid, wait) = start()?;
-        let mut waited = tokio::task::spawn_blocking(wait);
+        let mut terminate = listen(Signal::SIGTERM)?;
+        let mut hangup = listen(Signal::SIGHUP)?;
+        let mut user1 = listen(Signal::SIGUSR1)?;
+        let mut user2 = listen(Signal::SIGUSR2)?;
+        let mut interrupt = listen(Signal::SIGINT)?;
+        let mut quit = listen(Signal::SIGQUIT)?;
+        let mut child_changed = signal(SignalKind::child())?;
+        let (pid, mut reap) = start()?;
+        // A SIGCHLD inherited blocked would never arrive. Unblocked only after `start`, so the
+        // child keeps the mask it was to have.
+        SigSet::from(Signal::SIGCHLD).thread_unblock()?;
         loop {
+            // The child is reaped here, on the thread that signals it, so its pid cannot have gone
+            // to another process when a signal is passed on below.
+            if let Some(status) = reap()? {
+                return Ok(status);
+            }
             let relayed = tokio::select! {
                 biased;
-                status = &mut waited => return status.map_err(io::Error::other)?,
-                _ = terminate.recv() => Signal::SIGTERM,
-                _ = hangup.recv() => Signal::SIGHUP,
-                _ = user1.recv() => Signal::SIGUSR1,
-                _ = user2.recv() => Signal::SIGUSR2,
-                _ = interrupt.recv() => continue,
-                _ = quit.recv() => continue,
+                _ = child_changed.recv() => continue,
+                () = received(&mut terminate) => Signal::SIGTERM,
+                () = received(&mut hangup) => Signal::SIGHUP,
+                () = received(&mut user1) => Signal::SIGUSR1,
+                () = received(&mut user2) => Signal::SIGUSR2,
+                () = received(&mut interrupt) => continue,
+                () = received(&mut quit) => continue,
             };
-            // ESRCH: the child has just exited and its status is on the way.
-            if let Err(error) = kill(Pid::from_raw(pid), relayed)
-                && error != Errno::ESRCH
-            {
+            if let Err(error) = kill(Pid::from_raw(pid), relayed) {
                 eprintln!("mhc: cannot pass {} on: {error}", relayed.as_str());
             }
         }
+    }
+
+    /// A listener for `wanted`, or `None` when this process inherited it ignored (`nohup`, a
+    /// shell's background job): a caught signal is reset to its default in a child.
+    fn listen(wanted: Signal) -> io::Result<Option<Listener>> {
+        let number = wanted as libc::c_int;
+        // SAFETY: all zeroes is a valid `sigaction`, which the call below overwrites.
+        #[allow(unsafe_code)]
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: with a null new action the call only writes the disposition to `current`.
+        #[allow(unsafe_code)]
+        let status = unsafe { libc::sigaction(number, std::ptr::null(), &mut current) };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            return Ok(None);
+        }
+        signal(SignalKind::from_raw(number)).map(Some)
+    }
+
+    /// Completes when `listener`'s signal arrives, never for a signal not listened for.
+    async fn received(listener: &mut Option<Listener>) {
+        match listener {
+            Some(listener) => {
+                listener.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// When a signal ended the child, ends this process by the same signal, so that its parent sees
+    /// what it would have seen under `exec`: a shell stops its loop for a child killed by SIGINT,
+    /// not for one that exits with a code. Returns when the child exited by itself.
+    pub(super) fn die_of_the_childs_signal(status: ExitStatus) {
+        let Some(number) = status.signal() else {
+            return;
+        };
+        // SAFETY: restores the default disposition of the signal in place of the listener and
+        // raises it; neither call touches memory of this program.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::signal(number, libc::SIG_DFL);
+            libc::raise(number);
+        }
+        // The signal is blocked here: report it the way a shell does.
+        std::process::exit(128 + number);
     }
 }
 
@@ -206,7 +261,7 @@ mod responsibility {
         Some(unsafe { std::mem::transmute::<*mut libc::c_void, SetDisclaim>(symbol) })
     }
 
-    /// Restarts the launcher as its own responsible process and returns that copy's exit code, or
+    /// Restarts the launcher as its own responsible process and returns how that copy ended, or
     /// `None` when this process should start the payload itself: it is the restarted copy, or
     /// libSystem lacks the disclaim call.
     ///
@@ -214,7 +269,7 @@ mod responsibility {
     /// `responsibility_get_pid_responsible_for_pid` answers with the caller's own pid both then and
     /// when no responsible process was ever set, while tccd still charges an ancestor (measured
     /// under a remote-session daemon), so the launcher always restarts once.
-    pub(super) fn restart_disclaimed() -> Option<Result<i32, String>> {
+    pub(super) fn restart_disclaimed() -> Option<Result<ExitStatus, String>> {
         if std::env::var_os(DISCLAIMED).is_some() {
             return None;
         }
@@ -234,13 +289,15 @@ mod responsibility {
 
     /// Runs `executable` with `argv` (argv[0] included), this process's environment plus
     /// [`DISCLAIMED`], working directory, stdio and signal mask, as its own responsible process,
-    /// waits for it and returns its exit code; a process killed by a signal is reported as 1.
-    /// `None` when libSystem lacks the disclaim call.
-    pub(super) fn run_disclaimed(executable: &Path, argv: &[OsString]) -> Option<io::Result<i32>> {
+    /// waits for it and returns how it ended. `None` when libSystem lacks the disclaim call.
+    pub(super) fn run_disclaimed(
+        executable: &Path,
+        argv: &[OsString],
+    ) -> Option<io::Result<ExitStatus>> {
         let set_disclaim = set_disclaim()?;
         Some(super::signal_relay::wait_relaying(move || {
             let pid = spawn(executable, argv, set_disclaim)?;
-            Ok((pid, move || wait(pid)))
+            Ok((pid, move || try_wait(pid)))
         }))
     }
 
@@ -314,21 +371,17 @@ mod responsibility {
         Ok(pid)
     }
 
-    /// Waits for `pid` to terminate, retrying when a signal interrupts the wait.
-    fn wait(pid: libc::pid_t) -> io::Result<i32> {
+    /// Reaps `pid` if it has terminated, without waiting for it.
+    fn try_wait(pid: libc::pid_t) -> io::Result<Option<ExitStatus>> {
         let mut status: libc::c_int = 0;
-        loop {
-            // SAFETY: `status` is a live c_int that the kernel fills in; `pid` is this process's
-            // child.
-            #[allow(unsafe_code)]
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited != -1 {
-                return Ok(ExitStatus::from_raw(status).code().unwrap_or(1));
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
+        // SAFETY: `status` is a live c_int that the kernel fills in; `pid` is this process's
+        // child.
+        #[allow(unsafe_code)]
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        match waited {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(None),
+            _ => Ok(Some(ExitStatus::from_raw(status))),
         }
     }
 
@@ -356,7 +409,7 @@ mod responsibility {
 }
 
 #[cfg(windows)]
-fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
+fn launch(mut command: Command, target: &Path) -> Result<ExitStatus, String> {
     // The child owns the console: keep Ctrl+C / Ctrl+Break from terminating the launcher first.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -366,13 +419,12 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     // without a console there is no Ctrl+C to forward.
     let _ctrl_c = tokio::signal::windows::ctrl_c().ok();
     let _ctrl_break = tokio::signal::windows::ctrl_break().ok();
-    let status = command
+    command
         .status()
-        .map_err(|error| format!("cannot run {}: {error}", target.display()))?;
-    Ok(status.code().unwrap_or(1))
+        .map_err(|error| format!("cannot run {}: {error}", target.display()))
 }
 
-fn run() -> Result<i32, String> {
+fn run() -> Result<ExitStatus, String> {
     #[cfg(all(unix, target_os = "macos"))]
     if let Some(restarted) = responsibility::restart_disclaimed() {
         return restarted;
@@ -386,9 +438,16 @@ fn run() -> Result<i32, String> {
     launch(command, &target)
 }
 
+/// Ends the launcher as its child ended: with the same exit code, or by the same signal.
+fn end_like(status: ExitStatus) -> ! {
+    #[cfg(all(unix, any(target_os = "macos", test)))]
+    signal_relay::die_of_the_childs_signal(status);
+    std::process::exit(status.code().unwrap_or(1))
+}
+
 fn main() {
     match run() {
-        Ok(code) => std::process::exit(code),
+        Ok(status) => end_like(status),
         Err(error) => {
             eprintln!("mhc: {error}");
             std::process::exit(1);
@@ -399,15 +458,101 @@ fn main() {
 #[cfg(all(test, unix))]
 mod launch_tests {
     use super::*;
+    use nix::sys::signal::{SigSet, Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::unix::process::ExitStatusExt;
 
-    /// The signals reach this test process, standing in for the waiting launcher; the shell stands
-    /// in for the payload and leaves with 42 only when the signal is passed on to it.
+    /// Set for the copy of this test binary that stands in for a waiting launcher, so that the
+    /// signals sent to it and what it inherits stay out of the test runner, whose other tests
+    /// relay signals too.
+    const STAND_IN: &str = "MHC_LAUNCHER_TEST_STAND_IN";
+
+    /// The stand-in's exit code after its own assertions passed.
+    const PASSED: i32 = 23;
+
+    const LISTENED: [Signal; 6] = [
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+    ];
+
+    /// Runs the test `name` again in a process of its own, with the default disposition for every
+    /// signal the launcher listens for unless `configure` says otherwise, and returns how it ended.
+    fn run_stand_in(
+        name: &str,
+        configure: impl FnOnce(&mut tokio::process::Command),
+    ) -> std::process::Output {
+        let mut command =
+            tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+        let filter = format!("launch_tests::{name}");
+        command
+            .args(["--exact", filter.as_str(), "--nocapture"])
+            .env(STAND_IN, "1")
+            .kill_on_drop(true);
+        set_dispositions(&mut command, libc::SIG_DFL);
+        configure(&mut command);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await
+            })
+            .expect("the stand-in launcher ends")
+            .expect("the stand-in launcher runs")
+    }
+
+    fn set_dispositions(command: &mut tokio::process::Command, disposition: libc::sighandler_t) {
+        // SAFETY: the closure only calls `signal`, which is async-signal-safe.
+        #[allow(unsafe_code)]
+        unsafe {
+            command.pre_exec(move || {
+                for signal in LISTENED {
+                    libc::signal(signal as libc::c_int, disposition);
+                }
+                Ok(())
+            })
+        };
+    }
+
+    /// The stand-in's side: waits for `child` the way the launcher does, running `meanwhile` once
+    /// the launcher listens and the child is started.
+    fn wait_as_launcher(
+        mut child: Command,
+        meanwhile: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+    ) -> ExitStatus {
+        signal_relay::wait_relaying(move || {
+            let mut child = child.spawn()?;
+            meanwhile(&mut child)?;
+            let pid = child.id() as i32;
+            Ok((pid, move || child.try_wait()))
+        })
+        .expect("the launcher waits for its child")
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// The signals reach the stand-in launcher; the shell stands in for the payload and leaves with
+    /// 42 only when the signal is passed on to it.
     #[test]
     fn a_waiting_launcher_passes_its_signals_on_and_outlives_an_interrupt() {
-        use nix::sys::signal::{Signal, kill};
-        use nix::unistd::Pid;
         use std::io::BufRead;
 
+        if std::env::var_os(STAND_IN).is_none() {
+            let output = run_stand_in(
+                "a_waiting_launcher_passes_its_signals_on_and_outlives_an_interrupt",
+                |_| {},
+            );
+            assert_eq!(output.status.code(), Some(PASSED), "{output:?}");
+            return;
+        }
         for relayed in [
             Signal::SIGTERM,
             Signal::SIGHUP,
@@ -417,11 +562,9 @@ mod launch_tests {
             let name = relayed.as_str().trim_start_matches("SIG");
             // `wait` returns on a trapped signal; the background sleep ends a broken relay.
             let script = format!("trap 'kill $!; exit 42' {name}; sleep 30 & echo ready; wait");
-            let code = signal_relay::wait_relaying(move || {
-                let mut child = Command::new("/bin/sh")
-                    .args(["-c", &script])
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()?;
+            let mut payload = shell(&script);
+            payload.stdout(std::process::Stdio::piped());
+            let status = wait_as_launcher(payload, |child| {
                 let mut ready = String::new();
                 if let Some(stdout) = child.stdout.take() {
                     std::io::BufReader::new(stdout).read_line(&mut ready)?;
@@ -429,14 +572,77 @@ mod launch_tests {
                 assert_eq!(ready, "ready\n");
                 kill(Pid::this(), Signal::SIGINT)?;
                 kill(Pid::this(), relayed)?;
-                let pid = child.id() as i32;
-                Ok((pid, move || {
-                    child.wait().map(|status| status.code().unwrap_or(1))
-                }))
-            })
-            .unwrap();
-            assert_eq!(code, 42, "{name}");
+                Ok(())
+            });
+            assert_eq!(status.code(), Some(42), "{name}");
         }
+        std::process::exit(PASSED);
+    }
+
+    /// `nohup` and a shell's background job start `mhc` with signals ignored, which the payload
+    /// must inherit: each signal here would end a payload that got its default back.
+    #[test]
+    fn signals_the_launcher_inherits_ignored_stay_ignored_in_the_payload() {
+        if std::env::var_os(STAND_IN).is_none() {
+            let output = run_stand_in(
+                "signals_the_launcher_inherits_ignored_stay_ignored_in_the_payload",
+                |command| set_dispositions(command, libc::SIG_IGN),
+            );
+            assert_eq!(output.status.code(), Some(7), "{output:?}");
+            return;
+        }
+        let payload = shell("for s in TERM HUP USR1 USR2 INT QUIT; do kill -$s $$; done; exit 7");
+        end_like(wait_as_launcher(payload, |_| Ok(())));
+    }
+
+    /// A shell stops its loop for a child killed by SIGINT, not for one that exits with a code.
+    #[test]
+    fn the_launcher_ends_by_the_signal_that_ended_the_payload() {
+        if let Ok(name) = std::env::var(STAND_IN) {
+            let payload = shell(&format!("kill -{name} $$"));
+            end_like(wait_as_launcher(payload, |_| Ok(())));
+        }
+        for ended_by in [Signal::SIGINT, Signal::SIGTERM] {
+            let name = ended_by.as_str().trim_start_matches("SIG");
+            let output = run_stand_in(
+                "the_launcher_ends_by_the_signal_that_ended_the_payload",
+                |command| {
+                    command.env(STAND_IN, name);
+                },
+            );
+            assert_eq!(output.status.signal(), Some(ended_by as i32), "{output:?}");
+        }
+    }
+
+    /// A parent may hand `mhc` a blocked SIGCHLD, which must not leave the launcher waiting for a
+    /// payload that has already ended.
+    #[test]
+    fn a_blocked_sigchld_does_not_keep_the_launcher_waiting() {
+        if std::env::var_os(STAND_IN).is_none() {
+            let output = run_stand_in(
+                "a_blocked_sigchld_does_not_keep_the_launcher_waiting",
+                |command| {
+                    // SAFETY: the closure only changes the signal mask, which is
+                    // async-signal-safe.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        command.pre_exec(|| Ok(SigSet::from(Signal::SIGCHLD).thread_block()?))
+                    };
+                },
+            );
+            assert_eq!(
+                output.status.signal(),
+                Some(Signal::SIGTERM as i32),
+                "{output:?}"
+            );
+            return;
+        }
+        // Still running when the launcher first looks, so only SIGCHLD reports its end.
+        let mut payload = Command::new("sleep");
+        payload.arg("30");
+        end_like(wait_as_launcher(payload, |_| {
+            Ok(kill(Pid::this(), Signal::SIGTERM)?)
+        }));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -476,8 +682,17 @@ mod launch_tests {
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(0o755);
         std::fs::set_permissions(&target, perms).unwrap();
-        let code = launch(Command::new(&target), &target).unwrap();
-        assert_eq!(code, 41);
+        let status = launch(Command::new(&target), &target).unwrap();
+        assert_eq!(status.code(), Some(41));
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn spawn_launch_keeps_the_disclaim_marker_from_the_payload() {
+        let mut command = shell("test -z \"${MHC_LAUNCHER_DISCLAIMED+set}\" && exit 41");
+        command.env(responsibility::DISCLAIMED, "1");
+        let status = launch(command, Path::new("/bin/sh")).unwrap();
+        assert_eq!(status.code(), Some(41));
     }
 
     /// A stand-in for the restarted launcher copy. It writes its pid, its responsible pid, its argv
@@ -560,9 +775,9 @@ int main(int argc, char **argv) {
             report.clone().into_os_string(),
             std::ffi::OsString::from("second arg"),
         ];
-        let code = responsibility::run_disclaimed(&probe, &argv)
+        let status = responsibility::run_disclaimed(&probe, &argv)
             .expect("libSystem has responsibility_spawnattrs_setdisclaim");
-        assert_eq!(code.unwrap(), 0);
+        assert_eq!(status.unwrap().code(), Some(0));
         let fields: Vec<String> = std::fs::read(&report)
             .unwrap()
             .split(|byte| *byte == 0)
@@ -607,11 +822,15 @@ int main(int argc, char **argv) {
 
     #[cfg(all(unix, target_os = "macos"))]
     #[test]
-    fn the_restarted_launcher_reports_the_copys_exit_code() {
+    fn the_restarted_launcher_reports_how_the_copy_ended() {
         let argv = ["sh", "-c", "exit 41"].map(std::ffi::OsString::from);
-        let code = responsibility::run_disclaimed(Path::new("/bin/sh"), &argv)
+        let status = responsibility::run_disclaimed(Path::new("/bin/sh"), &argv)
             .expect("libSystem has responsibility_spawnattrs_setdisclaim");
-        assert_eq!(code.unwrap(), 41);
+        assert_eq!(status.unwrap().code(), Some(41));
+        let killed = ["sh", "-c", "kill -KILL $$"].map(std::ffi::OsString::from);
+        let status = responsibility::run_disclaimed(Path::new("/bin/sh"), &killed)
+            .expect("libSystem has responsibility_spawnattrs_setdisclaim");
+        assert_eq!(status.unwrap().signal(), Some(Signal::SIGKILL as i32));
         let missing = responsibility::run_disclaimed(Path::new("/nonexistent/mhc"), &argv)
             .expect("libSystem has responsibility_spawnattrs_setdisclaim");
         assert!(missing.is_err());
