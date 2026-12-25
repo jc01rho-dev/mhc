@@ -1428,6 +1428,10 @@ pub struct InteractiveMode {
     terminal_color_scheme_reports: Rc<RefCell<Vec<maho_tui::terminal_colors::TerminalColorScheme>>>,
     terminal_color_scheme_listener: Option<u64>,
     theme_detection: Option<ThemeDetection>,
+    /// The DSR 996 ticket of the latest auto-theme detection, until its answer (or timeout) is seen.
+    detection_scheme_query: Option<
+        maho_tui::tui::TerminalQueryTicket<Option<maho_tui::terminal_colors::TerminalColorScheme>>,
+    >,
     /// A requested `applyFromSettings` (the theme setting to resolve) not yet started.
     pending_theme_setting: Option<Option<String>>,
     /// `set_theme_setting` already applied the pending setting by name.
@@ -1901,8 +1905,8 @@ impl InteractiveMode {
     }
 
     /// senpi `InteractiveThemeController.rebindTui` after a renderer swap: listen to the new
-    /// renderer and carry the auto-sync notification state over. A detection whose queries were
-    /// issued on the old renderer is started again on the new one.
+    /// renderer and carry the auto-sync notification state over. A detection or color query issued
+    /// on the old renderer is started again on the new one.
     pub fn rebind_terminal_theme(
         &mut self,
         ui: &mut crate::tui_renderer::InteractiveTui,
@@ -1912,10 +1916,25 @@ impl InteractiveMode {
         self.terminal_color_scheme_listener = Some(ui.base_mut().on_terminal_color_scheme_change(
             Box::new(move |scheme| reports.borrow_mut().push(scheme)),
         ));
-        let notifications = self.color_scheme_notifications;
-        self.set_color_scheme_notifications(ui, terminal, notifications);
+        // The new renderer starts with notifications off, so write through to it:
+        // `set_color_scheme_notifications` skips a value the mode already holds.
+        ui.base_mut()
+            .set_terminal_color_scheme_notifications(self.color_scheme_notifications, terminal);
         if self.theme_detection.take().is_some() {
             self.pending_theme_setting = Some(self.current_theme_setting.clone());
+        }
+        self.detection_scheme_query = None;
+        // Unanswered tickets of the old renderer never settle: ask the new one instead, keeping a
+        // full repaint that is still owed.
+        let (settled, unanswered): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.terminal_color_queries)
+                .into_iter()
+                .partition(|query| query.ticket.result().is_some());
+        self.terminal_color_queries = settled;
+        if !unanswered.is_empty() {
+            let now_ms = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let redraw = unanswered.iter().any(|query| query.redraw);
+            self.query_appearance_colors(ui, terminal, now_ms, redraw);
         }
     }
 
@@ -2107,8 +2126,10 @@ impl InteractiveMode {
             .push(TerminalColorsQuery { ticket, redraw });
     }
 
-    /// senpi `setTerminalColorScheme`: remember a live light/dark report while the theme follows
-    /// the terminal, then query colors with an appearance-changed repaint queued behind it.
+    /// senpi `setTerminalColorScheme`: remember a live light/dark report, then query colors with
+    /// an appearance-changed repaint queued behind it. Unlike senpi the report is remembered for a
+    /// fixed theme too, so a later switch to a theme pair does not start from a stale appearance;
+    /// only a theme that follows the terminal is re-resolved here.
     fn apply_terminal_color_scheme_change(
         &mut self,
         ui: &mut crate::tui_renderer::InteractiveTui,
@@ -2116,19 +2137,18 @@ impl InteractiveMode {
         scheme: maho_tui::terminal_colors::TerminalColorScheme,
         now_ms: u64,
     ) {
-        if self.theme_auto_sync.is_some()
-            || self.theme.name == crate::theme::system_theme::SYSTEM_THEME_NAME
+        let previous = self.terminal_theme;
+        self.terminal_color_scheme = Some(scheme);
+        self.terminal_theme = self.detected_terminal_theme();
+        let _ = crate::theme::terminal_theme_cache::write_terminal_theme_hint(
+            self.terminal_theme,
+            std::path::Path::new(&self.session.agent_dir()),
+        );
+        if self.terminal_theme != previous
+            && (self.theme_auto_sync.is_some()
+                || self.theme.name == crate::theme::system_theme::SYSTEM_THEME_NAME)
         {
-            let previous = self.terminal_theme;
-            self.terminal_color_scheme = Some(scheme);
-            self.terminal_theme = self.detected_terminal_theme();
-            let _ = crate::theme::terminal_theme_cache::write_terminal_theme_hint(
-                self.terminal_theme,
-                std::path::Path::new(&self.session.agent_dir()),
-            );
-            if self.terminal_theme != previous {
-                self.reapply_for_terminal();
-            }
+            self.reapply_for_terminal();
         }
         self.query_appearance_colors(ui, terminal, now_ms, true);
     }
@@ -2286,6 +2306,9 @@ impl InteractiveMode {
                     THEME_DETECTION_TIMEOUT_MS,
                     now_ms,
                 );
+                if color_scheme.is_some() {
+                    self.detection_scheme_query = color_scheme.clone();
+                }
                 self.theme_detection = Some(ThemeDetection {
                     auto,
                     color_scheme,
@@ -2325,7 +2348,20 @@ impl InteractiveMode {
             }
         }
         self.poll_appearance_colors(ui, now_ms);
-        let reports = std::mem::take(&mut *self.terminal_color_scheme_reports.borrow_mut());
+        let mut reports = std::mem::take(&mut *self.terminal_color_scheme_reports.borrow_mut());
+        // The report that answers the detection's own DSR 996 also reaches the change listener. It
+        // is not an appearance change, so it starts no second color query and no repaint. After a
+        // timeout (`None`) every report is a live switch.
+        if let Some(reply) = self
+            .detection_scheme_query
+            .as_ref()
+            .and_then(maho_tui::tui::TerminalQueryTicket::result)
+        {
+            self.detection_scheme_query = None;
+            if reply.is_some() && !reports.is_empty() {
+                self.terminal_color_scheme = Some(reports.remove(0));
+            }
+        }
         for scheme in reports {
             self.apply_terminal_color_scheme_change(ui, terminal, scheme, now_ms);
         }
@@ -3641,6 +3677,7 @@ impl InteractiveMode {
             terminal_color_scheme_reports: Default::default(),
             terminal_color_scheme_listener: None,
             theme_detection: None,
+            detection_scheme_query: None,
             pending_theme_setting: None,
             pending_theme_applied: false,
             theme_auto_sync: None,

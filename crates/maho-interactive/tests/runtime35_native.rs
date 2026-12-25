@@ -7463,9 +7463,20 @@ fn live_light_dark_switch_switches_theme_pair_and_repaints_once_colors_settle() 
     ui.base_mut().handle_terminal_input("\x1b[?0c", false);
     mode.poll_terminal_theme(&mut ui, &mut terminal);
     assert_eq!(mode.active_theme().name, "dark");
-    // The startup report's listener notification queues one appearance query; settle it.
+    // The answer to the detection's own DSR 996 is not an appearance change.
+    assert_eq!(
+        terminal.writes.matches("\x1b]11;?").count(),
+        1,
+        "startup queries the colors once: {:?}",
+        terminal.writes
+    );
     ui.base_mut().handle_terminal_input("\x1b[?0c", false);
     mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(
+        host.full_redraw_requests(),
+        0,
+        "startup detection does not clear the screen"
+    );
 
     host.reset();
     terminal.writes.clear();
@@ -7499,6 +7510,178 @@ fn live_light_dark_switch_switches_theme_pair_and_repaints_once_colors_settle() 
         "settled colors repaint once in full"
     );
     assert_eq!(host.invalidate_requests(), 1);
+}
+
+/// A renderer and its terminal for the terminal-theme tests.
+fn theme_surface() -> (
+    maho_interactive::tui_renderer::InteractiveTui,
+    ScreenTerminal,
+) {
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let ui = maho_interactive::tui_renderer::create_interactive_tui(
+        maho_interactive::tui_renderer::InteractiveTuiOptions {
+            tui_mode: maho_interactive::tui_renderer::TuiMode::Regular,
+            show_hardware_cursor: false,
+            bottom_shortcut: String::new(),
+        },
+        theme,
+    );
+    let terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(120, 36),
+        input: None,
+        stopped: false,
+    };
+    (ui, terminal)
+}
+
+#[test]
+fn renderer_rebind_restores_scheme_notifications_and_the_pending_color_query() {
+    use std::rc::Rc;
+    let host = Rc::new(RedrawTrackingHost::default());
+    let (mut mode, _directory) = native_mode_with_editor_host(host.clone());
+    let (mut ui, mut terminal) = theme_surface();
+    mode.bind_terminal_theme(&mut ui, Some("dark".into()));
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    // A light/dark switch whose color query the old renderer never answers.
+    ui.base_mut().handle_terminal_input("\x1b[?997;2n", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+
+    let (mut next, mut next_terminal) = theme_surface();
+    mode.rebind_terminal_theme(&mut next, &mut next_terminal);
+    assert!(
+        next_terminal.writes.contains("\x1b[?2031h"),
+        "the new renderer turns color-scheme notifications on: {:?}",
+        next_terminal.writes
+    );
+    assert!(
+        next_terminal.writes.contains("\x1b]11;?"),
+        "the unanswered color query is asked again: {:?}",
+        next_terminal.writes
+    );
+
+    host.reset();
+    next.base_mut().handle_terminal_input("\x1b[?0c", false);
+    mode.poll_terminal_theme(&mut next, &mut next_terminal);
+    assert_eq!(
+        host.full_redraw_requests(),
+        1,
+        "the repaint owed to the old renderer's query still happens"
+    );
+
+    next_terminal.writes.clear();
+    next.base_mut().handle_terminal_input("\x1b[?997;1n", false);
+    mode.poll_terminal_theme(&mut next, &mut next_terminal);
+    assert!(
+        next_terminal.writes.contains("\x1b]11;?"),
+        "live reports reach the mode through the new renderer: {:?}",
+        next_terminal.writes
+    );
+}
+
+#[test]
+fn fixed_theme_remembers_a_live_scheme_switch_for_a_later_theme_pair() {
+    let (mut mode, directory) = native_mode();
+    let (mut ui, mut terminal) = theme_surface();
+    mode.bind_terminal_theme(&mut ui, Some("dark".into()));
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    // This terminal reports the switch but no background color.
+    ui.base_mut().handle_terminal_input("\x1b[?997;2n", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(
+        mode.active_theme().name,
+        "dark",
+        "a fixed theme stays selected"
+    );
+    assert_eq!(
+        maho_interactive::theme::terminal_theme_cache::read_terminal_theme_hint(directory.path()),
+        Some(maho_interactive::theme::TerminalTheme::Light)
+    );
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::SettingChanged(
+            "theme".into(),
+            serde_json::json!("light/dark"),
+        ),
+    );
+    assert_eq!(
+        mode.active_theme().name,
+        "light",
+        "the pair applies the appearance reported while the theme was fixed"
+    );
+}
+
+#[test]
+fn an_unanswered_scheme_query_does_not_swallow_the_first_live_switch() {
+    let (mut mode, _directory) = native_mode();
+    let (mut ui, mut terminal) = theme_surface();
+    mode.bind_terminal_theme(&mut ui, Some("light/dark".into()));
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    // Neither detection query is answered: expire both.
+    ui.base_mut().poll_terminal_queries(u64::MAX);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+
+    terminal.writes.clear();
+    ui.base_mut().handle_terminal_input("\x1b[?997;2n", false);
+    mode.poll_terminal_theme(&mut ui, &mut terminal);
+    assert_eq!(mode.active_theme().name, "light");
+    assert!(
+        terminal.writes.contains("\x1b]11;?"),
+        "the switch re-queries terminal colors: {:?}",
+        terminal.writes
+    );
+}
+
+#[tokio::test]
+async fn redraw_command_repaints_through_the_mode_custom_ui_host() {
+    use maho_tui::tui::Component;
+    use std::{rc::Rc, sync::Arc};
+    let host = Rc::new(RedrawTrackingHost::default());
+    let (mut mode, _directory, session) = native_mode_with_session_provider_responses_and_host(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+        Vec::new(),
+        host.clone(),
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(maho_ext_builtin_loose::redraws::Redraws {
+                full_redraws: Arc::new(|host| host.full_redraws()),
+            })],
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), mode.bind_extensions())
+        .await
+        .expect("bind deadline");
+    mode.drain_events();
+    host.reset();
+
+    // The host loop's path: it polls the command and builds the custom UI it asks for.
+    mode.enqueue_submission("/redraw", None);
+    mode.pump_turn().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while mode.has_pending_turn() {
+            mode.poll_after_paint(std::task::Waker::noop());
+            mode.drain_events();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("/redraw deadline");
+
+    assert_eq!(host.invalidate_requests(), 1);
+    assert_eq!(host.full_redraw_requests(), 1);
+    // The borrowed custom UI is gone, so the editor is on screen and takes input again.
+    mode.handle_input_at("draft", 1);
+    assert_eq!(mode.editor.editor.get_text(), "draft");
+    assert!(mode.render(80).join("\n").contains("draft"));
 }
 
 #[test]

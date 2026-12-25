@@ -5220,6 +5220,7 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-ext-ask-user",
+ "maho-ext-builtin-loose",
  "maho-ext-host",
  "maho-rpc",
  "maho-test-support",
