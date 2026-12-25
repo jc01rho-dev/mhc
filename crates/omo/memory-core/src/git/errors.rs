@@ -31,6 +31,8 @@ pub enum GitError {
     LockExhausted(String),
     /// The commit gate refused secret-like staged content or a secret-like path (pin `git/secret.ts`).
     Secret(super::secret::MemorySecretError),
+    /// Swap debris of an interrupted write that could not be settled safely.
+    StrandedWorktreeSwap(super::worktree_swap_debris::StrandedWorktreeSwapError),
     Io(std::io::Error),
     Other(String),
 }
@@ -92,6 +94,7 @@ impl fmt::Display for GitError {
             Self::PathState(msg) => write!(f, "{msg}"),
             Self::LockExhausted(msg) => write!(f, "{msg}"),
             Self::Secret(err) => write!(f, "{err}"),
+            Self::StrandedWorktreeSwap(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "git I/O error: {err}"),
             Self::Other(msg) => write!(f, "{msg}"),
         }

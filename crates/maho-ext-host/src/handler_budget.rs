@@ -10,6 +10,7 @@
 //! late outcome to report.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,7 @@ struct HeldWait {
     scope: u64,
     event: String,
     window: Option<u64>,
+    stalled: Arc<AtomicBool>,
     release: tokio::sync::oneshot::Sender<HandlerStopVerdict>,
 }
 
@@ -127,7 +129,24 @@ impl HeldHandlerWaits {
         HeldWaitGuard<'_>,
         tokio::sync::oneshot::Receiver<HandlerStopVerdict>,
     ) {
+        let (guard, released, _stalled) = self.hold_tracked(scope, event, window);
+        (guard, released)
+    }
+
+    /// Like [`Self::hold`], with the flag the host sets once the handler was reported as still running
+    /// past its warning; [`Self::release_stalled`] moves on only from waits whose flag is set.
+    pub fn hold_tracked(
+        &self,
+        scope: u64,
+        event: &str,
+        window: Option<u64>,
+    ) -> (
+        HeldWaitGuard<'_>,
+        tokio::sync::oneshot::Receiver<HandlerStopVerdict>,
+        Arc<AtomicBool>,
+    ) {
         let (release, released) = tokio::sync::oneshot::channel();
+        let stalled = Arc::new(AtomicBool::new(false));
         let id = {
             let mut next = self
                 .next_id
@@ -144,9 +163,10 @@ impl HeldHandlerWaits {
                 scope,
                 event: event.to_owned(),
                 window,
+                stalled: Arc::clone(&stalled),
                 release,
             });
-        (HeldWaitGuard { waits: self, id }, released)
+        (HeldWaitGuard { waits: self, id }, released, stalled)
     }
 
     /// Releases every wait held by `scope`, in hold order; returns how many were released.
@@ -156,6 +176,27 @@ impl HeldHandlerWaits {
 
     pub fn yield_settled(&self, window: u64) -> usize {
         self.release_with(None, Some(window), HandlerStopVerdict::Yielded)
+    }
+
+    /// Moves on from the handlers already reported as stalled; one that is only slow keeps its wait
+    /// (senpi#9470).
+    pub fn release_stalled(&self, reason: HandlerStopVerdict) -> usize {
+        let owned = {
+            let mut waits = self
+                .waits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (owned, kept): (Vec<_>, Vec<_>) = waits
+                .drain(..)
+                .partition(|wait| wait.stalled.load(Ordering::SeqCst));
+            *waits = kept;
+            owned
+        };
+        let count = owned.len();
+        for wait in owned {
+            let _receiver_gone = wait.release.send(reason);
+        }
+        count
     }
 
     fn release_with(
@@ -212,12 +253,12 @@ pub async fn run_budgeted_handler<T>(
             });
         }
     };
-    let (_guard, released) = match held {
+    let (_guard, released, stalled) = match held {
         Some((waits, scope, window)) => {
-            let (guard, released) = waits.hold(scope, event, window);
-            (Some(guard), Some(released))
+            let (guard, released, stalled) = waits.hold_tracked(scope, event, window);
+            (Some(guard), Some(released), Some(stalled))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let released = async move {
         match released {
@@ -254,6 +295,9 @@ pub async fn run_budgeted_handler<T>(
             }
             () = &mut warn, if budget.warn_ms > 0 && !warned => {
                 warned = true;
+                if let Some(stalled) = &stalled {
+                    stalled.store(true, Ordering::SeqCst);
+                }
                 stall(ExtensionHandlerStallStage::Warn);
             }
         }
@@ -445,6 +489,70 @@ mod tests {
         .await;
         assert!(matches!(outcome, BudgetedHandlerOutcome::Settled(42)));
         assert!(stalls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_stalled_moves_on_only_from_warned_handlers_under_a_preflight_hold() {
+        let waits = HeldHandlerWaits::default();
+        let stalled_run = run_budgeted_handler(
+            "ext",
+            "input",
+            ExtensionHandlerBudget {
+                warn_ms: 60_000,
+                timeout_ms: 0,
+            },
+            Some((&waits, 0, None)),
+            None,
+            std::future::pending::<()>(),
+        );
+        let timely_run = run_budgeted_handler(
+            "ext",
+            "before_agent_start",
+            ExtensionHandlerBudget {
+                warn_ms: 120_000,
+                timeout_ms: 0,
+            },
+            Some((&waits, 0, None)),
+            None,
+            std::future::pending::<()>(),
+        );
+        tokio::pin!(stalled_run);
+        tokio::pin!(timely_run);
+        assert!(futures_poll_once(stalled_run.as_mut()).await.is_none());
+        assert!(futures_poll_once(timely_run.as_mut()).await.is_none());
+        tokio::time::advance(Duration::from_millis(30_000)).await;
+        assert!(futures_poll_once(stalled_run.as_mut()).await.is_none());
+        assert_eq!(
+            waits.release_stalled(HandlerStopVerdict::Yielded),
+            0,
+            "a slow handler that has not been warned keeps its wait"
+        );
+        tokio::time::advance(Duration::from_millis(30_000)).await;
+        assert!(futures_poll_once(stalled_run.as_mut()).await.is_none());
+        assert!(futures_poll_once(timely_run.as_mut()).await.is_none());
+        assert_eq!(waits.release_stalled(HandlerStopVerdict::Yielded), 1);
+        assert!(matches!(
+            stalled_run.await,
+            BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Yielded)
+        ));
+        assert!(
+            futures_poll_once(timely_run.as_mut()).await.is_none(),
+            "the unwarned handler stays awaited"
+        );
+        assert_eq!(waits.release(0), 1);
+        assert!(matches!(
+            timely_run.await,
+            BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Released)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_wait_that_settled_first_is_no_longer_released() {
+        let waits = HeldHandlerWaits::default();
+        let (guard, _released, stalled) = waits.hold_tracked(0, "input", None);
+        drop(guard);
+        stalled.store(true, Ordering::SeqCst);
+        assert_eq!(waits.release_stalled(HandlerStopVerdict::Yielded), 0);
     }
 
     async fn futures_poll_once<F: Future + Unpin>(future: F) -> Option<F::Output> {

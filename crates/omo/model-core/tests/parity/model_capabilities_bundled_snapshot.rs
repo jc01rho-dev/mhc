@@ -77,6 +77,35 @@ fn registers_claude_fable_5_2_with_its_launch_limits_and_modalities() {
 }
 
 #[test]
+fn registers_claude_opus_5_6_with_its_launch_limits_and_modalities() {
+    let snapshot = get_bundled_model_capabilities_snapshot(&ModelCapabilitiesSnapshot::default());
+
+    assert_eq!(
+        snapshot.models.get("claude-opus-5-6"),
+        Some(&ModelCapabilitiesSnapshotEntry {
+            id: "claude-opus-5-6".to_string(),
+            family: Some("claude-opus".to_string()),
+            reasoning: Some(true),
+            temperature: Some(false),
+            tool_call: Some(true),
+            modalities: Some(SnapshotModalities {
+                input: Some(vec![
+                    "text".to_string(),
+                    "image".to_string(),
+                    "pdf".to_string(),
+                ]),
+                output: Some(vec!["text".to_string()]),
+            }),
+            limit: Some(SnapshotLimit {
+                context: Some(1_000_000),
+                input: None,
+                output: Some(128_000),
+            }),
+        })
+    );
+}
+
+#[test]
 fn registers_gpt_6_3_astra_with_its_launch_limits_and_modalities() {
     let snapshot = get_bundled_model_capabilities_snapshot(&ModelCapabilitiesSnapshot::default());
 

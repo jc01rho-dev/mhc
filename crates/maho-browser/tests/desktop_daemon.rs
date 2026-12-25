@@ -56,6 +56,97 @@ fn daemon_starts_answers_and_reports_missing_cua() {
     assert!(daemon.ping().is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn the_daemon_script_lives_in_a_folder_only_this_user_can_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("script folder")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    // A new folder, and one left open to others by an earlier version
+    let created = dir.path().join("created");
+    let existing = dir.path().join("existing");
+    std::fs::create_dir(&existing).expect("existing folder");
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o777)).expect("open it");
+    for folder in [&created, &existing] {
+        install_daemon_script(folder).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(mode(folder), 0o700, "{}", folder.display());
+    }
+    // A link planted in its place is refused, and the folder it leads to is left as it was
+    let target = dir.path().join("target");
+    std::fs::create_dir(&target).expect("link target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
+    for link in [link.clone(), link.join("")] {
+        let error = install_daemon_script(&link).err().unwrap_or_default();
+        assert!(
+            error.contains("it is a link"),
+            "{}: {error}",
+            link.display()
+        );
+    }
+    assert_eq!(mode(&target), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_others_could_have_put_beside_the_script_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("daemon");
+    let open = || {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).expect("open it")
+    };
+    // A link to a script that is right now and can be changed later
+    let script = install_daemon_script(&folder).expect("installed");
+    let elsewhere = dir.path().join("elsewhere.py");
+    std::fs::rename(&script, &elsewhere).expect("move away");
+    std::os::unix::fs::symlink(&elsewhere, &script).expect("link");
+    open();
+    assert_eq!(install_daemon_script(&folder), Ok(script.clone()));
+    assert!(
+        std::fs::symlink_metadata(&script)
+            .expect("script")
+            .is_file()
+    );
+    // A module Python would import instead of its own
+    let module = folder.join("json.py");
+    std::fs::write(&module, "").expect("module");
+    open();
+    // The first refusal closes the folder to others; a retry must still refuse it
+    for attempt in [1, 2] {
+        let error = install_daemon_script(&folder).err().unwrap_or_default();
+        assert!(error.contains("json.py"), "attempt {attempt}: {error}");
+    }
+    assert!(module.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_script_in_a_private_folder_is_replaced_not_reused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("daemon");
+    let script = install_daemon_script(&folder).expect("installed");
+    let elsewhere = dir.path().join("elsewhere.py");
+    std::fs::rename(&script, &elsewhere).expect("move away");
+    std::os::unix::fs::symlink(&elsewhere, &script).expect("link");
+    let target = std::fs::metadata(&elsewhere).expect("link target");
+
+    assert_eq!(install_daemon_script(&folder), Ok(script.clone()));
+
+    let found = std::fs::symlink_metadata(&script).expect("script");
+    assert!(found.is_file(), "{found:?}");
+    let after = std::fs::metadata(&elsewhere).expect("link target");
+    assert_eq!(after.modified().ok(), target.modified().ok());
+    assert_eq!(after.len(), target.len());
+}
+
 #[test]
 fn a_missing_interpreter_is_reported() {
     let Ok(dir) = tempfile::tempdir() else { return };

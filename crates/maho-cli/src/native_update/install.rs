@@ -249,10 +249,15 @@ async fn install_locked(
         check_version(&launcher, &version).await
     })
     .await?;
-    staging
-        .close()
-        .map_err(|error| format!("staging cleanup failed: {error}"))?;
-    let warnings = retention::run(&root, &[version.as_str(), old.current.as_str()]);
+    // The new version is already live here, so a leftover staging directory is a warning, not a failed update.
+    let mut warnings = Vec::new();
+    if let Err(error) = staging.close() {
+        warnings.push(format!("staging cleanup failed: {error}"));
+    }
+    warnings.extend(retention::run(
+        &root,
+        &[version.as_str(), old.current.as_str()],
+    ));
     Ok(Installed { version, warnings })
 }
 

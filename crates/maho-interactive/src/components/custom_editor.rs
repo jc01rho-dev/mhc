@@ -31,8 +31,8 @@ pub struct CustomEditor {
     pub on_ctrl_d: Option<Box<dyn FnMut()>>,
     pub on_paste_image: Option<Box<dyn FnMut()>>,
     pub on_extension_shortcut: Option<ExtensionShortcut>,
-    /// Whether an empty bracketed paste is a WSL clipboard-bitmap paste (Warp or Windows
-    /// Terminal on WSL). Defaults to the process-environment predicates; a seam so the gate can
+    /// Whether an empty bracketed paste is a clipboard-bitmap paste (Warp or Windows Terminal,
+    /// native or WSL). Defaults to the process-environment predicates; a seam so the gate can
     /// be exercised without a real `/run/WSL/*_interop` socket.
     pub wsl_paste_session: fn() -> bool,
 }
@@ -40,6 +40,7 @@ pub struct CustomEditor {
 fn process_wsl_paste_session() -> bool {
     crate::editor_paste_transfer::is_warp_wsl_paste_session()
         || crate::editor_paste_transfer::is_windows_terminal_wsl_paste_session()
+        || crate::editor_paste_transfer::is_windows_terminal_native_paste_session()
 }
 
 impl CustomEditor {
@@ -197,7 +198,7 @@ impl Component for CustomEditor {
         {
             return;
         }
-        // Warp and Windows Terminal on WSL send an empty bracketed paste for a clipboard bitmap.
+        // Windows Terminal, and Warp on WSL, send an empty bracketed paste for a clipboard bitmap.
         let empty_wsl_paste = data == "\x1b[200~\x1b[201~" && (self.wsl_paste_session)();
         if self.keybindings.matches(data, "app.clipboard.pasteImage") || empty_wsl_paste {
             if let Some(callback) = &mut self.on_paste_image {

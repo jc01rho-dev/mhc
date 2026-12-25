@@ -72,6 +72,16 @@ pub async fn execute_reflection_run(
         },
     )
     .map_err(|error| error.to_string())?;
+    // The merge refuses a dirty repository only after the model has run, so settle it first.
+    if let Some(held_back) = settle_parent_repository(
+        engine.repo.clone(),
+        input.identity.paths.locks.clone(),
+        engine.author.clone(),
+    )
+    .await
+    {
+        return Ok(ReflectionExecutionResult::Failed(held_back));
+    }
     let worktree = match create(&engine.repo, input.run) {
         Ok(worktree) => worktree,
         Err(error) => {
@@ -227,6 +237,38 @@ pub async fn execute_reflection_run(
         super::run_finalization::finalize_recorded_outcome(input.finalization, &run_dir, &ledger)?,
     )
     .map(|result| ReflectionExecutionResult::Finalized(Box::new(result)))
+}
+
+/// Commits leaked memory edits; returns the run's result when the repository cannot take a merge.
+/// Runs on a blocking thread: it waits for the writer lock and runs git.
+async fn settle_parent_repository(
+    repo: GitMemoryRepo,
+    locks: std::path::PathBuf,
+    author: memory_core::git::GitCommitAuthor,
+) -> Option<ExecutionResult> {
+    use memory_core::reflection::dirty_recovery::{ParentState, settle_parent};
+    let settled = tokio::task::spawn_blocking(move || {
+        settle_parent(&repo, &locks, &author, std::time::SystemTime::now())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let (outcome, reason, detail) = match settled {
+        Ok(ParentState::Clean | ParentState::Recovered { .. }) => return None,
+        Ok(ParentState::Dirty { paths }) => (
+            "parent_dirty",
+            "integration_failed",
+            format!("uncommitted memory edits: {}", paths.join(", ")),
+        ),
+        // The lock or git failed before any child existed, so nothing failed to spawn.
+        Err(error) => ("failed", "integration_failed", error),
+    };
+    Some(ExecutionResult {
+        outcome: outcome.into(),
+        reason: Some(reason.into()),
+        detail: Some(detail),
+        model: None,
+        thinking: None,
+    })
 }
 
 /// The durable admitted deadline a fallback attempt must reuse (`runner-execution.ts` attempt closure): the
@@ -452,5 +494,144 @@ mod tests {
                 .join("runs/run/final.json")
                 .exists()
         );
+    }
+    #[tokio::test]
+    async fn a_fresh_uncommitted_edit_holds_the_run_back_before_any_child_launches() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = MemoryIdentity {
+            id: "agent".into(),
+            safe_slug: "agent".into(),
+            paths: memory_core::identity::layout::build_identity_paths(root.path(), "agent"),
+        };
+        let run = ReservedRun {
+            run_id: "run".into(),
+            request: memory_core::reflection::ReflectionRequest {
+                trigger: memory_core::reflection::ReflectionTrigger::Manual,
+                origin: None,
+                conversation_ids: vec![],
+                snapshots: vec![],
+                focus: None,
+                recent_n: None,
+                target_doc: None,
+            },
+            reserved_at: None,
+            launcher_pid: None,
+            launcher_machine_id: None,
+            launcher_hostname: None,
+            launcher_process_start: None,
+        };
+        let resolution = ReflectionModelResolution::Resolved {
+            model: "p/m".into(),
+            thinking: None,
+            fallbacks: vec![],
+            category: "quick".into(),
+            source: None,
+        };
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &identity.paths,
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::write(
+            engine.repo.dir.join("system/leak.md"),
+            "---\ndescription: an edit in progress\n---\nBody.\n",
+        )
+        .unwrap();
+        let env = BTreeMap::new();
+        let config = serde_json::json!({"memory":{}});
+        let launch = Launcher {
+            command: "/bin/sh".into(),
+            prefix_args: vec!["-c".into(), "printf 'p/m\\n'".into()],
+        };
+        let supervisor_args=vec!["-c".into(),"printf '%s' '{\"version\":1,\"runId\":\"run\",\"attempt\":1,\"finishedAt\":\"now\",\"childExit\":{\"code\":0,\"signal\":null},\"timedOut\":false}' > \"$0/outcome.json\"; rm \"$0/launch.json\"".into()];
+        let receipts = crate::receipts_port::DefaultReceiptsPort;
+        let warn = |_: &str, _: &std::collections::BTreeMap<String, String>| {};
+        let context = RunFinalizationContext {
+            identity: &identity,
+            reservation: &Inactive,
+            launch: None,
+            now_ms: &|| 0,
+            receipts: Some(&receipts),
+            warn: Some(&warn),
+        };
+        let launched = std::cell::Cell::new(0);
+        let result = execute_reflection_run(
+            &mut ModelPreflight::default(),
+            ReflectionExecutionInput {
+                run: &run,
+                resolution: &resolution,
+                identity: &identity,
+                config: &config,
+                env: &env,
+                sources: &[],
+                launch: &launch,
+                catalog: None,
+                parent_session_file: None,
+                parent_cwd: None,
+                route: None,
+                merge_policy: "auto",
+                sandbox: None,
+                hard_deadline_at: chrono::Utc::now().timestamp_millis() as f64 + 60000.0,
+                options: ReflectionChildOptions {
+                    termination_grace_ms: 100.0,
+                    max_output_bytes: 1024,
+                    supervisor_command: Path::new("/bin/sh"),
+                    supervisor_args: &supervisor_args,
+                    launched_at: 0,
+                },
+                finalization: &context,
+                memory_root: None,
+                on_dispatch: &|| {},
+            },
+            |repo, run| {
+                let exec = memory_core::git::exec::create_git_exec(Default::default());
+                memory_core::reflection::create_reflection_worktree(
+                    repo,
+                    &run.run_id,
+                    &identity.paths.worktrees,
+                    exec.as_ref(),
+                    None,
+                )
+                .map_err(|error| error.to_string())
+            },
+            || {
+                launched.set(launched.get() + 1);
+                Ok(())
+            },
+            |error| panic!("{error}"),
+            |_| panic!("no finalization"),
+        )
+        .await
+        .unwrap();
+        let ReflectionExecutionResult::Failed(result) = result else {
+            panic!("must hold the run back")
+        };
+        assert_eq!(result.outcome, "parent_dirty");
+        assert_eq!(launched.get(), 0);
+        assert!(!identity.paths.reflection.join("runs/run").exists());
+    }
+    #[tokio::test]
+    async fn a_repository_that_cannot_be_read_is_not_reported_as_a_spawn_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &paths,
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::write(engine.repo.dir.join(".git/index"), "not an index").unwrap();
+
+        let result = settle_parent_repository(
+            engine.repo.clone(),
+            paths.locks.clone(),
+            engine.author.clone(),
+        )
+        .await
+        .expect("held back");
+
+        assert_eq!(result.outcome, "failed");
+        assert_eq!(result.reason.as_deref(), Some("integration_failed"));
     }
 }

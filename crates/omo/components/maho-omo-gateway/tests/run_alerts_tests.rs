@@ -436,7 +436,13 @@ impl SeatHarness {
             },
             SEAT,
         );
-        self.dispatch_event(EventKind::AgentSettled, ExtensionEvent::AgentSettled, SEAT);
+        self.dispatch_event(
+            EventKind::AgentSettled,
+            ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            },
+            SEAT,
+        );
     }
 
     fn failed_run(&self) {

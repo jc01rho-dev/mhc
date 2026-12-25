@@ -71,7 +71,6 @@ impl IdentitySandbox {
                 &crate::sandbox::ReflectionSandboxInput {
                     policy,
                     worktree_dir: &identity.identity_paths.worktrees,
-                    git_common_dir: &identity.identity_paths.repo,
                     payload_paths: std::slice::from_ref(&identity.identity_paths.transcripts),
                     runtime_writes: &writes,
                     foreign_roots: &[],

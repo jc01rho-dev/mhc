@@ -2,18 +2,30 @@
 
 use crate::process_env::{self, Env};
 
-/// `isMultiplexerSession(env)`: tmux, GNU screen or zellij.
+/// `isMultiplexerSession(env)`: tmux, GNU screen, zellij or herdr.
 pub fn is_multiplexer_session_in(env: &Env) -> bool {
-    ["TMUX", "TMUX_PANE", "STY", "ZELLIJ"]
-        .iter()
-        .any(|name| process_env::truthy(env, name))
+    [
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "ZELLIJ",
+        "HERDR_PANE_ID",
+        "HC_TERMINAL_ID",
+    ]
+    .iter()
+    .any(|name| process_env::truthy(env, name))
+        || env.get("HERDR_ENV").map(String::as_str) == Some("1")
 }
 
 /// `isMultiplexerSession()` against the current process environment.
 pub fn is_multiplexer_session() -> bool {
-    ["TMUX", "TMUX_PANE", "STY", "ZELLIJ"]
-        .iter()
-        .any(|name| process_env::var(name).is_some_and(|v| !v.is_empty()))
+    is_multiplexer_session_in(&process_env::current())
+}
+
+/// `shouldPreserveScrollbackOnResize(preserveMuxScrollback, platform)`: multiplexer sessions and
+/// native Windows repaint only the viewport on resize (senpi#9402).
+pub fn should_preserve_scrollback_on_resize(preserve_mux_scrollback: bool, platform: &str) -> bool {
+    preserve_mux_scrollback || platform == "win32"
 }
 
 pub fn use_legacy_mux_render() -> bool {
@@ -29,11 +41,14 @@ mod tests {
     use super::*;
     use crate::process_env::with_overrides;
 
-    const CLEAR: [(&str, Option<&str>); 6] = [
+    const CLEAR: [(&str, Option<&str>); 9] = [
         ("TMUX", None),
         ("TMUX_PANE", None),
         ("STY", None),
         ("ZELLIJ", None),
+        ("HERDR_PANE_ID", None),
+        ("HC_TERMINAL_ID", None),
+        ("HERDR_ENV", None),
         ("PI_TUI_LEGACY_MUX_RENDER", None),
         ("PI_TUI_VIEWPORT_RENDER", None),
     ];
@@ -44,13 +59,25 @@ mod tests {
 
     #[test]
     fn returns_true_when_each_multiplexer_environment_variable_is_set_alone() {
-        for key in ["TMUX", "TMUX_PANE", "STY", "ZELLIJ"] {
+        for key in [
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "ZELLIJ",
+            "HERDR_PANE_ID",
+            "HC_TERMINAL_ID",
+        ] {
             cleared(|| {
                 with_overrides(&[(key, Some("x"))], || {
                     assert!(is_multiplexer_session(), "{key}")
                 })
             });
         }
+        cleared(|| {
+            with_overrides(&[("HERDR_ENV", Some("1"))], || {
+                assert!(is_multiplexer_session(), "HERDR_ENV=1")
+            })
+        });
     }
 
     #[test]
@@ -59,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn returns_false_for_empty_multiplexer_environment_strings() {
+    fn returns_false_for_empty_multiplexer_environment_strings_and_non_1_herdr_env() {
         cleared(|| {
             with_overrides(
                 &[
@@ -67,10 +94,22 @@ mod tests {
                     ("TMUX_PANE", Some("")),
                     ("STY", Some("")),
                     ("ZELLIJ", Some("")),
+                    ("HERDR_PANE_ID", Some("")),
+                    ("HC_TERMINAL_ID", Some("")),
+                    ("HERDR_ENV", Some("0")),
                 ],
                 || assert!(!is_multiplexer_session()),
             );
         });
+    }
+
+    #[test]
+    fn resize_preserves_scrollback_in_multiplexers_and_on_native_windows() {
+        assert!(!should_preserve_scrollback_on_resize(false, "linux"));
+        assert!(!should_preserve_scrollback_on_resize(false, "darwin"));
+        assert!(should_preserve_scrollback_on_resize(false, "win32"));
+        assert!(should_preserve_scrollback_on_resize(true, "linux"));
+        assert!(should_preserve_scrollback_on_resize(true, "win32"));
     }
 
     #[test]

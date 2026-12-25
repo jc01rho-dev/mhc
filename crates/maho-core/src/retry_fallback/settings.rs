@@ -26,20 +26,26 @@ pub struct ResolvedRetryFallbackSettings {
     /// serve the model, hop to the next rung on another provider or model id, skipping the failing model's other
     /// thinking levels (senpi#8557).
     pub model_config_fallback: bool,
+    /// senpi#4673/#6175: true when the chains came from a session-only policy profile
+    /// (`open_session.retryFallback`, `set_retry_fallback`, `apply_overrides`), so they are the session's whole
+    /// policy and the shipped defaults are not merged back under them.
+    pub session_policy: bool,
 }
 
 pub fn default_fallback_chains() -> FallbackChains {
-    let anthropic_opus = ["claude-opus-5-5", "claude-opus-5"];
-    let opus_55 = ["claude-fable-5-2:medium", "kimi-k3.1-pro:max"];
+    let anthropic_opus = ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"];
+    // Opus 5.6 and 5.5 are the chains that leave Anthropic, by the owner's order (senpi#6699).
+    let opus = ["claude-fable-5-2:medium", "kimi-k3.1-pro:max"];
     // A spent OpenAI account ended every GPT Astra turn with no fallback at all (senpi#8758). The older Astra on
     // the same account is skipped once that account is known spent, so the chain still reaches another vendor.
-    let astra_63 = ["gpt-6.2-astra", "claude-opus-5-5"];
-    let astra_62 = ["claude-opus-5-5"];
+    let astra_63 = ["gpt-6.2-astra", "claude-opus-5-6", "claude-opus-5-5"];
+    let astra_62 = ["claude-opus-5-6", "claude-opus-5-5"];
     [
         ("claude-fable-5-2", anthropic_opus.as_slice()),
         ("claude-fable-5-1", anthropic_opus.as_slice()),
         ("claude-fable-5", anthropic_opus.as_slice()),
-        ("claude-opus-5-5", opus_55.as_slice()),
+        ("claude-opus-5-6", opus.as_slice()),
+        ("claude-opus-5-5", opus.as_slice()),
         ("gpt-6.3-astra", astra_63.as_slice()),
         ("gpt-6.2-astra", astra_62.as_slice()),
     ]
@@ -54,7 +60,20 @@ pub fn default_fallback_chains() -> FallbackChains {
 }
 
 pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetryFallbackSettings {
-    let mut chains = default_fallback_chains();
+    resolve_retry_fallback_settings_with_policy(settings, false)
+}
+
+/// senpi `resolveRetryFallbackSettings(settings, { sessionPolicy })` (senpi#4673, senpi#6175): a session
+/// policy's chains are the whole policy, so the shipped defaults are not merged back under them.
+pub fn resolve_retry_fallback_settings_with_policy(
+    settings: Option<&Value>,
+    session_policy: bool,
+) -> ResolvedRetryFallbackSettings {
+    let mut chains = if session_policy {
+        FallbackChains::new()
+    } else {
+        default_fallback_chains()
+    };
     if let Some(value) = settings.and_then(|v| v.get("fallbackChains"))
         && let Ok(overrides) = serde_json::from_value::<FallbackChains>(value.clone())
     {
@@ -78,6 +97,7 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             .and_then(|s| s.get("modelConfigFallback"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        session_policy,
     }
 }
 
@@ -117,6 +137,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn a_session_policy_keeps_only_its_own_chains() {
+        let settings = json!({"fallbackChains":{"faux/primary":[]}});
+        let resolved = resolve_retry_fallback_settings_with_policy(Some(&settings), true);
+        assert!(resolved.session_policy);
+        assert_eq!(resolved.chains.len(), 1);
+        assert_eq!(resolved.chains["faux/primary"], Vec::<String>::new());
+        // Without the session policy the same value layers over the defaults.
+        let layered = resolve_retry_fallback_settings_with_policy(Some(&settings), false);
+        assert!(!layered.session_policy);
+        assert_eq!(layered.chains.len(), default_fallback_chains().len() + 1);
+    }
+    #[test]
     fn malformed_chains_restore_all_defaults() {
         let settings = json!({"fallbackChains":{"custom":["a/b"],"invalid":[1]}});
         assert_eq!(
@@ -128,7 +160,7 @@ mod tests {
     fn unrelated_chain_preserves_defaults() {
         let settings = json!({"fallbackChains":{"a/b":["c/d"]}});
         let resolved = resolve_retry_fallback_settings(Some(&settings));
-        assert_eq!(resolved.chains.len(), 7);
+        assert_eq!(resolved.chains.len(), default_fallback_chains().len() + 1);
         assert_eq!(resolved.chains["a/b"], ["c/d"]);
     }
     /// senpi#8758: a spent OpenAI account ended every GPT Astra turn, because no shipped chain governed the model.
@@ -138,16 +170,23 @@ mod tests {
         let defaults = default_fallback_chains();
         assert_eq!(
             defaults["gpt-6.3-astra"],
-            ["gpt-6.2-astra", "claude-opus-5-5"]
+            ["gpt-6.2-astra", "claude-opus-5-6", "claude-opus-5-5"]
         );
-        assert_eq!(defaults["gpt-6.2-astra"], ["claude-opus-5-5"]);
+        assert_eq!(
+            defaults["gpt-6.2-astra"],
+            ["claude-opus-5-6", "claude-opus-5-5"]
+        );
     }
     #[test]
-    fn opus_55_steps_to_fable_52_then_kimi_k31_pro() {
+    fn opus_56_and_opus_55_step_to_fable_52_then_kimi_k31_pro() {
         let defaults = default_fallback_chains();
         assert_eq!(
             defaults["claude-fable-5-2"],
-            ["claude-opus-5-5", "claude-opus-5"]
+            ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"]
+        );
+        assert_eq!(
+            defaults["claude-opus-5-6"],
+            ["claude-fable-5-2:medium", "kimi-k3.1-pro:max"]
         );
         assert_eq!(
             defaults["claude-opus-5-5"],

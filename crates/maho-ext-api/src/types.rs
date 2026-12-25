@@ -1420,6 +1420,19 @@ pub trait ModelRegistry: Send + Sync {
             "Configured streaming is not supported by this model registry",
         ))
     }
+    /// `streamSimple` with the `ModelsRequestTransforms` senpi passes inside the options object
+    /// (senpi `ctx.modelRegistry.streamSimple`, senpi#9535): the header transform runs on the assembled
+    /// request headers after auth resolution, so a header a `before_provider_headers` handler removed cannot
+    /// return from the provider's own config. The production registry overrides it with the session's runtime.
+    fn stream_simple_with_transforms(
+        &self,
+        model: &Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+        _transforms: maho_ai::models::ModelsRequestTransforms,
+    ) -> Result<maho_ai::utils::event_stream::AssistantMessageEventStream, ExtensionFailure> {
+        self.stream_simple(model, context, options)
+    }
     /// senpi `modelRegistry.modelRuntime.stream`: dispatch through the runtime so providers
     /// registered by extensions resolve. The default is the builtin api-registry stream, matching
     /// senpi's behavior for a context constructed without a registry runtime.
@@ -1639,6 +1652,13 @@ pub trait SessionManager: ToolSessionManager {
         None
     }
     fn get_branch(&self) -> Vec<SessionEntry>;
+    /// senpi `sessionManager.getFullBranch()`: the root-to-current-leaf path over the whole
+    /// persisted history, including entries before a compaction trim. Hosts without a trimmed
+    /// mirror answer with `get_branch()`; callers that must exclude branches the session navigated
+    /// away from use this instead of `get_entries()`.
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.get_branch()
+    }
     /// Whether the live branch still holds `id`. Callers that only validate a remembered leaf must
     /// ask this instead of cloning the branch with `get_branch()`; on long sessions that clone is
     /// megabytes of JSON on the interactive thread (measured part of the post-Enter freeze).
@@ -1814,6 +1834,8 @@ pub struct AskUserSettings {
 pub struct ImageSettings {
     pub auto_resize: bool,
     pub block_images: bool,
+    /// senpi#9482: the historical-image limit compaction requests also honour.
+    pub max_historical_images: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedHookSources {
@@ -2393,6 +2415,8 @@ pub struct QuestionRequest {
     pub questions: Vec<Question>,
     pub wait_for_answer: bool,
     pub timeout_ms: u64,
+    /// The question gates an action: without an answer that action is refused (senpi#2949).
+    pub required: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionStatus {
@@ -4052,6 +4076,13 @@ pub enum AutoRetryWaitKind {
     Retry,
 }
 
+/// senpi `AgentSettledEvent.fallbackExhausted` (senpi#3709): a run settled after its fallback ladder ran out on a
+/// limit. `resume_at` (epoch ms) is the soonest future reset the run named, or the latest past reset when every
+/// collected reset had passed; `None` when no reset was collected. Outage-only exhaustion is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackExhausted {
+    pub resume_at: Option<i64>,
+}
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -4155,7 +4186,11 @@ pub enum ExtensionEvent {
         will_retry: Option<bool>,
         abort_source: Option<AbortSource>,
     },
-    AgentSettled,
+    /// `fallbackExhausted` is present when every fallback rung of the run failed and at least one failure
+    /// was limit-shaped (senpi#3709).
+    AgentSettled {
+        fallback_exhausted: Option<FallbackExhausted>,
+    },
     /// The run waits before it tries the provider again (senpi#8791): how long, which attempt, and whether the
     /// provider named a rate or usage limit (`rate_limit`) or another failure (`retry`). Never the provider's words.
     AutoRetryStart {
@@ -4309,7 +4344,7 @@ impl ExtensionEvent {
             Self::BeforeAgentStart(_) => EventKind::BeforeAgentStart,
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
-            Self::AgentSettled => EventKind::AgentSettled,
+            Self::AgentSettled { .. } => EventKind::AgentSettled,
             Self::AutoRetryStart { .. } => EventKind::AutoRetryStart,
             Self::AutoRetryEnd { .. } => EventKind::AutoRetryEnd,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,

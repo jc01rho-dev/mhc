@@ -1799,6 +1799,58 @@ fn aborts_the_in_flight_request_and_ignores_its_stale_answer_after_another_keyst
     assert!(editor.is_showing_autocomplete());
 }
 
+// senpi#9536: a waiting or running @ request is dropped when the editor leaves the token behind.
+#[test]
+fn aborts_a_running_at_request_when_space_clear_or_cursor_move_leaves_it_behind() {
+    for input in [" ", "\x15", ARROW_LEFT] {
+        let (mut editor, _host) = create_editor(30);
+        let state = Rc::new(RefCell::new(DeferredRequests::default()));
+        editor.set_autocomplete_provider(deferred_provider(state.clone()));
+        editor.handle_editor_input("@");
+        editor.poll_autocomplete_at(after_debounce());
+        assert_eq!(state.borrow().requests.len(), 1, "{input:?}");
+        assert!(!state.borrow().requests[0].0.is_aborted(), "{input:?}");
+        editor.handle_editor_input(input);
+        assert!(
+            state.borrow().requests[0].0.is_aborted(),
+            "input {input:?} drops the request"
+        );
+    }
+}
+
+#[test]
+fn starts_no_at_request_when_space_clear_or_cursor_move_happens_during_debounce() {
+    for input in [" ", "\x15", ARROW_LEFT] {
+        let (mut editor, _host) = create_editor(30);
+        let state = Rc::new(RefCell::new(DeferredRequests::default()));
+        editor.set_autocomplete_provider(deferred_provider(state.clone()));
+        editor.handle_editor_input("@");
+        editor.handle_editor_input("m");
+        editor.handle_editor_input(input);
+        assert!(
+            !editor.poll_autocomplete_at(after_debounce()),
+            "input {input:?} leaves nothing pending"
+        );
+        assert_eq!(state.borrow().requests.len(), 0, "input {input:?}");
+    }
+}
+
+#[test]
+fn keeps_a_waiting_at_request_when_typing_goes_on_inside_the_same_token() {
+    let (mut editor, _host) = create_editor(30);
+    let state = Rc::new(RefCell::new(DeferredRequests::default()));
+    editor.set_autocomplete_provider(deferred_provider(state.clone()));
+    editor.handle_editor_input("@");
+    editor.handle_editor_input("s");
+    editor.handle_editor_input("/");
+    assert!(
+        editor.has_pending_autocomplete(),
+        "the waiting request still stands for @s/"
+    );
+    assert!(editor.poll_autocomplete_at(after_debounce()));
+    assert_eq!(state.borrow().requests.len(), 1);
+}
+
 // ---------- editor-history-keybindings.test.ts ----------
 
 /// Restores the default global keybindings when the test ends (senpi's `afterEach`).

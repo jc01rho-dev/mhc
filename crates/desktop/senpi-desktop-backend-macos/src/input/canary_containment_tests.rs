@@ -1,12 +1,13 @@
 //! G16: a canary dialog does not outlive the engine that started it.
 
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::contained_osascript;
+use super::{contained_osascript, ChildGuard};
 
 const STAND_IN: &str = "input::canary::containment_tests::canary_engine_stand_in";
 const HANG_GUARD: Duration = Duration::from_secs(20);
@@ -77,6 +78,42 @@ fn a_killed_engine_takes_its_canary_dialog_with_it() {
         group_gone_within(group, CONTAINED_WITHIN),
         "process group {group} outlived its engine by {CONTAINED_WITHIN:?}"
     );
+}
+
+#[test]
+fn an_early_return_ends_and_reaps_the_guarded_child_and_its_group() {
+    // Given: a shell leading its own group, with a child of its own, both
+    // holding the stdout pipe
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "sleep 600 & wait"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the shell starts");
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let pid = libc::pid_t::try_from(child.id()).expect("a pid fits pid_t");
+    // When: the function holding the guard returns early
+    let early_return = || -> Result<(), ()> {
+        let _guard = ChildGuard(Some(child));
+        Err(())
+    };
+    assert!(early_return().is_err());
+    // Then: nothing is left to reap
+    // SAFETY: [FFI] WNOHANG never blocks and no status is asked for.
+    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(
+        (waited, error.raw_os_error()),
+        (-1, Some(libc::ECHILD)),
+        "the shell was not reaped"
+    );
+    // And: the pipe ends, so no process of the group still holds it
+    let (ended, closed) = mpsc::channel();
+    thread::spawn(move || ended.send(stdout.read_to_end(&mut Vec::new())));
+    closed
+        .recv_timeout(HANG_GUARD)
+        .expect("the group outlived the guard")
+        .expect("the pipe is readable");
 }
 
 /// Whether no process of `group` remains before `limit` passes; the limit is

@@ -10,6 +10,7 @@ use omo_computer_backend_fake::{
     FakeBackend, FakeClock, FakeScenario, Persona, RecordingSink, StopPathScript,
 };
 use omo_computer_backend_macos::capture::enumerate as macos_enumerate;
+use omo_computer_backend_macos::capture::placement::{ManagedDisplay, SpaceFault, SpaceReader};
 use omo_computer_backend_macos::capture::seam::{CaptureHelper, CaptureOs, SkylightCapture};
 use omo_computer_backend_macos::capture::types::{
     AxWindowFacts, CaptureFault, CgWindow, DisplayRecord,
@@ -185,6 +186,23 @@ struct StubMacOs {
     windows: Vec<CgWindow>,
 }
 
+impl SpaceReader for StubMacOs {
+    fn window_spaces(&mut self, number: u32) -> Result<Vec<u64>, SpaceFault> {
+        match number {
+            101 => Ok(vec![1]),
+            102 => Ok(vec![2]),
+            _ => Err(SpaceFault::SymbolMissing),
+        }
+    }
+
+    fn managed_displays(&mut self) -> Result<Vec<ManagedDisplay>, SpaceFault> {
+        Ok(vec![ManagedDisplay {
+            current: Some(1),
+            spaces: vec![1, 2],
+        }])
+    }
+}
+
 impl CaptureOs for StubMacOs {
     fn window_list(&mut self) -> Result<Vec<CgWindow>, Refusal> {
         Ok(self.windows.clone())
@@ -204,10 +222,6 @@ impl CaptureOs for StubMacOs {
 
     fn ax_window(&mut self, _window: &CgWindow) -> Option<AxWindowFacts> {
         Some(AxWindowFacts::default())
-    }
-
-    fn space_of(&mut self, _number: u32) -> Option<String> {
-        None
     }
 
     fn displays(&mut self) -> Result<Vec<DisplayRecord>, Refusal> {
@@ -281,7 +295,7 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
     )
     .expect("macOS listing");
     assert_eq!(listed.windows[0].placement, Placement::Current);
-    assert_eq!(listed.windows[1].placement, Placement::Unknown);
+    assert_eq!(listed.windows[1].placement, Placement::Other);
 
     let mut visible = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();

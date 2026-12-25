@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 
+maho-support = { path = "../../maho-support" }
 tempfile.workspace = true
 loro = "=1.16.2"
 saphyr-parser = "=0.2.2"

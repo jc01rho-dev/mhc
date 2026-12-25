@@ -1298,6 +1298,7 @@ async fn accepted_remote_answer_survives_unrelated_publish_but_not_request_repla
                         multi_select: false,
                         options: vec![],
                     }],
+                    required: false,
                 },
                 options: Box::default(),
                 reply,
