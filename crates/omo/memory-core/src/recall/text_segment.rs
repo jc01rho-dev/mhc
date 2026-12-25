@@ -206,6 +206,10 @@ impl TextSegment {
         self.state().identity
     }
 
+    pub(crate) fn modified(&self) -> Option<SystemTime> {
+        self.state().identity.modified
+    }
+
     fn changed(&self, reason: &str) -> Error {
         self.state().damage = Some(Damage::Changed);
         Error::new(

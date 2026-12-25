@@ -116,16 +116,15 @@ impl RecallTextStore {
             .any(|segment| segment.damage().is_some())
     }
 
+    /// Where the note's text is: in the newest file that holds it, because an older one that a newer
+    /// one covers is what a later write removes.
     pub(crate) fn find(&self, oid: &str) -> Option<(Arc<TextSegment>, Arc<SegmentEntry>)> {
         self.segments
             .values()
             .filter(|segment| segment.damage().is_none())
-            .find_map(|segment| {
-                segment
-                    .entries
-                    .get(oid)
-                    .map(|entry| (Arc::clone(segment), Arc::clone(entry)))
-            })
+            .filter_map(|segment| segment.entries.get(oid).map(|entry| (segment, entry)))
+            .max_by_key(|(segment, _)| segment.modified())
+            .map(|(segment, entry)| (Arc::clone(segment), Arc::clone(entry)))
     }
 
     /// Whether `segment` is still served; it may have been removed since its text was found.
@@ -223,7 +222,12 @@ impl RecallTextStore {
         // text into.
         if sink.writer.is_some() {
             for (segment, entry) in self.sparse_texts(live) {
-                sink.add(segment.input(&entry)?)?;
+                // A text that cannot be carried over is read from git; the new notes are published
+                // either way.
+                match segment.input(&entry) {
+                    Ok(input) => sink.add(input)?,
+                    Err(error) => (self.on_error)(&error),
+                }
             }
         }
         if is_recall_term_save_excluded(&self.repo_dir) {

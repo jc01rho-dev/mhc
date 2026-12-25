@@ -145,13 +145,14 @@ impl NoteTexts {
                 continue;
             };
             let stored = document.body.stored();
-            if stored.is_some_and(|stored| self.store.serves(&stored.segment)) {
-                continue;
-            }
-            let lost = stored.is_some();
             match self.store.find(oid) {
-                Some((segment, text)) => document.body = self.stored_text(segment, text),
-                None if lost => orphans.push(oid.clone()),
+                // Also moves a note off an older file that a newer one covers.
+                Some((segment, text)) => {
+                    if !stored.is_some_and(|stored| Arc::ptr_eq(&stored.segment, &segment)) {
+                        document.body = self.stored_text(segment, text);
+                    }
+                }
+                None if stored.is_some() => orphans.push(oid.clone()),
                 None => {}
             }
         }

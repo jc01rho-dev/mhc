@@ -387,9 +387,12 @@ fn live() -> HashSet<String> {
 fn empty_store() -> (tempfile::TempDir, RecallTextStore) {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join(".git")).expect("git dir");
-    let store =
-        RecallTextStore::open(dir.path(), Arc::new(|_: &std::io::Error| {})).expect("store");
+    let store = open_store(dir.path());
     (dir, store)
+}
+
+fn open_store(dir: &Path) -> RecallTextStore {
+    RecallTextStore::open(dir, Arc::new(|_: &std::io::Error| {})).expect("store")
 }
 
 fn write_note(store: &mut RecallTextStore) {
@@ -439,6 +442,99 @@ fn a_refused_file_is_forgotten_when_another_process_removes_it() {
     store.refresh();
 
     assert!(store.rejected.is_empty());
+}
+
+#[test]
+fn a_note_two_files_hold_is_read_from_the_newer_one() {
+    let (dir, mut store) = empty_store();
+    write_note(&mut store);
+    let both = HashSet::from([NOTE.to_string(), "3333".to_string()]);
+    let wrote = store
+        .write(&both, 0, |_, sink| {
+            for oid in &both {
+                sink.add(SegmentInput::new(oid.clone(), Some(("d", "body"))))?;
+            }
+            Ok(())
+        })
+        .expect("second write");
+    assert!(wrote);
+    // The file that sorts first by name is made the older one.
+    let written = segments(dir.path());
+    assert_eq!(written.len(), 2);
+    set_age(&written[0], Duration::from_secs(2 * 60 * 60));
+    let mut reader = open_store(dir.path());
+    reader.refresh();
+
+    let (segment, _) = reader.find(NOTE).expect("note");
+
+    let newer = std::fs::metadata(&written[1])
+        .and_then(|metadata| metadata.modified())
+        .expect("mtime");
+    assert_eq!(segment.modified(), Some(newer));
+}
+
+#[test]
+fn a_reload_moves_its_notes_to_the_newer_file_that_holds_them() {
+    let (dir, repo) = large_memory();
+    let (mut cache, errors) = cache_waiting(5_000);
+    cache.load(&repo).expect("load");
+    let older = segments(dir.path())[0].clone();
+    let newer = texts_dir(dir.path()).join("newer.seg");
+    std::fs::copy(&older, &newer).expect("copy");
+    let written = std::fs::metadata(&older)
+        .and_then(|metadata| metadata.modified())
+        .expect("mtime");
+    filetime::set_file_mtime(
+        &newer,
+        filetime::FileTime::from_system_time(written + Duration::from_secs(60)),
+    )
+    .expect("set mtime");
+    commit(
+        dir.path(),
+        &repo,
+        &[note_path(20)],
+        "---\ndescription: changed\n---\nchanged body\n",
+    );
+    let corpus = cache.load(&repo).expect("next revision");
+
+    std::fs::remove_file(&older).expect("remove");
+    for document in &corpus.documents {
+        assert!(!document.body.read().is_empty(), "{}", document.path);
+    }
+
+    assert_eq!(*errors.lock().expect("errors"), Vec::<String>::new());
+}
+
+#[test]
+fn a_damaged_text_left_to_carry_over_does_not_discard_the_new_notes() {
+    let (dir, repo) = large_memory();
+    let (mut cache, errors) = cache_waiting(5_000);
+    cache.load(&repo).expect("load");
+    // A small note stays live while the large ones are rewritten, which leaves the file sparse.
+    let path = segments(dir.path())[0].clone();
+    let mut bytes = std::fs::read(&path).expect("segment");
+    let at = bytes
+        .windows(8)
+        .position(|window| window == b"needle10")
+        .expect("normalized text");
+    bytes[at] = b'x';
+    std::fs::write(&path, bytes).expect("alter");
+    let large: Vec<String> = (0..7).map(note_path).collect();
+    commit(
+        dir.path(),
+        &repo,
+        &large,
+        &format!("---\ndescription: rewritten\n---\n{}", FILLER.repeat(80)),
+    );
+
+    let corpus = cache.load(&repo).expect("next revision");
+
+    for document in &corpus.documents {
+        if large.contains(&document.path) {
+            assert!(document.body.is_on_disk(), "{}", document.path);
+        }
+    }
+    assert!(!errors.lock().expect("errors").is_empty());
 }
 
 #[test]
