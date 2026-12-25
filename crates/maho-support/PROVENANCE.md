@@ -5,6 +5,8 @@
 - No SUL source (`crates/omo/**` or OmO/COMP checkouts) was available in the implementing
   checkout; the environment manifest lists every file that was present.
 - License: MIT.
+- Exception: `src/dir_link.rs` and its `dir_link_*` tests are not clean room; they are ported from
+  upstream mhc (`Indosaram/mhc` 7c2d534daa, MIT).
 - Delta (omo v5.1.52): `canonicalize_lenient` / `contains_path` follow symlinks before `..`
   (utils.md "Delta" D1), written from that delta section only; tests `delta_d1_*` in
   `tests/support.rs` follow its numbered tests 1-7.

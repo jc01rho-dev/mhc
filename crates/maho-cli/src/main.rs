@@ -87,7 +87,6 @@ fn main() {
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back (Windows inherits every inheritable handle; see `private_stdio`). A failure only loses
     // that guarantee, so it is reported and startup continues.
-    #[cfg(feature = "omo")]
     if let Err(error) = maho_cli::private_stdio::keep_std_handles_private() {
         use std::io::Write;
         let _ = writeln!(
@@ -291,6 +290,7 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         let code = maho_cli::cli::session_gateway::run_gateway_command(&argv[1..]);
         return Ok(code);
     }
+    maho_cli::cli::startup::require_console(maho_cli::cli::startup::command_app_mode(&argv))?;
     #[cfg(not(feature = "omo"))]
     if let Some(result) = run_mit_home_entry(&argv) {
         return result;
@@ -1099,6 +1099,14 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
             )
         ))?;
         return Ok(0);
+    }
+    {
+        use std::io::IsTerminal;
+        maho_cli::cli::startup::require_console(maho_cli::cli::startup::resolve_app_mode(
+            &parsed,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ))?;
     }
     // MIT profile: first-run setup prompts before the first interactive session on a terminal.
     #[cfg(not(feature = "omo"))]

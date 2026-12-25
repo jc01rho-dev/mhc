@@ -47,3 +47,51 @@ fn release_configuration_does_not_expose_private_addresses_or_user_directories()
         );
     }
 }
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn windows_builds_link_the_c_runtime_statically() {
+    assert!(
+        cfg!(target_feature = "crt-static"),
+        ".cargo/config.toml must set +crt-static for Windows MSVC targets"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_release_refuses_variables_that_replace_the_target_rustflags() {
+    let root = tempfile::tempdir().expect("scratch output directory");
+    let names = [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+    ];
+    for name in names {
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/release-windows.ps1"
+            ))
+            .args(["-Version", "0.0.0", "-OutputDir"])
+            .arg(root.path().join("out"))
+            // Stops the script before any build if the refusal is missing.
+            .arg("-ProtocPath")
+            .arg(root.path().join("missing-protoc.exe"));
+        for cleared in names {
+            command.env_remove(cleared);
+        }
+        let result = command
+            .env(name, "-Copt-level=3")
+            .output()
+            .expect("run release-windows.ps1");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{name} was accepted");
+        assert!(
+            stderr.contains(&format!("{name} is set")),
+            "unexpected error for {name}: {stderr}"
+        );
+        assert!(!root.path().join("out").exists(), "{name} was refused late");
+    }
+}
