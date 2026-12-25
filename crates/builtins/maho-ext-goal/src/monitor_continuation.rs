@@ -317,6 +317,7 @@ impl MonitorAwareGoalContinuation {
         self.limit_wakes = self.limit_wakes.saturating_add(1);
         if self.limit_wakes > crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT {
             self.limit_wait_parked = self.goal.as_ref().map(|goal| goal.id.clone());
+            self.provider_retry_delay_ms = None;
             return false;
         }
         let delay_ms = delay_ms
@@ -1622,6 +1623,7 @@ mod tests {
         }
         assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
         assert!(monitor.armed_timer.is_none());
+        assert_eq!(monitor.provider_retry_delay_ms, None);
         assert_eq!(monitor.take_limit_wait_parked().as_deref(), Some("g"));
         monitor.reset_provider_retry_backoff();
         assert!(monitor.after_agent_settled(0.0, exhausted).is_none());

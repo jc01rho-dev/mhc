@@ -2056,6 +2056,106 @@ mod tests {
             .unwrap();
         session.dispose().await;
     }
+    // senpi#3709/#4085: the ladder report on `agent_settled` arms the goal's wait on the reset it named, and a
+    // limit that outlasts the re-checks parks the goal and is announced once, on the bus and to the person.
+    #[tokio::test]
+    async fn an_exhausted_ladder_on_settle_waits_for_the_reset_and_announces_the_park() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = announced.clone();
+        let _subscription = api.events.on(
+            crate::monitor_continuation::GOAL_LIMIT_WAIT_PARKED_EVENT,
+            Arc::new(move |data| seen.lock().unwrap().push(data.clone())),
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.ui = ui.clone();
+        runtime.monitor.lock().unwrap().sync_goal(Some(&goal));
+        let settled = |resume_at| ExtensionEvent::AgentSettled {
+            fallback_exhausted: Some(FallbackExhausted { resume_at }),
+        };
+
+        owner
+            .event(&settled(Some(3_602_000)), &context, Some(&goal))
+            .await
+            .unwrap();
+        let timer = runtime
+            .monitor
+            .lock()
+            .unwrap()
+            .armed_timer
+            .expect("the reset is waited out");
+        assert_eq!(
+            timer.kind,
+            crate::wait_progress::GoalWaitKind::ProviderRetry
+        );
+        assert_eq!(timer.due_at_ms, 3_603_000.0);
+        for _ in 1..crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT {
+            owner
+                .event(&settled(None), &context, Some(&goal))
+                .await
+                .unwrap();
+        }
+        assert!(announced.lock().unwrap().is_empty());
+        assert!(ui.notices.lock().unwrap().is_empty());
+        owner
+            .event(&settled(None), &context, Some(&goal))
+            .await
+            .unwrap();
+        assert!(runtime.monitor.lock().unwrap().armed_timer.is_none());
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec![serde_json::json!({
+                "goalId": goal.id,
+                "wakes": crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT,
+            })]
+        );
+        assert_eq!(
+            *ui.notice_types.lock().unwrap(),
+            [NotificationType::Warning]
+        );
+        assert!(
+            capture.messages.lock().unwrap().is_empty(),
+            "a waiting or parked goal queues nothing"
+        );
+        let shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            closed: false,
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        });
+        owner.event(&shutdown, &context, None).await.unwrap();
+        runtime.event(&shutdown, &context).await.unwrap();
+        session.dispose().await;
+    }
     // senpi#3900: a turn-end report deferred for a predicted retry is emitted once the host decides
     // the continuation, at AgentStart, with the decided continuation in it.
     #[tokio::test]
