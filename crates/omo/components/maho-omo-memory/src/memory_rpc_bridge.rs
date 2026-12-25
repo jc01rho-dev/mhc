@@ -41,6 +41,42 @@ pub fn register_memory_rpc_bridge(
             })
         }),
     )?;
+    // senpi `onRpcSubscribed`: a client that subscribes gets the full snapshot at once, and pushes start from then on.
+    // The bridge is held weakly so the subscription it keeps does not pin the bridge.
+    let replay_bridge = std::sync::Arc::downgrade(&bridge);
+    let replay_deps = deps.clone();
+    let replay_now = now.clone();
+    let replay = api
+        .events
+        .on_native::<maho_ext_api::ExtensionRpcReplaySlot>(
+            maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+            std::sync::Arc::new(move |slot: &maho_ext_api::ExtensionRpcReplaySlot| {
+                let Some(send) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                else {
+                    return;
+                };
+                let Some(bridge) = replay_bridge.upgrade() else {
+                    return;
+                };
+                // Resolve deps before taking the bridge lock: sync paths lock runs then bridge.
+                let deps = replay_deps();
+                let now = replay_now();
+                let snapshot = bridge
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replay_full(deps.as_ref(), now);
+                if let Ok(Some(snapshot)) = snapshot {
+                    send(MEMORY_UPDATED_RPC_EVENT, &snapshot);
+                }
+            }),
+        );
+    bridge
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replay = Some(replay);
     // `omo.memory.facts.apply`: the facts extractor's apply for the bound session; absent registers nothing.
     let Some(apply) = apply_facts else {
         return Ok(());
@@ -69,6 +105,10 @@ pub fn register_memory_rpc_bridge(
 #[derive(Default)]
 pub struct MemoryRpcBridge {
     pub sync_status: Option<ArcSyncStatus>,
+    /// Set by the first RPC client subscription; until then no push is built, so a terminal session pays nothing.
+    subscribed: bool,
+    /// Keeps the subscription to `EXTENSION_RPC_SUBSCRIBED_CHANNEL` alive for the bridge's life.
+    replay: Option<maho_ext_api::BusSubscription>,
     session_id: Option<String>,
     last_snapshot: Option<String>,
     disposed: bool,
@@ -79,6 +119,31 @@ pub struct MemoryRpcBridge {
     tree_stats: BTreeMap<String, crate::memory_rpc_snapshot_state::MemoryTreeStats>,
 }
 impl MemoryRpcBridge {
+    /// A client subscribed to the extension events: pushes are built from now on.
+    pub fn subscribe(&mut self) {
+        if self.disposed {
+            return;
+        }
+        self.subscribed = true;
+    }
+    /// The subscriber's full snapshot, sent at once to that client alone. The first subscriber's becomes the last
+    /// published one, so pushes that repeat it are skipped; a later one's does not, because the earlier clients did
+    /// not receive it. Without a bound session there is nothing to send yet, and the next push builds it.
+    pub fn replay_full(
+        &mut self,
+        deps: &dyn MemoryRpcBridgeDeps,
+        now: i64,
+    ) -> Result<Option<serde_json::Value>, GitError> {
+        let first = !self.subscribed;
+        self.subscribe();
+        let Some(snapshot) = self.build_snapshot(deps, now)? else {
+            return Ok(None);
+        };
+        if first {
+            self.last_snapshot = Some(snapshot.to_string());
+        }
+        Ok(Some(snapshot))
+    }
     pub fn attach(&mut self, session: &str) {
         if self.disposed {
             return;
@@ -101,6 +166,7 @@ impl MemoryRpcBridge {
     }
     pub fn dispose(&mut self) {
         self.disposed = true;
+        self.replay = None;
         self.detach();
     }
     fn build_snapshot(
@@ -169,6 +235,9 @@ impl MemoryRpcBridge {
         let Some(emitter) = emitter else {
             return Ok(());
         };
+        if !self.subscribed {
+            return Ok(());
+        }
         let Some(snapshot) = self.build_snapshot(deps, now)? else {
             return Ok(());
         };
@@ -193,7 +262,7 @@ impl MemoryRpcBridge {
         let Some(emitter) = emitter else {
             return Ok(());
         };
-        if self.disposed || aborted() {
+        if self.disposed || !self.subscribed || aborted() {
             return Ok(());
         }
         let generation = self.binding_generation;
@@ -238,7 +307,7 @@ impl MemoryRpcBridge {
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<(), String> {
         let aborted = || signal.is_some_and(maho_ext_api::AbortSignal::is_aborted);
-        if self.disposed || aborted() {
+        if self.disposed || !self.subscribed || aborted() {
             return Ok(());
         }
         let generation = self.binding_generation;
@@ -302,7 +371,7 @@ mod tests {
     fn attach_resets_snapshot_fingerprint() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         let mut emitter = Emitter::default();
         bridge.attach("one");
         bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
@@ -315,7 +384,7 @@ mod tests {
     fn an_aborted_sync_publishes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         let mut emitter = Emitter::default();
         bridge.attach("one");
         let signal = maho_ext_api::AbortSignal::default();
@@ -329,11 +398,177 @@ mod tests {
             .unwrap();
         assert_eq!(emitter.0.len(), 1);
     }
+    /// A bridge whose client has subscribed, so it pushes.
+    fn subscribed_bridge() -> MemoryRpcBridge {
+        let mut bridge = MemoryRpcBridge::default();
+        bridge.subscribe();
+        bridge
+    }
+    #[test]
+    fn an_unsubscribed_bridge_builds_no_push_and_reads_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let deps = deps(root.path());
+        let mut bridge = MemoryRpcBridge::default();
+        bridge.attach("never-subscribed");
+        let mut emitter = Emitter::default();
+        bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
+        bridge
+            .sync_native(
+                &deps,
+                &maho_ext_api::ExtensionApi::new(
+                    maho_ext_api::LoadedExtension::new(
+                        "memory",
+                        root.path().into(),
+                        Default::default(),
+                    ),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                ),
+                0,
+            )
+            .unwrap();
+        assert!(emitter.0.is_empty());
+        assert!(bridge.repos.is_empty());
+        assert!(bridge.token_estimates.is_empty());
+        assert!(bridge.last_snapshot.is_none());
+        // A pull still answers, and it does not subscribe the bridge.
+        assert_eq!(
+            bridge.status(&deps, 0).unwrap()["journal"]["sessionId"],
+            "never-subscribed"
+        );
+        bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
+        assert!(emitter.0.is_empty());
+    }
+    /// Changes what the next snapshot of `session` reports.
+    fn set_total_steps(deps: &Deps, session: &str, steps: u64) {
+        let path = deps
+            .context
+            .as_ref()
+            .unwrap()
+            .identity_paths
+            .transcripts
+            .join(session);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("state.json"),
+            serde_json::json!({"total_completed_steps":steps,"reflected_completed_steps":0,"steps_since_last_successful_reflection":steps,"pending_compaction":false}).to_string(),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn a_later_subscriber_does_not_swallow_a_change_the_earlier_ones_have_not_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let deps = deps(root.path());
+        let mut bridge = MemoryRpcBridge::default();
+        let mut emitter = Emitter::default();
+        bridge.attach("two-subscribers");
+        bridge.replay_full(&deps, 0).unwrap().expect("first replay");
+        set_total_steps(&deps, "two-subscribers", 7);
+        let second = bridge
+            .replay_full(&deps, 0)
+            .unwrap()
+            .expect("second replay");
+        assert_eq!(second["journal"]["totalSteps"], 7.0);
+        bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
+        assert_eq!(emitter.0, [second]);
+    }
+    #[test]
+    fn a_subscription_before_the_session_is_bound_starts_pushes_once_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let deps = deps(root.path());
+        let mut bridge = MemoryRpcBridge::default();
+        let mut emitter = Emitter::default();
+        assert!(bridge.replay_full(&deps, 0).unwrap().is_none());
+        bridge.attach("subscribed-early");
+        bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
+        assert_eq!(emitter.0.len(), 1);
+    }
+    #[test]
+    fn a_subscription_belongs_to_its_bridge_and_ends_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let deps = deps(root.path());
+        let mut subscribed = MemoryRpcBridge::default();
+        subscribed.attach("shared-session");
+        subscribed.replay_full(&deps, 0).unwrap().expect("replay");
+        // Another bridge on the same session has no subscriber of its own, so it reads and pushes nothing.
+        let mut other = MemoryRpcBridge::default();
+        let mut emitter = Emitter::default();
+        other.attach("shared-session");
+        other.sync(&deps, Some(&mut emitter), 0).unwrap();
+        assert!(emitter.0.is_empty());
+        assert!(other.repos.is_empty());
+        subscribed.dispose();
+        assert!(subscribed.replay_full(&deps, 0).unwrap().is_none());
+    }
+    #[test]
+    fn a_new_subscriber_gets_the_full_snapshot_at_once_and_repeats_are_not_pushed() {
+        let root = tempfile::tempdir().unwrap();
+        let deps = deps(root.path());
+        let context = deps.context.clone().unwrap();
+        let bridge = std::sync::Arc::new(std::sync::Mutex::new(MemoryRpcBridge::default()));
+        bridge.lock().unwrap().attach("one-subscriber");
+        let mut api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", root.path().into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        register_memory_rpc_bridge(
+            &mut api,
+            bridge.clone(),
+            std::sync::Arc::new(move || {
+                Box::new(Deps {
+                    context: Some(context.clone()),
+                })
+            }),
+            std::sync::Arc::new(|| 0),
+            None,
+        )
+        .unwrap();
+        let received: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+            Default::default();
+        let sink = received.clone();
+        let slot: maho_ext_api::ExtensionRpcReplaySlot =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(
+                move |name: &str, data: &serde_json::Value| {
+                    sink.lock().unwrap().push((name.to_owned(), data.clone()));
+                },
+            ))));
+        api.events
+            .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &slot);
+        let replayed = received.lock().unwrap().clone();
+        assert_eq!(replayed.len(), 1, "{replayed:?}");
+        assert_eq!(replayed[0].0, MEMORY_UPDATED_RPC_EVENT);
+        assert_eq!(replayed[0].1["journal"]["sessionId"], "one-subscriber");
+        // The replayed snapshot is the last published one, so the next push of the same state is skipped.
+        let mut emitter = Emitter::default();
+        bridge
+            .lock()
+            .unwrap()
+            .sync(&deps, Some(&mut emitter), 0)
+            .unwrap();
+        assert!(emitter.0.is_empty());
+        // The subscription is what turns pushes on: the next change is pushed.
+        set_total_steps(&deps, "one-subscriber", 3);
+        bridge
+            .lock()
+            .unwrap()
+            .sync(&deps, Some(&mut emitter), 0)
+            .unwrap();
+        assert_eq!(emitter.0.len(), 1);
+        assert_eq!(emitter.0[0]["journal"]["totalSteps"], 3.0);
+        // A disposed bridge no longer listens for subscribers.
+        bridge.lock().unwrap().dispose();
+        api.events
+            .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &slot);
+        assert_eq!(received.lock().unwrap().len(), 1);
+    }
     #[test]
     fn detached_pull_is_unavailable_without_reading_repository() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         assert_eq!(bridge.status(&deps, 0).unwrap()["kind"], "unavailable");
         assert!(bridge.repos.is_empty());
     }
@@ -341,7 +576,7 @@ mod tests {
     fn missing_rpc_never_builds_bound_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         bridge.attach("session");
         bridge.sync(&deps, None, 0).unwrap();
         assert!(bridge.repos.is_empty());
@@ -352,7 +587,7 @@ mod tests {
     fn pull_does_not_consume_next_push() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         bridge.attach("session");
         let snapshot = bridge.status(&deps, 0).unwrap();
         assert!(bridge.last_snapshot.is_none());
@@ -364,7 +599,7 @@ mod tests {
     fn dirty_repository_changes_push_fingerprint() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         bridge.attach("session");
         let mut emitter = Emitter::default();
         bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
@@ -435,7 +670,7 @@ mod tests {
     fn native_rpc_push_uses_host_bus_and_dedupes() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         bridge.attach("session");
         let api = maho_ext_api::ExtensionApi::new(
             maho_ext_api::LoadedExtension::new("memory", root.path().into(), Default::default()),
@@ -463,7 +698,7 @@ mod tests {
     fn real_snapshot_dedupes_and_pull_does_not_emit() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         let mut emitter = Emitter::default();
         bridge.attach("session");
         for _ in 0..3 {
@@ -479,7 +714,7 @@ mod tests {
     #[test]
     fn no_rpc_does_no_git_and_unbound_is_unavailable() {
         let deps = Deps { context: None };
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         assert_eq!(bridge.status(&deps, 0).unwrap()["kind"], "unavailable");
         bridge.attach("session");
         bridge.sync(&deps, None, 0).unwrap();
@@ -493,7 +728,7 @@ mod tests {
     fn detach_reattach_and_dispose() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         let mut emitter = Emitter::default();
         bridge.attach("session");
         bridge.sync(&deps, Some(&mut emitter), 0).unwrap();
@@ -513,7 +748,7 @@ mod tests {
     fn journal_change_pushes_fresh_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let deps = deps(root.path());
-        let mut bridge = MemoryRpcBridge::default();
+        let mut bridge = subscribed_bridge();
         let mut emitter = Emitter::default();
         bridge.attach("session");
         bridge.sync(&deps, Some(&mut emitter), 0).unwrap();

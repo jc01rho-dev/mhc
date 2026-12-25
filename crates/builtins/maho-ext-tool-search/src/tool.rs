@@ -186,6 +186,11 @@ pub fn create_tool_search_tool(
 }
 pub fn prepare_tool_search_arguments(mut args: Value) -> Value {
     if let Some(obj) = args.as_object_mut() {
+        // Models that fill every optional parameter send "" (or whitespace) for an unset filter; kept as a
+        // filter it matches no tool, so a blank filter is treated as absent (senpi#9370).
+        obj.retain(|key, value| {
+            key == "query" || !value.as_str().is_some_and(|text| text.trim().is_empty())
+        });
         let server = obj.remove("server");
         if (obj.contains_key("source") || server.is_some())
             && obj.get("source").is_none_or(Value::is_null)
@@ -342,6 +347,30 @@ mod argument_tests {
         assert_eq!(
             prepare_tool_search_arguments(json!({"query":"files","group":null})),
             json!({"query":"files"})
+        );
+    }
+    // senpi#9370: blank source/group/server filters are treated as absent, not as a filter that matches nothing.
+    #[test]
+    fn blank_filters_are_treated_as_absent() {
+        assert_eq!(
+            prepare_tool_search_arguments(json!({"query":"context7","source":"mcp","group":""})),
+            json!({"query":"context7","source":"mcp"})
+        );
+        assert_eq!(
+            prepare_tool_search_arguments(
+                json!({"query":"calendar","source":" ","group":"","server":""})
+            ),
+            json!({"query":"calendar"})
+        );
+        assert_eq!(
+            prepare_tool_search_arguments(json!({"query":"weather","source":" ","group":"docs"})),
+            json!({"query":"weather","group":"docs"})
+        );
+        assert_eq!(
+            prepare_tool_search_arguments(
+                json!({"query":"weather","source":"extension","group":"plugins","server":"ignored"})
+            ),
+            json!({"query":"weather","source":"extension","group":"plugins"})
         );
     }
 }

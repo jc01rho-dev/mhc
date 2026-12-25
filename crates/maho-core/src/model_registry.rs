@@ -551,6 +551,18 @@ impl ModelRegistry {
     ) -> maho_ai::types::AssistantMessageEventStream {
         self.model_runtime.stream_simple(model, context, options)
     }
+    /// `streamSimple` with the `ModelsRequestTransforms` senpi passes in the options object: the
+    /// header transform runs on the assembled request headers after auth resolution (senpi#9535).
+    pub fn stream_simple_with_transforms(
+        &self,
+        model: &Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+        transforms: maho_ai::models::ModelsRequestTransforms,
+    ) -> maho_ai::types::AssistantMessageEventStream {
+        self.model_runtime
+            .stream_simple_with_transforms(model, context, options, transforms)
+    }
     pub async fn complete(
         &self,
         model: &Model,

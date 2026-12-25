@@ -19,16 +19,26 @@ pub fn register_eval_argument_validator(schema: &Value) {
     register_tool_argument_validator(
         schema,
         Arc::new(move |value: &Value| {
-            let missing = missing_run_field_errors(value);
+            // senpi#9334: a run call is repaired first (an empty cell_id dropped); a repair stands only for a
+            // call that validates.
+            let repaired = drop_empty_run_cell_id(value);
+            let candidate = repaired.as_ref().unwrap_or(value);
+            let missing = missing_run_field_errors(candidate);
             if !missing.is_empty() {
                 return Err(missing);
             }
-            let errors = maho_ai::utils::validation::strict_issues(&generic, value);
+            let errors = maho_ai::utils::validation::strict_issues(&generic, candidate);
             if errors.is_empty() {
-                Ok(())
-            } else {
-                Err(errors)
+                return Ok(());
             }
+            // A repair stands only for a call that validates; otherwise report what the caller sent.
+            if repaired.is_some() {
+                let caller = maho_ai::utils::validation::strict_issues(&generic, value);
+                if !caller.is_empty() {
+                    return Err(caller);
+                }
+            }
+            Err(errors)
         }),
     );
 }
@@ -37,9 +47,7 @@ pub fn missing_run_field_errors(value: &Value) -> Vec<ToolArgumentValidationErro
     let Some(record) = value.as_object() else {
         return Vec::new();
     };
-    if let Some(action) = record.get("action")
-        && action.as_str() != Some("run")
-    {
+    if !is_run_call(record) {
         return Vec::new();
     }
     RUN_FIELDS
@@ -66,4 +74,24 @@ fn is_missing(field: EvalRunField, value: Option<&Value>) -> bool {
         return true;
     }
     field == EvalRunField::Summary && value.is_string() && normalize_eval_summary(value).is_none()
+}
+
+/// Drops an empty cell_id from a run call (senpi#9334). cell_id addresses a cell for peek and stop and a run
+/// never reads it, so an empty one says nothing about the run; peek and stop keep theirs and still fail on it.
+fn drop_empty_run_cell_id(value: &Value) -> Option<Value> {
+    let record = value.as_object()?;
+    if !is_run_call(record) || record.get("cell_id").and_then(Value::as_str) != Some("") {
+        return None;
+    }
+    let mut dropped = record.clone();
+    dropped.remove("cell_id");
+    Some(Value::Object(dropped))
+}
+
+/// A run call: an arguments object whose action is omitted or "run".
+fn is_run_call(record: &Map<String, Value>) -> bool {
+    match record.get("action") {
+        None => true,
+        Some(action) => action.as_str() == Some("run"),
+    }
 }

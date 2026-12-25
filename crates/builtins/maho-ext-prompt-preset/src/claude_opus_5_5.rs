@@ -6,7 +6,10 @@ use maho_core::dynamic_prompt::{
     build::{
         BuildDynamicSystemPromptOptions, DynamicPromptCoreContext, build_dynamic_system_prompt,
     },
-    handoff::{HandoffSectionOptions, build_handoff_section, reply_language_rule},
+    handoff::{
+        BriefUpdatesBetweenHandoffs, HandoffSectionOptions, build_handoff_section,
+        reply_language_rule,
+    },
     tool_categorization::get_tools_prompt_display,
     verification::{APP_UNRUN_CHECK_RULE, build_test_discipline_section},
     workstation::WorkstationDialect,
@@ -61,7 +64,7 @@ fn build_claude_opus55_core(context: &DynamicPromptCoreContext) -> String {
         build_handoff_section(HandoffSectionOptions {
             turn_end_rule_stated_elsewhere: true,
             language_rule_stated_elsewhere: true,
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::EveryWave,
             surface,
             shared_sections: Some(context.shared_sections),
         }),
@@ -100,6 +103,7 @@ mod tests {
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-opus-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-fable-5-2",
             "claude-sonnet-5-5",
@@ -124,7 +128,9 @@ mod tests {
             assert!(preset.name.as_str().starts_with("claude-"), "{model_id}");
             if matches!(
                 preset.name,
-                PromptPresetName::ClaudeOpus55 | PromptPresetName::ClaudeFable52
+                PromptPresetName::ClaudeOpus56
+                    | PromptPresetName::ClaudeOpus55
+                    | PromptPresetName::ClaudeFable52
             ) {
                 assert_eq!(
                     preset.prompt.matches(REPLY_LANGUAGE_RULE_TERMINAL).count(),
