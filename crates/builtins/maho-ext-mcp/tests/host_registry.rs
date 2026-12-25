@@ -327,3 +327,58 @@ async fn dispose_closes_owned_and_shared_connections_together() {
         .unwrap()
         .unwrap();
 }
+
+/// senpi#9235: a released session's UI leaves the pooled connection; the remaining lease's takes over.
+#[tokio::test]
+async fn releasing_a_lease_withdraws_its_ui_from_the_pooled_connection() {
+    use maho_ext_mcp::shared_connection::{SharedLeaseOptions, SharedMcpConnection};
+    let root = tempfile::tempdir().unwrap();
+    let registry = HostMcpRegistry::default();
+    let ui = || -> Arc<dyn maho_ext_api::ExtensionUi> {
+        Arc::new(crate::lifecycle_registration::TestUi)
+    };
+    let (first_ui, second_ui) = (ui(), ui());
+    let options = |ui: &Arc<dyn maho_ext_api::ExtensionUi>| {
+        Some(SharedLeaseOptions {
+            elicitation_ui: Some(ui.clone()),
+            ..Default::default()
+        })
+    };
+    let first = registry
+        .attach_shared_with_options("key", 1, options(&first_ui), || {
+            SharedMcpConnection::with_idle_timeout(
+                ServerConnection::new(
+                    "server",
+                    McpServerConfig::default(),
+                    None,
+                    Arc::new(Mutex::new(
+                        McpLogger::new("server", root.path(), None).unwrap(),
+                    )),
+                ),
+                root.path().into(),
+                "hash".into(),
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(600),
+            )
+        })
+        .unwrap();
+    let second = registry
+        .attach_shared_with_options("key", 2, options(&second_ui), || {
+            panic!("shared entry should avoid factory")
+        })
+        .unwrap();
+    let connection = first.base_connection();
+    connection.set_elicitation_ui(Some(second_ui.clone()));
+
+    second.dispose();
+
+    let held = connection
+        .elicitation_ui()
+        .expect("the remaining lease's UI");
+    assert!(Arc::ptr_eq(&held, &first_ui));
+    assert_eq!(Arc::strong_count(&second_ui), 1);
+    drop(held);
+    first.dispose();
+    assert!(connection.elicitation_ui().is_none());
+    assert_eq!(Arc::strong_count(&first_ui), 1);
+}

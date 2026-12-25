@@ -3051,6 +3051,23 @@ impl Drop for AutoCompactionOwnerGuard<'_> {
     }
 }
 
+/// A compaction that fails, or is dropped mid-way, settles no run, so the branch it materialized would stay
+/// cached until one does (senpi#9309, senpi#9327). The next reader rebuilds it from the mirror and blobs.
+struct FailedCompactionReleaseGuard<'a> {
+    session: &'a AgentSession,
+    armed: bool,
+}
+
+impl Drop for FailedCompactionReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session
+                .with_session_manager(|manager| manager.drop_materialized_cache());
+            maho_tool_child::allocator::reclaim_unused_heap();
+        }
+    }
+}
+
 struct PendingCompactionAdmissionGuard<'a> {
     session: &'a AgentSession,
     controller: crate::compaction::lifecycle::CompactionAbortController,
@@ -6924,6 +6941,7 @@ impl AgentSession {
                             .cloned()
                             .ok_or("missing custody")?;
                         record["state"] = json!("consumed");
+                        crate::work_custody_record::strip_custody_payload(&mut record);
                         record["runId"] = run["runId"].clone();
                         record["transcriptEntryId"] = run["transcriptEntryId"].clone();
                         consumed_record = Some(record);
@@ -13399,6 +13417,10 @@ impl AgentSession {
         keep_recent_tokens_override: Option<i64>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let mut invalidated_reruns: usize = 0;
+        let mut failed_release = FailedCompactionReleaseGuard {
+            session: self,
+            armed: true,
+        };
         loop {
             self.state().compaction_invalidated = false;
             self.state().compaction_explicitly_aborted = false;
@@ -13430,6 +13452,7 @@ impl AgentSession {
                 || self.state().compaction_explicitly_aborted
                 || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
             {
+                failed_release.armed = result.is_err();
                 return result;
             }
             let mut data = Map::new();
@@ -21701,6 +21724,10 @@ impl AgentSession {
     /// park generation and the session the release is checked against.
     fn begin_idle_release(&self) -> IdleReleaseStart {
         self.state().abort_provenance = Default::default();
+        self.idle_release_start()
+    }
+
+    fn idle_release_start(&self) -> IdleReleaseStart {
         let park_generation = *lock(&self.idle_park_generation);
         IdleReleaseStart {
             park_generation,
@@ -21892,6 +21919,22 @@ impl AgentSession {
         {
             key.last_fingerprint = release.fingerprint_after;
         }
+    }
+
+    /// senpi `releaseSettledSessionMemory()` for a host shedding memory (senpi#7966, senpi#9312): the views a
+    /// reader built since the last run settled go, and the settled history moves to its blobs again. A session
+    /// with a run or other work in flight is left alone, and one that starts meanwhile discards the release.
+    pub async fn release_settled_session_memory(&self) {
+        let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
+        let epoch = self.settlement_epoch.load(Ordering::SeqCst);
+        if !self.settled_idle(runtime_generation, epoch) {
+            return;
+        }
+        self.with_session_manager(|manager| manager.drop_materialized_cache());
+        self.release_idle_runtime_messages_offloaded(self.idle_release_start(), || {
+            self.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
     }
 
     pub fn park_idle_child_memory(&self) {

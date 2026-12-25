@@ -70,6 +70,21 @@ impl SessionRegistry {
         }
         Ok(())
     }
+    /// senpi `forgetEndedSession` and `resetPresetAppendDeprecation` (senpi#9269): an ended session is never read
+    /// from these maps again (`session_start` forgets first), so its records go now instead of staying for the
+    /// life of the process. Call it after `close`, which records the closed entry's binding. A turn holds the
+    /// registry until it settles, so none can record the session again behind this.
+    pub fn forget_ended(&mut self, session: &str) {
+        self.bindings.forget(session);
+        self.bindings.remember_invalidation(session, None);
+        self.dispatch_shapes.remove(session);
+        self.last_decisions.remove(session);
+        self.checkpoint_recoveries.remove(session);
+        crate::guidance::PRESET_APPEND_DEPRECATION
+            .lock()
+            .expect("prompt guidance")
+            .reset(Some(session));
+    }
     /// Retire the entry's resident process as soon as it is idle: now when it already is, otherwise
     /// through the reaper right after its in-flight turn goes idle. Never cuts a turn (senpi#5689).
     pub async fn release_when_idle(&mut self, session: &str, reason: &str) -> anyhow::Result<()> {

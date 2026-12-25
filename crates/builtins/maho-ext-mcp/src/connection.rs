@@ -144,6 +144,20 @@ impl ServerConnection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ui;
     }
+    /// Swaps the UI for `next` only while it is still `released`: a newer session's UI stays.
+    pub fn replace_elicitation_ui(
+        &self,
+        released: &Arc<dyn maho_ext_api::ExtensionUi>,
+        next: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
+    ) {
+        let mut current = self
+            .elicitation_ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.as_ref().is_some_and(|ui| Arc::ptr_eq(ui, released)) {
+            *current = next;
+        }
+    }
     /// Install the readiness provider every transport negotiates with (shared-connection.ts aggregate).
     pub fn set_form_readiness(&self, readiness: crate::elicitation::McpFormReadiness) {
         *self

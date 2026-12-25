@@ -834,6 +834,15 @@ impl RpcSessionRegistry {
         }
         self.settle_open(handle, false);
     }
+    /// The sessions senpi `releaseSettledMemory` sheds (senpi#7966): open, not speculative, with a runtime.
+    pub fn open_sessions(&self) -> Vec<maho_core::agent_session::AgentSession> {
+        self.entries
+            .values()
+            .filter(|entry| !entry.speculative && entry.close.state == RpcSessionState::Open)
+            .filter_map(|entry| entry.runtime.as_ref())
+            .map(|runtime| runtime.session().clone())
+            .collect()
+    }
     pub fn list_sessions(&mut self, include_workers: bool) -> Vec<serde_json::Value> {
         self.sync_runtime_metadata(crate::session_registry_claims::SessionFileKeyResolution::Known);
         let now = crate::connection_handler::now_ms();

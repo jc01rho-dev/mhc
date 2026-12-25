@@ -1,7 +1,10 @@
 //! Port of senpi `packages/tui/src/components/image.ts`.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use crate::bounded_cache::{BoundedCache, BoundedCacheOptions, utf16_bytes};
 use crate::terminal_image::{
     ImageRenderOptions, allocate_image_id, get_capabilities, get_cell_dimensions,
     get_image_dimensions, image_fallback, render_image,
@@ -9,6 +12,35 @@ use crate::terminal_image::{
 use crate::terminal_text::ImageDimensions;
 use crate::tui::Component;
 use crate::utils::truncate_to_width;
+
+struct CachedImageRender {
+    width: usize,
+    lines: Vec<String>,
+}
+
+/// Every image's rendered lines share one byte-bounded cache charged to the TUI's process budget: an
+/// iTerm2 or Kitty line carries the whole encoded payload, so lines kept per instance grow with the
+/// transcript (senpi#9310). An image whose lines were evicted or refused renders them again.
+static RENDERED_IMAGES: LazyLock<Mutex<BoundedCache<u64, CachedImageRender>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(BoundedCacheOptions {
+            name: "image.rendered-lines".into(),
+            max_entries: 16,
+            max_bytes: 8 * 1024 * 1024,
+            max_entry_bytes: Some(4 * 1024 * 1024),
+            ttl: None,
+            size_of: |_, cached| cached.lines.iter().map(|line| utf16_bytes(line)).sum(),
+            same_value: |_, _| false,
+            on_evict: None,
+        }))
+    });
+static NEXT_IMAGE_CACHE_KEY: AtomicU64 = AtomicU64::new(0);
+
+fn rendered_images() -> MutexGuard<'static, BoundedCache<u64, CachedImageRender>> {
+    RENDERED_IMAGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 pub type FallbackColorFn = Rc<dyn Fn(&str) -> String>;
 
@@ -32,8 +64,7 @@ pub struct Image {
     theme: ImageTheme,
     options: ImageOptions,
     image_id: Option<u32>,
-    cached_lines: Option<Vec<String>>,
-    cached_width: Option<usize>,
+    cache_key: u64,
 }
 
 impl Image {
@@ -72,8 +103,7 @@ impl Image {
             theme,
             options,
             image_id,
-            cached_lines: None,
-            cached_width: None,
+            cache_key: NEXT_IMAGE_CACHE_KEY.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -83,8 +113,7 @@ impl Image {
     }
 
     pub fn invalidate(&mut self) {
-        self.cached_lines = None;
-        self.cached_width = None;
+        rendered_images().delete(&self.cache_key);
     }
 
     fn fallback_line(&self, width: usize) -> String {
@@ -99,10 +128,10 @@ impl Image {
 
 impl Component for Image {
     fn render(&mut self, width: usize) -> Vec<String> {
-        if let (Some(lines), Some(cached_width)) = (&self.cached_lines, self.cached_width)
-            && cached_width == width
+        if let Some(cached) = rendered_images().get(&self.cache_key)
+            && cached.width == width
         {
-            return lines.clone();
+            return cached.lines.clone();
         }
 
         let max_width = width
@@ -182,17 +211,34 @@ impl Component for Image {
             None => vec![self.fallback_line(width)],
         };
 
-        self.cached_lines = Some(lines.clone());
-        self.cached_width = Some(width);
+        rendered_images().set(
+            self.cache_key,
+            CachedImageRender {
+                width,
+                lines: lines.clone(),
+            },
+        );
 
         lines
+    }
+
+    fn dispose(&mut self) {
+        rendered_images().delete(&self.cache_key);
+        self.base64_data = Rc::from("");
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        rendered_images().delete(&self.cache_key);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Image, ImageOptions, ImageTheme};
+    use super::{Image, ImageOptions, ImageTheme, rendered_images};
     use crate::terminal_text::ImageDimensions;
+    use crate::tui::Component;
     use std::rc::Rc;
 
     fn theme() -> ImageTheme {
@@ -225,6 +271,38 @@ mod tests {
         );
         assert_eq!(&*owned.base64_data, &*shared.base64_data);
         assert_eq!(&*owned.base64_data, "AAAA");
+    }
+
+    /// senpi#9310: a disposed or dropped image holds neither its payload nor its rendered lines.
+    #[test]
+    fn disposing_or_dropping_an_image_releases_its_payload_and_cached_lines() {
+        let source: Rc<str> = Rc::from("AAAA");
+        let image = || {
+            let mut image = Image::new_shared(
+                Rc::clone(&source),
+                "image/png",
+                theme(),
+                ImageOptions::default(),
+                Some(ImageDimensions {
+                    width_px: 10,
+                    height_px: 10,
+                }),
+            );
+            let first = image.render(40);
+            assert_eq!(image.render(40), first);
+            assert!(rendered_images().has(&image.cache_key));
+            image
+        };
+
+        let mut disposed = image();
+        disposed.dispose();
+        assert_eq!(Rc::strong_count(&source), 1);
+        assert!(!rendered_images().has(&disposed.cache_key));
+
+        let dropped = image();
+        let key = dropped.cache_key;
+        drop(dropped);
+        assert!(!rendered_images().has(&key));
     }
 
     #[test]

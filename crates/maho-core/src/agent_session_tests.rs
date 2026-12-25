@@ -7869,6 +7869,77 @@ async fn repeated_compaction_hook_receives_previous_summary() {
     assert_eq!(*lock(&summaries), [false, true]);
 }
 
+/// A compaction that fails settles no run, so nothing else would drop the branch it materialized
+/// (senpi#9309, senpi#9327).
+#[tokio::test]
+async fn a_failed_compaction_drops_the_branch_it_materialized() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    session.agent.set_model(test_model());
+    let large = "x".repeat(40 * 1024);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":large.clone(),"timestamp":1}),
+        );
+    });
+    session.with_session_manager(|manager| manager.drop_materialized_cache());
+
+    session
+        .compact(None)
+        .await
+        .expect_err("one message leaves nothing to compact");
+
+    assert!(!session.with_session_manager(|manager| manager.has_materialized_view()));
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    // The compaction's lifecycle edges append `session-lifecycle` records after the message.
+    let message = branch
+        .iter()
+        .rposition(|entry| entry["type"] == "message")
+        .expect("message entry");
+    assert!(
+        branch[message + 1..]
+            .iter()
+            .all(|entry| entry["type"] == "custom")
+    );
+    assert_eq!(branch[message]["message"]["content"], large.as_str());
+}
+
+/// A host shedding memory takes back what a settled session holds (senpi#7966): the view a reader built
+/// since the last run and the large strings appended since it. A session with work in flight keeps both.
+#[tokio::test]
+async fn releasing_settled_session_memory_spills_an_idle_session_and_leaves_a_busy_one() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let large = "x".repeat(40 * 1024);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":large.clone(),"timestamp":1}),
+        );
+    });
+    let written = session.with_session_manager(|manager| manager.entries());
+    // A tree read builds the shared materialized view, as a client's `get_tree` does.
+    session.with_session_manager(|manager| drop(manager.get_tree()));
+    let resident =
+        || session.with_session_manager(|manager| manager.resident_store_stats().blob_count);
+    assert_eq!(resident(), 1);
+
+    let work = session.work_barrier.begin();
+    session.release_settled_session_memory().await;
+    assert_eq!(resident(), 1);
+    assert!(session.with_session_manager(|manager| manager.has_materialized_view()));
+    drop(work);
+
+    session.release_settled_session_memory().await;
+    assert_eq!(resident(), 0);
+    assert!(!session.with_session_manager(|manager| manager.has_materialized_view()));
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries()),
+        written
+    );
+}
+
 #[tokio::test]
 async fn a_native_stream_function_falls_back_to_the_bare_model() {
     let session = test_session_with_stream_function(false);
