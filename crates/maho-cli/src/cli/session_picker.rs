@@ -141,7 +141,7 @@ pub fn select_session(
             None,
             Some(false),
             None,
-            Some(maho_core::config::home_dir()),
+            maho_support::home_dir().map(|home| home.to_string_lossy().into_owned()),
         )));
         let component: Rc<RefCell<dyn Component>> = selector.clone();
         screen.base_mut().add_child(component.clone());

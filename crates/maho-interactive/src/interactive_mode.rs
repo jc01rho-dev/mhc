@@ -16736,6 +16736,18 @@ fn get_built_in_command_conflict_diagnostics(
 }
 
 pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
+    path_command_argument_in(text, command, || {
+        maho_core::config::home_dir_in(&maho_core::config::current_env())
+    })
+}
+
+/// [`get_path_command_argument`] over a given home. A `~` path with no home names no path, so it
+/// never lands in the working directory.
+fn path_command_argument_in(
+    text: &str,
+    command: &str,
+    home: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<String> {
     let args = text.strip_prefix(command)?.strip_prefix(' ')?.trim_start();
     let first = args.chars().next()?;
     let path = if matches!(first, '\'' | '"') {
@@ -16745,9 +16757,9 @@ pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
         args.split_whitespace().next()?
     };
     if path == "~" {
-        Some(maho_core::config::home_dir())
+        home().map(|home| home.to_string_lossy().into_owned())
     } else if let Some(relative) = path.strip_prefix("~/") {
-        Some(format!("{}/{relative}", maho_core::config::home_dir()))
+        home().map(|home| format!("{}/{relative}", home.to_string_lossy()))
     } else {
         Some(path.into())
     }
@@ -18286,6 +18298,27 @@ mod tests {
         let data = format_debug_log("t", 10, 10, &["\u{1b}[31mred\u{1b}[0m".into()], &[]);
         assert!(data.contains("(w=3)"));
         assert!(data.contains("\\u001b[31mred"));
+    }
+
+    #[test]
+    fn a_tilde_path_without_a_home_names_no_path() {
+        let home = || Some(std::path::PathBuf::from("/home/me"));
+        for (input, with_home, without_home) in [
+            ("/export ~", "/home/me", None),
+            ("/export ~/a.jsonl", "/home/me/a.jsonl", None),
+            ("/export a.jsonl", "a.jsonl", Some("a.jsonl")),
+        ] {
+            assert_eq!(
+                path_command_argument_in(input, "/export", home).as_deref(),
+                Some(with_home),
+                "{input}"
+            );
+            assert_eq!(
+                path_command_argument_in(input, "/export", || None).as_deref(),
+                without_home,
+                "{input}"
+            );
+        }
     }
 
     #[test]
