@@ -5,11 +5,12 @@ use crate::extensions::session_control_types::{
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+type InputsSettledListener = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct InputState {
     next: u64,
     holds: IndexMap<u64, bool>,
-    listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
+    listeners: Vec<(u64, InputsSettledListener)>,
 }
 /// senpi `onEmitted` listener: told the delivery id whose transcript entry was just written.
 pub type EmittedListener = Arc<dyn Fn(&str) + Send + Sync>;
@@ -112,7 +113,7 @@ impl InputHold {
                 }
             }
             if changed && s.holds.is_empty() {
-                s.listeners.clone()
+                s.listeners.iter().map(|(_, l)| l.clone()).collect()
             } else {
                 vec![]
             }
@@ -228,12 +229,23 @@ impl ExternalAdmission {
             parents,
         }
     }
-    pub fn on_inputs_settled(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+    /// Returns the id `remove_inputs_settled` takes.
+    pub fn on_inputs_settled(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        let mut s = self
+            .input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.next += 1;
+        let id = s.next;
+        s.listeners.push((id, listener));
+        id
+    }
+    pub fn remove_inputs_settled(&self, id: u64) {
         self.input
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .listeners
-            .push(listener);
+            .retain(|(listener, _)| *listener != id);
     }
     pub fn notify_inputs_settled(&self) {
         let listeners = {
@@ -244,7 +256,10 @@ impl ExternalAdmission {
             if !s.holds.is_empty() {
                 return;
             }
-            s.listeners.clone()
+            s.listeners
+                .iter()
+                .map(|(_, l)| l.clone())
+                .collect::<Vec<_>>()
         };
         for l in listeners {
             l();
@@ -1039,6 +1054,24 @@ mod tests {
         child.accepted();
         assert!(!a.has_input_work());
         parent.end();
+    }
+
+    /// senpi#9235: a disposed endpoint takes its listener off the session, which outlives it.
+    #[test]
+    fn a_removed_inputs_settled_listener_is_dropped_and_not_called() {
+        let a = ExternalAdmission::default();
+        let held = Arc::new(());
+        let observed = Arc::clone(&held);
+        let id = a.on_inputs_settled(Arc::new(move || {
+            let _keep = &observed;
+            panic!("a removed listener is not called");
+        }));
+
+        a.remove_inputs_settled(id);
+        a.begin_input(true, false).end();
+        a.notify_inputs_settled();
+
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 }
 
