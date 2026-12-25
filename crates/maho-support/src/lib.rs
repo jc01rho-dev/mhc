@@ -5,11 +5,8 @@
 //! string helpers.
 
 pub mod atomic;
-<<<<<<< HEAD
-pub mod home;
-=======
 pub mod git_env;
->>>>>>> origin/main
+pub mod home;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
@@ -20,11 +17,8 @@ pub use atomic::{
     replace_file_with, replace_private_file, resolve_replace_target, unique_temp_path,
     write_atomically, write_atomically_with, write_exclusive,
 };
-<<<<<<< HEAD
-pub use home::{account_home, home_dir, home_dir_from};
-=======
 pub use git_env::{clear_repository_env, is_repository_env};
->>>>>>> origin/main
+pub use home::{account_home, home_dir, home_dir_from};
 pub use jsonc::{JsoncError, JsoncParse, parse_jsonc, parse_jsonc_lenient, read_jsonc_file};
 pub use misc::{
     LogSink, escape_for_double_quotes, extract_semver, find_free_port, format_duration, log,
