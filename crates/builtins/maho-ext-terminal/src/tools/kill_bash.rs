@@ -75,9 +75,14 @@ fn stopped_text(
             pid_text(pid)
         ));
     }
-    // A Windows pipe has no console whose end would have taken the programs along.
-    let nothing_looked_up =
-        cfg!(windows) && shell == SHELL_ENDED_BEFORE && runtime.backend() == "pipe-fallback";
+    // A Windows pipe has no console whose end would have taken the programs along. Asked after the stop, so a shell
+    // that ended between `shell_before_stop` and the stop counts too.
+    let nothing_looked_up = cfg!(windows) && !runtime.stop_looked_up();
+    let shell = if nothing_looked_up {
+        SHELL_ENDED_BEFORE
+    } else {
+        shell
+    };
     let reason = runtime.programs_may_remain().or_else(|| {
         nothing_looked_up
             .then(|| "the shell ended before the stop, so nothing was looked up".to_owned())
@@ -386,6 +391,24 @@ mod tests {
             .expect("the failure is reported")
             .expect("report stays open until it is sent");
         assert!(line.ends_with("teardown stuck"), "{line}");
+    }
+    /// senpi#9454: a session whose shell never reported an exit is not answered as killed.
+    #[tokio::test]
+    async fn a_session_without_a_reported_exit_is_not_answered_as_killed() {
+        let mut manager =
+            TerminalManager::new(1).with_stop_graces(crate::manager::tests::immediate_graces());
+        let id = manager
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        let pid = pid_text(manager.get(&id).unwrap().pid());
+        let answer = stopped_text(&mut manager, &id, &id, "was ended");
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.contains(&id) && error.contains(&pid)),
+            "{answer:?}"
+        );
+        manager.teardown().unwrap();
     }
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
     fn shared_fixture() -> (

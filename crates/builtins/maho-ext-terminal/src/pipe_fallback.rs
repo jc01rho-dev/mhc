@@ -275,6 +275,11 @@ impl PipeFallbackSession {
         Ok(())
     }
 
+    /// Whether a stop or the timeout ever looked the tree up: a shell that ended on its own is never asked about.
+    pub fn stop_looked_up(&self) -> bool {
+        self.kill_requested.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst)
+    }
+
     /// After a stop: why it could not account for every program the command started (senpi#9454).
     pub fn programs_may_remain(&self) -> Option<String> {
         self.stop_doubt
@@ -357,6 +362,28 @@ mod tests {
         assert!(output.contains("got:hi"));
         assert!(output.contains("err"));
         assert!(session.write(b"late").is_err());
+        Ok(())
+    }
+
+    /// A stop that arrives after the shell ended looks nothing up, so `kill_bash` must be able to tell.
+    #[test]
+    fn only_a_stop_that_finds_the_shell_running_looks_the_tree_up() -> PtyResult<()> {
+        let options = |command: &str| PtySessionOptions::new("/bin/sh").arg("-c").arg(command);
+        let mut ended = PipeFallbackSession::start(&options(":"), |_| {})?;
+        ended
+            .wait_in_background()?
+            .join()
+            .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
+        ended.kill("SIGTERM")?;
+        assert!(!ended.stop_looked_up());
+
+        let mut running = PipeFallbackSession::start(&options("read value"), |_| {})?;
+        let waiter = running.wait_in_background()?;
+        running.kill("SIGKILL")?;
+        assert!(running.stop_looked_up());
+        waiter
+            .join()
+            .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
         Ok(())
     }
 }
