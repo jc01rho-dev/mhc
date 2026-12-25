@@ -9,7 +9,6 @@ license = "MIT"
 [dependencies]
 maho-support = { path = "../maho-support" }
 maho-config = { path = "../maho-config" }
-maho-support = { path = "../maho-support" }
 maho-model-select = { path = "../maho-model-select" }
 # Only the post-mutation hook interface (`maho_lsp::hooks`); no LSP client is linked from here.
 maho-lsp = { path = "../maho-lsp" }
