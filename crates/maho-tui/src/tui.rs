@@ -5767,6 +5767,8 @@ impl TuiBase {
         if first_changed < prev_viewport_top || first_changed >= new_total_len {
             return false;
         }
+        // As in the full pass: a repainted row is live again for the mouse.
+        self.mux_live_start = self.mux_live_start.min(first_changed);
 
         let mut buffer = FRAME_BEGIN.to_string();
         let prev_viewport_bottom = prev_viewport_top + height - 1;
@@ -5862,7 +5864,7 @@ impl TuiBase {
             buffer += &format!("\x1b[{extra_lines}A");
         }
 
-        buffer = self.finish_frame(buffer, cursor_pos, new_total_len, final_cursor_row);
+        buffer = self.finish_frame(buffer, cursor_pos, new_total_len, final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
         let raw_taken = std::mem::take(tail_raw);
