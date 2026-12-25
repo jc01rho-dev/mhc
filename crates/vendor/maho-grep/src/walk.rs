@@ -143,7 +143,11 @@ pub fn walk_entries_with_filter(
     descend: impl Fn(&Path) -> bool + Send + Sync + 'static,
     mut visit: impl FnMut(&Path, bool) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let excluded = excluded_below(root, &fs::canonicalize(root)?, excluded_directories);
+    let canonical = fs::canonicalize(root)?;
+    if excluded_directories.iter().any(|dir| canonical.starts_with(dir)) {
+        return Ok(());
+    }
+    let excluded = excluded_below(root, &canonical, excluded_directories);
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)

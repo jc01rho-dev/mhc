@@ -106,3 +106,26 @@ fn walk_entries_leaves_out_excluded_directories_through_a_link_to_the_root() {
     assert_eq!(walked(usize::MAX), all);
     assert_eq!(walked(1), all[..1]);
 }
+
+#[test]
+fn walk_entries_skips_a_root_inside_an_excluded_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let svc = base.join("svc");
+    fs::create_dir_all(svc.join("nested")).unwrap();
+    fs::write(svc.join("inner.txt"), "").unwrap();
+    let mut seen = 0;
+    walk_entries(&svc, &[svc.clone()], true, |_, _| {
+        seen += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(seen, 0);
+    let mut seen_nested = 0;
+    walk_entries(&svc.join("nested"), &[svc], true, |_, _| {
+        seen_nested += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(seen_nested, 0);
+}

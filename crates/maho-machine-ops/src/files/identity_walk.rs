@@ -11,6 +11,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
 use crate::files::identity_access::{
     IdentitySnapshot, canonicalize_answered, identity_directories, identity_names,
     is_symlink_loop_error, refused, shared_home, variant,
@@ -171,6 +172,7 @@ impl MountCoordinate {
 pub struct IdentityWalk {
     pub start: PathBuf,
     pub dirs: Vec<PathBuf>,
+    pub loose: Vec<PathBuf>,
 }
 
 impl IdentityWalk {
@@ -182,9 +184,8 @@ impl IdentityWalk {
     /// Rooted, glob-escaped paths relative to `start` for every protected directory and loose identity file
     /// below `start` (senpi `identityWalk().globs`).
     pub fn globs(&self) -> Vec<String> {
-        let loose = loose_identity_files(&self.dirs);
         let mut globs: Vec<String> = Vec::new();
-        for path in self.dirs.iter().chain(loose.iter()) {
+        for path in self.dirs.iter().chain(self.loose.iter()) {
             if !inside(&self.start, path) {
                 continue;
             }
@@ -213,8 +214,14 @@ impl IdentityWalk {
 }
 
 /// Identity names outside the protected directories (the loose files of `~/.omo`), including their rotation
-/// siblings and canonical directory spellings, so a native search can exclude them without hiding the directory.
-fn loose_identity_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// siblings and canonical/bind-mount directory spellings, so a native search can exclude them without hiding the
+/// directory. Runs in the async `identity_walk` step under the filesystem answer deadline; `globs()` stays pure.
+async fn loose_identity_files(
+    dirs: &[PathBuf],
+    mountinfo: &str,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<Vec<PathBuf>, MachineOpError> {
     let mut files: Vec<PathBuf> = Vec::new();
     for base in identity_names() {
         let resolved = resolve(Path::new(""), &base);
@@ -228,17 +235,36 @@ fn loose_identity_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         if base_name.eq_ignore_ascii_case("device-identity.json") {
             candidates.push(dir.join("device-identity.pending"));
         }
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let entry_name = entry.file_name();
-                if variant(&entry_name.to_string_lossy(), &base_name) {
-                    let candidate = dir.join(entry_name);
-                    if !candidates.contains(&candidate) {
-                        candidates.push(candidate);
+        match filesystem_answer_ms(tokio::fs::read_dir(&dir), &dir, signal, deadline_ms).await {
+            Ok(mut entries) => {
+                while let Some(entry) =
+                    filesystem_answer_ms(entries.next_entry(), &dir, signal, deadline_ms).await?
+                {
+                    let entry_name = entry.file_name();
+                    if variant(&entry_name.to_string_lossy(), &base_name) {
+                        let candidate = dir.join(entry_name);
+                        if !candidates.contains(&candidate) {
+                            candidates.push(candidate);
+                        }
                     }
                 }
             }
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
         }
+        let canonical_dir = match canonicalize_answered(&dir, signal, deadline_ms).await {
+            Ok(path) => Some(path),
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
         for candidate in candidates {
             if dirs.iter().any(|dir| inside(dir, &candidate)) {
                 continue;
@@ -246,17 +272,23 @@ fn loose_identity_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
             if !files.contains(&candidate) {
                 files.push(candidate.clone());
             }
-            if let (Ok(canonical_dir), Some(file_name)) =
-                (std::fs::canonicalize(&dir), candidate.file_name())
+            if let (Some(canonical_dir), Some(file_name)) =
+                (canonical_dir.as_ref(), candidate.file_name())
             {
-                let canonical = canonical_dir.join(file_name);
-                if !files.contains(&canonical) {
-                    files.push(canonical);
+                let mut spellings = vec![canonical_dir.clone()];
+                if cfg!(target_os = "linux") {
+                    spellings.extend(mounted_directory_aliases(canonical_dir, mountinfo));
+                }
+                for spelling in spellings {
+                    let canonical = spelling.join(file_name);
+                    if !files.contains(&canonical) {
+                        files.push(canonical);
+                    }
                 }
             }
         }
     }
-    files
+    Ok(files)
 }
 
 /// Whether an enumerated entry must not be named: it lies in a protected directory, or it is an identity file,
@@ -368,7 +400,21 @@ pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> 
     if let Some(denied) = dirs.iter().find(|dir| inside(dir, &start)) {
         return Err(refused(denied));
     }
-    Ok(IdentityWalk { start, dirs })
+    let mountinfo = if cfg!(target_os = "linux") {
+        filesystem_answer_ms(
+            tokio::fs::read_to_string("/proc/self/mountinfo"),
+            Path::new("/proc/self/mountinfo"),
+            None,
+            FILESYSTEM_ANSWER_DEADLINE_MS,
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let loose =
+        loose_identity_files(&dirs, &mountinfo, None, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
+    Ok(IdentityWalk { start, dirs, loose })
 }
 
 #[cfg(test)]
@@ -430,6 +476,7 @@ mod tests {
                 PathBuf::from("/tmp/tree/private[1]/device-service"),
                 PathBuf::from("/tmp/outside/.omo"),
             ],
+            loose: Vec::new(),
         };
         assert_eq!(walk.globs(), vec!["/private\\[1\\]/device-service"]);
     }

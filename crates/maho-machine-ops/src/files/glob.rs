@@ -5,6 +5,8 @@
 use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::{Regex, RegexBuilder};
 
@@ -21,19 +23,28 @@ const DEFAULT_LIMIT: usize = 1000;
 const WALK_AHEAD: usize = 256;
 pub(crate) const WALK_SKIP: [&str; 2] = [".git", "node_modules"];
 
-async fn path_exists(file_path: &Path) -> bool {
-    tokio::fs::try_exists(file_path).await.unwrap_or(false)
-}
-
 /// Whether `search_path` is inside a git repository. The walk asks for one before it applies `.gitignore` files,
-/// except outside any repository, where those files apply on their own.
-async fn inside_git_repo(search_path: &Path) -> bool {
+/// except outside any repository, where those files apply on their own. The probe is bounded by the filesystem
+/// answer deadline so a stalled mount cannot hold the walk.
+async fn inside_git_repo(
+    search_path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<bool, MachineOpError> {
     for dir in search_path.ancestors() {
-        if path_exists(&dir.join(".git")).await {
-            return true;
+        let git = dir.join(".git");
+        match filesystem_answer_ms(tokio::fs::try_exists(&git), &git, signal, deadline_ms).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
         }
     }
-    false
+    Ok(false)
 }
 
 /// A pattern with a separator, to be matched against whole paths: a relative one matches at any depth.
@@ -49,6 +60,8 @@ fn full_path_glob(pattern: &str) -> String {
 /// expression, because fd's globs differ by release there: up to 10.5.0 they are matched against the `\` path as it is,
 /// so that `/` never matches and `*` runs over directories, and from 10.5.1 on against the path rewritten with `/`.
 pub fn windows_path_args(pattern: &str) -> Result<Vec<String>, MachineOpError> {
+    let normalized = pattern.replace('\\', "/");
+    let pattern = normalized.as_str();
     let case = if pattern.chars().any(char::is_uppercase) {
         "--case-sensitive"
     } else {
@@ -208,6 +221,10 @@ fn entry_matcher(
     pattern: &str,
     search_path: &Path,
 ) -> Result<impl Fn(&Path) -> bool + Send + 'static, MachineOpError> {
+    #[cfg(windows)]
+    let normalized = pattern.replace('\\', "/");
+    #[cfg(windows)]
+    let pattern = normalized.as_str();
     let anchored = pattern.strip_prefix("./");
     let by_name = !pattern.contains('/');
     let glob = match anchored {
@@ -241,11 +258,12 @@ fn entry_matcher(
     })
 }
 
-/// Walk `search_path` and collect entries whose name (pattern without `/`) or `/`-separated relative path matches
-/// `pattern`, under the same ignore rules as fd: hidden entries are included, `.git` and what `.gitignore`/`.ignore`
-/// exclude are not, and links are not followed. Never enters a privacy-protected folder below `search_path`
-/// (senpi#7562) or an identity directory (senpi#7528), hides identity entries, and stops at `limit` (default 1000)
-/// in walk order.
+/// Walk `search_path` and collect entries matching `pattern`, under the same ignore rules as fd: hidden entries are
+/// included, `.git` and what `.gitignore`/`.ignore` exclude are not, and links are not followed. A pattern without a
+/// separator matches the entry name; one with a separator matches the whole path (relative to `search_path` when it
+/// starts with `./`, otherwise as `full_path_glob` spells it). Never enters a privacy-protected folder below
+/// `search_path` (senpi#7562) or an identity directory (senpi#7528), hides identity entries, and stops at `limit`
+/// (default 1000) in walk order.
 pub async fn local_glob(
     pattern: &str,
     search_path: &Path,
@@ -315,9 +333,11 @@ pub(crate) async fn local_glob_guarded_with_deadline(
     if out.full() {
         return Ok(out.result());
     }
-    let require_git = inside_git_repo(search_path).await;
+    let require_git = inside_git_repo(search_path, Some(signal), deadline_ms).await?;
     let (found, mut matched) = tokio::sync::mpsc::channel(WALK_AHEAD);
     let (root, protected) = (search_path.to_path_buf(), walk.dirs.clone());
+    let progress = Arc::new(AtomicU64::new(0));
+    let walker_progress = Arc::clone(&progress);
     // Dropping `matched`, at the limit or on abort, ends the walk at its next entry.
     let walker = tokio::task::spawn_blocking(move || {
         maho_grep::walk_entries_with_filter(
@@ -326,6 +346,7 @@ pub(crate) async fn local_glob_guarded_with_deadline(
             require_git,
             move |path| !guard.skips(path),
             |path, is_dir| {
+                walker_progress.fetch_add(1, Ordering::Relaxed);
                 if found.is_closed() {
                     return ControlFlow::Break(());
                 }
@@ -344,11 +365,30 @@ pub(crate) async fn local_glob_guarded_with_deadline(
             },
         )
     });
+    let mut last_progress = 0u64;
+    let mut last_progress_at = tokio::time::Instant::now();
+    let poll = std::time::Duration::from_millis((deadline_ms / 4).max(1));
+    let deadline = std::time::Duration::from_millis(deadline_ms);
     loop {
         let next = tokio::select! {
             biased;
             () = signal.cancelled() => return Err(MachineOpError::aborted()),
             next = matched.recv() => next,
+            () = tokio::time::sleep(poll) => {
+                let current = progress.load(Ordering::Relaxed);
+                if current != last_progress {
+                    last_progress = current;
+                    last_progress_at = tokio::time::Instant::now();
+                } else if last_progress_at.elapsed() >= deadline {
+                    return Err(MachineOpError::from(
+                        crate::files::filesystem_answer::FilesystemNotAnsweringError {
+                            path: search_path.to_path_buf(),
+                            deadline_ms,
+                        },
+                    ));
+                }
+                continue;
+            }
         };
         let Some(path) = next else {
             walker
@@ -536,5 +576,64 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, OpErrorCode::Aborted);
+    }
+
+    #[tokio::test]
+    async fn the_walker_honors_ignore_files_anchors_and_smart_case_outside_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["src", "nested/src"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(dir.path().join(".ignore"), "skipped.rs\n").unwrap();
+        std::fs::write(dir.path().join("ignored.rs"), "").unwrap();
+        std::fs::write(dir.path().join("skipped.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/top.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/UPPER.RS"), "").unwrap();
+        std::fs::write(dir.path().join("nested/src/deep.rs"), "").unwrap();
+        let signal = CancellationToken::new();
+        let sorted = |mut paths: Vec<std::path::PathBuf>| {
+            paths.sort();
+            paths
+        };
+
+        let by_name = local_glob("*.rs", dir.path(), None, &signal).await.unwrap();
+        assert_eq!(
+            sorted(by_name.entries.into_iter().map(|e| e.path).collect()),
+            vec![
+                dir.path().join("nested/src/deep.rs"),
+                dir.path().join("src/UPPER.RS"),
+                dir.path().join("src/top.rs"),
+            ]
+        );
+
+        let unanchored = local_glob("src/*.rs", dir.path(), None, &signal)
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted(unanchored.entries.into_iter().map(|e| e.path).collect()),
+            vec![
+                dir.path().join("nested/src/deep.rs"),
+                dir.path().join("src/UPPER.RS"),
+                dir.path().join("src/top.rs"),
+            ]
+        );
+
+        let anchored = local_glob("./src/*.rs", dir.path(), None, &signal)
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted(anchored.entries.into_iter().map(|e| e.path).collect()),
+            vec![
+                dir.path().join("src/UPPER.RS"),
+                dir.path().join("src/top.rs"),
+            ]
+        );
+
+        let upper = local_glob("*.RS", dir.path(), None, &signal).await.unwrap();
+        assert_eq!(
+            sorted(upper.entries.into_iter().map(|e| e.path).collect()),
+            vec![dir.path().join("src/UPPER.RS")]
+        );
     }
 }

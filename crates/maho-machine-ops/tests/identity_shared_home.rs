@@ -118,6 +118,14 @@ async fn check(home: &Path) {
         std::fs::hard_link(identity, worktree.join(format!("alias{index}.txt")))
             .expect("hard link");
     }
+    #[cfg(unix)]
+    for (name, target) in [
+        ("device-link.txt", omo.join("device-identity.json")),
+        ("pending-link.txt", omo.join("device-identity.pending")),
+        ("service-link", service.clone()),
+    ] {
+        std::os::unix::fs::symlink(&target, worktree.join(name)).expect("symlink");
+    }
     for path in [
         omo.join("settings.txt"),
         service.join("notes.txt"),

@@ -215,10 +215,23 @@ pub(crate) async fn local_grep_guarded_with_deadline(
         {
             Ok(handle) => handle,
             Err(error) if file == root => return Err(error),
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                return Err(error);
+            }
             // SAFETY-DIVERGENCE(packages/machine-ops/src/files/grep.ts): upstream fails the whole search on an
             // identity file or a hard link to one met by the walk; here it is skipped unread. Named as the root it
-            // is still refused above.
-            Err(_) => continue,
+            // is still refused above. Only a refused/unreadable entry is skipped; a filesystem that stopped
+            // answering or an aborted call still fails the search.
+            Err(error)
+                if error.code == OpErrorCode::PolicyDenied
+                    || error.code == OpErrorCode::NotFound
+                    || error.code == OpErrorCode::PermissionDenied =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         if file != root {
             let size = filesystem_answer_ms(handle.metadata(), &file, Some(signal), deadline_ms)
