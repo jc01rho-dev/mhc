@@ -48,8 +48,8 @@ futures.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "sync", "test-util", "time"] }
 
-# Mirrors the workspace lints with unsafe_code = "deny": the keychain pin dir probe asks the kernel
-# whether a pid is alive (keychain_helper/pin.rs), the `darwin` and `windows` modules of
+# Mirrors the workspace lints with unsafe_code = "deny": the keychain pin layout check asks the
+# kernel for this user's uid (keychain_helper/pin.rs), the `darwin` and `windows` modules of
 # recovery_clock.rs read the OS clock through FFI, and credential_lock_holder.rs reads a Windows
 # lock holder's image name in process instead of spawning `tasklist`, each behind a function-level
 # allow with SAFETY comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
