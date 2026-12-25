@@ -4000,6 +4000,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-builtin-loose",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "nix 0.28.0",
  "notify",
@@ -6775,6 +6776,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -6,3 +6,8 @@
 # panics keep their file:line frames.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zlib"]
+
+# A clean Windows has no VCRUNTIME140.dll, so the shipped executables carry the C runtime themselves.
+# A RUSTFLAGS environment variable replaces this list; tools/package-native.mjs checks the result.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

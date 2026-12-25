@@ -42,6 +42,8 @@ pub fn run_attach(
     tui_mode: Option<&str>,
     theme: Option<&str>,
 ) -> Result<(), String> {
+    // `--attach` draws before the gate in `main` is reached.
+    super::startup::require_console(maho_core::project_trust::AppMode::Interactive)?;
     let theme = super::startup_ui::resolve_startup_theme(
         theme,
         std::env::var("COLORFGBG").ok().as_deref(),
