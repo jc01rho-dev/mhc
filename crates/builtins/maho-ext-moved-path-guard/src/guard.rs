@@ -2,6 +2,7 @@
 //! was checked to the end and none has moved. There is no limit on the number of paths nor on the time all of
 //! them take (senpi#9549); one whose lookup fails or does not answer refuses the whole call.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use maho_ext_gpt_apply_patch::text::extract_patched_paths;
@@ -120,7 +121,13 @@ impl MovedPathGuard {
                 if strings.len() > MAX_ARGUMENT_STRINGS {
                     return None;
                 }
-                named(&strings.join("\n"), false).collect()
+                // SAFETY-DIVERGENCE(senpi moved-path-guard/index.ts): reads all strings as one text, where
+                // quotes in two of them pair up and hide what lies between; mhc also reads each on its own.
+                let mut seen = HashSet::new();
+                named(&strings.join("\n"), false)
+                    .chain(strings.iter().flat_map(|text| named(text, false)))
+                    .filter(|target| seen.insert(target.path.clone()))
+                    .collect()
             }
             Some(MovedPathToolClass::FilesystemPolicy | MovedPathToolClass::None) => Vec::new(),
         })

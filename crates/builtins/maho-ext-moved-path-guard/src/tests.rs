@@ -133,6 +133,15 @@ async fn every_tool_that_names_paths_is_judged() {
     assert_eq!(pathless, None);
 }
 
+#[tokio::test]
+async fn quotes_in_two_arguments_do_not_hide_a_path_between_them() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let input = json!({ "a": "it's ok", "b": ".t3/userdata/db", "c": "that's fine" });
+    let reason = guard.check_call("third_party", &input, &fixture.home).await;
+    assert!(reason.is_some());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn links_are_followed_before_and_across_a_dot_dot() {
