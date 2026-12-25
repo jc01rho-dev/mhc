@@ -240,6 +240,24 @@ async fn a_url_in_nested_quotes_does_not_hide_the_path_after_it() {
     }
 }
 
+#[tokio::test]
+async fn a_bare_cd_and_cd_options_are_followed() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let elsewhere = fixture.home.join("work");
+    for command in [
+        "cd && rm -rf .t3/userdata/db",
+        "cd -- ~/.t3 && cat userdata/db",
+        "cd -P ~/.t3 && cat userdata/db",
+        "cd -L -- ~/.t3; cat userdata/db",
+    ] {
+        let reason = guard
+            .check_call("bash", &json!({ "command": command }), &elsewhere)
+            .await;
+        assert!(reason.is_some(), "{command}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn own_standard_streams_are_not_looked_up() {

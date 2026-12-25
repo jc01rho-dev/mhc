@@ -290,12 +290,34 @@ fn segments(command: &str) -> Vec<String> {
 }
 
 /// The working directory a leading `cd`/`pushd` moves to, from `cwd`.
+// SAFETY-DIVERGENCE(senpi moved-path-guard/command-paths.ts): a `cd` with no folder or with an option before
+// it is not followed; mhc takes the home for a bare `cd` and skips `-L`, `-P` and `--`.
 fn cd_target(segment: &str, cwd: &Path, home: &str, windows: bool) -> Option<PathBuf> {
-    let (verb, target) = segment.trim().split_once(char::is_whitespace)?;
+    let segment = segment.trim();
+    let (verb, mut target) = segment
+        .split_once(char::is_whitespace)
+        .unwrap_or((segment, ""));
     if !["cd", "pushd", "Set-Location", "sl"].contains(&verb) {
         return None;
     }
-    let target = target.trim_start();
+    loop {
+        target = target.trim_start();
+        let (first, rest) = target
+            .split_once(char::is_whitespace)
+            .unwrap_or((target, ""));
+        if !["-L", "-P", "--"].contains(&first) {
+            break;
+        }
+        target = rest;
+        if first == "--" {
+            target = target.trim_start();
+            break;
+        }
+    }
+    if target.is_empty() {
+        // A bare `pushd` swaps the folder stack, which the text does not show.
+        return (verb != "pushd").then(|| PathBuf::from(home));
+    }
     let quoted = ['"', '\''].iter().any(|quote| {
         target
             .strip_prefix(*quote)
