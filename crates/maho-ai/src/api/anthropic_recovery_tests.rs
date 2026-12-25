@@ -340,6 +340,29 @@ fn recovery_stream_options(session_id: &str) -> StreamOptions {
     options
 }
 
+// The warm request asks under the betas the session's next turn sends, so it carries the binding control
+// until that session's gateway refuses it.
+#[test]
+fn warm_params_follow_the_sessions_binding_control() -> anyhow::Result<()> {
+    let model = recovery_gateway_model(true);
+    let context = recovery_poisoned_context(&model);
+    let session = "gateway-warm-binding";
+    let options = recovery_stream_options(session);
+    let binds = || {
+        build_anthropic_warm_prompt_cache_params(&model, &context, Some(&options))["betas"]
+            .as_array()
+            .is_some_and(|betas| betas.contains(&json!(RECOVERY_BINDING_BETA)))
+    };
+    assert!(binds());
+    crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
+        unsigned_thinking_fallback_key(&model, Some(session)),
+    )
+    .refuse_binding();
+    assert!(!binds());
+    crate::session_resources::cleanup_session_resources(Some(session))?;
+    Ok(())
+}
+
 // senpi#9299: the loop handles both repairs in one request, so a gateway that refuses the binding
 // control first and a replayed thinking block second does not strand the session.
 #[tokio::test]

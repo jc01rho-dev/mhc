@@ -4398,13 +4398,21 @@ pub fn build_anthropic_warm_prompt_cache_params(
     overridden.max_tokens = Some(0);
     overridden.extra.remove("thinkingEnabled");
     overridden.extra.remove("toolChoice");
+    let session_id = options.and_then(|options| options.session_id.as_deref());
+    // The betas follow the session's next turn: the binding control stays on until its gateway refuses it.
+    let thinking_recovery = crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
+        unsigned_thinking_fallback_key(model, session_id),
+    );
     let params = build_params(
         model,
         context,
         &overridden,
         unsigned_thinking_replay_value(Some(&get_anthropic_compat(model).unsigned_thinking_replay)),
-        BuildReplay::default(),
-        have_strict_tools_been_rejected(options.and_then(|options| options.session_id.as_deref())),
+        BuildReplay {
+            bind_replayed_thinking: thinking_recovery.binding_allowed(),
+            replayed_thinking_removed: false,
+        },
+        have_strict_tools_been_rejected(session_id),
     )
     .unwrap_or_default();
     let mut non_streaming = params;
