@@ -10768,10 +10768,11 @@ impl AgentSession {
     /// Starts the turn undrained input needs. A pending prompt start takes the queue itself when it runs, and so
     /// does a wake that claimed the session since `queued_input_is_undrained` answered.
     fn start_undrained_input(&self, mode: StreamingBehavior) {
-        if !self.state().prompt_start_pending
-            && self.state().active_wake_turn_claim.is_none()
-            && self.can_run_kept_queue()
-        {
+        // The inputs a compaction deferred stay with the session until that prompt's first response is checked.
+        if self.state().prompt_start_pending {
+            return;
+        }
+        if self.state().active_wake_turn_claim.is_none() && self.can_run_kept_queue() {
             self.session_logger.warn(
                 "queued_input_on_idle_session",
                 Some(&serde_json::Map::from_iter([(
