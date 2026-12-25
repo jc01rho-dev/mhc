@@ -180,7 +180,17 @@ struct RuntimeGitExec {
 /// fsmonitor daemon when a user's config enables it; the daemon then outlives git, holds the
 /// activity fd and keeps the repo busy (omo #10391). Command-line `-c` outranks every config file
 /// and reaches hooks too.
-const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
+///
+/// Memory files are read as they are on disk, so git must not write other bytes than it stored
+/// (`core.autocrlf`, `core.eol`).
+const MEMORY_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "core.eol=lf",
+];
 
 /// Creation mask of every git child (omo#15455 S22). git creates objects, refs, the index and
 /// checked-out files with the process umask, so a memory store would be readable by others under
@@ -190,8 +200,8 @@ const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 #[cfg(unix)]
 pub(crate) const OWNER_ONLY_UMASK: libc::mode_t = 0o077;
 
-fn with_no_fsmonitor(caller_argv: &[String]) -> Vec<String> {
-    NO_FSMONITOR
+fn with_memory_config(caller_argv: &[String]) -> Vec<String> {
+    MEMORY_GIT_CONFIG
         .iter()
         .map(|arg| (*arg).to_string())
         .chain(caller_argv.iter().cloned())
@@ -226,7 +236,7 @@ impl GitExec for RuntimeGitExec {
         caller_argv: &[String],
         options: &GitExecOptions,
     ) -> std::io::Result<GitExecResult> {
-        let argv = &with_no_fsmonitor(caller_argv);
+        let argv = &with_memory_config(caller_argv);
         let effective_options = GitExecOptions {
             env: with_no_optional_locks(&options.env, self.platform),
             ..options.clone()
@@ -257,7 +267,7 @@ impl GitExec for RuntimeGitExec {
         caller_argv: &[String],
         options: &GitExecOptions,
     ) -> std::io::Result<GitExecBytesResult> {
-        let argv = &with_no_fsmonitor(caller_argv);
+        let argv = &with_memory_config(caller_argv);
         let effective_options = GitExecOptions {
             env: with_no_optional_locks(&options.env, self.platform),
             ..options.clone()
@@ -493,6 +503,9 @@ fn spawn_and_capture(
     let mut cmd = Command::new(&resolved_exe);
     cmd.args(argv);
     cmd.current_dir(&options.cwd);
+    // The repository is the one `cwd` belongs to, not the one of a git hook that started us; an
+    // explicit `options.env` value set below still applies.
+    maho_support::clear_repository_env(&mut cmd);
 
     if !options.env.is_empty() {
         for (key, val) in &options.env {

@@ -94,6 +94,24 @@ fn disabled_env_skips_components_like_the_flag() {
 }
 
 #[test]
+fn a_reflection_child_keeps_its_write_confinement_with_omo_disabled() {
+    let logger = Arc::new(RecordingLogger::new());
+    let provisioning = maho_omo::ProvisioningOptions {
+        env: Some(Arc::new(|name: &str| {
+            (name == maho_omo::OMO_SENPI_DISABLED_ENV || name == "SENPI_MEMORY_REFLECTION")
+                .then(|| "1".to_owned())
+        })),
+        ..Default::default()
+    };
+    let extension =
+        OmoExtension::with_options(vec![], manual_runtime_options(logger), provisioning);
+    let mut api = new_api();
+    extension.register(&mut api);
+    assert!(extension.runtime().is_none());
+    assert_eq!(api.registered.filesystem_policies.len(), 1);
+}
+
+#[test]
 fn components_receive_one_runtime_and_see_earlier_captured_tools() {
     let shared = Arc::new(Mutex::new(Vec::new()));
     let first = shared.clone();

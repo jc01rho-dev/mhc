@@ -272,11 +272,10 @@ fn builder_input(
         ..Default::default()
     }
 }
+/// senpi#9381: an explicit user system prompt override (`--system-prompt` / SDK loader), including an
+/// empty one loaded from a zero-byte file, outranks every model preset.
 pub fn has_user_system_prompt(options: &BuildSystemPromptOptions) -> bool {
-    options
-        .custom_prompt
-        .as_deref()
-        .is_some_and(|prompt| !prompt.is_empty())
+    options.custom_prompt.is_some()
 }
 pub fn with_user_appends(prompt: String, options: &BuildSystemPromptOptions) -> String {
     match options

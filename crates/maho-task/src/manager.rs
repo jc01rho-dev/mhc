@@ -276,7 +276,9 @@ pub fn compose_prompt(context: Option<&str>, task: &str) -> String {
 }
 
 async fn git_status(cwd: &Path) -> Option<BTreeSet<String>> {
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    maho_support::clear_repository_env(command.as_std_mut());
+    let output = command
         .args(["status", "--porcelain", "--untracked-files=all"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

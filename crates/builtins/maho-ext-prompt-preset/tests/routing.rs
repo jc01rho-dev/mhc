@@ -104,9 +104,23 @@ fn dated_deepseek_snapshot_precedes_retired_alias() {
 }
 #[test]
 fn specific_claude_release_precedes_generic_family() {
+    for id in ["claude-opus-5-6", "claude-opus-5.6"] {
+        assert_eq!(
+            resolve_preset_name(model(id), P::Auto),
+            Some(P::ClaudeOpus56),
+            "{id}"
+        );
+    }
+    for id in ["claude-opus-5-5", "claude-opus-5.5"] {
+        assert_eq!(
+            resolve_preset_name(model(id), P::Auto),
+            Some(P::ClaudeOpus55),
+            "{id}"
+        );
+    }
     assert_eq!(
-        resolve_preset_name(model("claude-opus-5.5"), P::Auto),
-        Some(P::ClaudeOpus55)
+        resolve_preset_name(model("claude-opus-5"), P::Auto),
+        Some(P::ClaudeOpus5)
     );
     assert_eq!(
         resolve_preset_name(model("claude-mythos-5.1"), P::Auto),
@@ -230,6 +244,7 @@ fn upstream_prompt_preset_model_cases_resolve() {
         ("anthropic", "claude-fable-5", P::ClaudeFable5),
         ("anthropic", "claude-fable-5.1", P::ClaudeFable51),
         ("anthropic", "claude-fable-5-5", P::ClaudeFable55),
+        ("anthropic", "claude-opus-5.6", P::ClaudeOpus56),
         ("anthropic", "claude-opus-5.5", P::ClaudeOpus55),
         ("anthropic", "claude-opus-5", P::ClaudeOpus5),
         ("anthropic", "claude-sonnet-5.5", P::ClaudeSonnet55),

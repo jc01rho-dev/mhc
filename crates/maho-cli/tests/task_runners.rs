@@ -181,6 +181,21 @@ fn native_child_transcript_preserves_exact_locator_on_create_and_resume() {
 }
 
 #[test]
+fn native_child_settings_carry_project_trust_and_default_children_untrusted() {
+    use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
+    let retry = RetryFallbackSettings::default();
+    assert!(!maho_cli::cli::task_runners::native_child_settings(&retry).is_project_trusted());
+    assert!(
+        maho_cli::cli::task_runners::native_child_settings_with_project_trust(&retry, true)
+            .is_project_trusted()
+    );
+    assert!(
+        !maho_cli::cli::task_runners::native_child_settings_with_project_trust(&retry, false)
+            .is_project_trusted()
+    );
+}
+
+#[test]
 fn native_child_settings_forward_retry_policy_without_disk_settings() {
     use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
     let retry = RetryFallbackSettings {

@@ -140,3 +140,19 @@ changed files keep their label.
 Not ported: the `coding-agent-sessions` part of omo `2c19d723a3` (`scripts/vendor/surface/**`). The
 fork still ships the Python session finder; the TypeScript surface SDK that commit updates arrived with
 omo `1991b8c6a6`, which was never ported.
+
+## Sync to omo v5.1.188 (2026-12-24)
+
+`programming` and `debugging` follow `code-yeongyu/lazycodex` @ `465376e` (2026-12-23, "sync Codex marketplace
+v5.1.188"; MIT, full id `465376e25bd62a965d5b8a4fb0c11f011bbd53ba`). omo publishes these fixes there, so the text comes from the MIT copy and
+the fork's own files. Every changed file was compared with lazycodex@`465376e` and is byte-equal to it, except for
+the mhc adaptations below; changed files keep their manifest label.
+
+| Skill | Differences from lazycodex@`465376e` |
+| --- | --- |
+| debugging | `SKILL.md`, `scripts/dap.mjs` (formatting) and four references keep their mhc wording |
+| programming, kept | the references' `README.md` files, `scripts/*/new-project.ts` (no final newline) and the `typescript/unstable/*` imports of `scripts/typescript/check-no-excuse-rules.ts` |
+| programming, fixed by mhc | `scripts/go/check-no-excuse-rules.sh`: the upstream line count never ended on a block comment left open on its line; it is now a scanner that also reads strings. `scripts/typescript/check-no-excuse-rules.ts`: the line count reads comment markers in strings, templates and regular expressions as text. Go templates: the test-file exclusion pattern, the module in `local-prefixes`, one lint run in CI, `ErrorContext` where a context is in scope. `references/go/golangci-strict.md`: the configuration passes `golangci-lint config verify` (v2.16.0). Smaller fixes in `references/go/{bootstrap,bubbletea-v2}.md`, `references/rust-ub/{README,miri-sanitizers-loom}.md` and `references/typescript/{backend-hono,error-handling}.md` |
+
+`github` stays SUL-1.0: `references/git-flows.md` and `scripts/src/{merge-guard,merge,pulls-write}.ts` are byte-equal to
+omo `c51872786e` (v5.1.188).

@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+// allow: SIZE_OK single AST traversal owns all no-excuse rules.
 /**
  * Check TypeScript files for no-excuse violations.
  *
@@ -15,6 +16,7 @@
  *   no-explicit-any-return  - `(): any` return types (opt out: `// no-excuse-ok: any`)
  *   empty-catch             - `catch { }` or `catch (e) { }` with empty body
  *   catch-without-narrowing - catch block that uses error without instanceof narrowing
+ *   oversized-file          - more than 250 pure LOC without a SIZE_OK marker
  *
  * Usage:
  *   bun run scripts/check-no-excuse-rules.ts <file-or-dir>...
@@ -80,6 +82,7 @@ type RuleId =
   | "no-explicit-any-return"
   | "empty-catch"
   | "catch-without-narrowing"
+  | "oversized-file"
 
 type Violation = {
   readonly ruleId: RuleId
@@ -104,6 +107,65 @@ const IGNORED_DIRECTORIES = new Set([
 
 const OPT_OUT_RE = /\/\/\s*no-excuse-ok:\s*any/
 const CATCH_OK_RE = /\/\/\s*no-excuse-ok:\s*catch/
+const SIZE_OK_RE = /\/\/\s*allow:\s*SIZE_OK\b/
+const PURE_LOC_LIMIT = 250
+
+// What stands before a `/` that starts a regular expression; after anything else it divides.
+const REGEX_PREFIX_RE = /(?:^|[(,=:[!&|?{};+\-*%~^]|\b(?:return|typeof|case|of|in))$/
+
+type ScanState = "code" | "line" | "block" | "regex" | "class" | '"' | "'" | "`"
+
+/** Lines that hold code: comment markers inside strings, templates and regular expressions are text. */
+function pureLoc(source: string): number {
+  let state: ScanState = "code"
+  let hasCode = false
+  let count = 0
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i]
+    const next = source[i + 1]
+    if (char === "\n") {
+      if (hasCode) count++
+      hasCode = false
+      if (state !== "block" && state !== "`") state = "code"
+      continue
+    }
+    if (state === "block") {
+      if (char === "*" && next === "/") {
+        state = "code"
+        i++
+      }
+      continue
+    }
+    if (state === "line" || char.trim() === "") continue
+    if (state === "code" && char === "/" && (next === "/" || next === "*")) {
+      state = next === "/" ? "line" : "block"
+      i++
+      continue
+    }
+    hasCode = true
+    if (state === "code") {
+      if (char === '"' || char === "'" || char === "`") state = char
+      else if (char === "/" && REGEX_PREFIX_RE.test(source.slice(Math.max(0, i - 12), i).trimEnd())) state = "regex"
+    } else if (char === "\\") {
+      if (next !== "\n") i++
+    } else if (state === "class") {
+      if (char === "]") state = "regex"
+    } else if (state === "regex") {
+      if (char === "[") state = "class"
+      else if (char === "/") state = "code"
+    } else if (char === state) {
+      state = "code"
+    }
+  }
+  return hasCode ? count + 1 : count
+}
+
+function hasSizeMarker(source: string): boolean {
+  return source
+    .split(/\r?\n/)
+    .slice(0, 10)
+    .some((line) => SIZE_OK_RE.test(line))
+}
 
 function isIncludedFile(filePath: string): boolean {
   return INCLUDED_EXTENSIONS.has(path.extname(filePath).toLowerCase())
@@ -173,6 +235,16 @@ async function parseSourceFiles(filePaths: readonly string[]): Promise<ReadonlyM
 function analyzeFile(filePath: string, sourceFile: tsTypes.SourceFile): Violation[] {
   const source = fs.readFileSync(filePath, "utf-8")
   const violations: Violation[] = []
+
+  if (pureLoc(source) > PURE_LOC_LIMIT && !hasSizeMarker(source)) {
+    violations.push({
+      ruleId: "oversized-file",
+      filePath,
+      line: 1,
+      column: 1,
+      message: `file has more than ${PURE_LOC_LIMIT} pure LOC; split by responsibility or add a justified SIZE_OK marker`,
+    })
+  }
 
   function pos(node: tsTypes.Node): { line: number; column: number } {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))

@@ -13,7 +13,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use senpi_task::lifecycle::{HostSessionCloseError, HostSessionCloseRequest, HostTransport};
+use senpi_task::lifecycle::{
+    HostSessionCloseError, HostSessionCloseRequest, HostTransport, LiveSessionListing,
+};
 
 /// `liveness.ts` `LIST_TIMEOUT_MS`.
 const LIST_TIMEOUT_MS: u64 = 10_000;
@@ -154,11 +156,17 @@ impl HostTransport for CliHostTransport {
         socket: &str,
         agent_dir: Option<&Path>,
     ) -> Result<Vec<String>, String> {
+        Ok(self.live_session_listing(socket, agent_dir)?.paths)
+    }
+
+    fn live_session_listing(
+        &self,
+        socket: &str,
+        agent_dir: Option<&Path>,
+    ) -> Result<LiveSessionListing, String> {
         let socket = socket.to_owned();
         let agent_dir = agent_dir.map(ToOwned::to_owned);
-        self.block_on(async move {
-            live_session_paths_with_agent_dir(&socket, agent_dir.as_deref()).await
-        })?
+        self.block_on(async move { live_session_listing(&socket, agent_dir.as_deref()).await })?
     }
 
     fn live_session_paths(&self, socket: &str) -> Result<Vec<String>, String> {
@@ -282,34 +290,32 @@ async fn daemon_reachable(socket: &str) -> bool {
     maho_rpc::host_probe::probe_socket_reachable(socket, BUSY_CONNECT_TIMEOUT_MS).await
 }
 
-/// `liveness.liveSessionPaths`: asked on the wire with `include_workers` (a bare `list_sessions`
+/// `liveness.liveSessionListing`: asked on the wire with `include_workers` (a bare `list_sessions`
 /// drops task children, so every task child would read as gone
 /// and be claimed by the next reconciling session - #8932). An unanswered or malformed listing is an
 /// ERROR, never an empty list: "could not ask" must stay distinguishable from "holds nothing"
-/// (omo#9450).
-async fn live_session_paths_with_agent_dir(
+/// (omo#9450). The instance id is the one the daemon reported on the SAME connection (omo#17632), so
+/// no generation swap fits between "who answered" and "what it holds".
+async fn live_session_listing(
     socket: &str,
     agent_dir: Option<&Path>,
-) -> Result<Vec<String>, String> {
+) -> Result<LiveSessionListing, String> {
+    let request = serde_json::json!({ "type": "list_sessions", "include_workers": true });
     #[cfg(unix)]
-    let reply = maho_rpc::host_probe::ask_host_authenticated(
-        socket,
-        &serde_json::json!({ "type": "list_sessions", "include_workers": true }),
-        LIST_TIMEOUT_MS,
-        agent_dir,
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    .and_then(|reply| reply.get("data").cloned());
+    let (reply, instance_id) = {
+        let answered = ask_with_identity(socket, &request, agent_dir).await?;
+        match answered {
+            Some((reply, instance_id)) => (reply.get("data").cloned(), instance_id),
+            None => (None, None),
+        }
+    };
+    // The one-request-per-connection pipe path reads no identity, so no same-generation proof.
     #[cfg(not(unix))]
-    let reply = {
+    let (reply, instance_id) = {
         let _ = agent_dir;
-        maho_rpc::host_probe::request_on_socket(
-            socket,
-            &serde_json::json!({ "type": "list_sessions", "include_workers": true }),
-            LIST_TIMEOUT_MS,
-        )
-        .await
+        let reply =
+            maho_rpc::host_probe::request_on_socket(socket, &request, LIST_TIMEOUT_MS).await;
+        (reply, None)
     };
     let Some(reply) = reply else {
         return Err(format!("list_sessions failed on {socket}"));
@@ -319,14 +325,60 @@ async fn live_session_paths_with_agent_dir(
             "list_sessions on {socket} answered without a session list"
         ));
     };
-    Ok(sessions
-        .iter()
-        .filter_map(|row| {
-            row.get("sessionPath")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect())
+    Ok(LiveSessionListing {
+        paths: sessions
+            .iter()
+            .filter_map(|row| {
+                row.get("sessionPath")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect(),
+        instance_id,
+    })
+}
+
+/// One authenticated connection carrying the daemon's identity and one command; `None` when the host
+/// could not be reached or did not answer.
+#[cfg(unix)]
+async fn ask_with_identity(
+    socket: &str,
+    request: &serde_json::Value,
+    agent_dir: Option<&Path>,
+) -> Result<Option<(serde_json::Value, Option<String>)>, String> {
+    let connected = maho_rpc::host_probe::authenticated_host_socket(
+        socket,
+        request,
+        LIST_TIMEOUT_MS,
+        agent_dir,
+    )
+    .await;
+    let (mut connection, info) = match connected {
+        Ok(connected) => connected,
+        Err(error) => {
+            return match error.downcast::<maho_rpc::socket_auth::RpcIdentityError>() {
+                Ok(identity) => Err(identity.to_string()),
+                Err(_) => Ok(None),
+            };
+        }
+    };
+    let Ok(reply) = connection.request(request.clone()).await else {
+        return Ok(None);
+    };
+    if reply["success"] == false
+        && (reply["errorCode"] == "auth_required" || reply["error"] == "auth_required")
+    {
+        return Err(maho_rpc::socket_auth::auth_required_error(socket).to_string());
+    }
+    if reply["success"] != true {
+        return Ok(None);
+    }
+    let instance_id = (info["success"] == true)
+        .then(|| info["data"]["instanceId"].as_str())
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    Ok(Some((reply, instance_id)))
 }
 
 /// `close.closeHostSession`: attach to the recorded session path, abort whatever turn is in flight,

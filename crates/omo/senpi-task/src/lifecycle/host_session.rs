@@ -50,32 +50,58 @@ impl HostSessionLiveness {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSessionLivenessReport {
+    pub liveness: HostSessionLiveness,
+    pub serving_instance_id: Option<String>,
+}
+
+/// One `list_sessions` answer and who gave it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSessionListing {
+    pub paths: Vec<String>,
+    pub instance_id: Option<String>,
+}
+
 /// What the lifecycle needs to know about a daemon-hosted child (TS HostSessionProbe).
 pub trait HostSessionProbe: Send + Sync {
     fn daemon_alive(&self, host_session: &HostSessionIdentity) -> bool;
     /// True only for a session the daemon listed; a failed listing reads false.
     fn session_live(&self, host_session: &HostSessionIdentity) -> bool;
     fn session_liveness(&self, host_session: &HostSessionIdentity) -> HostSessionLiveness;
+    /// The liveness answer plus the instance id of the daemon that answered the listing on that
+    /// same connection (omo#17632).
+    fn session_liveness_with_host(
+        &self,
+        host_session: &HostSessionIdentity,
+    ) -> HostSessionLivenessReport {
+        HostSessionLivenessReport {
+            liveness: self.session_liveness(host_session),
+            serving_instance_id: None,
+        }
+    }
     /// Refresh one recorded endpoint, or all snapshots when starting a reconcile/TTL pass.
     fn refresh(&self, socket: Option<&str>);
 }
 
 /// The host-owned daemon transport the probe reads (TS HostSessionProbePorts). Assembly-owned:
 /// these are the `runners/rpc-host/liveness` entry points the host owner provides.
-pub type LiveSessionPaths = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+pub type LiveSessionListingPort =
+    Arc<dyn Fn(&str) -> Result<LiveSessionListing, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct HostSessionProbePorts {
     /// `probeHost` for a socket; a thrown/erroring call reads as unreachable.
     pub daemon_reachable: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// `list_sessions { include_workers: true }`; `Err` means the daemon answered but could not list.
-    pub live_session_paths: LiveSessionPaths,
+    pub live_session_listing: LiveSessionListingPort,
 }
 
 struct HostSnapshot {
     daemon_alive: bool,
     listed: bool,
     live_paths: HashSet<String>,
+    serving_instance_id: Option<String>,
 }
 
 /// ONE `probeHost` + ONE `list_sessions` per socket per pass - never per record. Every record in a
@@ -102,17 +128,19 @@ impl CachingHostSessionProbe {
             return Arc::clone(cached);
         }
         let daemon_alive = (self.ports.daemon_reachable)(socket);
-        let (listed, paths) = match (self.ports.live_session_paths)(socket) {
-            Ok(paths) => (true, paths),
-            Err(_) => (false, Vec::new()),
+        let (listed, listing) = match (self.ports.live_session_listing)(socket) {
+            Ok(listing) => (true, listing),
+            Err(_) => (false, LiveSessionListing::default()),
         };
         let taken = Arc::new(HostSnapshot {
             daemon_alive,
             listed,
-            live_paths: paths
+            live_paths: listing
+                .paths
                 .iter()
                 .map(|path| canonical_session_path(path))
                 .collect(),
+            serving_instance_id: listing.instance_id,
         });
         passes.insert(socket.to_string(), Arc::clone(&taken));
         taken
@@ -131,21 +159,32 @@ impl HostSessionProbe for CachingHostSessionProbe {
     }
 
     fn session_liveness(&self, host_session: &HostSessionIdentity) -> HostSessionLiveness {
+        self.session_liveness_with_host(host_session).liveness
+    }
+
+    fn session_liveness_with_host(
+        &self,
+        host_session: &HostSessionIdentity,
+    ) -> HostSessionLivenessReport {
+        // One snapshot answers both, so a concurrent refresh cannot pair two listings.
         let taken = self.snapshot(&host_session.socket);
-        if !taken.listed {
-            return if taken.daemon_alive {
+        let liveness = if !taken.listed {
+            if taken.daemon_alive {
                 HostSessionLiveness::Unknown
             } else {
                 HostSessionLiveness::Gone
-            };
-        }
-        if taken
+            }
+        } else if taken
             .live_paths
             .contains(&canonical_session_path(&host_session.session_path))
         {
             HostSessionLiveness::Live
         } else {
             HostSessionLiveness::Gone
+        };
+        HostSessionLivenessReport {
+            liveness,
+            serving_instance_id: taken.serving_instance_id.clone(),
         }
     }
 
