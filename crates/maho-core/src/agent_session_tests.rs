@@ -7724,10 +7724,17 @@ async fn a_failed_compaction_drops_the_branch_it_materialized() {
 
     assert!(!session.with_session_manager(|manager| manager.has_materialized_view()));
     let branch = session.with_session_manager(|manager| manager.current_branch());
-    assert_eq!(
-        branch.last().expect("entry")["message"]["content"],
-        large.as_str()
+    // The compaction's lifecycle edges append `session-lifecycle` records after the message.
+    let message = branch
+        .iter()
+        .rposition(|entry| entry["type"] == "message")
+        .expect("message entry");
+    assert!(
+        branch[message + 1..]
+            .iter()
+            .all(|entry| entry["type"] == "custom")
     );
+    assert_eq!(branch[message]["message"]["content"], large.as_str());
 }
 
 /// A host shedding memory takes back what a settled session holds (senpi#7966): the view a reader built
