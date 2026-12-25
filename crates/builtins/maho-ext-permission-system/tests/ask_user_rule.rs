@@ -8,7 +8,7 @@ use maho_ext_permission_system::{
     dispatch_policy::decide_dispatch_policy,
     events::PermissionEventEmitter,
     parsers::PermissionRequest,
-    service::{AskOptions, DecisionOptions, PermissionService},
+    service::{AskOptions, DecisionOptions, PermissionService, full_access_answers_asks},
     types::{
         Action, ActivePermissionPreset, PermissionPresetLayer, PermissionPresetName, Reply,
         ReplyInput, Request, Rule, Ruleset,
@@ -278,6 +278,45 @@ fn later_deny_beats_user_ask() {
         &DecisionOptions::default(),
     );
     assert_eq!(action, Action::Deny);
+}
+/// senpi#6825: full access answers a settings/CLI ask only when the person chose it and no preset is bound.
+#[test]
+fn full_access_answers_asks_requires_a_person_chosen_layer_and_no_preset_bound() {
+    let free = DecisionOptions::default();
+    for layer in [
+        PermissionPresetLayer::Cli,
+        PermissionPresetLayer::Global,
+        PermissionPresetLayer::Default,
+    ] {
+        assert!(
+            full_access_answers_asks(Some(PermissionPresetName::FullAccess), layer, &free),
+            "{layer:?}"
+        );
+    }
+    assert!(!full_access_answers_asks(
+        Some(PermissionPresetName::FullAccess),
+        PermissionPresetLayer::Project,
+        &free
+    ));
+    assert!(!full_access_answers_asks(
+        Some(PermissionPresetName::Workspace),
+        PermissionPresetLayer::Cli,
+        &free
+    ));
+    assert!(!full_access_answers_asks(
+        None,
+        PermissionPresetLayer::Default,
+        &free
+    ));
+    let bound = DecisionOptions {
+        preset_bound: true,
+        ..Default::default()
+    };
+    assert!(!full_access_answers_asks(
+        Some(PermissionPresetName::FullAccess),
+        PermissionPresetLayer::Cli,
+        &bound
+    ));
 }
 #[test]
 fn full_access_collapses_user_ask_only_when_user_chose_it() {

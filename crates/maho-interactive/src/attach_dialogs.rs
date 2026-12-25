@@ -142,6 +142,7 @@ fn question_request(request: &Value) -> QuestionRequest {
         questions,
         wait_for_answer: request["waitForAnswer"].as_bool().unwrap_or(false),
         timeout_ms: 0,
+        required: false,
     }
 }
 

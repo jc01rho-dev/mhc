@@ -8,10 +8,10 @@ use super::{
         EvalBackgroundCapacityError, result_after_detach, result_for_detached_state,
     },
     eval_kernel_reset_refused_error::EvalKernelResetRefusedError,
-    eval_request::eval_timeout_behavior,
+    eval_request::{EvalTurnHold, eval_turn_hold},
     eval_tool_options::{CreateEvalToolOptions, EvalCellInvocation},
     image::EvalOutputOptions,
-    types::{EvalKernelRunInput, TimeoutBehavior},
+    types::EvalKernelRunInput,
 };
 use maho_ai::utils::abort::{AbortController, AbortReason};
 use maho_ext_api::AgentToolResult;
@@ -28,8 +28,8 @@ pub async fn run_eval_cell(
         .signal
         .throw_if_aborted()
         .map_err(|reason| super::cell_execution::abort_error(reason).message)?;
-    let detaches =
-        eval_timeout_behavior(&invocation.input, &invocation.mode) == TimeoutBehavior::Detach;
+    let turn_hold = eval_turn_hold(&invocation.input, &invocation.mode);
+    let detaches = turn_hold != EvalTurnHold::Settle;
     let manager = options.cell_manager.clone();
     let cell = manager
         .lock()
@@ -79,7 +79,19 @@ pub async fn run_eval_cell(
         let cell_id = invocation.cell_id.clone();
         let foreground_ms = options.settings.foreground_window_seconds * 1000.0;
         let foreground_start = tokio::time::Instant::now();
-        execution.rearm_idle((options.settings.cell_timeout_seconds.min(options.settings.foreground_window_seconds)*1000.0) as u64,foreground_ms as u64,Arc::new(move |error| {
+        // The per-call `timeout` is the cell's run budget; how long an interactive call blocks the turn is the
+        // idle detach budget, capped at the foreground window — the window itself for `on_timeout: "error"`
+        // (senpi#9412) — so `timeout` never delays the detach.
+        let detach_after_ms = if turn_hold == EvalTurnHold::Window {
+            foreground_ms
+        } else {
+            options
+                .settings
+                .cell_timeout_seconds
+                .min(options.settings.foreground_window_seconds)
+                * 1000.0
+        };
+        execution.rearm_idle(detach_after_ms as u64,foreground_ms as u64,Arc::new(move |error| {
             let Some(execution)=weak.upgrade() else {return;};
             let mut locked=manager.lock().expect("cell manager lock");
             if locked.detach(&cell) {execution.detach();return;}

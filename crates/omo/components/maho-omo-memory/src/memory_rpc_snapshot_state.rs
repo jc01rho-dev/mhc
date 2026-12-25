@@ -222,32 +222,9 @@ fn read_previous_entry_at(repo: &GitMemoryRepo) -> Option<String> {
 /// Newest `merged` reflection completion; the only outcome that changed committed memory (pin
 /// `readLastConsolidationAt`).
 pub fn read_last_consolidation_at(context: &MemoryIdentityContext) -> Option<String> {
-    let entries = std::fs::read_dir(context.identity_paths.reflection.join("completions")).ok()?;
-    let mut newest: Option<(chrono::DateTime<chrono::FixedOffset>, String)> = None;
-    for entry in entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-    {
-        let Some(record) = std::fs::read(entry.path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        else {
-            continue;
-        };
-        if record.get("outcome").and_then(serde_json::Value::as_str) != Some("merged") {
-            continue;
-        }
-        let Some(finished_at) = record.get("finishedAt").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Ok(at) = chrono::DateTime::parse_from_rfc3339(finished_at) else {
-            continue;
-        };
-        if newest.as_ref().is_none_or(|(current, _)| at > *current) {
-            newest = Some((at, finished_at.to_owned()));
-        }
-    }
-    newest.map(|(_, finished_at)| finished_at)
+    crate::worker::health::last_merged_finished_at(
+        &context.identity_paths.reflection.join("completions"),
+    )
 }
 pub fn read_memory_rpc_health(context: &MemoryIdentityContext, now: i64) -> serde_json::Value {
     let health = crate::worker::health::read_reflection_health(

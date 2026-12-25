@@ -4,6 +4,7 @@ use super::context::{
 use super::spawn::describe_exit;
 use crate::manager::TerminalManager;
 use crate::output_format::format_terminal_tool_output;
+use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
 use maho_tools::definition::ToolCall;
@@ -70,7 +71,7 @@ pub async fn execute_bash_with_window(
         call,
         foreground_window,
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-        None,
+        &ShellPolicy::default(),
     )
     .await
 }
@@ -79,9 +80,9 @@ pub async fn execute_configured_bash(
     call: ToolCall<'_>,
     foreground_window: Option<&str>,
     settings: &crate::settings::ResolvedTerminalSettings,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
 ) -> Result<TerminalToolResult, String> {
-    execute_configured_bash_with_launch(manager, call, foreground_window, settings, shell, None)
+    execute_configured_bash_with_launch(manager, call, foreground_window, settings, policy, None)
         .await
 }
 /// bash.ts `sessionSpawnContext`: inherited session values a command must not see unless its own call's
@@ -174,13 +175,14 @@ fn spawn_detached_sweep(
 }
 /// `execute_configured_bash` with the tool child's launch (senpi#3566 todo 9): the command starts behind the
 /// execution barrier, the cwd and environment are the ones the server built for the call, and the session is
-/// registered under the shell's id prefix (`bash_c<generation>_N`) whatever shim process the PTY starts.
+/// registered under the id prefix of `ShellLaunch::shell` (`bash_c<generation>_N`, or `bwrap_c<generation>_N`
+/// when sandboxed on Linux) whatever shim process the PTY starts.
 pub async fn execute_configured_bash_with_launch(
     manager: Arc<Mutex<TerminalManager>>,
     call: ToolCall<'_>,
     foreground_window: Option<&str>,
     settings: &crate::settings::ResolvedTerminalSettings,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     launch: Option<&super::context::TerminalChildLaunch>,
 ) -> Result<TerminalToolResult, String> {
     let command = call
@@ -203,31 +205,29 @@ pub async fn execute_configured_bash_with_launch(
             .filter(|value| value.is_finite() && *value >= 1.0)
             .map_or(fallback, |value| value.trunc() as u16)
     };
-    let (options, stdin) = super::spawn::command_options(
-        command,
-        match launch {
-            Some(launch) => Some(launch.cwd.as_path()),
-            None => call.context.map(maho_tools::definition::ToolContext::cwd),
-        },
-        shell,
-    )
+    let super::spawn::ShellLaunch {
+        mut options,
+        shell: id_command,
+        stdin,
+    } = match launch {
+        // spawn.ts: `env: { ...ctx.getEnv(), ...envOverrides }`.
+        Some(launch) => super::spawn::command_options_with_env(
+            command,
+            Some(&launch.cwd),
+            policy,
+            launch.env.clone(),
+        ),
+        None => super::spawn::command_options(
+            command,
+            call.context.map(maho_tools::definition::ToolContext::cwd),
+            policy,
+        ),
+    }
     .map_err(|error| error.to_string())?;
-    let id_command = options.command.clone();
-    let mut options = options;
     // spawn.ts (senpi#7120): a command attested to a session, or launched behind the tool child's barrier, starts
     // gated: the PTY runs the go-line shim until the session-spawn record is written and the barrier admits the launch.
     let gated = launch.is_some() || (call.context.is_some() && super::spawn::attesting_platform());
     let go_line = gated.then(|| super::spawn::gate_options(&mut options));
-    if let Some(launch) = launch {
-        // spawn.ts: `env: { ...ctx.getEnv(), ...envOverrides }`.
-        options.env = launch
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-    }
-    // senpi#5635: both PTY launch paths filter host hand-off variables and unset them explicitly.
-    super::spawn::withhold_host_handoff_env(&mut options);
     let mut options = options.size(
         dimension("cols", settings.default_cols as u16),
         dimension("rows", settings.default_rows as u16),
@@ -856,7 +856,7 @@ mod tests {
             call(json!({"command": format!("touch '{}'", marker.display())})),
             None,
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-            None,
+            &ShellPolicy::default(),
             Some(&launch),
         )
         .await;
@@ -908,7 +908,7 @@ mod tests {
             call(json!({"command":"printf '%s|%s|%s|%s|%s|%s|%s' \"$NO_COLOR\" \"$TERM\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\"","timeout":10})),
             None,
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-            None,
+            &ShellPolicy::default(),
             Some(&launch),
         )
         .await
@@ -936,7 +936,7 @@ mod tests {
                 call(json!({"command":"set -u; printf '%s|%s' \"$PAGER\" \"$GIT_PAGER\"","timeout":10})),
                 None,
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-                None,
+                &ShellPolicy::default(),
                 Some(&launch),
             )
             .await
@@ -965,7 +965,7 @@ mod tests {
             call(json!({"command":"printf 'TERM=%s GIT_EDITOR=%s GIT_TERMINAL_PROMPT=%s PAGER=%s GIT_PAGER=%s' \"$TERM\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\" \"$PAGER\" \"$GIT_PAGER\"","run_in_background":true})),
             None,
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-            None,
+            &ShellPolicy::default(),
             Some(&launch),
         )
         .await
