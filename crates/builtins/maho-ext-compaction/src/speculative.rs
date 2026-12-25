@@ -22,6 +22,11 @@ pub struct SpeculativeCompactionSnapshot {
     pub system_prompt: Option<String>,
     pub tools: Vec<maho_ai::types::Tool>,
     pub origin: Option<String>,
+    /// The provider already refused a remote request of this compaction as too large: send no
+    /// pictures.
+    pub without_images: bool,
+    /// The turn's image settings; compaction requests honour them (senpi#9482).
+    pub image_settings: maho_ext_api::ImageSettings,
 }
 
 pub fn get_prompt_variant(reason: &str, preparation: &CompactionPreparation) -> PromptVariant {
@@ -114,6 +119,8 @@ pub fn create_speculative_compaction_snapshot(
         system_prompt: Some(context.get_system_prompt()),
         tools,
         origin: Some("speculative".into()),
+        without_images: false,
+        image_settings: context.get_image_settings()?,
     }))
 }
 
@@ -468,6 +475,7 @@ async fn run_extension_compaction_with_body(
     );
     let mut overflow_attempts = 0;
     let mut reasoning_retry_spent = false;
+    let mut without_images = snapshot.without_images;
     loop {
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
             return Ok(None);
@@ -483,6 +491,8 @@ async fn run_extension_compaction_with_body(
         .min(remaining);
         let retry_started = tokio::time::Instant::now();
         let retry_eligible = matches!(snapshot.origin.as_deref(), Some("blocking" | "core-route"));
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let on_images_sent = || sent.store(true, std::sync::atomic::Ordering::SeqCst);
         let response = maho_ai::utils::retry::retry_transient_call(
             || async {
                 let remaining = total_ms - started.elapsed().as_secs_f64() * 1000.;
@@ -505,6 +515,8 @@ async fn run_extension_compaction_with_body(
                         stream_runner,
                         cwd: cwd.clone(),
                         session_id: session_id.clone(),
+                        without_images,
+                        on_images_sent: Some(&on_images_sent),
                     },
                     on_progress,
                 )
@@ -543,6 +555,12 @@ async fn run_extension_compaction_with_body(
             return Ok(None);
         };
         if maho_ai::utils::overflow::is_context_overflow(&response, Some(snapshot.context_window)) {
+            // Pictures are most of the bytes: they go first, and the text stays whole
+            // (senpi#9482).
+            if !without_images && sent.load(std::sync::atomic::Ordering::SeqCst) {
+                without_images = true;
+                continue;
+            }
             overflow_attempts += 1;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
             let retry = overflow::allow_overflow_retry(overflow_attempts, elapsed_ms)

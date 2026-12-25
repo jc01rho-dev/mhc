@@ -161,7 +161,7 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
     },
     BuiltinCategoryDefinition {
         name: "unspecified-high",
-        config: config("anthropic/claude-opus-5-5", Some("medium")),
+        config: config("anthropic/claude-opus-5-6", Some("medium")),
         description: prompts::UNSPECIFIED_HIGH_DESCRIPTION,
         caller_guidance: Some(prompts::UNSPECIFIED_HIGH_CALLER_GUIDANCE),
         prompt_append: prompts::UNSPECIFIED_HIGH_PROMPT_APPEND,

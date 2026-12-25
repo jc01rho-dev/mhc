@@ -59,6 +59,50 @@ fn given_running_resident_child_when_continued_with_steer_then_steer_delivered_v
 }
 
 #[test]
+fn given_a_task_reattached_in_its_run_when_sent_with_the_launch_epoch_then_only_a_new_run_is_stale()
+{
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let fake = harness.in_process.wait_handle(&task.task_id);
+    let advance_epoch = |run_start_epoch: i64| {
+        harness
+            .store
+            .mutate(&task.task_id, |fresh| {
+                let mut next = fresh.clone();
+                next.notification.run_epoch = 1;
+                next.run_start_epoch = run_start_epoch;
+                next
+            })
+            .expect("the epoch advances");
+    };
+    let send_from_launch = |message: &str| {
+        harness
+            .manager
+            .send_to_task(&SendInput {
+                deliver_as: Some(DeliverAs::Steer),
+                expected_run_epoch: Some(0),
+                ..SendInput::new(&task.task_id, message)
+            })
+            .expect("send")
+    };
+
+    advance_epoch(0);
+    let same_run = send_from_launch("same run");
+    assert!(
+        matches!(same_run, SendOutcome::Steered { .. }),
+        "{same_run:?}"
+    );
+
+    advance_epoch(1);
+    let new_run = send_from_launch("new run");
+    assert!(
+        matches!(new_run, SendOutcome::Stale { run_epoch: 1, .. }),
+        "{new_run:?}"
+    );
+    assert_eq!(fake.steer_calls(), vec!["same run".to_string()]);
+}
+
+#[test]
 fn given_running_resident_child_when_continued_without_delivery_then_follow_up_is_default() {
     let harness = default_manager();
     let task = started(harness.manager.start(&base_spec()));

@@ -12,13 +12,12 @@
 //! Clearing the inherit flag on the originals changes nothing a spawn asks for: `Stdio::inherit()`
 //! duplicates the std handle as a fresh inheritable handle for exactly the child being spawned.
 //!
-//! The one OS call this needs lives in `omo_utils::runtime` (the workspace's process-runtime helper
-//! crate, whose lint table allows its Windows FFI); this crate forbids unsafe code and only calls
-//! the safe wrapper.
+//! The one OS call this needs lives in `maho_tool_child::std_handles` (a crate whose lint table allows
+//! its Windows FFI); this crate forbids unsafe code and only calls the safe wrapper.
 
 /// Clears the inherit flag on this process's std handles (a no-op off Windows, where `O_CLOEXEC`
 /// already gives this). Every handle is attempted; the first failure is returned.
-pub use omo_utils::runtime::keep_std_handles_private;
+pub use maho_tool_child::std_handles::make_std_handles_private as keep_std_handles_private;
 
 #[cfg(all(test, windows))]
 mod tests {

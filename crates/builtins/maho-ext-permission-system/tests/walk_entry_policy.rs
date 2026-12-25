@@ -161,6 +161,56 @@ fn a_relative_rule_matches_the_cwd_relative_spelling() {
     assert!(!excludes(&policy, &tree.root.join("plain.txt"), "ls"));
 }
 
+/// A direct call on the entry is refused whatever spelling the rule uses (senpi#4391), so the walk leaves it out too.
+#[test]
+fn a_rule_in_another_spelling_of_the_directory_reaches_the_walk() {
+    let tree = tree();
+    let mut spellings = vec!["./vault".to_owned(), "allowed/../vault".to_owned()];
+    if cfg!(windows) {
+        // The rule names no drive; the walk is on the drive of the session's folder.
+        let vault = tree.root.join("vault");
+        let bare: PathBuf = vault.components().skip(1).collect();
+        spellings.extend([text(&bare), text(&bare).replace('\\', "/")]);
+    }
+    for directory in spellings {
+        let rules = deny_directory(&["read", "list"], &directory);
+        let policy = create_walk_entry_policy(source(Some(service(rules)), &tree.root));
+        for tool in ["grep", "find", "glob", "ls"] {
+            for walked in ["vault", "vault/secret.txt", "vault/inner/genesis.json"] {
+                assert!(
+                    excludes(&policy, &tree.root.join(walked), tool),
+                    "{tool} {walked} beside a rule on {directory}"
+                );
+            }
+            assert!(
+                !excludes(&policy, &tree.root.join("plain.txt"), tool),
+                "{tool} beside a rule on {directory}"
+            );
+        }
+    }
+}
+
+/// The folder of a rule is looked up once per walk, so the next walk follows a link that was re-pointed in between.
+#[cfg(unix)]
+#[test]
+fn a_rule_written_through_a_link_reaches_the_walk_where_the_link_leads_now() {
+    use std::os::unix::fs::symlink;
+    let tree = tree();
+    let link = tree.root.join("link");
+    symlink("vault", &link).expect("link");
+    let rules = vec![deny("list", "link/*")];
+    let policy = create_walk_entry_policy(source(Some(service(rules)), &tree.root));
+    let walk = || {
+        assert!(prunes(&policy, &tree.root, "find"));
+        ["vault/secret.txt", "allowed/new.txt"]
+            .map(|walked| excludes(&policy, &tree.root.join(walked), "find"))
+    };
+    assert_eq!(walk(), [true, false]);
+    std::fs::remove_file(&link).expect("unlink");
+    symlink("allowed", &link).expect("relink");
+    assert_eq!(walk(), [false, true]);
+}
+
 #[test]
 fn a_deny_added_while_the_session_runs_holds_at_once() {
     let tree = tree();

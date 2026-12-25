@@ -1,11 +1,11 @@
 //! Port of omo-senpi `components/github-cli-reminder/index.ts` at omo
-//! `f266518aa656bc0cd2ba5bf1bcfa2a673f36d94e` (v5.1.101): appends one short reminder to the result
-//! of a bash or eval call that ran the `gh` CLI, at most once per agent run, and only when the
-//! session's skill listing holds `github` (omo #16602).
+//! `c51872786ef640cf78891a02993d959c366bd72d` (v5.1.188): appends a reminder to the result of a
+//! bash, powershell or eval call that ran the `gh` CLI, naming the github SDK operation and the
+//! SKILL.md-relative import line that replaces it. It fires on every gh call with a typed
+//! equivalent and only when the session's skill listing holds `github` at an absolute path.
 
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 
 use fancy_regex::Regex;
 use maho_ext_api::{
@@ -15,13 +15,15 @@ use maho_ext_api::{
 use maho_omo_config_resolution::load_senpi_omo_config;
 use omo_config_core::{LoadOmoConfigOptions, OmoConfigEnv};
 
-pub use crate::detect::{line_runs_gh, tool_call_runs_gh};
+use crate::detect::{GENERAL_GUIDANCE, github_sdk_guidance_data};
 
-pub const GITHUB_CLI_REMINDER: &str = "<system-reminder>\n**USE THE BUILT-IN `github` SKILL, NOT THE `gh` CLI.** Load skill `github` and call its SDK. **IF THE SKILL LACKS SOMETHING OR BREAKS, REPORT IT TO OMO NOW** (issue on code-yeongyu/oh-my-openagent).\n</system-reminder>";
+pub use crate::detect::{line_runs_gh, tool_call_runs_gh};
 
 /// The config key this component reads; upstream `isGithubCliReminderEnabled` reads
 /// `config.github_cli_reminder?.enabled` and defaults to `true`.
 pub const GITHUB_CLI_REMINDER_CONFIG_KEY: &str = "github_cli_reminder";
+
+const CELL_CALL_PREFIX: &str = "codemode-";
 
 static GH_WORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^\w.-])gh(?:\.exe)?(?![\w.-])").expect("valid gh word regex")
@@ -92,17 +94,32 @@ impl GithubCliReminderComponent {
     }
 }
 
-/// Upstream `sessionListsGithubSkill` (#16602): whether the session's skill listing holds `github`.
-///
-/// The listing is the one the prompt index, `/skill` and the `skill` tool read: skills only, minus
-/// `disabled_skills`, minus anything an allow-list or grant withholds and minus a skill no bundled
-/// root produced. A session without `github` in it is never pointed at a skill it cannot load; a
-/// host whose listing is empty (no `getCommands` upstream) reads as not listing it.
-fn session_lists_github_skill(ctx: &maho_ext_api::ExtensionContext) -> bool {
+/// Upstream `sessionListsGithubSkill`: whether the session's skill listing holds `github` with an
+/// absolute SKILL.md path. The listing is the one the prompt index, `/skill` and the `skill` tool
+/// read: skills only, minus `disabled_skills`, minus anything an allow-list or grant withholds and
+/// minus a skill no bundled root produced.
+fn github_skill_path(ctx: &maho_ext_api::ExtensionContext) -> Option<String> {
     ctx.get_system_prompt_options()
         .skills
         .iter()
-        .any(|skill| skill.name == "github")
+        .find(|skill| skill.name == "github")
+        .map(|skill| skill.source_info.path.clone())
+        .filter(|path| is_absolute_skill_path(path))
+}
+
+/// Absolute on POSIX (`/`), on a Windows drive (`C:\`, `C:/`) or on a UNC share (`\\host`), read
+/// from the text so every host knows every form. Upstream accepts `/` only, which leaves Windows
+/// without any reminder.
+fn is_absolute_skill_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Upstream `runsInsideCell`: a tool call spawned by an eval cell is covered by the cell's own
+/// result, so the inner tool result gets no reminder of its own.
+fn runs_inside_cell(tool_call_id: &str) -> bool {
+    tool_call_id.starts_with(CELL_CALL_PREFIX)
 }
 
 /// Upstream `asShellToolResult`: a `tool_result` of a checked tool whose command or code carries a
@@ -114,6 +131,9 @@ fn as_shell_tool_result(event: &maho_ext_api::ToolResultEvent) -> Option<(&str, 
         return None;
     }
     if !event.input.is_object() {
+        return None;
+    }
+    if runs_inside_cell(&event.tool_call_id) {
         return None;
     }
     let text = event
@@ -139,6 +159,40 @@ fn session_key(ctx: &maho_ext_api::ExtensionContext) -> String {
     }
 }
 
+/// Upstream `buildReminder`: the import line points at `scripts/sdk.ts` beside the skill's own
+/// SKILL.md, and a group with only general guidance gets no replacement line.
+fn build_reminder(skill_path: &str, command: &str, replacements: &[String]) -> String {
+    let after_skill_md = skill_path.strip_suffix("SKILL.md").unwrap_or(skill_path);
+    let skill_dir = after_skill_md
+        .strip_suffix('/')
+        .or_else(|| after_skill_md.strip_suffix('\\'))
+        .unwrap_or(after_skill_md);
+    // A JSON string is a JS string literal, so backslashes and quotes in the path survive.
+    let specifier = JsonValue::String(format!("{skill_dir}/scripts/sdk.ts")).to_string();
+    let import_line = format!("const {{ client, surface }} = await import({specifier})");
+    let replacement = if replacements.first().map(String::as_str) == Some(GENERAL_GUIDANCE) {
+        None
+    } else {
+        Some(replacements.join("; "))
+    };
+    let mut lines = vec![
+        "<system-reminder>".to_owned(),
+        format!(
+            "**STOP. SWITCH TO THE `github` SKILL SDK RIGHT NOW. RUNNING `gh {command}` WAS A SERIOUS VIOLATION.**"
+        ),
+    ];
+    if let Some(replacement) = replacement {
+        lines.push(format!("**REPLACE IT WITH:** `{replacement}`"));
+    }
+    lines.push(format!("**IMPORT:** `{import_line}` in a js eval cell."));
+    lines.push(
+        "**IF THE SDK LACKS SOMETHING OR BREAKS, REPORT IT TO OMO NOW** (issue on code-yeongyu/oh-my-openagent)."
+            .to_owned(),
+    );
+    lines.push("</system-reminder>".to_owned());
+    lines.join("\n")
+}
+
 impl Extension for GithubCliReminderComponent {
     fn register(&self, api: &mut ExtensionApi) {
         let env = self.options.env.clone();
@@ -146,68 +200,42 @@ impl Extension for GithubCliReminderComponent {
             self.options.load_enabled.clone().unwrap_or_else(move || {
                 Arc::new(move |cwd: &Path| default_load_enabled(cwd, env.as_ref()))
             });
-        let reminded: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-
-        for kind in [EventKind::AgentStart, EventKind::SessionShutdown] {
-            let reminded = Arc::clone(&reminded);
-            api.on(
-                kind,
-                Arc::new(move |_, ctx| {
-                    let reminded = Arc::clone(&reminded);
-                    Box::pin(async move {
-                        reminded
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&session_key(ctx));
-                        Ok(EventResult::None)
-                    })
-                }),
-            );
-        }
 
         api.on(
             EventKind::ToolResult,
             Arc::new(move |event, ctx| {
                 let load_enabled = Arc::clone(&load_enabled);
-                let reminded = Arc::clone(&reminded);
                 Box::pin(async move {
                     let ExtensionEvent::ToolResult(event) = event else {
                         return Ok(EventResult::None);
                     };
-                    let key = session_key(ctx);
-                    if reminded
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .contains(&key)
-                    {
-                        return Ok(EventResult::None);
-                    }
                     let Some((tool_name, input)) = as_shell_tool_result(event) else {
                         return Ok(EventResult::None);
                     };
-                    if !tool_call_runs_gh(tool_name, input) {
+                    // Parse first: a call with nothing to say never reads the settings from disk.
+                    let Some(data) = github_sdk_guidance_data(tool_name, input) else {
                         return Ok(EventResult::None);
-                    }
-                    if !session_lists_github_skill(ctx) {
+                    };
+                    let Some(skill_path) = github_skill_path(ctx) else {
                         return Ok(EventResult::None);
-                    }
+                    };
                     if !load_enabled(&ctx.cwd) {
                         return Ok(EventResult::None);
                     }
-                    reminded
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(key.clone());
                     if let Some(logger) = ctx.logger.as_ref() {
                         let details = JsonValue::Object(
-                            [("sessionId".to_owned(), JsonValue::String(key))]
+                            [("sessionId".to_owned(), JsonValue::String(session_key(ctx)))]
                                 .into_iter()
                                 .collect(),
                         );
                         logger.info("omo-senpi github-cli-reminder injected", Some(&details));
                     }
                     let mut content = event.content.clone();
-                    content.push(ToolContent::text(GITHUB_CLI_REMINDER));
+                    content.push(ToolContent::text(build_reminder(
+                        &skill_path,
+                        &data.command,
+                        &data.replacements,
+                    )));
                     Ok(EventResult::ToolResult(ToolResultEventResult {
                         content: Some(content),
                         ..Default::default()
