@@ -2,6 +2,7 @@ use crate::{
     manager::TerminalManager,
     monitor_registry::{CommandMonitor, MonitorFireWindow, MonitorSnapshotEntry},
     restore::RestoreOutcome,
+    settings::ShellPolicy,
     terminal_manifest_model::{ManifestMonitor, MonitorRuntimeKind},
 };
 use std::path::Path;
@@ -18,7 +19,7 @@ pub fn restore_command(
     restore_configured_command(
         monitor,
         manager,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         &mut register,
     )
@@ -26,7 +27,7 @@ pub fn restore_command(
 pub fn restore_configured_command(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     register: impl FnMut(
         &str,
@@ -37,7 +38,7 @@ pub fn restore_configured_command(
     restore_configured_command_in(
         monitor,
         manager,
-        shell,
+        policy,
         settings,
         &RestoreEnvironment::default(),
         register,
@@ -87,7 +88,7 @@ pub fn restore_environment(
 pub fn restore_configured_command_in(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     context: &RestoreEnvironment,
     mut register: impl FnMut(
@@ -121,15 +122,23 @@ pub fn restore_configured_command_in(
     else {
         return RestoreOutcome::Lost;
     };
-    let Ok((options, stdin)) =
-        crate::tools::spawn::command_options(command, Some(Path::new(cwd)), shell)
-    else {
-        return RestoreOutcome::Lost;
+    let launch = match crate::tools::spawn::command_options(command, Some(Path::new(cwd)), policy) {
+        Ok(launch) => launch,
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!(
+                "terminal: monitor {} was not restored: {error}",
+                monitor.monitor_id
+            ));
+            return RestoreOutcome::Lost;
+        }
     };
+    let stdin = launch.stdin;
     let Ok(env) = restore_environment(monitor, context) else {
         return RestoreOutcome::Lost;
     };
-    let mut options = options.size(settings.default_cols as u16, settings.default_rows as u16);
+    let mut options = launch
+        .options
+        .size(settings.default_cols as u16, settings.default_rows as u16);
     for (key, value) in env {
         options = options.env(key, value);
     }
@@ -141,7 +150,7 @@ pub fn restore_configured_command_in(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
-    let Ok(id) = manager.create(command, options) else {
+    let Ok(id) = manager.create_with_id_command(command, &launch.shell, options) else {
         return RestoreOutcome::Lost;
     };
     if let Some(stdin) = &stdin
@@ -230,13 +239,16 @@ mod tests {
         let default_shell = maho_tools::shell::get_shell_config(None)
             .ok()
             .map(|s| s.shell);
-        let shell = if cfg!(windows) {
-            default_shell.as_deref()
-        } else {
-            Some("/bin/bash")
+        let policy = ShellPolicy {
+            shell_path: if cfg!(windows) {
+                default_shell
+            } else {
+                Some("/bin/bash".to_owned())
+            },
+            ..Default::default()
         };
         assert_eq!(
-            restore_configured_command(&saved, &mut manager, shell, &settings, |_, _, _| Ok(())),
+            restore_configured_command(&saved, &mut manager, &policy, &settings, |_, _, _| Ok(())),
             RestoreOutcome::Muted
         );
         await_shell_marker(&mut manager, "33 91\r\nshell:bash\r\n").await;
@@ -292,7 +304,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &context,
                 |_, _, _| Ok(())
@@ -357,7 +369,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &context,
                 |_, _, record| {
@@ -378,7 +390,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &RestoreEnvironment::default(),
                 |_, _, _| panic!("an ephemeral watch without time left registered")
