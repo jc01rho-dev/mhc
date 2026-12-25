@@ -96,19 +96,13 @@ export const KNOWN_AGENTS = [
 
 export const KNOWN_CATEGORIES = [
   "architect",
-  "artistry",
   "deep",
-  "deep-high",
-  "deep-low",
-  "git",
   "memory-reflect",
   "quick",
   "reverse-engineering",
-  "ultrabrain",
   "unspecified-high",
   "unspecified-low",
   "visual-engineering",
-  "writing",
 ];
 
 const SKILL_NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;

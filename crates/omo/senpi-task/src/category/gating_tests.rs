@@ -289,7 +289,7 @@ fn copilots_dotted_haiku_id_keeps_quick_alive() {
 }
 
 #[test]
-fn unspecified_high_without_its_claude_models_never_borrows_another_family() {
+fn unspecified_high_stays_unavailable_on_models_outside_its_chain() {
     for models in [
         models_of(&[
             ("chatgpt-subscription", "gpt-6-sol"),
@@ -308,12 +308,16 @@ fn unspecified_high_without_its_claude_models_never_borrows_another_family() {
 
 #[test]
 fn unspecified_high_resolves_on_copilots_dotted_opus_5_5() {
-    let result = resolve(
+    let resolved = expect_resolved(resolve(
         "unspecified-high",
         json!({}),
         &models_of(&[("github-copilot", "claude-opus-5.5")]),
+    ));
+    assert_eq!(
+        spec_triple(&resolved),
+        ("github-copilot", "claude-opus-5.5", Some("medium"))
     );
-    assert_eq!(result.kind(), "resolved");
+    assert!(contains(&resolved.available_categories, "unspecified-high"));
 }
 
 #[test]

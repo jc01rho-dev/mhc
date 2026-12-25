@@ -749,6 +749,18 @@ fn retired_librarian_override_cannot_register_an_agent_or_override_explore() {
     );
 }
 
+#[test]
+fn retired_librarian_override_in_any_case_cannot_register_an_agent() {
+    let source = json!({ "agents": {
+        "Librarian": { "model": "legacy/model", "tools": { "bash": true } },
+        " LIBRARIAN ": { "model": "legacy/spaced" },
+        "researcher": { "prompt": "Check the docs." },
+    } });
+    let agents = map_omo_config_agents(&source);
+    let names: Vec<&str> = agents.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, vec!["researcher"]);
+}
+
 // ---- agents/agent-model-effort.test.ts ----
 
 fn first_candidate(agents: &[(String, AgentDefinition)]) -> AgentModelCandidate {
