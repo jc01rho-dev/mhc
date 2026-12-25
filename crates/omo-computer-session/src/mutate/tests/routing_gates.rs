@@ -77,11 +77,12 @@ fn next_call(refused: &Refused) -> Option<String> {
 fn a_stopped_session_refuses_hover_before_its_route_does() {
     let run = Run::new();
     let mut session = armed(&run, Box::new(passthrough(&run, &scenario())));
+    // A posted stop latches `api`: only the physical listener latches `hotkey`.
     session
         .guard
-        .stop(Some("hotkey"), &mut omo_computer_safety::NoHolds);
+        .stop(Some("api"), &mut omo_computer_safety::NoHolds);
     let refused = hover(&mut session);
-    assert_eq!(wire(&refused), ("Suspended", Some("hotkey")));
+    assert_eq!(wire(&refused), ("Suspended", Some("api")));
     assert_eq!(next_call(&refused), None);
     assert!(run.sink.is_empty(), "{:?}", run.sink.lines());
     let lines = run.audit_lines();
