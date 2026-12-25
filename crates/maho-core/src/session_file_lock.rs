@@ -283,6 +283,47 @@ fn reclaim_stale_lock(path: &Path) -> std::io::Result<bool> {
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+/// Removes what contenders killed between creating and unlinking their temp files left beside the lock
+/// (senpi#9306): `.<lock>.<id>.tmp` publish files and the `<lock>.<pid>.<id>.tmp` / `.broken` files of a
+/// reclaim. A live contender's file stays: its record names a running process, or, while it is still being
+/// written, it is younger than the stale window. Failures are ignored; a later acquisition sweeps again.
+fn sweep_orphan_lock_temps(lock_path: &Path) {
+    let (Some(parent), Some(name)) = (
+        lock_path.parent(),
+        lock_path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let published = format!(".{name}.");
+    let reclaimed = format!("{name}.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let is_temp = (file_name.starts_with(&published) && file_name.ends_with(".tmp"))
+            || (file_name.starts_with(&reclaimed)
+                && (file_name.ends_with(".tmp") || file_name.ends_with(".broken")));
+        if !is_temp {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let orphaned = match parse_lock_owner(&raw) {
+            Some(owner) => owner_gone(&owner),
+            None => is_stale(&path),
+        };
+        if orphaned {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Acquires the non-blocking canonical transcript lock `<realpath>.write.lock`
 /// (senpi `lockTranscript`).
 pub fn lock_transcript(path: &str) -> std::io::Result<TranscriptLock> {
@@ -294,13 +335,10 @@ pub fn lock_transcript(path: &str) -> std::io::Result<TranscriptLock> {
         std::fs::create_dir_all(parent)?;
     }
     let owner = lock_owner_record();
-    if publish_lock_file(&lock_path, &owner)? {
-        return Ok(TranscriptLock {
-            path: lock_path,
-            owner,
-        });
-    }
-    if reclaim_stale_lock(&lock_path)? && publish_lock_file(&lock_path, &owner)? {
+    if publish_lock_file(&lock_path, &owner)?
+        || (reclaim_stale_lock(&lock_path)? && publish_lock_file(&lock_path, &owner)?)
+    {
+        sweep_orphan_lock_temps(&lock_path);
         return Ok(TranscriptLock {
             path: lock_path,
             owner,
@@ -385,6 +423,46 @@ mod tests {
             std::fs::read_to_string(&lock_path).expect("replacement survives"),
             replacement
         );
+    }
+
+    /// senpi#9306: the next holder removes a dead or abandoned contender's temp files and keeps a live one's.
+    #[test]
+    fn lock_transcript_sweeps_orphan_temps_and_keeps_live_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("s.jsonl");
+        std::fs::write(&file, "{}\n").expect("write");
+        let path = file.to_string_lossy().into_owned();
+        let lock_path = write_lock_path(&canonical_target(&path).expect("canonical"));
+        let name = lock_path.file_name().expect("name").to_string_lossy();
+        let sibling = |file_name: String| lock_path.with_file_name(file_name);
+        let (_, start) = crate::schedule::runner_lease::native_identity().expect("identity");
+        let record = |started: u64| {
+            serde_json::json!({"token":"t","pid":std::process::id(),"processStartedAtMs":started})
+                .to_string()
+        };
+        let dead_publish = sibling(format!(".{name}.0a1b.tmp"));
+        let dead_reclaim = sibling(format!("{name}.7.0a1b.broken"));
+        let abandoned = sibling(format!("{name}.7.2c3d.tmp"));
+        let live = sibling(format!(".{name}.4e5f.tmp"));
+        let being_written = sibling(format!(".{name}.6a7b.tmp"));
+        let unrelated = sibling("other.jsonl.write.lock.7.0a1b.tmp".to_owned());
+        std::fs::write(&dead_publish, record(1)).expect("dead publish temp");
+        std::fs::write(&dead_reclaim, record(1)).expect("dead reclaim aside");
+        std::fs::write(&abandoned, "").expect("empty temp");
+        filetime::set_file_mtime(&abandoned, filetime::FileTime::from_unix_time(0, 0))
+            .expect("age temp");
+        std::fs::write(&live, record(start)).expect("live temp");
+        std::fs::write(&being_written, "").expect("fresh temp");
+        std::fs::write(&unrelated, record(1)).expect("another lock's temp");
+
+        drop(lock_transcript(&path).expect("lock"));
+
+        for removed in [&dead_publish, &dead_reclaim, &abandoned] {
+            assert!(!removed.exists(), "{}", removed.display());
+        }
+        for kept in [&live, &being_written, &unrelated] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
     }
 
     #[cfg(unix)]

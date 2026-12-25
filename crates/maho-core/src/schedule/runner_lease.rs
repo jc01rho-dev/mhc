@@ -554,15 +554,21 @@ pub(crate) fn break_stale_lock(path: &Path, inspected: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    let moved = fs::read_to_string(&aside)?;
-    if moved != inspected {
-        match publish_exclusive(path, &moved) {
-            Ok(()) => {}
-            Err(ScheduleError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    unlink_if_present(&aside)
+    let restored = match fs::read_to_string(&aside) {
+        Ok(moved) if moved != inspected => match publish_exclusive(path, &moved) {
+            Err(ScheduleError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(())
+            }
+            result => result,
+        },
+        Ok(_) => Ok(()),
+        // Only a dead owner's aside is swept as an orphan (senpi#9306), so there is nothing to put back.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    // The aside goes on every path, a failed restore included (senpi#9306).
+    unlink_if_present(&aside)?;
+    restored
 }
 pub fn write_runner_lease(
     dir: &Path,
