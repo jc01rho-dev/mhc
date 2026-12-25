@@ -1623,6 +1623,19 @@ impl SettingsManager {
         self.settings.get(key).and_then(Value::as_bool)
     }
 
+    /// senpi `getTipsEnabled`: startup and working tips are on unless `tips` is explicitly false.
+    pub fn get_tips_enabled(&self) -> bool {
+        self.get_bool("tips").unwrap_or(true)
+    }
+
+    /// senpi `setTipsEnabled`: persist the global `tips` flag without touching `tipsHistory`.
+    pub fn set_tips_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.set(
+            SettingsScope::Global,
+            &Settings::from_iter([("tips".to_owned(), Value::Bool(enabled))]),
+        )
+    }
+
     /// senpi `getDisabledBuiltinExtensions`: builtin extension ids to skip loading.
     pub fn get_disabled_builtin_extensions(&self) -> Vec<String> {
         string_list(self.settings.get("disabledBuiltinExtensions")).unwrap_or_default()
@@ -3967,6 +3980,44 @@ mod tests {
         removal.insert("keep".to_owned(), Value::Null);
         manager.set(SettingsScope::Global, &removal).expect("set");
         assert_eq!(manager.get_string("keep"), None);
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn tips_enabled_defaults_true_and_persists_without_resetting_tips_history() {
+        reset_self_write_tracker_for_tests();
+        let mut defaults =
+            SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), false);
+        assert!(defaults.get_tips_enabled());
+        defaults.set_tips_enabled(false).expect("disable tips");
+        assert!(!defaults.get_tips_enabled());
+        defaults.set_tips_enabled(true).expect("enable tips");
+        assert!(defaults.get_tips_enabled());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        std::fs::write(format!("{agent}/settings.json"), "{}\n").expect("settings");
+        std::fs::write(
+            format!("{agent}/state.json"),
+            r#"{"tipsHistory":{"welcome-tip":1700000000000}}"#,
+        )
+        .expect("state");
+
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        assert!(manager.get_tips_enabled());
+        for enabled in [false, true] {
+            manager.set_tips_enabled(enabled).expect("set tips");
+            assert_eq!(manager.get_tips_enabled(), enabled);
+            let reopened = SettingsManager::create(&agent, &agent, &agent, true);
+            assert_eq!(reopened.get_tips_enabled(), enabled);
+            assert_eq!(
+                reopened.get_value("tipsHistory"),
+                Some(&json!({"welcome-tip": 1_700_000_000_000u64})),
+                "the tips visibility write does not reset tipsHistory"
+            );
+        }
         reset_self_write_tracker_for_tests();
     }
 

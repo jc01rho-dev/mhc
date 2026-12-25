@@ -326,6 +326,7 @@ pub struct SettingsConfig {
     pub output_pad: u8,
     pub autocomplete_max_visible: usize,
     pub quiet_startup: QuietStartup,
+    pub tips_enabled: bool,
     pub fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines,
     pub default_project_trust: DefaultProjectTrust,
     pub clear_on_shrink: bool,
@@ -371,6 +372,7 @@ impl Default for SettingsConfig {
             output_pad: 1,
             autocomplete_max_visible: 10,
             quiet_startup: QuietStartup::Off,
+            tips_enabled: true,
             fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines::Auto,
             default_project_trust: DefaultProjectTrust::Ask,
             clear_on_shrink: true,
@@ -416,6 +418,7 @@ pub struct SettingsCallbacks {
     pub on_output_pad_change: Option<Box<dyn FnMut(u8)>>,
     pub on_autocomplete_max_visible_change: Option<Box<dyn FnMut(usize)>>,
     pub on_quiet_startup_change: Option<Box<dyn FnMut(QuietStartup)>>,
+    pub on_tips_enabled_change: Option<Box<dyn FnMut(bool)>>,
     pub on_default_project_trust_change: Option<Box<dyn FnMut(DefaultProjectTrust)>>,
     pub on_clear_on_shrink_change: Option<Box<dyn FnMut(bool)>>,
     pub on_show_terminal_progress_change: Option<Box<dyn FnMut(bool)>>,
@@ -1182,6 +1185,14 @@ impl SettingsSelectorComponent {
                 submenu: None,
             },
             SettingItem {
+                id: "tips".to_owned(),
+                label: "Show tips".to_owned(),
+                description: Some("Show tips at startup and while the agent works".to_owned()),
+                current_value: config.tips_enabled.to_string(),
+                values: Some(vec!["true".to_owned(), "false".to_owned()]),
+                submenu: None,
+            },
+            SettingItem {
                 id: "install-telemetry".to_owned(),
                 label: "Install telemetry".to_owned(),
                 description: Some(
@@ -1633,6 +1644,9 @@ impl SettingsSelectorComponent {
                     if let Some(value) = QuietStartup::from_name(new_value) {
                         call(&mut callbacks.on_quiet_startup_change, value);
                     }
+                }
+                "tips" => {
+                    call(&mut callbacks.on_tips_enabled_change, new_value == "true");
                 }
                 "install-telemetry" => {
                     call(

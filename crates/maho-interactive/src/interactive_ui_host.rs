@@ -19,6 +19,12 @@ impl ExtensionTuiHost for InteractiveUiHost {
     fn full_redraws(&self) -> u64 {
         self.0.full_redraws()
     }
+    fn invalidate(&self) {
+        self.0.invalidate();
+    }
+    fn request_full_redraw(&self) {
+        self.0.request_full_redraw();
+    }
 }
 
 pub struct InteractiveFooterData {

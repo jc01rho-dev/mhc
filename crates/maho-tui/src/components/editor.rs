@@ -402,6 +402,10 @@ pub trait EditorTuiHost {
     fn full_redraws(&self) -> u64 {
         0
     }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
+    }
     /// senpi `tui.getShowHardwareCursor()`: when the terminal cursor is shown the editor skips its
     /// reverse-video fake cursor.
     fn show_hardware_cursor(&self) -> bool {
