@@ -380,8 +380,10 @@ const pin=['OMO_CODING_AGENT_DIR','SENPI_CODING_AGENT_DIR','PI_CODING_AGENT_DIR'
 const home=process.env.HOME||process.env.USERPROFILE||homedir();
 // The engine expands `~` in an agent dir pin (senpi `normalizePath`); `resolve` alone would not.
 const expandTilde=path=>path==='~'?home:path.startsWith('~/')||(process.platform==='win32'&&path.startsWith('~\\'))?join(home,path.slice(2)):path;
-const omoHome=process.env.OMO_HOME?.trim();
-const agentDir=pin?resolve(expandTilde(pin)):join(omoHome?resolve(omoHome):join(home,'.omo'),'agent');
+// As the native `--omo-home` handling: the child gets an absolute OMO_HOME; a blank one counts as unset.
+const omoHome=process.env.OMO_HOME?.trim()?resolve(process.env.OMO_HOME.trim()):'';
+if(omoHome)process.env.OMO_HOME=omoHome;
+const agentDir=pin?resolve(expandTilde(pin)):join(omoHome||join(home,'.omo'),'agent');
 "#;
 const LAUNCHER_CMD_SHIM: &str = "@echo off\r\nnode \"%~dp0omo\" %*\r\n";
 const MAX_SHIM_BYTES: u64 = 64 * 1024;
@@ -737,7 +739,7 @@ mod tests {
         let probe = root.path().join("probe.cjs");
         fs::write(
             &probe,
-            "console.log(JSON.stringify({dir:process.env.OMO_CODING_AGENT_DIR,args:process.argv.slice(4)}))",
+            "console.log(JSON.stringify({dir:process.env.OMO_CODING_AGENT_DIR,omoHome:process.env.OMO_HOME,args:process.argv.slice(4)}))",
         )
         .expect("probe");
         let options = InstallOptions {
@@ -784,10 +786,13 @@ mod tests {
             flagged["args"],
             serde_json::json!(["a", "--", "--omo-home"])
         );
+        assert_eq!(flagged["omoHome"], serde_json::json!(cwd.join("picked")));
+        let from_env = seen(&[], &[("OMO_HOME", "  from-env ")]);
         assert_eq!(
-            seen(&[], &pinned(""))["dir"],
+            from_env["dir"],
             serde_json::json!(cwd.join("from-env/agent"))
         );
+        assert_eq!(from_env["omoHome"], serde_json::json!(cwd.join("from-env")));
         assert_eq!(
             seen(&["--omo-home=picked"], &pinned("pinned"))["dir"],
             serde_json::json!(cwd.join("pinned"))
