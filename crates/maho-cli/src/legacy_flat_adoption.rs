@@ -48,11 +48,12 @@ pub fn adopt_legacy_flat_state(
     let mut parse_failed = false;
     for file in ADOPTED_STATE_FILES {
         let source = flat.join(file);
-        if !source.exists() {
+        if !source.is_file() {
             continue;
         }
         let target = agent.join(file);
-        if !target.exists() {
+        // A dangling symlink is still the user's entry: `exists` misses it and a copy would write through it.
+        if fs::symlink_metadata(&target).is_err() {
             if file == "settings.json" && read_object(&source).is_none() {
                 parse_failed = true;
                 continue;
@@ -238,6 +239,38 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("settings.json.bak-")
         }));
+    }
+
+    #[test]
+    fn a_directory_in_place_of_a_state_file_is_skipped() {
+        let home = tempfile::tempdir().expect("temp");
+        let flat = home.path().join(".omo");
+        let agent = flat.join("agent");
+        fs::create_dir_all(flat.join("settings.json")).expect("dir");
+        fs::create_dir_all(flat.join("auth.json")).expect("dir");
+        write(&flat.join("models.json"), "{}");
+
+        let result = adopt_legacy_flat_state(&HashMap::new(), home.path(), &agent).expect("adopt");
+
+        assert_eq!(result.copied, ["models.json"]);
+        assert!(agent.join(ADOPTION_MARKER).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_canonical_symlink_is_not_written_through() {
+        let home = tempfile::tempdir().expect("temp");
+        let flat = home.path().join(".omo");
+        let agent = flat.join("agent");
+        write(&flat.join("auth.json"), "{}");
+        fs::create_dir_all(&agent).expect("agent");
+        let elsewhere = home.path().join("dotfiles-auth.json");
+        std::os::unix::fs::symlink(&elsewhere, agent.join("auth.json")).expect("link");
+
+        let result = adopt_legacy_flat_state(&HashMap::new(), home.path(), &agent).expect("adopt");
+
+        assert!(result.copied.is_empty());
+        assert!(!elsewhere.exists());
     }
 
     #[test]
