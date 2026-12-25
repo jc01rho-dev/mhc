@@ -223,3 +223,18 @@ async fn bytes_of_no_known_encoding_are_refused_as_binary() {
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }
 }
+
+#[tokio::test]
+async fn a_move_of_a_missing_file_has_no_preview_and_leaves_the_destination() {
+    let (cwd, existing) = workspace_with("existing.txt", "kept\n");
+    for destination in ["existing.txt", "new.txt"] {
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: missing.txt\n*** Move to: {destination}\n*** End Patch"
+        );
+        let preview = create_patch_preview(cwd.path(), &parse_patch(&patch).unwrap()).await;
+        assert!(preview.files.is_empty(), "{:?}", preview.files);
+        let result = apply_patch_detailed(cwd.path(), &patch).await.unwrap();
+        assert_eq!(result.failures[0].code.as_deref(), Some("ENOENT"));
+        assert_eq!(read(&existing), "kept\n");
+    }
+}

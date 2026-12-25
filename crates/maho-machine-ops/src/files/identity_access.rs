@@ -1087,6 +1087,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn is_same_file_answers_alike_in_both_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("file");
+        let linked = dir.path().join("linked");
+        let other = dir.path().join("other");
+        std::fs::write(&file, b"same").expect("write");
+        std::fs::write(&other, b"same").expect("write");
+        std::fs::hard_link(&file, &linked).expect("link");
+        for (second, same) in [
+            (&linked, true),
+            (&other, false),
+            (&dir.path().join("missing"), false),
+        ] {
+            for (path, other) in [(&file, second), (second, &file)] {
+                assert_eq!(
+                    is_same_file(path, other).await.expect("answered"),
+                    same,
+                    "{path:?} {other:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn home_directory_falls_back_to_os_home_and_never_dot() {
         assert_eq!(

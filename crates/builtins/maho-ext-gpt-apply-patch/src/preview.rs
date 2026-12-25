@@ -208,12 +208,18 @@ pub async fn create_patch_preview(cwd: &Path, hunks: &[ParsedPatch]) -> ApplyPat
                 ParsedPatch::Update {
                     move_path: Some(destination),
                     ..
-                } if !destination.is_empty() => read_move_destination(
-                    &source_path,
-                    &resolve_patch_path(cwd, Path::new(destination)),
-                )
-                .await
-                .map_err(|error| error.to_string())?,
+                } if !destination.is_empty() => {
+                    // There is nothing to move, so the destination must not be shown as overwritten.
+                    if !source.exists {
+                        return Err(format!("apply_patch cannot update missing file: {path}"));
+                    }
+                    read_move_destination(
+                        &source_path,
+                        &resolve_patch_path(cwd, Path::new(destination)),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                }
                 _ => None,
             };
             let content = match hunk {
