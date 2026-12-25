@@ -1,3 +1,4 @@
+use crate::grep::roots::IdentityGuard;
 use crate::{definition::*, filesystem_policy::*, model_only_text::model_only_text, truncate::*};
 use serde::Deserialize;
 use serde_json::json;
@@ -5,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+const NO_FILES: &str = "No files found matching pattern";
 pub trait FindOperations: Send + Sync {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool>;
     fn glob<'a>(
@@ -51,6 +54,34 @@ pub(crate) fn fd_result_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|line| !line.is_empty())
 }
 
+/// The fd arguments matching `pattern`: a pattern without a separator uses fd's basename `--glob`; one with a
+/// separator matches the whole path (and on Windows uses `maho_machine_ops::windows_path_args`).
+pub(crate) fn fd_pattern_args(
+    pattern: &str,
+) -> Result<Vec<String>, maho_machine_ops::MachineOpError> {
+    if !pattern.contains('/') {
+        return Ok(vec![
+            "--glob".to_owned(),
+            "--".to_owned(),
+            pattern.to_owned(),
+        ]);
+    }
+    if cfg!(windows) {
+        return maho_machine_ops::windows_path_args(pattern);
+    }
+    let effective = if pattern.starts_with('/') || pattern.starts_with("**/") || pattern == "**" {
+        pattern.to_owned()
+    } else {
+        format!("**/{pattern}")
+    };
+    Ok(vec![
+        "--glob".to_owned(),
+        "--full-path".to_owned(),
+        "--".to_owned(),
+        effective,
+    ])
+}
+
 pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> ToolDefinition {
     let server_pinned = options.operations.is_some()
         || options.filesystem_policy.is_some()
@@ -61,6 +92,12 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
         Box::pin(async move {
             call.signal.check()?;
             let input: FindToolInput = serde_json::from_value(call.params)?;
+            #[cfg(windows)]
+            let input = {
+                let mut input = input;
+                input.pattern = input.pattern.replace('\\', "/");
+                input
+            };
             let root = crate::path_utils::resolve_to_cwd(
                 input
                     .path
@@ -85,6 +122,21 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
             )
             .await?;
             call.signal.check()?;
+            let identity_walk = maho_machine_ops::identity_walk(&root)
+                .await
+                .map_err(|error| ToolError::Message(error.message))?;
+            maho_machine_ops::check_identity_access(&root)
+                .await
+                .map_err(|error| ToolError::Message(error.message))?;
+            let identity = IdentityGuard::load()
+                .await
+                .map_err(|error| ToolError::Message(error.to_string()))?;
+            if let Some(refused) = identity.refused_path(&root).await? {
+                return Err(ToolError::Message(format!(
+                    "IDENTITY_FILE_REFUSED {}",
+                    refused.display()
+                )));
+            }
             let custom = options.operations.is_some();
             let results = if let Some(ops) = &options.operations {
                 if !ops.exists(&root).await? {
@@ -114,7 +166,10 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 let mut command = tokio::process::Command::new(fd_path);
                 command
                     .kill_on_drop(true)
-                    .args(["--glob", "--color=never", "--hidden"]);
+                    .args(["--color=never", "--hidden"]);
+                for glob in identity_walk.globs() {
+                    command.arg("--exclude").arg(glob);
+                }
                 let mut inside_git = false;
                 for parent in root.ancestors() {
                     if crate::path_utils::path_exists(&parent.join(".git")).await? {
@@ -129,18 +184,11 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 if walk.is_none() {
                     command.args(["--max-results", &limit.to_string()]);
                 }
-                let mut pattern = input.pattern;
-                if pattern.contains('/') {
-                    command.arg("--full-path");
-                    if !pattern.starts_with('/') && !pattern.starts_with("**/") && pattern != "**" {
-                        pattern = format!("**/{pattern}");
-                    }
-                    #[cfg(windows)]
-                    {
-                        pattern = pattern.replace('/', "[/\\]");
-                    }
-                }
-                command.arg("--").arg(pattern).arg(&root);
+                let pattern = input.pattern;
+                let args =
+                    fd_pattern_args(&pattern).map_err(|error| ToolError::Message(error.message))?;
+                command.args(args);
+                command.arg(&root);
                 let output = tokio::select! {
                     result = command.output() => result.map_err(|e| ToolError::Message(format!("Failed to run fd: {e}")))?,
                     () = call.signal.cancelled() => return Err(ToolError::Aborted),
@@ -164,9 +212,25 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 // file name that begins or ends with whitespace.
                 fd_result_lines(&text).map(str::to_owned).collect()
             };
+            let listed = results.len();
+            let mut visible = Vec::with_capacity(listed);
+            for result in results {
+                let path = Path::new(&result);
+                let candidate = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    root.join(path)
+                };
+                // SAFETY-DIVERGENCE(packages/tools/src/tools/find.ts): a hard link, alias or identity file met by the
+                // search is left out instead of failing the whole search. Named as the root it is refused above.
+                if identity.refused_path(&candidate).await?.is_some() {
+                    continue;
+                }
+                visible.push(result);
+            }
             let results: Vec<String> = match &walk {
-                None => results,
-                Some(walk) => results
+                None => visible,
+                Some(walk) => visible
                     .into_iter()
                     .filter(|result| {
                         let entry = lexical_walk_path(&root.join(result));
@@ -175,16 +239,29 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     .take(limit)
                     .collect(),
             };
-            if results.is_empty() {
-                return Ok(ToolResult::text("No files found matching pattern"));
+            // Entries left out by the identity guard still used the search's result slots, so a walk capped before
+            // filtering reports the limit even when it left nothing visible. With a filtered walk the cap applies
+            // after filtering instead.
+            let limited = if walk.is_some() {
+                results.len() >= limit
+            } else {
+                listed > 0 && listed >= limit
+            };
+            if results.is_empty() && !limited {
+                return Ok(ToolResult::text(NO_FILES));
             }
             let results: Vec<_> = results
                 .iter()
                 .map(|r| relativize_find_result_path(r, &root))
                 .collect();
-            let limited = results.len() >= limit;
+            // The search can stop at its limit with every match left out: say both.
+            let listing = if results.is_empty() {
+                NO_FILES.to_owned()
+            } else {
+                results.join("\n")
+            };
             let truncated = truncate_head(
-                &results.join("\n"),
+                &listing,
                 TruncationOptions {
                     max_lines: usize::MAX,
                     ..Default::default()
@@ -273,5 +350,43 @@ mod find_input_tests {
         let text = " a.txt \nplain.txt\n\n";
         let lines: Vec<&str> = super::fd_result_lines(text).collect();
         assert_eq!(lines, vec![" a.txt ", "plain.txt"]);
+    }
+
+    #[test]
+    fn windows_separator_patterns_match_backslash_paths() {
+        let args = maho_machine_ops::windows_path_args("src/*.rs").expect("windows fd args");
+        assert_eq!(args[0], "--regex");
+        assert_eq!(args[2], "--full-path");
+        let regex = regex::Regex::new(&args[4]).expect("compiled regex");
+        assert!(regex.is_match(r"C:\work\src\a.rs"));
+        assert!(!regex.is_match(r"C:\work\src\deep\a.rs"));
+    }
+
+    #[test]
+    fn fd_pattern_args_use_glob_for_names_and_full_path_for_separators() {
+        let by_name = super::fd_pattern_args("*.rs").expect("args");
+        assert_eq!(
+            by_name,
+            vec!["--glob".to_owned(), "--".to_owned(), "*.rs".to_owned()]
+        );
+        #[cfg(not(windows))]
+        {
+            let by_path = super::fd_pattern_args("src/*.rs").expect("args");
+            assert_eq!(
+                by_path,
+                vec![
+                    "--glob".to_owned(),
+                    "--full-path".to_owned(),
+                    "--".to_owned(),
+                    "**/src/*.rs".to_owned()
+                ]
+            );
+        }
+        #[cfg(windows)]
+        {
+            let by_path = super::fd_pattern_args("src/*.rs").expect("args");
+            assert_eq!(by_path[0], "--regex");
+            assert_eq!(by_path[2], "--full-path");
+        }
     }
 }

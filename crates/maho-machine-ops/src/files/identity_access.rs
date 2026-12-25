@@ -84,6 +84,11 @@ fn home_directory() -> Option<PathBuf> {
     )
 }
 
+/// `~/.omo`: it holds an identity file among the settings, skills, plans and worktrees every session works with.
+pub(crate) fn shared_home() -> Option<PathBuf> {
+    home_directory().map(|home| crate::node_path::resolve(Path::new(""), &home.join(".omo")))
+}
+
 /// Every spelling of an identity file for this process: the home config, the vault config, the device
 /// service state dir and the task-local service dir.
 pub fn identity_names() -> Vec<PathBuf> {
@@ -161,7 +166,7 @@ fn variant_regexes() -> &'static (Regex, Regex, Regex) {
 
 /// Whether `name` is a rotation, backup or temporary sibling of an identity file called `base`.
 /// Compared ASCII-case-insensitively so differently cased siblings on APFS/NTFS never slip past.
-fn variant(name: &str, base: &str) -> bool {
+pub(crate) fn variant(name: &str, base: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let base = base.to_ascii_lowercase();
     let device = base == "device-identity.json";
@@ -331,18 +336,52 @@ async fn protected_names_with_mountinfo(
     Ok(names)
 }
 
-/// Every identity-shaped name, for a native search helper that takes path globs.
+/// Every identity-shaped name, for a native search helper that takes path globs: each as written and by its
+/// canonical directory, the spelling a walk meets when the home is reached through a link.
 pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
     let signal: Option<&CancellationToken> = None;
-    let mountinfo = read_linux_mountinfo(signal, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
-    protected_names_with_mountinfo(
+    let deadline_ms = FILESYSTEM_ANSWER_DEADLINE_MS;
+    let mountinfo = read_linux_mountinfo(signal, deadline_ms).await?;
+    let mut files = protected_names_with_mountinfo(
         Path::new(""),
         true,
         mountinfo.as_deref(),
         signal,
-        FILESYSTEM_ANSWER_DEADLINE_MS,
+        deadline_ms,
     )
-    .await
+    .await?;
+    let count = files.len();
+    for index in 0..count {
+        let (Some(dir), Some(name)) = (files[index].parent(), files[index].file_name()) else {
+            continue;
+        };
+        let dir = dir.to_path_buf();
+        let name = name.to_os_string();
+        match canonicalize_answered(&dir, signal, deadline_ms).await {
+            Ok(canonical_dir) => {
+                let canonical = canonical_dir.join(name);
+                if !files.contains(&canonical) {
+                    files.push(canonical);
+                }
+            }
+            // Loose identity policy (identity_walk::loose_identity_files): a directory that cannot be
+            // normalized (PermissionDenied/NotFound/...) keeps the spelling it was written with; only a
+            // filesystem that stops answering or an aborted call propagates.
+            Err(error)
+                if error.is_filesystem_not_answering() || error.code == OpErrorCode::Aborted =>
+            {
+                return Err(error);
+            }
+            Err(_) => continue,
+        }
+    }
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for file in files {
+        if !unique.contains(&file) {
+            unique.push(file);
+        }
+    }
+    Ok(unique)
 }
 
 /// Platform file identity: `(dev, ino)` on Unix, `(volume_serial_number, file_index)` via
@@ -1080,6 +1119,46 @@ mod tests {
         with_device_identity_directory(Some(locked), check_identity_access(&workspace_file))
             .await
             .expect("unrelated workspace file must not fail on another account's 0000 dir");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_identity_directory_keeps_native_search_identity_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked-state");
+        let state = locked.join("state");
+        std::fs::create_dir_all(&state).expect("create state");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let _restore = RestoreMode(locked);
+        if std::fs::metadata(&state).is_ok() {
+            return;
+        }
+        with_device_identity_directory(Some(state.clone()), async {
+            let files = identity_files_for_native_search()
+                .await
+                .expect("an unreadable identity directory must not fail native search");
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.starts_with(&state) && file.ends_with("device-identity.json")),
+                "{files:?}"
+            );
+            let dirs = crate::files::identity_walk::protected_directories()
+                .await
+                .expect("protected directories");
+            assert!(dirs.contains(&state), "{dirs:?}");
+        })
+        .await;
     }
 
     #[tokio::test]

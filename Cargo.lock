@@ -5359,6 +5359,7 @@ name = "maho-machine-ops"
 version = "0.0.0"
 dependencies = [
  "dirs",
+ "maho-grep",
  "regex",
  "tempfile",
  "thiserror 2.0.20",
