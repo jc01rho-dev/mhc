@@ -56,7 +56,7 @@ pub(crate) fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<Str
     {
         xdg
     } else {
-        let home = std::path::PathBuf::from(non_empty("HOME")?);
+        let home = maho_core::config::home_dir_in(env)?;
         if cfg!(target_os = "macos") {
             home.join("Library").join("Caches")
         } else {
@@ -194,6 +194,11 @@ mod tests {
         assert_eq!(
             next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
             Some("/h/.cache/mhc/pycache")
+        );
+        let next = startup_process_env(&[], &env(&[("HOME", ""), ("USERPROFILE", "/u")]));
+        assert_eq!(
+            next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
+            Some("/u/.cache/mhc/pycache")
         );
     }
 

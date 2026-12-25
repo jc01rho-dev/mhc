@@ -1192,7 +1192,7 @@ impl AgentSessionRuntime {
         let mut settings = crate::settings_manager::SettingsManager::create(
             &cwd,
             &self.services.agent_dir,
-            &std::env::var("HOME").unwrap_or_default(),
+            &crate::config::home_dir(),
             project_trusted,
         );
         settings.set_trust_from_full_access(trust_from_full_access);

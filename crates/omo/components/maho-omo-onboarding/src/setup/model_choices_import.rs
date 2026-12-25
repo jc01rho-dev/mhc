@@ -32,13 +32,17 @@ pub struct ChoiceTarget {
 }
 
 fn read_target(path: PathBuf) -> ChoiceTarget {
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ChoiceTarget {
-            path,
-            document: Map::new(),
-            text: None,
-            malformed: false,
-        };
+    let text = match maho_support::read_text(&path) {
+        Ok(text) => text,
+        // Only a missing file is an empty one; anything else must not be replaced.
+        Err(error) => {
+            return ChoiceTarget {
+                path,
+                document: Map::new(),
+                text: None,
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+            };
+        }
     };
     match parse_jsonc(&text) {
         Ok(Value::Object(document)) => ChoiceTarget {
@@ -374,31 +378,10 @@ fn write_text(target: &ChoiceTarget, text: &str) -> std::io::Result<()> {
             format!("{}.bak-{}", target.path.display(), super::timestamp()),
         )?;
     }
-    // A config symlinked from a dotfiles checkout is written through the link.
-    let destination = if target.text.is_some() {
-        std::fs::canonicalize(&target.path)?
-    } else {
-        target.path.clone()
-    };
-    let temporary = PathBuf::from(format!(
-        "{}.tmp-{}",
-        destination.display(),
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        std::fs::write(&temporary, text)?;
-        // The edited file keeps its own permissions: a 0600 config must not come back world-readable.
-        if target.text.is_some() {
-            std::fs::set_permissions(&temporary, std::fs::metadata(&destination)?.permissions())?;
-        } else {
-            super::set_private(&temporary)?;
-        }
-        std::fs::rename(&temporary, &destination)
-    })();
-    if temporary.exists() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    // A config symlinked from a dotfiles checkout is written through the link, and an edited file keeps
+    // its own permissions: a 0600 config must not come back world-readable.
+    let mode = target.text.is_none().then_some(0o600);
+    maho_support::replace_file(&target.path, text.as_bytes(), mode)
 }
 
 // Every edit is an insertion into the file's own text; a file the edit cannot reproduce exactly is
@@ -481,6 +464,15 @@ mod tests {
             ])
         }));
         runtime
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_malformed_not_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        assert!(!read_target(path.clone()).malformed);
+        std::fs::write(&path, b"{\"theme\":\"\xff\"}").expect("write");
+        assert!(read_target(path).malformed);
     }
 
     #[test]

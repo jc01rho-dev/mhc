@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use maho_support::{read_text, replace_file};
 use serde_json::Value;
 
 use crate::config::config_dir_name;
@@ -161,7 +162,7 @@ pub fn get_project_trust_options(cwd: &str, include_session_only: bool) -> Vec<P
 pub type TrustFile = BTreeMap<String, Option<bool>>;
 
 pub fn read_trust_text(path: &str) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match read_text(Path::new(path)) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Failed to read trust store {path}: {error}")),
@@ -278,7 +279,8 @@ pub fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), String> {
     let mut serialized = serde_json::to_string_pretty(&Value::Object(sorted))
         .map_err(|error| format!("Failed to write trust store {path}: {error}"))?;
     serialized.push('\n');
-    std::fs::write(path, serialized)
+    // A crash must not leave half a store, and a linked store stays a link.
+    replace_file(Path::new(path), serialized.as_bytes(), None)
         .map_err(|error| format!("Failed to write trust store {path}: {error}"))
 }
 
@@ -579,6 +581,56 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("read");
         assert_eq!(content, "{\n  \"/a\": null,\n  \"/b\": true\n}\n");
         assert_eq!(read_trust_file(&path).expect("read"), data);
+    }
+
+    #[test]
+    fn a_trust_store_that_is_not_text_is_never_replaced() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = ProjectTrustStore::new(&tmp.path().to_string_lossy());
+        let damaged = b"{\"/a\": true, \"/\xff\": true}";
+        std::fs::write(store.trust_path(), damaged).expect("write");
+        store.get("/a").expect_err("unreadable");
+        store.set("/b", Some(true)).expect_err("refused");
+        assert_eq!(std::fs::read(store.trust_path()).expect("read"), damaged);
+    }
+
+    #[test]
+    fn a_marked_trust_store_is_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("trust.json");
+        let text = "\u{feff}{\"/a\": true}";
+        let expected = TrustFile::from([("/a".to_owned(), Some(true))]);
+        for bytes in [
+            text.as_bytes().to_vec(),
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        ] {
+            std::fs::write(&path, bytes).expect("write");
+            assert_eq!(
+                read_trust_file(&path.to_string_lossy()).expect("read"),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trust_file_is_replaced_whole_behind_its_link() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("dotfiles.json");
+        std::fs::write(&target, "{}").expect("write");
+        let link = tmp.path().join("trust.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        // A reader that opened the store before the write keeps the complete old document.
+        let reader = std::fs::File::open(&link).expect("open");
+        let data = TrustFile::from([("/a".to_owned(), Some(true))]);
+        write_trust_file(&link.to_string_lossy(), &data).expect("write");
+        assert_eq!(std::io::read_to_string(reader).expect("read"), "{}");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        assert_eq!(
+            read_trust_file(&target.to_string_lossy()).expect("read"),
+            data
+        );
     }
 
     #[test]

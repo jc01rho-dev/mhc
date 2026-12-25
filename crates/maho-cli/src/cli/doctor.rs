@@ -193,7 +193,7 @@ fn category_lines(config: &serde_json::Value, agent_dir: &str) -> Vec<String> {
     // The engine's store reads auth.json with `parse_auth_document`, so pooled entries whose tokens live only in
     // `accounts[]` count as connected exactly as they do for a session.
     let credentials = if auth_path.exists() {
-        match std::fs::read_to_string(&auth_path)
+        match maho_support::read_text(&auth_path)
             .ok()
             .and_then(|content| {
                 maho_core::auth_store_load_error::parse_auth_document(&content).ok()

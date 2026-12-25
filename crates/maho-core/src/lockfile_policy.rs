@@ -519,6 +519,14 @@ fn open_reclaim_lock(dir: &Path) -> std::io::Result<std::fs::File> {
         .open(dir.with_file_name(name))
 }
 
+/// Whether waiting can end `error`: another owner holds the lock, or Windows still deletes the old lock
+/// directory, which refuses a new one with an access error. A real permission problem gives the same
+/// code, so once the budget is used up it is reported with its cause instead of as a busy store.
+fn is_worth_waiting(error: &std::io::Error, waited: u64, budget_ms: u64) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (maho_support::is_sharing_violation(error) && waited < budget_ms)
+}
+
 fn try_acquire(dir: &Path) -> std::io::Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => Ok(()),
@@ -624,7 +632,15 @@ pub fn acquire_host_lock_sync(
                     local_async_claim: None,
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) => {
+                // One reading, so the budget cannot run out between the two checks below.
+                let waited = started.elapsed().as_millis() as u64;
+                if !is_worth_waiting(&error, waited, budget_ms) {
+                    return Err(CredentialStoreBusyError::new(
+                        format!("{path}: {error}"),
+                        waited,
+                    ));
+                }
                 // senpi#7279: on a current-thread runtime the local async holder cannot progress while this
                 // thread blocks, so waiting would deadlock. Fail fast and let the caller retry after the
                 // async operation settles. On a multi-thread runtime the holder can progress on another
@@ -632,7 +648,6 @@ pub fn acquire_host_lock_sync(
                 if has_local_async_auth_lock(path) && local_async_claim_would_deadlock() {
                     return Err(CredentialStoreBusyError::local_async_busy(path));
                 }
-                let waited = started.elapsed().as_millis() as u64;
                 if waited >= budget_ms {
                     return Err(CredentialStoreBusyError::new(path, waited));
                 }
@@ -640,12 +655,6 @@ pub fn acquire_host_lock_sync(
                     delay_ms.min(budget_ms.saturating_sub(waited)).max(1),
                 ));
                 delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
-            }
-            Err(error) => {
-                return Err(CredentialStoreBusyError::new(
-                    format!("{path}: {error}"),
-                    started.elapsed().as_millis() as u64,
-                ));
             }
         }
     }
@@ -737,8 +746,14 @@ async fn acquire_lock_async_inner(
                     local_async_claim: None,
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) => {
                 let waited = started.elapsed().as_millis() as u64;
+                if !is_worth_waiting(&error, waited, budget_ms) {
+                    return Err(CredentialStoreBusyError::new(
+                        format!("{path}: {error}"),
+                        waited,
+                    ));
+                }
                 if waited >= budget_ms {
                     return Err(CredentialStoreBusyError::new(path, waited));
                 }
@@ -747,12 +762,6 @@ async fn acquire_lock_async_inner(
                 ))
                 .await;
                 delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
-            }
-            Err(error) => {
-                return Err(CredentialStoreBusyError::new(
-                    format!("{path}: {error}"),
-                    started.elapsed().as_millis() as u64,
-                ));
             }
         }
     }
@@ -777,6 +786,18 @@ mod tests {
             .lock()
             .read_line(&mut line)
             .expect("release");
+    }
+
+    #[test]
+    fn only_contention_and_a_pending_windows_delete_are_waited_for() {
+        assert!(is_worth_waiting(&contended(), 0, 0));
+        // ERROR_ACCESS_DENIED on Windows, EIO elsewhere.
+        let refused = std::io::Error::from_raw_os_error(5);
+        assert_eq!(is_worth_waiting(&refused, 0, 60_000), cfg!(windows));
+        assert!(!is_worth_waiting(&refused, 0, 0));
+        assert!(!is_worth_waiting(&refused, 60_000, 60_000));
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_worth_waiting(&missing, 0, 60_000));
     }
 
     #[tokio::test]

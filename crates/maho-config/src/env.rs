@@ -1,7 +1,10 @@
 //! Environment handling: the home directory, the account home and profile selection.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+pub use maho_support::account_home;
 
 /// Environment map handed to the loader (tests pass their own).
 pub type Env = HashMap<String, String>;
@@ -11,12 +14,6 @@ pub fn process_env() -> Env {
     std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect()
-}
-
-fn non_empty<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
-    env.get(key)
-        .map(String::as_str)
-        .filter(|value| !value.is_empty())
 }
 
 /// Replaces backslashes with forward slashes (all platforms).
@@ -56,39 +53,20 @@ pub(crate) fn has_drive_prefix(text: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Home directory for every harness-config path: `HOME`, else `USERPROFILE`, else `cwd`.
+/// Home directory for every harness-config path: `HOME`, else `USERPROFILE`, else the account's home,
+/// else `cwd`.
 /// Made absolute and written with forward slashes (native separators on Windows, so verbatim
 /// `\\?\` paths survive). `XDG_CONFIG_HOME`/`APPDATA` are never used.
 pub fn home_dir_with(env: &Env, cwd: &Path) -> PathBuf {
-    let raw = non_empty(env, "HOME")
-        .or_else(|| non_empty(env, "USERPROFILE"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
-    absolute_normalised(&raw, cwd)
+    let home = maho_support::home_dir_from(|key| env.get(key).map(OsString::from), account_home)
+        .unwrap_or_else(|| cwd.to_owned());
+    absolute_normalised(&home.to_string_lossy(), cwd)
 }
 
 /// [`home_dir_with`] relative to the process working directory.
 pub fn home_dir(env: &Env) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     home_dir_with(env, &cwd)
-}
-
-/// The operating-system account's home directory (password database on Unix; the process
-/// `HOME`/`USERPROFILE` elsewhere). Differs from [`home_dir`] only when `HOME` was overridden.
-pub fn account_home() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid()) {
-            return Some(user.dir);
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-    }
 }
 
 /// `OMO_HOME` when set (a blank value counts as unset), resolved to an absolute path, else `<home>/.omo` (omo#17049).
@@ -163,4 +141,32 @@ fn profile_from_config_dir(dir: &str) -> Option<String> {
     let name = segments[segments.len() - 1];
     let parent = segments[segments.len() - 2];
     (parent == "profiles" && !name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Env, account_home, home_dir_with};
+    use std::path::Path;
+
+    #[test]
+    fn home_dir_with_skips_empty_variables() {
+        let mut env = Env::new();
+        env.insert("HOME".to_owned(), String::new());
+        env.insert("USERPROFILE".to_owned(), "/tmp/up".to_owned());
+        assert_eq!(
+            home_dir_with(&env, Path::new("/work")),
+            Path::new("/tmp/up")
+        );
+        env.insert("HOME".to_owned(), "/tmp/hm".to_owned());
+        assert_eq!(
+            home_dir_with(&env, Path::new("/work")),
+            Path::new("/tmp/hm")
+        );
+    }
+
+    #[test]
+    fn home_dir_with_uses_the_account_home_before_the_working_directory() {
+        let account = account_home().expect("the account running the tests has a home");
+        assert_eq!(home_dir_with(&Env::new(), Path::new("/work")), account);
+    }
 }

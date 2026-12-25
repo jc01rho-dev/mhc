@@ -3901,6 +3901,7 @@ dependencies = [
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
  "maho-machine-ops",
+ "maho-support",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
@@ -5564,6 +5565,7 @@ name = "maho-omo-agent-home"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "maho-support",
  "serde_json",
  "sha2",
  "tempfile",
@@ -6127,6 +6129,7 @@ dependencies = [
  "maho-memory-core",
  "maho-omo-bundled-skills",
  "maho-omo-start-work-continuation",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "rusqlite",
@@ -6799,6 +6802,7 @@ version = "0.0.0"
 dependencies = [
  "h2",
  "http",
+ "nix 0.28.0",
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
@@ -7005,6 +7009,7 @@ dependencies = [
  "maho-grep",
  "maho-machine-ops",
  "maho-process-env",
+ "maho-support",
  "nix 0.28.0",
  "percent-encoding",
  "regex",
