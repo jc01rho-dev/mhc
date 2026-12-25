@@ -131,6 +131,7 @@ impl crate::types::AtomicWriteOperations for FileOperations {
             let mut file = options.open(path).await?;
             file.write_all(content).await?;
             file.flush().await?;
+            #[cfg(not(windows))]
             if let Some(permissions) = &self.permissions {
                 file.set_permissions(permissions.clone()).await?;
             }
@@ -138,7 +139,15 @@ impl crate::types::AtomicWriteOperations for FileOperations {
         })
     }
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
-        Box::pin(tokio::fs::rename(from, to))
+        Box::pin(async move {
+            tokio::fs::rename(from, to).await?;
+            // Windows refuses to delete a read-only file, so a file becomes read-only only once it has its name.
+            #[cfg(windows)]
+            if let Some(permissions) = &self.permissions {
+                tokio::fs::set_permissions(to, permissions.clone()).await?;
+            }
+            Ok(())
+        })
     }
     fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
         Box::pin(tokio::fs::remove_file(path))
@@ -203,15 +212,30 @@ pub async fn write_file_atomic_with_operations(
 ) -> std::io::Result<()> {
     let temp = temporary_path(path);
     operations.write_file(&temp, content).await?;
-    match operations.rename(&temp, path).await {
-        Ok(()) => Ok(()),
+    let renamed = match operations.rename(&temp, path).await {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            operations.unlink(path).await?;
-            operations.rename(&temp, path).await?;
-            Ok(())
+            match operations.unlink(path).await {
+                Ok(()) => operations.rename(&temp, path).await,
+                Err(error) => Err(error),
+            }
         }
-        Err(error) => Err(error),
-    }
+        renamed => renamed,
+    };
+    let Err(error) = renamed else {
+        return Ok(());
+    };
+    Err(match operations.unlink(&temp).await {
+        Ok(()) => error,
+        // A rename that failed only after it moved the temporary leaves nothing to remove.
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => error,
+        Err(cleanup) => std::io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; {} could not be removed: {cleanup}",
+                temp.display()
+            ),
+        ),
+    })
 }
 async fn apply_single_hunk(
     cwd: &Path,
@@ -314,8 +338,21 @@ async fn apply_single_hunk(
                     if !chunks.is_empty() {
                         write_existing_file(&path, bytes).await?;
                     }
-                    if destination_path != &path {
-                        rename_same_file(&path, destination_path).await?;
+                    if destination_path != &path
+                        && let Err(mut error) = rename_same_file(&path, destination_path).await
+                    {
+                        // The names can be on two filesystems, so the source gets its old text back. Decoded text
+                        // always encodes to the bytes it was read from (`decode_text`).
+                        if !chunks.is_empty() {
+                            let old = source.encode(&source.content, file)?;
+                            if let Err(restore) = write_existing_file(&path, &old).await {
+                                error.message = format!(
+                                    "{}; the old content could not be put back: {}",
+                                    error.message, restore.message
+                                );
+                            }
+                        }
+                        return Err(error);
                     }
                 }
                 Some(existing) => {
@@ -535,6 +572,75 @@ mod tests {
         assert_eq!(operations.renames.load(Ordering::Relaxed), 2);
         assert_eq!(operations.unlinks.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    #[tokio::test]
+    async fn a_failed_rename_removes_the_read_only_temporary() {
+        struct FailingRename(FileOperations);
+        impl crate::types::AtomicWriteOperations for FailingRename {
+            fn write_file<'a>(
+                &'a self,
+                path: &'a Path,
+                content: &'a [u8],
+            ) -> crate::types::AtomicWriteFuture<'a> {
+                self.0.write_file(path, content)
+            }
+            fn rename<'a>(
+                &'a self,
+                _from: &'a Path,
+                _to: &'a Path,
+            ) -> crate::types::AtomicWriteFuture<'a> {
+                Box::pin(async { Err(std::io::ErrorKind::CrossesDevices.into()) })
+            }
+            fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
+                self.0.unlink(path)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, b"old\n").unwrap();
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        let operations = FailingRename(FileOperations {
+            permissions: Some(permissions),
+        });
+        let error = write_file_atomic_with_operations(
+            &directory.path().join("moved"),
+            b"new\n",
+            &operations,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        assert_eq!(names(directory.path()), ["source"]);
+    }
+    /// `/dev/shm` is its own filesystem, so the link there cannot take the file from the temporary directory.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_move_across_filesystems_that_fails_keeps_the_source_text() {
+        use std::os::unix::fs::MetadataExt;
+        const OLD: &str = "\u{feff}one\r\ntwo\r\n";
+        let directory = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_ne!(
+            std::fs::metadata(directory.path()).unwrap().dev(),
+            std::fs::metadata(other.path()).unwrap().dev()
+        );
+        let source = directory.path().join("source.txt");
+        std::fs::write(&source, OLD).unwrap();
+        let link = other.path().join("link.txt");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: source.txt\n*** Move to: {}\n@@\n-two\n+three\n*** End Patch",
+            link.display()
+        );
+        let result = apply_patch_detailed(directory.path(), &patch)
+            .await
+            .unwrap();
+        assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+        assert!(result.applied_files.is_empty());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), OLD);
+        assert_eq!(names(directory.path()), ["source.txt"]);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
     #[cfg(unix)]
     #[tokio::test]
