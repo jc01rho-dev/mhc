@@ -4687,6 +4687,7 @@ dependencies = [
  "maho-ext-gpt-apply-patch",
  "maho-ext-host",
  "maho-ext-imagegen",
+ "maho-ext-terminal",
  "maho-test-support",
  "maho-tools",
  "regex",

@@ -436,13 +436,17 @@ async fn file_identity_of_open(
     Ok(FileIdentity::from_metadata(&info))
 }
 
+/// The volume serial number and the file index behind an open Windows handle.
+#[cfg(windows)]
+pub fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
 #[cfg(windows)]
 fn windows_identity_for_file(file: &std::fs::File) -> io::Result<FileIdentity> {
-    let info = winapi_util::file::information(file)?;
-    Ok(FileIdentity {
-        volume: info.volume_serial_number(),
-        index: info.file_index(),
-    })
+    let (volume, index) = windows_file_id(file)?;
+    Ok(FileIdentity { volume, index })
 }
 
 #[cfg(windows)]

@@ -61,6 +61,8 @@ pub use files::filesystem_answer::{
     filesystem_answer_ms, lookup_answered, open_answered,
 };
 pub use files::glob::{glob_regex, glob_to_regex, windows_path_args};
+#[cfg(windows)]
+pub use files::identity_access::windows_file_id;
 pub use files::identity_access::{
     DEVICE_SERVICE_STATE_DIR_ENV, IDENTITY_FILE_REFUSED, ToolFileOpen, XDG_CONFIG_HOME_ENV,
     check_identity_access, identity_directories, identity_files_for_native_search, identity_names,
