@@ -470,21 +470,32 @@ async fn a_refused_provider_never_receives_the_compaction_summary() {
         policy.seen_providers.clear();
     }
     let compaction = harness.session.compact(None).await;
-    assert!(compaction.is_err(), "the refused summary fails compaction");
+    // senpi#9308: as for a turn, the listed fallback answers what the refused provider never got.
+    compaction.expect("the listed fallback summarizes");
+    let answered = harness.answered.lock().expect("answered").clone();
     assert_eq!(
-        harness.answered.lock().expect("answered").as_slice(),
+        answered[..2],
         ["faux-refusal/primary", "faux-refusal/primary"]
     );
     assert!(
-        harness
-            .policy
-            .lock()
-            .expect("policy")
-            .seen_providers
-            .iter()
-            .any(|provider| provider == "faux-refusal"),
+        answered.len() > 2
+            && answered[2..]
+                .iter()
+                .all(|model| model == "faux-spare/spare"),
+        "{answered:?}"
+    );
+    let seen = harness
+        .policy
+        .lock()
+        .expect("policy")
+        .seen_providers
+        .clone();
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("faux-refusal"),
         "the hook judged the summary request"
     );
+    assert_eq!(seen.last().map(String::as_str), Some("faux-spare"));
     harness.session.dispose().await;
     harness.accept.abort();
 }
@@ -519,20 +530,18 @@ async fn a_refused_provider_never_receives_a_branch_summary() {
             },
         )
         .await;
-    assert!(navigation.is_err(), "the refused summary fails navigation");
+    navigation.expect("the listed fallback summarizes");
     assert_eq!(
         harness.answered.lock().expect("answered").as_slice(),
-        ["faux-refusal/primary", "faux-refusal/primary"]
+        [
+            "faux-refusal/primary",
+            "faux-refusal/primary",
+            "faux-spare/spare"
+        ]
     );
-    assert!(
-        harness
-            .policy
-            .lock()
-            .expect("policy")
-            .seen_providers
-            .iter()
-            .any(|provider| provider == "faux-refusal"),
-        "the hook judged the branch summary request"
+    assert_eq!(
+        harness.policy.lock().expect("policy").seen_providers,
+        ["faux-refusal", "faux-spare"]
     );
     harness.session.dispose().await;
     harness.accept.abort();
@@ -559,6 +568,63 @@ async fn an_extension_that_bundles_its_own_refusal_class_also_stops_the_request(
             .is_some_and(|error| error.contains("provider faux-spare is not allowed")),
         "{:?}",
         last.error_message
+    );
+    harness.session.dispose().await;
+    harness.accept.abort();
+}
+
+/// senpi#9308: a branch summary is something the person can repeat, so its refusal is not counted against the
+/// model, even under a policy where a turn skips a model this session saw fail.
+#[tokio::test]
+async fn a_refused_branch_summary_does_not_count_the_provider_as_down() {
+    let harness = session_with_policy(false).await;
+    harness.session.with_settings_manager_mut(|settings| {
+        settings.apply_overrides(&serde_json::Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"fallbackRevertPolicy": "cooldown-expiry"}),
+        )]))
+    });
+    prompt(&harness.session, "first").await;
+    prompt(&harness.session, "second").await;
+    let first_message_id = harness
+        .session
+        .with_session_manager(|manager| {
+            manager
+                .entries()
+                .into_iter()
+                .find(|entry| entry["type"] == "message")
+                .and_then(|entry| entry["id"].as_str().map(str::to_owned))
+        })
+        .expect("first message entry");
+    harness
+        .policy
+        .lock()
+        .expect("policy")
+        .refused
+        .push("faux-refusal".into());
+    harness
+        .session
+        .navigate_tree(
+            &first_message_id,
+            maho_core::agent_session::TreeNavigationOptions {
+                summarize: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the listed fallback summarizes");
+
+    harness.policy.lock().expect("policy").refused.clear();
+    prompt(&harness.session, "third").await;
+
+    assert_eq!(
+        harness
+            .answered
+            .lock()
+            .expect("answered")
+            .last()
+            .map(String::as_str),
+        Some("faux-refusal/primary")
     );
     harness.session.dispose().await;
     harness.accept.abort();

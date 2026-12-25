@@ -375,6 +375,29 @@ pub struct TransportConvertOptions {
     pub block_images: bool,
 }
 
+/// senpi `compactionImageOptions` (senpi#9482): the image policy of a request that shortens a
+/// conversation, the turn's settings and budget with no image exempt from the budget. With
+/// `without_images` every image is left out, for the attempts that follow a request the provider
+/// refused as too large.
+pub fn compaction_image_options(
+    block_images: bool,
+    max_historical_images: Option<usize>,
+    without_images: bool,
+) -> TransportConvertOptions {
+    TransportConvertOptions {
+        elide: ElideOldImagesOptions {
+            budget_bytes: Some(if without_images {
+                0
+            } else {
+                TRANSPORT_IMAGE_BUDGET_BYTES
+            }),
+            always_keep_newest: Some(0),
+            max_historical_images,
+        },
+        block_images,
+    }
+}
+
 pub fn dedupe_consecutive_placeholder(content: &[Value], placeholder: &str) -> Vec<Value> {
     let is_placeholder = |block: &Value| {
         block.get("type").and_then(Value::as_str) == Some("text")
@@ -465,9 +488,22 @@ fn value_image_len(block: &Value) -> Option<usize> {
     block_is_image(block).then(|| block_data_len(block))
 }
 
+/// One inline image of a request, in history order (senpi `TransportImage`).
+struct TransportImage {
+    message_index: usize,
+    block_index: usize,
+    bytes: usize,
+    /// Sent after the last assistant response, so no historical limit counts it.
+    current_turn: bool,
+}
+
 /// The (message index, block index) pairs `elideOldImages` replaces, shared by the JSON and the
 /// typed transport conversion. `image_content` yields the content array of a user or tool-result
 /// message and `image_len` the payload length of an image block (None for any other block).
+///
+/// senpi `selectImagesToElide`: the images that go over the byte budget or the historical-image
+/// limit. Both limits hold: the historical limit never counts the current turn, but the byte
+/// budget does.
 fn select_elided_images<M, B>(
     messages: &[M],
     is_assistant: fn(&M) -> bool,
@@ -477,59 +513,79 @@ fn select_elided_images<M, B>(
 ) -> std::collections::HashSet<(usize, usize)> {
     let budget_bytes = options.budget_bytes.unwrap_or(TRANSPORT_IMAGE_BUDGET_BYTES);
     let always_keep_newest = options.always_keep_newest.unwrap_or(1);
-    let max_historical_images = options.max_historical_images;
-    let limit_history = max_historical_images.is_some();
-    let last_assistant_index = messages
-        .iter()
-        .rposition(is_assistant)
-        .map(|index| index as i64)
-        .unwrap_or(-1);
-
-    let mut to_elide: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
-    let mut kept_images = 0usize;
-    let mut kept_historical_images = 0usize;
-    let mut image_bytes = 0usize;
-    let mut cutoff_reached = false;
-
-    for message_index in (0..messages.len()).rev() {
-        let Some(content) = image_content(&messages[message_index]) else {
+    let last_assistant_index = messages.iter().rposition(is_assistant);
+    let mut images: Vec<TransportImage> = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        let Some(content) = image_content(message) else {
             continue;
         };
-        for block_index in (0..content.len()).rev() {
-            let Some(bytes) = image_len(&content[block_index]) else {
+        for (block_index, block) in content.iter().enumerate() {
+            let Some(bytes) = image_len(block) else {
                 continue;
             };
-            let is_current_turn = limit_history && (message_index as i64) > last_assistant_index;
-            let is_protected_history = limit_history
-                && !is_current_turn
-                && max_historical_images
-                    .map(|limit| kept_historical_images < limit)
-                    .unwrap_or(false);
-            let exceeds_history_limit = limit_history && !is_current_turn && !is_protected_history;
-
-            if exceeds_history_limit
-                || (cutoff_reached && !is_current_turn && !is_protected_history)
-            {
-                to_elide.insert((message_index, block_index));
-                continue;
-            }
-            if is_current_turn
-                || is_protected_history
-                || kept_images < always_keep_newest
-                || image_bytes + bytes <= budget_bytes
-            {
-                kept_images += 1;
-                if !is_current_turn {
-                    kept_historical_images += 1;
-                }
-                image_bytes += bytes;
-                continue;
-            }
-            cutoff_reached = true;
-            to_elide.insert((message_index, block_index));
+            images.push(TransportImage {
+                message_index,
+                block_index,
+                bytes,
+                current_turn: last_assistant_index.is_none_or(|index| message_index > index),
+            });
         }
     }
-    to_elide
+    let mut elided = vec![false; images.len()];
+    if let Some(max_historical_images) = options.max_historical_images {
+        let historical: Vec<usize> = images
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| !image.current_turn)
+            .map(|(index, _)| index)
+            .collect();
+        let step = (max_historical_images / 2).max(1);
+        let excess = historical.len().saturating_sub(max_historical_images);
+        let cutoff = if excess > 0 {
+            excess.div_ceil(step) * step
+        } else {
+            0
+        };
+        for index in historical.into_iter().take(cutoff) {
+            elided[index] = true;
+        }
+    }
+    // Measured over every image, so the byte cutoff does not move when the historical limit drops
+    // one.
+    let total: usize = images.iter().map(|image| image.bytes).sum();
+    // A zero budget (`without_images`) leaves no image at all, one with an empty payload included.
+    if total > budget_bytes || budget_bytes == 0 {
+        let protected_from = images.len().saturating_sub(always_keep_newest);
+        let step = (budget_bytes / 2).max(1);
+        let threshold = (total - budget_bytes).div_ceil(step) * step;
+        let mut offset = 0usize;
+        let mut elided_bytes = 0usize;
+        let mut straddler: Option<usize> = None;
+        for (index, image) in images.iter().enumerate() {
+            let start = offset;
+            offset += image.bytes;
+            if index >= protected_from {
+                continue;
+            }
+            if offset <= threshold {
+                elided[index] = true;
+                elided_bytes += image.bytes;
+            } else if start < threshold && straddler.is_none() {
+                straddler = Some(index);
+            }
+        }
+        if let Some(index) = straddler
+            && total - elided_bytes > budget_bytes
+        {
+            elided[index] = true;
+        }
+    }
+    images
+        .into_iter()
+        .zip(elided)
+        .filter(|(_, elided)| *elided)
+        .map(|(image, _)| (image.message_index, image.block_index))
+        .collect()
 }
 
 // PERF-DIVERGENCE(senpi coding-agent messages.ts): elideOldImages returns the input array when nothing is elided and maps the rest; we take the history by value, return that same vector when nothing is elided and move every message that keeps its content instead of deep-copying it.
@@ -1352,6 +1408,83 @@ mod tests {
         assert_eq!(
             converted[0]["content"][0]["text"],
             BLOCKED_IMAGE_PLACEHOLDER
+        );
+    }
+
+    fn assistant_text(timestamp: i64) -> Value {
+        json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop",
+            "timestamp": timestamp,
+        })
+    }
+
+    #[test]
+    fn elide_old_images_applies_the_historical_limit_outside_the_current_turn() {
+        let messages = vec![
+            image_message(10, 1),
+            image_message(10, 2),
+            image_message(10, 3),
+            assistant_text(4),
+            image_message(10, 5),
+        ];
+        let options = ElideOldImagesOptions {
+            max_historical_images: Some(1),
+            ..Default::default()
+        };
+        let elided = elide_old_images(messages, &options);
+        assert_eq!(elided[0]["content"][0]["type"], "text");
+        assert_eq!(elided[1]["content"][0]["type"], "text");
+        assert_eq!(elided[2]["content"][0]["type"], "image");
+        assert_eq!(elided[4]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn elide_old_images_applies_the_byte_budget_even_when_a_historical_limit_is_set() {
+        // senpi#9482: the byte budget counts the current turn and still holds beside the historical
+        // limit, so the oldest current-turn image goes before the newest one.
+        let messages = vec![
+            image_message(10, 1),
+            assistant_text(2),
+            image_message(10, 3),
+            image_message(10, 4),
+        ];
+        let options = ElideOldImagesOptions {
+            budget_bytes: Some(15),
+            always_keep_newest: Some(1),
+            max_historical_images: Some(5),
+        };
+        let elided = elide_old_images(messages, &options);
+        assert_eq!(elided[0]["content"][0]["type"], "text");
+        assert_eq!(elided[2]["content"][0]["type"], "text");
+        assert_eq!(elided[3]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn compaction_image_options_exempt_no_image_and_drop_all_after_a_too_large_request() {
+        let options = compaction_image_options(false, Some(2), false);
+        assert_eq!(
+            options.elide.budget_bytes,
+            Some(TRANSPORT_IMAGE_BUDGET_BYTES)
+        );
+        assert_eq!(options.elide.always_keep_newest, Some(0));
+        assert_eq!(options.elide.max_historical_images, Some(2));
+        let messages = vec![image_message(10, 1)];
+        let converted = convert_to_llm_for_transport(messages.clone(), &options);
+        assert_eq!(converted[0]["content"][0]["type"], "image");
+
+        let without_images = compaction_image_options(false, Some(2), true);
+        assert_eq!(without_images.elide.budget_bytes, Some(0));
+        let empty = convert_to_llm_for_transport(vec![image_message(0, 1)], &without_images);
+        assert_eq!(empty[0]["content"][0]["type"], "text");
+        let converted = convert_to_llm_for_transport(messages, &without_images);
+        assert_eq!(converted[0]["content"][0]["type"], "text");
+        assert!(
+            converted[0]["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .starts_with(IMAGE_ELISION_PLACEHOLDER)
         );
     }
     #[test]
