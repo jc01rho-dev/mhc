@@ -3845,7 +3845,7 @@ async fn an_answer_held_by_a_stop_reaches_the_resumed_turn_with_its_origin() {
             ..Default::default()
         })
         .await;
-    lock(&session.engine_turn_hold).add_hold(
+    session.engine_turn_hold.lock().add_hold(
         crate::engine_turn_hold::HoldKind::SessionHold,
         Some("session_hold:1"),
         None,
