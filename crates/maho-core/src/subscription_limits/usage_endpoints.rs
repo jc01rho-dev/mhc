@@ -38,6 +38,8 @@ impl UsageProvider {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageReading {
+    /// A full plan meter need not prevent the next request (senpi#9180).
+    pub codex_plan_allowed: bool,
     pub windows: Vec<LimitWindow>,
     pub plan: Option<String>,
 }
@@ -67,7 +69,7 @@ pub type UsageFetch = Arc<dyn Fn(String, Vec<(String, String)>) -> UsageFuture +
 pub fn fetch_usage_json() -> UsageFetch {
     Arc::new(|url, headers| {
         Box::pin(async move {
-            let client = reqwest::Client::builder()
+            let client = maho_ai::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(USAGE_TIMEOUT)
                 .build()
@@ -140,6 +142,7 @@ pub async fn read_usage(
     if provider == UsageProvider::AnthropicSubscription {
         let payload = fetch_json(CLAUDE_USAGE_URL.to_owned(), headers).await?;
         return Ok(UsageReading {
+            codex_plan_allowed: false,
             windows: claude_windows_from_usage(&payload),
             plan: None,
         });
@@ -248,6 +251,56 @@ pub fn claude_windows_from_usage(payload: &Value) -> Vec<LimitWindow> {
     windows
 }
 
+fn amount(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    let number = match value {
+        Value::String(text) if !text.trim().is_empty() => text.trim().parse::<f64>().ok(),
+        other => other.as_f64(),
+    };
+    number.filter(|number| number.is_finite())
+}
+
+// The plan verdict does not cover separately metered features. Never infer funding from a balance alone.
+fn codex_plan_allowed(data: &Value, rate: Option<&Value>) -> bool {
+    fn object(value: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
+        value.and_then(Value::as_object)
+    }
+    let rate = object(rate);
+    if rate.and_then(|r| r.get("limit_reached")) == Some(&Value::Bool(false)) {
+        return rate.and_then(|r| r.get("allowed")) == Some(&Value::Bool(true));
+    }
+    if rate.and_then(|r| r.get("limit_reached")) != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let credits = object(data.get("credits"));
+    if credits.and_then(|c| c.get("has_credits")) != Some(&Value::Bool(true))
+        && credits.and_then(|c| c.get("unlimited")) != Some(&Value::Bool(true))
+    {
+        return false;
+    }
+    if credits.and_then(|c| c.get("overage_limit_reached")) == Some(&Value::Bool(true)) {
+        return false;
+    }
+    let spend = object(data.get("spend_control"));
+    // deviation: upstream reads a null verdict as reached; here null is no verdict, so the cap below decides.
+    if let Some(reached) = spend
+        .and_then(|s| s.get("reached"))
+        .filter(|reached| !reached.is_null())
+    {
+        return reached == &Value::Bool(false);
+    }
+    let cap = object(spend.and_then(|s| s.get("individual_limit")));
+    let used = amount(cap.and_then(|c| c.get("used")));
+    let limit = amount(cap.and_then(|c| c.get("limit")));
+    if let (Some(used), Some(limit)) = (used, limit) {
+        return used < limit;
+    }
+    if let Some(remaining) = amount(cap.and_then(|c| c.get("remaining"))) {
+        return remaining > 0.0;
+    }
+    amount(cap.and_then(|c| c.get("used_percent"))).unwrap_or(0.0) < 100.0
+}
+
 pub fn codex_usage(payload: &Value) -> UsageReading {
     let rate_limit = payload.get("rate_limit");
     let mut windows = Vec::new();
@@ -276,7 +329,11 @@ pub fn codex_usage(payload: &Value) -> UsageReading {
         .and_then(Value::as_str)
         .filter(|plan| !plan.is_empty())
         .map(str::to_owned);
-    UsageReading { windows, plan }
+    UsageReading {
+        codex_plan_allowed: codex_plan_allowed(payload, rate_limit),
+        windows,
+        plan,
+    }
 }
 
 /// The ChatGPT account id lives in the access token's claims; a token that will not decode sends none.
@@ -358,6 +415,112 @@ mod tests {
         );
         assert_eq!(reading.windows[1].id, "codex:secondary");
         assert_eq!(reading.windows[1].window_minutes, None);
+    }
+
+    /// senpi#9180: under its limit a plan serves only when the endpoint allows it, and past it only on usable credits.
+    #[test]
+    fn codex_plan_allowed_follows_the_limit_verdict_and_usable_credits() {
+        let full = |credits: Value| {
+            json!({
+                "rate_limit": {"allowed": false, "limit_reached": true},
+                "credits": credits
+            })
+        };
+        for (payload, allowed) in [
+            (json!({}), false),
+            (json!({"rate_limit": {"allowed": true}}), false),
+            (json!({"rate_limit": {"limit_reached": false}}), false),
+            (
+                json!({"rate_limit": {"limit_reached": false, "allowed": false}}),
+                false,
+            ),
+            (
+                json!({"rate_limit": {"limit_reached": false, "allowed": true}}),
+                true,
+            ),
+            (full(Value::Null), false),
+            (
+                full(json!({"has_credits": false, "unlimited": false})),
+                false,
+            ),
+            (full(json!({"balance": "12.5"})), false),
+            (full(json!({"has_credits": true})), true),
+            (full(json!({"unlimited": true})), true),
+            (
+                full(json!({"has_credits": true, "overage_limit_reached": false})),
+                true,
+            ),
+            (
+                full(json!({"has_credits": true, "overage_limit_reached": true})),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                codex_usage(&payload).codex_plan_allowed,
+                allowed,
+                "{payload}"
+            );
+        }
+    }
+
+    /// senpi#9180: credits fund a full plan only within the spend control; without a verdict its individual cap decides.
+    #[test]
+    fn codex_plan_allowed_stays_within_the_spend_control() {
+        for (spend_control, allowed) in [
+            (json!({"reached": false}), true),
+            (json!({"reached": true}), false),
+            // A verdict outranks the cap beside it.
+            (
+                json!({"reached": false, "individual_limit": {"used": 10, "limit": 10}}),
+                true,
+            ),
+            (
+                json!({"reached": true, "individual_limit": {"used": 1, "limit": 10}}),
+                false,
+            ),
+            (json!({"reached": null}), true),
+            (
+                json!({"reached": null, "individual_limit": {"used": 9, "limit": 10}}),
+                true,
+            ),
+            (
+                json!({"reached": null, "individual_limit": {"used": 10, "limit": 10}}),
+                false,
+            ),
+            // The absolute amounts come first, then what remains, then the rounded percentage.
+            (
+                json!({"individual_limit": {"used": 9, "limit": 10, "remaining": 0}}),
+                true,
+            ),
+            (
+                json!({"individual_limit": {"used": " 10 ", "limit": " 10 "}}),
+                false,
+            ),
+            (
+                json!({"individual_limit": {"remaining": 1, "used_percent": 100}}),
+                true,
+            ),
+            (json!({"individual_limit": {"remaining": 0}}), false),
+            (json!({"individual_limit": {"remaining": " 0 "}}), false),
+            (json!({"individual_limit": {"used_percent": 99}}), true),
+            (json!({"individual_limit": {"used_percent": 100}}), false),
+            (
+                json!({"individual_limit": {"used_percent": " 100 "}}),
+                false,
+            ),
+            (json!({"individual_limit": {}}), true),
+        ] {
+            let payload = json!({
+                "rate_limit": {"allowed": false, "limit_reached": true},
+                "credits": {"has_credits": true},
+                "spend_control": spend_control
+            });
+            assert_eq!(
+                codex_usage(&payload).codex_plan_allowed,
+                allowed,
+                "{payload}"
+            );
+        }
     }
 
     #[test]

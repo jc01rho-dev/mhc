@@ -146,10 +146,10 @@ fn gpt56_category_cases() -> Vec<Gpt56Case> {
 #[test]
 fn resolve_user_overlay_wins_and_prompt_is_appended() {
     let models = registry(vec![model("anthropic", "claude-opus-4-7")]);
-    let config = json!({ "categories": { "ultrabrain": {
+    let config = json!({ "categories": { "deep": {
         "model": "anthropic/claude-opus-4-7", "variant": "max", "prompt_append": "fixture-overlay"
     } } });
-    let resolved = expect_resolved(resolve("ultrabrain", config, &models));
+    let resolved = expect_resolved(resolve("deep", config, &models));
     assert_eq!(resolved.spec.provider, "anthropic");
     assert_eq!(resolved.spec.model_id, "claude-opus-4-7");
     assert_eq!(resolved.spec.variant.as_deref(), Some("max"));
@@ -162,8 +162,8 @@ fn resolve_user_overlay_wins_and_prompt_is_appended() {
 fn resolve_disabled_overlay_explains_reason() {
     let models = registry(vec![model("openai", "gpt-5.5")]);
     let result = resolve(
-        "ultrabrain",
-        json!({ "categories": { "ultrabrain": { "disable": true } } }),
+        "deep",
+        json!({ "categories": { "deep": { "disable": true } } }),
         &models,
     );
     let CategoryResolutionResult::Disabled {
@@ -175,14 +175,15 @@ fn resolve_disabled_overlay_explains_reason() {
         panic!("Expected disabled result, got {}", result.kind());
     };
     assert!(reason.contains("disabled"));
-    assert!(contains(&available_categories, "ultrabrain"));
+    assert!(contains(&available_categories, "deep"));
 }
 
 #[test]
 fn resolve_omo_fallback_reaches_registry_model() {
     let models = registry(vec![model("google", "gemini-3.1-pro")]);
-    let config = json!({ "categories": { "ultrabrain": { "fallback_models": ["google/gemini-3.1-pro high"] } } });
-    let resolved = expect_resolved(resolve("ultrabrain", config, &models));
+    let config =
+        json!({ "categories": { "deep": { "fallback_models": ["google/gemini-3.1-pro high"] } } });
+    let resolved = expect_resolved(resolve("deep", config, &models));
     assert_eq!(resolved.spec.provider, "google");
     assert_eq!(resolved.spec.model_id, "gemini-3.1-pro");
     assert_eq!(resolved.spec.variant.as_deref(), Some("high"));
@@ -290,25 +291,45 @@ fn resolve_quick_chain_reaches_deepseek_flash() {
 }
 
 #[test]
-fn resolve_writing_selects_the_opus_4_6_rung_at_max() {
-    for models in [
-        models_of(&[
-            ("anthropic", "claude-fable-5-1"),
-            ("anthropic", "claude-opus-4-6"),
-        ]),
-        models_of(&[("anthropic", "claude-opus-4-6")]),
-    ] {
-        let resolved = expect_resolved(resolve("writing", json!({}), &models));
-        assert_eq!(
-            spec_triple(&resolved),
-            ("anthropic", "claude-opus-4-6", Some("max"))
-        );
-        assert!(resolved.selection.matched_fallback);
-        assert_eq!(
-            resolved.selection.fallback_entry,
-            Some(entry(CLAUDE, "claude-opus-4-6", Some("max")))
-        );
-    }
+fn resolve_visual_engineering_prefers_opus_5_5_over_older_opus_at_max() {
+    let models = models_of(&[
+        ("anthropic", "claude-opus-4-6"),
+        ("anthropic", "claude-opus-5-5"),
+    ]);
+    let resolved = expect_resolved(resolve("visual-engineering", json!({}), &models));
+    assert_eq!(
+        spec_triple(&resolved),
+        ("anthropic", "claude-opus-5-5", Some("max"))
+    );
+    assert!(resolved.selection.matched_fallback);
+    assert_eq!(
+        resolved.selection.fallback_entry,
+        Some(entry(CLAUDE, "claude-opus-5-5", Some("max")))
+    );
+}
+
+#[test]
+fn resolve_unspecified_high_kimi_last_rung_selects_kimi_at_max() {
+    let models = models_of(&[("kimi-coding", "kimi-k3.1-pro")]);
+    let resolved = expect_resolved(resolve("unspecified-high", json!({}), &models));
+    assert_eq!(
+        spec_triple(&resolved),
+        ("kimi-coding", "kimi-k3.1-pro", Some("max"))
+    );
+    assert!(resolved.selection.matched_fallback);
+    assert_eq!(
+        resolved.selection.fallback_entry,
+        Some(entry(
+            &[
+                "kimi-coding",
+                "kimi-for-coding",
+                "moonshotai",
+                "opencode-go"
+            ],
+            "kimi-k3.1-pro",
+            Some("max")
+        ))
+    );
 }
 
 #[test]
@@ -442,11 +463,7 @@ fn resolve_preserves_custom_description() {
 
 #[test]
 fn fable_defaults_prefer_5_2_and_fall_back_to_5_1_at_the_same_effort() {
-    for (name, variant) in [
-        ("architect", "xhigh"),
-        ("artistry", "max"),
-        ("visual-engineering", "max"),
-    ] {
+    for (name, variant) in [("architect", "xhigh"), ("visual-engineering", "max")] {
         for ids in [
             &["claude-fable-5-2", "claude-fable-5-1"][..],
             &["claude-fable-5-1"][..],
@@ -482,12 +499,6 @@ fn builtin_defaults_pin_machine_routing_fields() {
                 "anthropic/claude-fable-5-2",
                 Some("max")
             ),
-            ("artistry", "anthropic/claude-fable-5-2", Some("max")),
-            (
-                "ultrabrain",
-                "chatgpt-subscription/gpt-6.3-astra",
-                Some("max")
-            ),
             ("deep", "chatgpt-subscription/gpt-6.3-astra", Some("medium")),
             ("quick", "chatgpt-subscription/gpt-6-luna-fast", Some("low")),
             (
@@ -497,11 +508,10 @@ fn builtin_defaults_pin_machine_routing_fields() {
             ),
             (
                 "unspecified-high",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-opus-5-6",
                 Some("medium")
             ),
             ("architect", "anthropic/claude-fable-5-2", Some("xhigh")),
-            ("writing", "google/gemini-4-argon", Some("low")),
         ]
     );
     let requires: Vec<(&str, Vec<&str>)> = builtin_category_requires_model()
@@ -511,7 +521,6 @@ fn builtin_defaults_pin_machine_routing_fields() {
     assert_eq!(
         requires,
         vec![
-            ("ultrabrain", vec!["gpt-6.3-astra", "gpt-6.2-astra"]),
             ("deep", vec!["gpt-6.3-astra", "gpt-6.2-astra"]),
             ("architect", vec!["claude-fable-5-2", "claude-fable-5-1"]),
         ]
@@ -521,7 +530,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
         .filter(|definition| definition.exact_models)
         .map(|definition| definition.name)
         .collect();
-    assert_eq!(exact_categories, vec!["ultrabrain", "deep"]);
+    assert_eq!(exact_categories, vec!["deep"]);
 }
 
 // ---- category/available-categories.test.ts ----
@@ -619,7 +628,7 @@ fn routed_categories_use_the_requested_primary_model_and_effort() {
             (
                 "unspecified-high",
                 BuiltinCategoryConfig {
-                    model: "anthropic/claude-opus-5-5",
+                    model: "anthropic/claude-opus-5-6",
                     variant: Some("medium")
                 }
             ),
@@ -863,7 +872,11 @@ fn resolved_chain(result: CategoryResolutionResult) -> Vec<String> {
 
 #[test]
 fn excluded_fable_head_rung_leads_with_the_next_rung_and_fable_never_runs() {
-    let result = resolve("artistry", no_fable(json!({})), &claude_and_kimi());
+    let result = resolve(
+        "visual-engineering",
+        no_fable(json!({})),
+        &claude_and_kimi(),
+    );
     assert_eq!(
         resolved_chain(result),
         vec!["anthropic/claude-opus-5-5", "kimi-for-coding/k3.1-pro"]
@@ -873,19 +886,19 @@ fn excluded_fable_head_rung_leads_with_the_next_rung_and_fable_never_runs() {
 #[test]
 fn excluded_user_pin_is_treated_like_a_model_with_no_login() {
     let alone = resolve(
-        "artistry",
+        "visual-engineering",
         json!({
             "exclude_models": ["openai/gpt-6.1-sol"],
-            "categories": { "artistry": { "model": "openai/gpt-6.1-sol" } }
+            "categories": { "visual-engineering": { "model": "openai/gpt-6.1-sol" } }
         }),
         &claude_and_kimi(),
     );
     assert_eq!(alone.kind(), "model_unavailable");
     let walked = resolve(
-        "artistry",
+        "visual-engineering",
         json!({
             "exclude_models": ["openai/gpt-6.1-sol"],
-            "categories": { "artistry": {
+            "categories": { "visual-engineering": {
                 "model": "openai/gpt-6.1-sol",
                 "fallback_models": ["anthropic/claude-opus-5-5"]
             } }
@@ -906,9 +919,12 @@ fn category_with_every_rung_excluded_is_gone_from_the_listing() {
     ]);
     assert!(!contains(
         &available(no_fable(json!({})), &fable_only),
-        "artistry"
+        "visual-engineering"
     ));
-    assert!(contains(&available(json!({}), &fable_only), "artistry"));
+    assert!(contains(
+        &available(json!({}), &fable_only),
+        "visual-engineering"
+    ));
 }
 
 #[test]
@@ -953,9 +969,15 @@ fn not_found_listing_observes_excluded_models() {
         &opus_only,
     );
     assert_eq!(filtered.kind(), "not_found");
-    assert!(!contains(filtered.available_categories(), "artistry"));
+    assert!(!contains(
+        filtered.available_categories(),
+        "visual-engineering"
+    ));
     let unfiltered = resolve("no-such-category", json!({}), &opus_only);
-    assert!(contains(unfiltered.available_categories(), "artistry"));
+    assert!(contains(
+        unfiltered.available_categories(),
+        "visual-engineering"
+    ));
 }
 
 #[test]

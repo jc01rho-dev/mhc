@@ -402,6 +402,10 @@ pub trait EditorTuiHost {
     fn full_redraws(&self) -> u64 {
         0
     }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
+    }
     /// senpi `tui.getShowHardwareCursor()`: when the terminal cursor is shown the editor skips its
     /// reverse-video fake cursor.
     fn show_hardware_cursor(&self) -> bool {
@@ -581,6 +585,8 @@ pub struct Editor {
     /// senpi `autocompleteAbort` + the awaited request.
     autocomplete_in_flight: Option<InFlightAutocomplete>,
     autocomplete_request_id: u64,
+    /// The text and cursor the waiting or running request stands for (senpi#9536).
+    autocomplete_request_snapshot: Option<(String, usize, usize)>,
     paste_markers: PasteMarkerRegistry,
     image_markers: ImageMarkerRegistry,
     paste_buffer: String,
@@ -646,6 +652,7 @@ impl Editor {
             autocomplete_debounce: None,
             autocomplete_in_flight: None,
             autocomplete_request_id: 0,
+            autocomplete_request_snapshot: None,
             paste_markers: PasteMarkerRegistry::new(),
             image_markers: ImageMarkerRegistry::new(),
             paste_buffer: String::new(),
@@ -1270,6 +1277,7 @@ impl Editor {
         if self.autocomplete_state.is_some() {
             self.update_autocomplete();
         }
+        self.abort_outdated_autocomplete_request();
         Some(TuiMouseEventResult {
             handled: true,
             focus: true,
@@ -2947,6 +2955,7 @@ impl Editor {
         }
 
         self.cancel_autocomplete_request();
+        self.record_autocomplete_request_snapshot();
 
         let debounce_ms = self.get_autocomplete_debounce_ms(options);
         if debounce_ms > 0 {
@@ -3094,6 +3103,8 @@ impl Editor {
             return;
         }
 
+        self.autocomplete_request_snapshot = None;
+
         let Some(suggestions) = suggestions else {
             self.cancel_autocomplete();
             self.tui.request_render();
@@ -3192,12 +3203,58 @@ impl Editor {
         self.autocomplete_state = Some(state);
     }
 
+    fn record_autocomplete_request_snapshot(&mut self) {
+        self.autocomplete_request_snapshot = Some((
+            self.get_text(),
+            self.state.cursor_line,
+            self.state.cursor_col,
+        ));
+    }
+
+    /// Drop a waiting or running request when an input that made no new one (a space, a deletion,
+    /// a cursor move) left it behind (senpi#9536).
+    fn abort_outdated_autocomplete_request(&mut self) {
+        let Some((snapshot_text, snapshot_line, snapshot_col)) =
+            self.autocomplete_request_snapshot.clone()
+        else {
+            return;
+        };
+        let text_changed = snapshot_text != self.get_text();
+        if !text_changed
+            && snapshot_line == self.state.cursor_line
+            && snapshot_col == self.state.cursor_col
+        {
+            return;
+        }
+        // A waiting request reads the text when it starts, so it still serves a token that went on (`@src`, then `/`).
+        let waiting = self.autocomplete_in_flight.is_none();
+        let in_token = {
+            let before_cursor = self
+                .state
+                .lines
+                .get(self.state.cursor_line)
+                .map(|line| {
+                    line.get(..self.state.cursor_col.min(line.len()))
+                        .unwrap_or("")
+                })
+                .unwrap_or("");
+            self.is_in_slash_command_context(before_cursor)
+                || self.autocomplete_trigger_pattern.is_match(before_cursor)
+        };
+        if waiting && text_changed && in_token {
+            self.record_autocomplete_request_snapshot();
+            return;
+        }
+        self.cancel_autocomplete_request();
+    }
+
     fn cancel_autocomplete_request(&mut self) {
         *self.pending_autocomplete_select.borrow_mut() = None;
         self.autocomplete_debounce = None;
         if let Some(in_flight) = self.autocomplete_in_flight.take() {
             in_flight.request.signal.abort();
         }
+        self.autocomplete_request_snapshot = None;
     }
 
     fn clear_autocomplete_ui(&mut self) {
@@ -3245,6 +3302,11 @@ impl Editor {
     }
 
     pub fn handle_editor_input(&mut self, data: &str) {
+        self.apply_editor_input(data);
+        self.abort_outdated_autocomplete_request();
+    }
+
+    fn apply_editor_input(&mut self, data: &str) {
         let data = normalize_warp_wsl_shift_enter_input(
             data,
             &self.terminal_environment,
@@ -3328,7 +3390,11 @@ impl Editor {
                 return;
             }
 
-            if kb.matches(&data, "tui.select.up") || kb.matches(&data, "tui.select.down") {
+            if kb.matches(&data, "tui.select.up")
+                || kb.matches(&data, "tui.select.down")
+                || kb.matches(&data, "tui.select.pageUp")
+                || kb.matches(&data, "tui.select.pageDown")
+            {
                 if let Some(list) = self.autocomplete_list.as_mut() {
                     list.handle_input(&data);
                 }
@@ -3432,13 +3498,11 @@ impl Editor {
             self.delete_word_forward();
             return;
         }
-        if kb.matches(&data, "tui.editor.deleteCharBackward")
-            || matches_key(&data, "shift+backspace")
-        {
+        if kb.matches(&data, "tui.editor.deleteCharBackward") {
             self.handle_backspace();
             return;
         }
-        if kb.matches(&data, "tui.editor.deleteCharForward") || matches_key(&data, "shift+delete") {
+        if kb.matches(&data, "tui.editor.deleteCharForward") {
             self.handle_forward_delete();
             return;
         }
@@ -3591,6 +3655,10 @@ impl Editor {
 impl Component for Editor {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.render_editor(width)
+    }
+
+    fn captures_viewport_input(&self) -> bool {
+        self.is_showing_autocomplete()
     }
 
     fn handle_input(&mut self, data: &str) {

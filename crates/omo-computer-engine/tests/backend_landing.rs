@@ -3,12 +3,14 @@
 //! The fake scenario's own windows mark `placement: "unknown"`, so a background click only waits
 //! for cursor landing when the real platform enumerator reports `Placement::Current`.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use omo_computer_backend_fake::{
     FakeBackend, FakeClock, FakeScenario, Persona, RecordingSink, StopPathScript,
 };
 use omo_computer_backend_macos::capture::enumerate as macos_enumerate;
+use omo_computer_backend_macos::capture::placement::{ManagedDisplay, SpaceFault, SpaceReader};
 use omo_computer_backend_macos::capture::seam::{CaptureHelper, CaptureOs, SkylightCapture};
 use omo_computer_backend_macos::capture::types::{
     AxWindowFacts, CaptureFault, CgWindow, DisplayRecord,
@@ -184,6 +186,23 @@ struct StubMacOs {
     windows: Vec<CgWindow>,
 }
 
+impl SpaceReader for StubMacOs {
+    fn window_spaces(&mut self, number: u32) -> Result<Vec<u64>, SpaceFault> {
+        match number {
+            101 => Ok(vec![1]),
+            102 => Ok(vec![2]),
+            _ => Err(SpaceFault::SymbolMissing),
+        }
+    }
+
+    fn managed_displays(&mut self) -> Result<Vec<ManagedDisplay>, SpaceFault> {
+        Ok(vec![ManagedDisplay {
+            current: Some(1),
+            spaces: vec![1, 2],
+        }])
+    }
+}
+
 impl CaptureOs for StubMacOs {
     fn window_list(&mut self) -> Result<Vec<CgWindow>, Refusal> {
         Ok(self.windows.clone())
@@ -203,10 +222,6 @@ impl CaptureOs for StubMacOs {
 
     fn ax_window(&mut self, _window: &CgWindow) -> Option<AxWindowFacts> {
         Some(AxWindowFacts::default())
-    }
-
-    fn space_of(&mut self, _number: u32) -> Option<String> {
-        None
     }
 
     fn displays(&mut self) -> Result<Vec<DisplayRecord>, Refusal> {
@@ -230,6 +245,10 @@ impl CaptureOs for StubMacOs {
 
     fn helper(&mut self) -> Result<&mut dyn CaptureHelper, CaptureFault> {
         Err(CaptureFault::HelperGone)
+    }
+
+    fn helper_pids(&mut self) -> Result<BTreeSet<u32>, Refusal> {
+        Ok(BTreeSet::new())
     }
 }
 
@@ -269,14 +288,18 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
     };
 
     let mut check_os = make_os();
-    let listed = macos_enumerate::list(&mut check_os, 9999, &WindowFilter::default())
-        .expect("macOS listing");
+    let listed = macos_enumerate::list(
+        &mut check_os,
+        &BTreeSet::from([9999]),
+        &WindowFilter::default(),
+    )
+    .expect("macOS listing");
     assert_eq!(listed.windows[0].placement, Placement::Current);
-    assert_eq!(listed.windows[1].placement, Placement::Unknown);
+    assert_eq!(listed.windows[1].placement, Placement::Other);
 
     let mut visible = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
-        macos_enumerate::list(&mut os, 9999, filter)
+        macos_enumerate::list(&mut os, &BTreeSet::from([9999]), filter)
     });
     visible
         .session
@@ -320,7 +343,7 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
 
     let mut hidden = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
-        macos_enumerate::list(&mut os, 9999, filter)
+        macos_enumerate::list(&mut os, &BTreeSet::from([9999]), filter)
     });
     hidden
         .session

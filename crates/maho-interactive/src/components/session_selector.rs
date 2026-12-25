@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use maho_core::paths::canonicalize_path;
+use maho_core::session_summary_cache::clear_session_summary_cache;
 use maho_tui::components::input::{Input, InputOptions};
 use maho_tui::components::text::Text;
 use maho_tui::keybindings::KeybindingsManager;
@@ -1132,6 +1133,17 @@ pub struct SessionSelectorComponent {
     pending: Rc<RefCell<Option<PendingAction>>>,
 }
 
+// PERF-DIVERGENCE(senpi session-summary-cache.ts): upstream keeps up to 64 MiB of other sessions'
+// text for the life of the process; here it goes with the picker, and a reopened picker reads the
+// on-disk summary index instead. Same rows.
+impl Drop for SessionSelectorComponent {
+    fn drop(&mut self) {
+        // Disconnected first: a load that finishes from here on fails to send and clears the cache.
+        self.load_rx = mpsc::channel().1;
+        clear_session_summary_cache();
+    }
+}
+
 impl SessionSelectorComponent {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1345,11 +1357,15 @@ impl SessionSelectorComponent {
             };
             let loaded = loader(Some(&mut on_progress));
             let sessions = search_text_cache.borrow_mut().loaded_sessions(loaded);
-            let _ = tx.send(LoadUpdate::Finished {
+            let sent = tx.send(LoadUpdate::Finished {
                 scope,
                 seq,
                 sessions,
             });
+            if sent.is_err() {
+                // The picker closed during the load, so its own release ran too early for this one.
+                clear_session_summary_cache();
+            }
             if let Some(finished) = finished {
                 let _ = finished.send(());
             }
@@ -1642,6 +1658,10 @@ impl Component for SessionSelectorComponent {
         self.current_load_inflight || self.all_load_inflight
     }
 
+    fn captures_viewport_input(&self) -> bool {
+        self.mode == SessionSelectorMode::List
+    }
+
     fn focusable_get(&self) -> Option<bool> {
         Some(self.focused)
     }
@@ -1771,6 +1791,84 @@ mod tests {
             "later frame did not apply the loader result: {loaded}"
         );
         assert!(!loaded.contains("Loading"), "{loaded}");
+    }
+
+    type WatchedSummary =
+        Arc<std::sync::Mutex<Option<std::sync::Weak<maho_core::session_summary::SessionSummary>>>>;
+
+    /// Opens a picker whose load reads one session's summary through the shared cache; the slot
+    /// watches that summary without keeping it.
+    fn picker_reading_a_summary(
+        dir: &std::path::Path,
+        mut before_read: impl FnMut() + Send + 'static,
+    ) -> (SessionSelectorComponent, WatchedSummary) {
+        let path = dir.join("a.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session\",\"id\":\"s1\",\"timestamp\":\"2020-01-01T00:00:00.000Z\"}\n",
+        )
+        .expect("session file");
+        let path = path.to_string_lossy().into_owned();
+        let read = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&read);
+        let loader: SessionsLoader = Box::new(move |_progress| {
+            before_read();
+            let cached = maho_core::session_summary_cache::read_cached_session_summary(&path)
+                .expect("summary");
+            *slot.lock().expect("summary slot") = Some(Arc::downgrade(&cached.summary));
+            vec![loaded_session()]
+        });
+        let component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            loader,
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        (component, read)
+    }
+
+    #[test]
+    fn closing_the_picker_releases_the_session_summaries() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut component, read) = picker_reading_a_summary(tmp.path(), || {});
+        component.wait_for_load();
+        drop(component);
+        let summary = read.lock().expect("summary slot").take().expect("read");
+        assert!(summary.upgrade().is_none(), "the cache still holds it");
+    }
+
+    #[test]
+    fn a_load_that_outlives_the_picker_releases_its_summaries() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (finished_tx, finished) = mpsc::channel();
+        arm_session_load_finished(finished_tx);
+        let (release, released) = mpsc::channel::<()>();
+        let (component, read) = picker_reading_a_summary(tmp.path(), move || {
+            released.recv().expect("release");
+        });
+        drop(component);
+        release.send(()).expect("loader waits");
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("load finished");
+        let summary = read.lock().expect("summary slot").take().expect("read");
+        assert!(summary.upgrade().is_none(), "the cache still holds it");
     }
 
     /// The loader thread builds each row's search text, so the first non-empty query only

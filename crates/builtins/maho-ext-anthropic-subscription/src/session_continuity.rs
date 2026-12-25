@@ -127,30 +127,32 @@ fn from_binding(input: &ContinuityInput<'_>, binding: &Snapshot) -> Decision {
                 prefix_digest(input.current_hashes, binding.sent_count) == *hash
             })
     };
-    if binding.unanswered_turn_digest.as_ref().is_some_and(|hash| {
-        prefix_digest(input.current_hashes, input.current_hashes.len()) == *hash
-    }) && input.current_hashes.len() >= binding.sent_count
-        && matches_prefix()
+    if let Some(unanswered) = binding.unanswered_turn_digest.as_ref()
+        && input.current_hashes.len() >= binding.sent_count
     {
-        // The pre-turn boundary may be unmapped (Claude Code rejected it, senpi#1958); any earlier mapped
-        // boundary still lies inside the prefix just proven, so fork there (senpi#1973).
-        let boundary = match &binding.last_assistant_uuid {
-            Some(uuid) => Some((binding.sent_count, uuid)),
-            None => binding
-                .assistant_uuid_by_index
-                .range(1..=binding.sent_count)
-                .next_back()
-                .map(|(index, uuid)| (*index, uuid)),
-        };
-        return match boundary {
-            Some((from, uuid)) => Decision::Fork {
-                sdk_session_id: binding.sdk_session_id.clone(),
-                at_uuid: uuid.clone(),
-                from,
-                reason: "timeout_retry".into(),
-            },
-            None => flatten("timeout_retry"),
-        };
+        let answered = prefix_digest(input.current_hashes, binding.sent_count);
+        // The marked turn is part of the answered stream: the marker is stale, nothing is left over.
+        if answered != *unanswered && matches_prefix() {
+            // The pre-turn boundary may be unmapped (Claude Code rejected it, senpi#1958); any earlier mapped
+            // boundary still lies inside the prefix just proven, so fork there (senpi#1973).
+            let boundary = match &binding.last_assistant_uuid {
+                Some(uuid) => Some((binding.sent_count, uuid)),
+                None => binding
+                    .assistant_uuid_by_index
+                    .range(1..=binding.sent_count)
+                    .next_back()
+                    .map(|(index, uuid)| (*index, uuid)),
+            };
+            return match boundary {
+                Some((from, uuid)) => Decision::Fork {
+                    sdk_session_id: binding.sdk_session_id.clone(),
+                    at_uuid: uuid.clone(),
+                    from,
+                    reason: "timeout_retry".into(),
+                },
+                None => flatten("timeout_retry"),
+            };
+        }
     }
     if binding.sent_prefix_hash.is_some() {
         if input.current_hashes.len() >= binding.sent_count && matches_prefix() {
@@ -441,6 +443,50 @@ mod tests {
         assert_eq!(decide(&request), flatten("session_unconfirmed"));
         request.transcript_available = false;
         assert_eq!(decide(&request), flatten("transcript_missing"));
+    }
+    /// senpi#9533: whatever the next request carries, it forks before the un-answered turn; a marked
+    /// turn that is part of the answered stream leaves a stale marker that continues as a new turn.
+    #[test]
+    fn retry_checkpoint_forks_before_the_unanswered_turn_and_ignores_stale_markers() {
+        let hashes = vec!["h1".into(), "h2".into(), "h3".into()];
+        let mut binding = snapshot();
+        binding.sent_prefix_hash = Some(prefix_digest(&hashes, 2));
+        binding.unanswered_turn_digest = Some(prefix_digest(&hashes, 3));
+        let appended = vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()];
+        for current in [
+            vec!["h1".into(), "h2".into(), "h4".into()],
+            appended.clone(),
+        ] {
+            let mut request = input(&current);
+            request.binding = Some(&binding);
+            assert_eq!(
+                decide(&request),
+                Decision::Fork {
+                    sdk_session_id: "sdk".into(),
+                    at_uuid: "a2".into(),
+                    from: 2,
+                    reason: "timeout_retry".into()
+                }
+            );
+        }
+        let mut answered = snapshot();
+        answered.sent_count = 3;
+        answered.sent_hashes = hashes.clone();
+        answered.last_assistant_uuid = Some("a3".into());
+        answered.assistant_uuid_by_index =
+            [(1, "a1".into()), (2, "a2".into()), (3, "a3".into())].into();
+        answered.sent_prefix_hash = Some(prefix_digest(&hashes, 3));
+        answered.unanswered_turn_digest = Some(prefix_digest(&hashes, 3));
+        let mut request = input(&appended);
+        request.binding = Some(&answered);
+        assert_eq!(
+            decide(&request),
+            Decision::Reattach {
+                sdk_session_id: "sdk".into(),
+                from: 3,
+                reason: "registry_miss".into()
+            }
+        );
     }
     #[test]
     fn retry_checkpoint_without_a_pre_turn_anchor_forks_at_an_earlier_boundary_issue_1973() {

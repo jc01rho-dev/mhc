@@ -21,8 +21,8 @@
 //! - the realm registry, stuck-module locks and `withFileMutationQueues` of `files/mutation-queue.ts`: one
 //!   Rust process holds one copy of the crate, so [`files::path_lock`] keeps only the per-canonical-path
 //!   slot;
-//! - shelling out to `fd`: `files.glob` always uses the built-in walker (as senpi does without `fd`), so it
-//!   skips `.git` and `node_modules` and does not read `.gitignore`;
+//! - shelling out to `fd`: `files.glob` always uses the built-in walker (as senpi does without `fd`), under
+//!   the same ignore rules, hidden entries and `.git` rule native grep uses;
 //! - the `machine_op` RPC verb itself and its wire types;
 //! - the conformance harness for other implementations (the equivalent cases live in `tests/files.rs`).
 //!
@@ -60,11 +60,13 @@ pub use files::filesystem_answer::{
     FILESYSTEM_ANSWER_DEADLINE_MS, FilesystemNotAnsweringError, filesystem_answer,
     filesystem_answer_ms, lookup_answered, open_answered,
 };
-pub use files::glob::glob_to_regex;
+pub use files::glob::{glob_regex, glob_to_regex, windows_path_args};
+#[cfg(windows)]
+pub use files::identity_access::windows_file_id;
 pub use files::identity_access::{
     DEVICE_SERVICE_STATE_DIR_ENV, IDENTITY_FILE_REFUSED, ToolFileOpen, XDG_CONFIG_HOME_ENV,
     check_identity_access, identity_directories, identity_files_for_native_search, identity_names,
-    open_tool_file, read_tool_text, with_device_identity_directory, write_whole,
+    is_same_file, open_tool_file, read_tool_text, with_device_identity_directory, write_whole,
 };
 pub use files::identity_walk::{
     IdentityWalk, identity_walk, mounted_identity_aliases, protected_directories,

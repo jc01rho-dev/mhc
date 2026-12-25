@@ -6,17 +6,19 @@ use crate::settings_manager::Settings;
 /// (senpi#6673). Nothing reads `retry` keys at the top level, so a misplaced one silently left the shipped default in
 /// force. Generic names (`enabled`, `provider`) and names a top-level setting already owns (`providers`) stay false: a
 /// "did you mean" there would point at the wrong section.
-const RETRY_KEY_HINTS: [(&str, bool); 13] = [
+const RETRY_KEY_HINTS: [(&str, bool); 15] = [
     ("enabled", false),
     ("maxRetries", true),
     ("baseDelayMs", true),
     ("maxAgentDelayMs", true),
+    ("maxSameModelWaitMs", true),
     ("provider", false),
     ("providers", false),
     ("modelFallback", true),
     ("fallbackChains", true),
     ("fallbackRevertPolicy", true),
     ("modelConfigFallback", true),
+    ("retryReasons", false),
     ("abortServerSideFallback", true),
     ("hintedWaitCapMs", true),
     ("probeBackMaxMs", true),
@@ -77,6 +79,15 @@ mod tests {
                     .to_owned()
             ]
         );
+    }
+
+    /// senpi#9073: `retryReasons` is session-policy only, so a top-level copy is not a misplaced `retry` key.
+    #[test]
+    fn a_top_level_retry_reasons_is_not_reported_as_misplaced_retry() {
+        let warnings = misplaced_settings_key_warnings(&settings(
+            json!({"retryReasons": ["rate_limit"], "retry": {"retryReasons": ["overloaded"]}}),
+        ));
+        assert!(warnings.is_empty());
     }
 
     #[test]

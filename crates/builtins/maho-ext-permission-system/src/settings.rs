@@ -1,9 +1,9 @@
 use crate::{
     cli::parse_permission_preset_name,
-    config::{DEFAULT_PERMISSION_PRESET, from_config, preset_within, rules_for_preset},
+    config::{DEFAULT_PERMISSION_PRESET, expand, from_config, preset_within, rules_for_preset},
     evaluate::evaluate,
     storage::load_approved,
-    types::{Action, PermissionPresetLayer, PermissionPresetName, PermissionValue, Ruleset},
+    types::{Action, PermissionPresetLayer, PermissionPresetName, PermissionValue, Rule, Ruleset},
 };
 use maho_core::settings_manager::SettingsManager;
 use serde_json::{Map, Value};
@@ -302,7 +302,11 @@ pub fn resolve_permission_config_for(
     if let Some(preset) = preset {
         rules.extend(rules_for_preset(preset));
     }
-    rules.extend_from_slice(cli);
+    // A `--permission` rule names the home directory like a settings rule does.
+    rules.extend(cli.iter().map(|rule| Rule {
+        pattern: expand(&rule.pattern, home),
+        ..rule.clone()
+    }));
     // The honoured project preset, never the raw file value: an ignored untrusted preset names no layer.
     let (effective, preset_layer) = if let Some(preset) = preset {
         (preset, PermissionPresetLayer::Cli)

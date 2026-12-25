@@ -310,6 +310,7 @@ mod tests {
                 }],
                 reported_at: "2026-10-30T00:00:00.000Z".into(),
                 plan: None,
+                codex_plan_allowed: false,
                 error: None,
             }],
             now: NOW as i64,

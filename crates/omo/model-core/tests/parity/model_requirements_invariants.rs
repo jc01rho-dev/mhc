@@ -4,11 +4,10 @@ use model_core::FallbackEntry;
 use model_core::ModelRequirement;
 use pretty_assertions::assert_eq;
 
-const EXPECTED_AGENTS: [&str; 11] = [
+const EXPECTED_AGENTS: [&str; 10] = [
     "sisyphus",
     "hephaestus",
     "oracle",
-    "librarian",
     "explore",
     "multimodal-looker",
     "prometheus",
@@ -18,15 +17,12 @@ const EXPECTED_AGENTS: [&str; 11] = [
     "sisyphus-junior",
 ];
 
-const EXPECTED_CATEGORIES: [&str; 8] = [
+const EXPECTED_CATEGORIES: [&str; 5] = [
     "visual-engineering",
-    "ultrabrain",
     "deep",
-    "artistry",
     "quick",
     "unspecified-low",
     "unspecified-high",
-    "writing",
 ];
 
 fn assert_valid_chain(name: &str, requirement: &ModelRequirement) {

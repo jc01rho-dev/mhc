@@ -205,20 +205,22 @@ fn default_socket_exists(socket_path: &str) -> bool {
     }
 }
 
+/// No SSH or multiplexer between the terminal and senpi, so an inherited terminal marker
+/// describes this terminal.
+fn is_direct_terminal_session(env: &Env) -> bool {
+    let non_empty = |name: &str| js_trimmed(env, name).is_some_and(|v| !v.is_empty());
+    !(is_multiplexer_session_in(env)
+        || non_empty("SSH_CONNECTION")
+        || non_empty("SSH_CLIENT")
+        || non_empty("SSH_TTY"))
+}
+
 fn is_direct_wsl_interop_session(
     env: &Env,
     platform: &str,
     socket_exists: Option<&dyn Fn(&str) -> bool>,
 ) -> bool {
-    if platform != "linux" {
-        return false;
-    }
-    let non_empty = |name: &str| js_trimmed(env, name).is_some_and(|v| !v.is_empty());
-    if is_multiplexer_session_in(env)
-        || non_empty("SSH_CONNECTION")
-        || non_empty("SSH_CLIENT")
-        || non_empty("SSH_TTY")
-    {
+    if platform != "linux" || !is_direct_terminal_session(env) {
         return false;
     }
     js_trimmed(env, "WSL_INTEROP").is_some_and(|interop| {
@@ -249,6 +251,13 @@ pub fn is_windows_terminal_wsl_session(
 ) -> bool {
     js_trimmed(env, "WT_SESSION").is_some_and(|v| !v.is_empty())
         && is_direct_wsl_interop_session(env, platform, socket_exists)
+}
+
+/// Windows Terminal (`WT_SESSION`) hosting native Windows senpi directly (senpi#8493).
+pub fn is_windows_terminal_native_session(env: &Env, platform: &str) -> bool {
+    platform == "win32"
+        && js_trimmed(env, "WT_SESSION").is_some_and(|v| !v.is_empty())
+        && is_direct_terminal_session(env)
 }
 
 /// senpi `normalizeWarpWslShiftEnterInput(data, env, platform, socketExists)`.
@@ -488,6 +497,21 @@ fn unsubscribe_from_stdin_errors(id: u64) {
 /// Raw terminal io behind [\`ProcessTerminal\`].
 pub trait TerminalIo {
     fn write(&mut self, data: &str);
+    /// Whether [\`ProcessTerminal\`] may route its own output through the private non-blocking
+    /// stdout writer (senpi#9405). Test doubles that observe [\`write\`] keep the blocking path.
+    fn uses_process_stdout(&self) -> bool {
+        false
+    }
+    fn is_write_backpressured(&self) -> bool {
+        false
+    }
+    fn wait_for_write_drain(&mut self, _timeout_ms: u64) -> bool {
+        true
+    }
+    /// Wait until the terminal took the last queued output; \`false\` on timeout/closed terminal.
+    fn wait_for_last_write(&mut self, _timeout_ms: u64) -> bool {
+        true
+    }
     fn is_raw(&self) -> bool;
     fn set_raw_mode(&mut self, raw: bool) -> Result<(), TerminalError>;
     fn resume(&mut self) {}
@@ -511,6 +535,22 @@ static CONSOLE_PENDING_SURROGATE: Mutex<Option<u16>> = Mutex::new(None);
 impl TerminalIo for ProcessIo {
     fn write(&mut self, data: &str) {
         process_stdio::stdout_write(data);
+    }
+
+    fn uses_process_stdout(&self) -> bool {
+        true
+    }
+
+    fn is_write_backpressured(&self) -> bool {
+        crate::write_backpressure::is_write_backpressured()
+    }
+
+    fn wait_for_write_drain(&mut self, timeout_ms: u64) -> bool {
+        crate::write_backpressure::wait_for_write_drain(timeout_ms)
+    }
+
+    fn wait_for_last_write(&mut self, timeout_ms: u64) -> bool {
+        crate::write_backpressure::wait_for_last_write(timeout_ms)
     }
 
     fn is_raw(&self) -> bool {
@@ -816,6 +856,13 @@ pub trait Terminal {
     fn query_cursor_position(&mut self) -> Option<CursorQueryTicket> {
         None
     }
+    /// Synchronously restore owned protocols on process exit. Kitty must pop before the TUI
+    /// leaves its screen.
+    fn restore_on_exit(&mut self, _before: &str, _after: &str) {}
+    /// Optional tmux pane soft-wrap snapshot for a regular-screen width change.
+    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+        None
+    }
     /// Observe external writes without changing their output policy; returns the unsubscribe.
     fn observe_external_writes(
         &mut self,
@@ -846,6 +893,19 @@ pub trait Terminal {
     }
     /// Fires every timer whose deadline has passed.
     fn run_due_timers(&mut self) {}
+    /// Whether a write is still queued because the terminal is not reading (senpi#9405).
+    fn is_write_backpressured(&self) -> bool {
+        false
+    }
+    /// Wait up to \`timeout_ms\` for queued output to drain.
+    fn wait_for_write_drain(&mut self, _timeout_ms: u64) -> bool {
+        true
+    }
+    /// After [\`Terminal::stop\`], wait for the last output (cursor/paste reset) to reach the
+    /// terminal; \`false\` when it timed out or the terminal closed (senpi#9545).
+    fn wait_for_last_write(&mut self, _timeout_ms: u64) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -888,7 +948,8 @@ fn note_external_write(observers: &Observers) {
 pub struct ProcessTerminal {
     io: Box<dyn TerminalIo>,
     clock: Arc<dyn Clock>,
-    was_raw: bool,
+    was_raw: Option<bool>,
+    paste_active: bool,
     tmux_exec_file: Option<TmuxExecFile>,
     on_external_stdout_write: Option<ExternalStdoutHandler>,
     original_stdout_write: Option<StreamWrite>,
@@ -978,7 +1039,8 @@ impl ProcessTerminal {
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::default())),
-            was_raw: false,
+            was_raw: None,
+            paste_active: false,
             tmux_exec_file: options.tmux_exec_file,
             on_external_stdout_write: options.on_external_stdout_write,
             original_stdout_write: None,
@@ -1072,12 +1134,23 @@ impl ProcessTerminal {
         self.settle_cursor_query(result);
     }
 
-    fn raw_write(&mut self, data: &str) {
+    /// Writes one chunk of terminal output, reporting whether the terminal accepted all of it.
+    fn write_terminal_output(&mut self, data: &str) -> bool {
+        if self.io.uses_process_stdout()
+            && let Some(accepted) = crate::write_backpressure::write_process_stdout(data)
+        {
+            return accepted;
+        }
         if let Some(raw) = &self.raw_stdout_write {
             raw(data);
-            return;
+            return true;
         }
         self.io.write(data);
+        true
+    }
+
+    fn raw_write(&mut self, data: &str) {
+        let _ = self.write_terminal_output(data);
     }
 
     fn install_external_stderr_observer(&mut self) {
@@ -1189,7 +1262,7 @@ impl ProcessTerminal {
 
     #[cfg(test)]
     pub(crate) fn set_was_raw(&mut self, was_raw: bool) {
-        self.was_raw = was_raw;
+        self.was_raw = Some(was_raw);
     }
 
     /// Feeds stdin data (the \`process.stdin\` "data" event).
@@ -1579,7 +1652,7 @@ impl Terminal for ProcessTerminal {
         self.input_handler = Some(on_input);
         self.resize_handler = Some(on_resize);
 
-        self.was_raw = self.io.is_raw();
+        self.was_raw = Some(self.io.is_raw());
         // senpi ignores setRawMode's absence; a failing raw-mode switch leaves cooked input.
         let _ = self.io.set_raw_mode(true);
         self.io.resume();
@@ -1592,11 +1665,61 @@ impl Terminal for ProcessTerminal {
         }
 
         self.raw_write("\x1b[?2004h");
+        self.paste_active = true;
         self.last_size = self.io.size();
         // Dimensions may be stale after suspend/resume (SIGWINCH is lost while stopped).
         self.io.refresh_dimensions();
         self.enable_windows_vt_input();
         self.query_and_enable_kitty_protocol();
+    }
+
+    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+        // `TMUX` names the server. With only an inherited `TMUX_PANE`, tmux would ask whatever server
+        // owns the default socket about a pane that is not this one.
+        if process_env::var("TMUX").is_none_or(|server| server.is_empty()) {
+            return None;
+        }
+        let pane = process_env::var("TMUX_PANE")?;
+        let valid = pane
+            .strip_prefix('%')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
+        valid
+            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane, self.tmux_exec_file.as_ref()))
+            .flatten()
+    }
+
+    fn restore_on_exit(&mut self, before: &str, after: &str) {
+        let mut output = before.to_string();
+        if self.clear_progress_interval() {
+            output.push_str(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+        }
+        // senpi runs this once, from the process `exit` event. Here `stop` or a second call can follow,
+        // and another `CSI < u` would pop a keyboard mode the parent program pushed.
+        if std::mem::take(&mut self.paste_active) {
+            output.push_str("\x1b[?2004l");
+        }
+        if std::mem::take(&mut self.keyboard_protocol_pushed) {
+            output.push_str("\x1b[<u");
+            self.kitty_protocol_active = false;
+            set_kitty_protocol_active(false);
+        }
+        if std::mem::take(&mut self.modify_other_keys_active) {
+            output.push_str("\x1b[>4;0m");
+        }
+        output.push_str(after);
+        if !output.is_empty() {
+            // Neither the stdout guard nor queued stream writes can deliver an exit handler's output reliably.
+            if let Some(raw) = &self.raw_stdout_write {
+                raw(&output);
+            } else {
+                self.io.write(&output);
+            }
+        }
+        if let Some(was_raw) = self.was_raw
+            && self.io.set_raw_mode(was_raw).is_ok()
+        {
+            self.was_raw = None;
+        }
     }
 
     fn stop(&mut self) -> Result<(), TerminalError> {
@@ -1608,6 +1731,7 @@ impl Terminal for ProcessTerminal {
             self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
         }
         self.raw_write("\x1b[?2004l");
+        self.paste_active = false;
         self.disable_keyboard_protocols();
         if let Some(mut buffer) = self.stdin_buffer.take() {
             buffer.destroy();
@@ -1617,12 +1741,16 @@ impl Terminal for ProcessTerminal {
         self.resize_handler = None;
         // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
         self.io.pause();
-        let was_raw = self.was_raw;
-        let restored = self.io.set_raw_mode(was_raw);
-        if let Err(error) = restored
-            && !is_dead_terminal_error(&error)
-        {
-            return Err(error);
+        if let Some(was_raw) = self.was_raw {
+            let restored = self.io.set_raw_mode(was_raw);
+            if let Err(error) = &restored
+                && !is_dead_terminal_error(error)
+            {
+                return Err(error.clone());
+            }
+            if restored.is_ok() {
+                self.was_raw = None;
+            }
         }
         self.remove_external_stdout_guard();
         self.restore_windows_console_output();
@@ -1699,6 +1827,18 @@ impl Terminal for ProcessTerminal {
 
     fn open_osc52_tty(&mut self) -> Option<Box<dyn crate::clipboard::ClipboardTty>> {
         crate::clipboard::open_controlling_tty().ok()
+    }
+
+    fn is_write_backpressured(&self) -> bool {
+        self.io.is_write_backpressured()
+    }
+
+    fn wait_for_write_drain(&mut self, timeout_ms: u64) -> bool {
+        self.io.wait_for_write_drain(timeout_ms)
+    }
+
+    fn wait_for_last_write(&mut self, timeout_ms: u64) -> bool {
+        self.io.wait_for_last_write(timeout_ms)
     }
 
     fn write(&mut self, data: &str) {

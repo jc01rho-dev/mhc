@@ -6,8 +6,10 @@ use crate::{
         lexical_resolve, resolve_external_path, to_parent_directory_pattern,
         to_parent_directory_pattern_from,
     },
+    path_identity::ExecutedPaths,
 };
 pub use maho_ext_api::ToolDefinition;
+pub use maho_tools::shell::ShellKind;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,6 +36,9 @@ pub struct PermissionRequest {
     pub auto_approve_ask: bool,
     /// A wider "Allow always" the prompt may offer (senpi#3403, `always-scope.ts`).
     pub wider_always: Option<crate::always_scope::WiderAlwaysScope>,
+    /// What the call opens for each pattern (senpi#4391), so a path rule decides it in any spelling. An
+    /// `external_directory` request is decided on its target; there this only shows a target replaced during a prompt.
+    pub executed: Option<ExecutedPaths>,
 }
 impl From<maho_ext_api::ToolPermissionRequest> for PermissionRequest {
     fn from(request: maho_ext_api::ToolPermissionRequest) -> Self {
@@ -86,21 +91,26 @@ fn uniq(values: impl IntoIterator<Item = String>) -> Vec<String> {
 /// `file://`, Unicode spaces, Windows shell drives) slips past the check (senpi#4311).
 #[derive(Clone, Copy)]
 enum TargetResolver {
-    /// The raw argument as written: tools that resolve with a plain path join (bash, monitor).
+    /// The raw argument as written: tools that resolve with a plain path join (cmd.exe).
     Raw,
+    /// monitor opens `cwd.join(expand_path(raw, cwd))`: a `..` stays for the system to apply.
+    Monitor,
+    /// A bash command: on Windows Git Bash opens `/tmp/x` and `/c/x` as native paths.
+    Shell,
     /// write/edit/ls/find/glob open `resolve_to_cwd(raw, cwd)`.
     Tool,
     /// apply_patch writes `resolve_patch_path(cwd, path)` for every patch-body path.
     Patch,
-    /// No known tool implementation: the union of the raw and resolved readings.
+    /// No known tool implementation: the union of the raw and resolved readings, and of the plain join, to which a `~` is
+    /// only a name (look_at opens that one).
     UnknownTool,
     /// grep: an existing literal name wins; only a missing name with a file prefix is a selector.
     Grep,
 }
-/// `resolveToCwd(raw, cwd)`: the tool's path expansion, then a lexical resolve that keeps the root
-/// as written (a drive-less `/etc` stays `/etc` on Windows, a `\\?\C:\` root keeps its prefix).
+/// `resolveToCwd(raw, cwd)`: the tool's own path expansion, then [`lexical_resolve`] from `cwd`, which gives a drive-less
+/// `/etc` the drive of `cwd` on Windows, as the tool does, and keeps the prefix of a `\\?\C:\` root.
 fn to_cwd(raw: &str, cwd: &Path) -> String {
-    lexical_resolve(cwd, &maho_tools::path_utils::expand_path(raw))
+    lexical_resolve(cwd, &maho_tools::path_utils::expand_path(raw, cwd))
         .to_string_lossy()
         .into_owned()
 }
@@ -108,16 +118,53 @@ impl TargetResolver {
     fn resolve(self, raw: &str, cwd: &Path) -> Vec<String> {
         match self {
             Self::Raw => vec![raw.to_owned()],
+            Self::Monitor => vec![
+                cwd.join(maho_tools::path_utils::expand_path(raw, cwd))
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            Self::Shell => vec![maho_tools::path_utils::native_shell_path(raw).into_owned()],
             Self::Tool => vec![to_cwd(raw, cwd)],
             Self::Patch => vec![
                 maho_ext_gpt_apply_patch::workspace::resolve_patch_path(cwd, Path::new(raw))
                     .to_string_lossy()
                     .into_owned(),
             ],
-            Self::UnknownTool => vec![raw.to_owned(), to_cwd(raw, cwd)],
+            Self::UnknownTool => vec![
+                raw.to_owned(),
+                cwd.join(raw).to_string_lossy().into_owned(),
+                to_cwd(raw, cwd),
+            ],
             Self::Grep => vec![grep_target(&to_cwd(raw, cwd))],
         }
     }
+}
+/// The files a call opens. Windows folds `..` in the text before it follows a link; elsewhere the system applies it to
+/// the link's target, so it stays in the path here (a tool that folds it first already did so in its resolver).
+fn executed_paths(
+    paths: &[String],
+    location: (&Path, &Path),
+    resolver: TargetResolver,
+) -> Option<ExecutedPaths> {
+    let (cwd, home) = location;
+    Some(ExecutedPaths {
+        cwd: cwd.to_owned(),
+        home: home.to_owned(),
+        opened: paths
+            .iter()
+            .flat_map(|path| {
+                resolver.resolve(path, cwd).into_iter().map(move |opened| {
+                    let opened = expand_home(&opened, home);
+                    let opened = if cfg!(windows) {
+                        lexical_resolve(cwd, &opened)
+                    } else {
+                        cwd.join(opened)
+                    };
+                    (path.clone(), opened)
+                })
+            })
+            .collect(),
+    })
 }
 /// `/^(.*):L(\d+)-L?(\d+)$/` -> the file part.
 fn grep_selector_file(resolved: &str) -> Option<&str> {
@@ -157,6 +204,7 @@ fn with_external_directory_requests(
         external_directory_requests(requests, paths, location, directory, resolver),
         paths,
         location,
+        resolver,
         agent_dir,
     )
 }
@@ -227,28 +275,45 @@ fn external_directory_requests(
             rule_aliases: (!aliases.is_empty()).then_some(aliases),
             auto_approve_ask: false,
             wider_always: None,
+            executed: executed_paths(paths, location, resolver),
         });
     }
     requests
 }
-/// Emits `credential_file` for any path that is one of mhc's credential files, whether or not it is external.
+/// Emits `credential_file` for any path that is one of mhc's credential files, whether or not it is external, as
+/// written or as `resolver` says the tool opens it.
 fn credential(
     mut requests: Vec<PermissionRequest>,
     paths: &[String],
     location: (&Path, &Path),
+    resolver: TargetResolver,
     agent_dir: &Path,
 ) -> Vec<PermissionRequest> {
+    let protected = |path: &str| is_credential_path(path, location.0, location.1, agent_dir);
     let paths: Vec<String> = paths
         .iter()
-        .filter(|path| is_credential_path(path, location.0, location.1, agent_dir))
+        .filter(|path| {
+            protected(path)
+                || resolver
+                    .resolve(path, location.0)
+                    .iter()
+                    .any(|opened| protected(opened))
+        })
         .cloned()
         .collect();
     if !paths.is_empty() {
-        requests.push(request("credential_file", paths.clone(), paths));
+        requests.push(PermissionRequest {
+            executed: executed_paths(&paths, location, resolver),
+            ..request("credential_file", paths.clone(), paths)
+        });
     }
     requests
 }
-fn fallback_for_tool(name: &str, input: &Value) -> Vec<PermissionRequest> {
+fn fallback_for_tool(
+    name: &str,
+    input: &Value,
+    location: (&Path, &Path),
+) -> Vec<PermissionRequest> {
     let Some((key, arg)) = [
         "path",
         "file_path",
@@ -270,6 +335,9 @@ fn fallback_for_tool(name: &str, input: &Value) -> Vec<PermissionRequest> {
     // "Allow always" keeps the exact arg; a wider scope is a separate, labelled choice (senpi#3403).
     let mut request = request(name, vec![arg.into()], vec![arg.into()]);
     request.wider_always = crate::always_scope::wider_always_scope(name, key, arg);
+    if matches!(key, "path" | "file_path" | "filePath") {
+        request.executed = executed_paths(&request.patterns, location, TargetResolver::UnknownTool);
+    }
     vec![request]
 }
 
@@ -297,8 +365,15 @@ fn arity_prefix(words: &[String]) -> String {
 /// of which must be allowed, and "Allow always" stores exactly those prefixes. A command the lexer
 /// cannot parse is one target only a `*` rule can decide; its plain words are still checked
 /// against deny rules first.
-pub fn bash_command_requests(command: &str) -> Vec<PermissionRequest> {
-    match analyze_bash_command(command) {
+///
+/// The lexer reads bash. cmd.exe and PowerShell split a command elsewhere (`echo '& del x &'` runs
+/// `del` in cmd.exe), so no command of theirs counts as parsed.
+pub fn bash_command_requests(command: &str, shell: ShellKind) -> Vec<PermissionRequest> {
+    let analysis = match shell {
+        ShellKind::Bash | ShellKind::Sh => analyze_bash_command(command),
+        ShellKind::Cmd | ShellKind::Powershell => BashCommandAnalysis::Unparsed,
+    };
+    match analysis {
         BashCommandAnalysis::Unparsed => {
             let target = format!("{UNPARSED_BASH_PREFIX}{command}");
             let candidates = uniq(
@@ -373,17 +448,25 @@ impl ParserRegistry {
                     .map(PermissionRequest::from)
                     .collect();
             }
-            fallback_for_tool(name, input)
+            fallback_for_tool(name, input, location)
         })
     }
 }
 /// Registry whose credential check uses the process default agent dir; sessions use [`create_builtin_parser_registry_in`].
 pub fn create_builtin_parser_registry() -> ParserRegistry {
-    create_builtin_parser_registry_in(Path::new(&maho_core::config::get_agent_dir()))
+    create_builtin_parser_registry_in(
+        Path::new(&maho_core::config::get_agent_dir()),
+        ShellKind::Bash,
+    )
 }
-/// Registry whose `credential_file` check protects `agent_dir` (the session's agent dir).
-pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
+/// Registry whose `credential_file` check protects `agent_dir` (the session's agent dir) and whose commands run in
+/// `shell`.
+pub fn create_builtin_parser_registry_in(agent_dir: &Path, shell: ShellKind) -> ParserRegistry {
     let mut registry = ParserRegistry::default();
+    let shell_paths = match shell {
+        ShellKind::Bash | ShellKind::Sh => TargetResolver::Shell,
+        ShellKind::Cmd | ShellKind::Powershell => TargetResolver::Raw,
+    };
     for (name, key) in [("bash", "command"), ("bash_input", "input")] {
         let agent = agent_dir.to_path_buf();
         registry.register(
@@ -393,20 +476,16 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
                 else {
                     return fallback("bash");
                 };
-                let requests = bash_command_requests(command);
+                let requests = bash_command_requests(command, shell);
                 let paths = extract_external_paths(command, cwd, home);
-                let requests = external_directory_requests(
-                    requests,
-                    &paths,
-                    (cwd, home),
-                    false,
-                    TargetResolver::Raw,
-                );
+                let requests =
+                    external_directory_requests(requests, &paths, (cwd, home), false, shell_paths);
                 // Credential files are checked over every path-like token, external or not.
                 credential(
                     requests,
                     &extract_command_paths(command),
                     (cwd, home),
+                    shell_paths,
                     &agent,
                 )
             }),
@@ -425,11 +504,14 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
             if let Some(path) = string(input, &["path"]).filter(|path| !path.is_empty()) {
                 let paths = vec![path.into()];
                 return with_external_directory_requests(
-                    vec![request("read", paths.clone(), paths.clone())],
+                    vec![PermissionRequest {
+                        executed: executed_paths(&paths, (cwd, home), TargetResolver::Monitor),
+                        ..request("read", paths.clone(), paths.clone())
+                    }],
                     &paths,
                     (cwd, home),
                     false,
-                    TargetResolver::Raw,
+                    TargetResolver::Monitor,
                     &agent,
                 );
             }
@@ -473,8 +555,9 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
                 }
                 let requests = paths
                     .iter()
-                    .map(|path| {
-                        request(
+                    .map(|path| PermissionRequest {
+                        executed: executed_paths(std::slice::from_ref(path), (cwd, home), resolver),
+                        ..request(
                             permission,
                             vec![path.clone()],
                             vec![if permission == "read" {
@@ -526,12 +609,15 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
             if patterns.is_empty() {
                 return fallback("grep");
             }
-            let requests = vec![request("grep", patterns, vec!["*".into()])];
+            let grep = request("grep", patterns, vec!["*".into()]);
             if search_paths.is_empty() {
-                requests
+                vec![grep]
             } else {
                 with_external_directory_requests(
-                    requests,
+                    vec![PermissionRequest {
+                        executed: executed_paths(&search_paths, (cwd, home), TargetResolver::Grep),
+                        ..grep
+                    }],
                     &search_paths,
                     (cwd, home),
                     true,
@@ -549,7 +635,10 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
                 let path = string(input, &["path"]).unwrap_or(".");
                 let paths = vec![path.into()];
                 with_external_directory_requests(
-                    vec![request("list", paths.clone(), paths.clone())],
+                    vec![PermissionRequest {
+                        executed: executed_paths(&paths, (cwd, home), TargetResolver::Tool),
+                        ..request("list", paths.clone(), paths.clone())
+                    }],
                     &paths,
                     (cwd, home),
                     true,
@@ -624,6 +713,7 @@ fn parse_read_permission(
         requests,
         &[resolve_read_path(file_path, location.0)],
         location,
+        TargetResolver::Raw,
         agent_dir,
     )
 }

@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/utils/event-stream.ts.
 
+use crate::utils::config_reference_error::ConfigReferenceReason;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -18,6 +19,8 @@ use crate::utils::provider_error::sanitize_provider_error_message;
 pub struct StreamError {
     pub message: String,
     pub kind: StreamErrorKind,
+    /// Why a config reference was refused, when the setup failure wrapped one (senpi#9465).
+    pub config_reference_reason: Option<ConfigReferenceReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,7 @@ impl StreamError {
         Self {
             message: message.into(),
             kind: StreamErrorKind::Other,
+            config_reference_reason: None,
         }
     }
 
@@ -62,6 +66,7 @@ impl StreamError {
         Self {
             message: message.into(),
             kind: StreamErrorKind::ProviderFailure(Box::new(diagnostic)),
+            config_reference_reason: None,
         }
     }
 
@@ -69,7 +74,13 @@ impl StreamError {
         Self {
             message: message.into(),
             kind: StreamErrorKind::OAuthRefreshUnavailable,
+            config_reference_reason: None,
         }
+    }
+
+    pub fn with_config_reference_reason(mut self, reason: Option<ConfigReferenceReason>) -> Self {
+        self.config_reference_reason = reason;
+        self
     }
 }
 

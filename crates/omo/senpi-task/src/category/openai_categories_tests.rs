@@ -54,33 +54,6 @@ fn gpt6_ids_match_with_and_without_provider_prefixes() {
 }
 
 #[test]
-fn ultrabrain_uses_the_astra_append_only_for_gpt6() {
-    let generic = definition("ultrabrain").prompt_append;
-    let resolve_append = definition("ultrabrain")
-        .resolve_prompt_append
-        .expect("ultrabrain resolver");
-    for id in ASTRA_IDS {
-        assert_eq!(
-            resolve_ultrabrain_category_prompt_append(Some(id)),
-            prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA,
-            "{id}"
-        );
-        assert_eq!(
-            resolve_append(Some(id)),
-            prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA
-        );
-    }
-    for id in gpt_5_and_other_ids() {
-        assert_eq!(
-            resolve_ultrabrain_category_prompt_append(id),
-            generic,
-            "{id:?}"
-        );
-        assert_eq!(resolve_append(id), generic);
-    }
-}
-
-#[test]
 fn deep_uses_the_gpt_append_for_any_gpt_model() {
     for id in ASTRA_IDS.iter().chain(GPT_5_IDS.iter()).copied() {
         assert_eq!(
@@ -155,7 +128,6 @@ fn unspecified_high_uses_the_astra_append_only_for_gpt6() {
 #[test]
 fn each_model_specific_append_is_a_distinct_block_named_after_its_category() {
     let appends = [
-        ("ultrabrain", prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA),
         ("deep", prompts::DEEP_PROMPT_APPEND_GPT),
         (
             "unspecified-high",
@@ -172,7 +144,7 @@ fn each_model_specific_append_is_a_distinct_block_named_after_its_category() {
     }
     let distinct: std::collections::BTreeSet<&str> =
         appends.iter().map(|(_, append)| *append).collect();
-    assert_eq!(distinct.len(), 3);
+    assert_eq!(distinct.len(), 2);
 }
 
 #[test]
@@ -182,25 +154,17 @@ fn the_gpt_lanes_default_to_astra_medium_on_the_subscription_lane() {
         (config.model, config.variant)
     };
     assert_eq!(
-        config("ultrabrain"),
-        ("chatgpt-subscription/gpt-6.3-astra", Some("max"))
-    );
-    assert_eq!(
         config("deep"),
         ("chatgpt-subscription/gpt-6.3-astra", Some("medium"))
     );
     assert_eq!(
         config("unspecified-high"),
-        ("anthropic/claude-opus-5-5", Some("medium"))
+        ("anthropic/claude-opus-5-6", Some("medium"))
     );
 }
 
 #[test]
 fn the_gpt_gates_open_on_their_own_models() {
-    assert_eq!(
-        definition("ultrabrain").requires_model.to_vec(),
-        vec!["gpt-6.3-astra", "gpt-6.2-astra"]
-    );
     assert_eq!(
         definition("deep").requires_model.to_vec(),
         vec!["gpt-6.3-astra", "gpt-6.2-astra"]
@@ -219,28 +183,18 @@ fn served_models(spec: &ResolvedChildSpec) -> Vec<String> {
 }
 
 #[test]
-fn astra_resolves_ultrabrain_and_deep_with_their_appends_on_either_lane() {
+fn astra_resolves_deep_with_its_append_on_either_lane() {
     for provider in ["openai", "chatgpt-subscription"] {
         let models = models_of(&[(provider, "gpt-6.2-astra")]);
-        for (category, variant, append) in [
-            (
-                "ultrabrain",
-                "max",
-                prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA,
-            ),
-            ("deep", "medium", prompts::DEEP_PROMPT_APPEND_GPT),
-        ] {
-            let resolved = expect_resolved(resolve(category, json!({}), &models));
-            assert_eq!(
-                spec_triple(&resolved),
-                (provider, "gpt-6.2-astra", Some(variant))
-            );
-            assert_eq!(
-                resolved.spec.prompt_append.as_deref(),
-                Some(append),
-                "{category}"
-            );
-        }
+        let resolved = expect_resolved(resolve("deep", json!({}), &models));
+        assert_eq!(
+            spec_triple(&resolved),
+            (provider, "gpt-6.2-astra", Some("medium"))
+        );
+        assert_eq!(
+            resolved.spec.prompt_append.as_deref(),
+            Some(prompts::DEEP_PROMPT_APPEND_GPT)
+        );
     }
 }
 
@@ -270,12 +224,7 @@ fn deep_selects_gpt_6_2_astra_with_no_older_astra_fallback() {
 fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
     for (category, fast, exact, secondary) in [
         ("deep", "gpt-6.3-astra-fast", "gpt-6.3-astra", "openai"),
-        (
-            "ultrabrain",
-            "gpt-6.3-astra-fast",
-            "gpt-6.3-astra",
-            "opencode",
-        ),
+        ("deep", "gpt-6.3-astra-fast", "gpt-6.3-astra", "opencode"),
     ] {
         for config in [
             json!({}),
@@ -317,7 +266,7 @@ fn subscription_exact_model_wins_over_fast_and_api_lane() {
 }
 
 #[test]
-fn older_and_fast_models_leave_both_lanes_unavailable() {
+fn older_and_fast_models_leave_deep_unavailable() {
     let mut pairs = Vec::new();
     for provider in [
         "chatgpt-subscription",
@@ -336,11 +285,9 @@ fn older_and_fast_models_leave_both_lanes_unavailable() {
         }
     }
     let models = models_of(&pairs);
-    for category in ["ultrabrain", "deep"] {
-        let result = resolve(category, json!({}), &models);
-        assert_eq!(result.kind(), "model_unavailable", "{category}");
-        assert!(!contains(result.available_categories(), category));
-    }
+    let result = resolve("deep", json!({}), &models);
+    assert_eq!(result.kind(), "model_unavailable");
+    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
@@ -356,8 +303,8 @@ fn description_only_entry_with_fast_tier_never_selects_fast() {
 #[test]
 fn user_model_override_onto_older_astra_is_honored() {
     let resolved = expect_resolved(resolve(
-        "ultrabrain",
-        json!({ "categories": { "ultrabrain": { "model": "openai/gpt-6-astra" } } }),
+        "deep",
+        json!({ "categories": { "deep": { "model": "openai/gpt-6-astra" } } }),
         &models_of(&[("openai", "gpt-6-astra")]),
     ));
     assert_eq!(resolved.spec.provider, "openai");

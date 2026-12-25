@@ -24,6 +24,7 @@ use maho_omo_gateway::thread::registration::{
 };
 use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
 use maho_omo_gateway::thread::types::{GatewayDeliveryResult, GatewaySender, Provenance};
+use maho_omo_gateway::thread::wake::registration::process_registrations;
 use maho_omo_gateway::{gateway_database_path, gateway_inbox_directory};
 use maho_test_support::faux::load_script;
 use maho_test_support::faux_session::{FauxSession, NativeSession};
@@ -114,9 +115,21 @@ struct SessionControl {
     calls: Arc<Mutex<Vec<String>>>,
     header_file: Mutex<Option<PathBuf>>,
     socket: Option<String>,
+    /// Whether this process's registry held the session as registering, at each step of its registration.
+    pending: Mutex<Vec<bool>>,
+    durable_id: Mutex<Option<String>>,
 }
 
 impl SessionControl {
+    fn record_pending(&self) {
+        if let Some(durable_id) = self.durable_id.lock().expect("durable_id").as_deref() {
+            self.pending
+                .lock()
+                .expect("pending")
+                .push(process_registrations().is_pending(durable_id));
+        }
+    }
+
     fn with_header_file(path: PathBuf) -> Self {
         Self {
             header_file: Mutex::new(Some(path)),
@@ -137,6 +150,7 @@ impl SessionControlActionsPort for SessionControl {
 
     fn list_admitted_deliveries(&self) -> Value {
         // Every drain pass starts by reading the ledger: a test awaits this signal instead of a clock.
+        self.record_pending();
         self.passes.notify_one();
         json!({ "pending": [], "emitted": [] })
     }
@@ -162,6 +176,11 @@ impl SessionControlActionsPort for SessionControl {
         &self,
         options: RegisterControlEndpointOptions,
     ) -> BoxFuture<SessionControlRegistration> {
+        // The inbox directory is named by the registering session.
+        *self.durable_id.lock().expect("durable_id") = PathBuf::from(&options.inbox_dir)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.record_pending();
         self.registered
             .lock()
             .expect("registered")
@@ -506,6 +525,32 @@ async fn the_session_registers_its_control_endpoint_and_admits_a_queued_delivery
             .is_some_and(|text| text.contains("review the diff")),
         "{admitted:?}"
     );
+}
+
+/// The session stays pending through its endpoint registration and first drain pass, so a wake in that window waits
+/// (omo f71ce15948).
+#[tokio::test]
+async fn the_session_is_pending_in_this_process_until_its_endpoint_registration_ends() {
+    let host = Arc::new(DeviceHost::default());
+    let control = Arc::new(SessionControl::default());
+    let live = boot(&host, &control).await;
+    tokio::time::timeout(BOUND, control.passes.notified())
+        .await
+        .expect("the first drain pass runs once the endpoint is recorded");
+    let durable_id = live.agent_session().session_id();
+
+    let pending = control.pending.lock().expect("pending").clone();
+    assert_eq!(
+        pending.get(..2),
+        Some(&[true, true][..]),
+        "registration and first drain run while pending: {pending:?}"
+    );
+    let waiting = durable_id.clone();
+    tokio::task::spawn_blocking(move || process_registrations().wait(&waiting, BOUND))
+        .await
+        .expect("the wait returns");
+    assert!(!process_registrations().is_pending(&durable_id));
+    live.close().await;
 }
 
 /// Upstream `component.test.ts` `#given %o #when an unused session closes during startup #then only reachable sessions

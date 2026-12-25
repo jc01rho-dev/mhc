@@ -252,11 +252,7 @@ fn explicit_model_cannot_bypass_disabled_agent() {
     );
     assert_eq!(
         error.available_agents,
-        Some(vec![
-            "explore".into(),
-            "librarian".into(),
-            "plan-consultant".into()
-        ])
+        Some(vec!["explore".into(), "plan-consultant".into()])
     );
 }
 #[test]
@@ -282,14 +278,17 @@ fn unknown_target_and_dead_agent_chain_preserve_available_target_metadata() {
         error.available_agents,
         Some(vec![
             "explore".into(),
-            "librarian".into(),
             "plan-consultant".into(),
             "plan-reviewer".into()
         ])
     );
     let categories = error.available_categories.expect("categories");
-    assert!(categories.iter().any(|category| category == "writing"));
-    assert!(!categories.iter().any(|category| category == "ultrabrain"));
+    assert!(
+        categories
+            .iter()
+            .any(|category| category == "unspecified-high")
+    );
+    assert!(!categories.iter().any(|category| category == "deep"));
     let registry = Arc::new(Registry(json!({"provider":"acme","id":"unrelated"})));
     let agents = maho_omo_task::engine_runners::resolve_task_agents(&json!({}))
         .into_iter()
@@ -315,7 +314,6 @@ fn unknown_target_and_dead_agent_chain_preserve_available_target_metadata() {
         error.available_agents,
         Some(vec![
             "explore".into(),
-            "librarian".into(),
             "plan-consultant".into(),
             "plan-reviewer".into()
         ])

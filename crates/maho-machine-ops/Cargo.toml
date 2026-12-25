@@ -8,6 +8,7 @@ license = "MIT"
 
 [dependencies]
 dirs.workspace = true
+maho-grep = { path = "../vendor/maho-grep" }
 regex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }

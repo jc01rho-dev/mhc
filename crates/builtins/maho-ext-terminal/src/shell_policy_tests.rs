@@ -34,7 +34,7 @@ async fn bash(
 ) -> Result<String, String> {
     let launch = TerminalChildLaunch {
         barrier: Arc::new(Admitting),
-        env: std::env::vars().filter(|(name, _)| name != PROBE).collect(),
+        env: std::env::vars().collect(),
         cwd: cwd.to_path_buf(),
     };
     let result = crate::tools::bash::execute_configured_bash_with_launch(
@@ -154,8 +154,8 @@ async fn settings_that_cannot_be_loaded_start_no_session_on_any_path() {
     assert_eq!(shared.active_size().expect("size"), 0);
 }
 
-/// The PTY backend starts its child from the real process environment, so a secret must be unset there, not only left
-/// out of the launch's map. The process environment cannot be written here (`unsafe_code = "deny"`), so a copy of this
+/// The launch's map is the child's whole environment, and it is built from the process environment: a secret in there
+/// reaches the command only when the settings pass it through. The process environment cannot be written here (`unsafe_code = "deny"`), so a copy of this
 /// test binary runs the body with the variable set.
 #[cfg(unix)]
 #[tokio::test]

@@ -144,7 +144,7 @@ fn metis_and_prometheus_resolve_to_their_fable_5_2_head_rung_on_a_cold_cache() {
 }
 
 #[test]
-fn artistry_fable_5_2_category_default_resolves_on_the_connected_provider() {
+fn visual_engineering_fable_5_2_category_default_resolves_on_the_connected_provider() {
     let result = resolve_model_pipeline(&ModelResolutionRequest {
         intent: ResolutionIntent {
             category_default_model: Some("anthropic/claude-fable-5-2".to_string()),
@@ -153,7 +153,7 @@ fn artistry_fable_5_2_category_default_resolves_on_the_connected_provider() {
         constraints: cold_anthropic(),
         policy: ResolutionPolicy {
             fallback_chain: Some(
-                CATEGORY_MODEL_REQUIREMENTS["artistry"]
+                CATEGORY_MODEL_REQUIREMENTS["visual-engineering"]
                     .fallback_chain
                     .clone(),
             ),
@@ -161,8 +161,10 @@ fn artistry_fable_5_2_category_default_resolves_on_the_connected_provider() {
         },
     });
 
+    let result = result.expect("resolved");
+    assert_eq!(result.model, "anthropic/claude-fable-5-2");
     assert_eq!(
-        result.map(|result| result.model),
-        Some("anthropic/claude-fable-5-2".to_string())
+        result.provenance,
+        ModelResolutionProvenance::CategoryDefault
     );
 }

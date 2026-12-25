@@ -11,6 +11,7 @@ use super::markdown_lexer::{
 };
 use super::markdown_rules as rules;
 use super::markdown_token::{Inline, Token};
+use crate::utils::is_cjk_punctuation;
 
 static R_ESCAPE: LazyLock<Rule> = LazyLock::new(|| Rule::new(rules::INLINE_ESCAPE, ""));
 static R_INLINE_CODE: LazyLock<Rule> = LazyLock::new(|| Rule::new(rules::INLINE_CODE, ""));
@@ -833,6 +834,19 @@ impl Lexer {
     }
 
     fn tokenizer_url(&mut self, src: &str) -> Option<Token> {
+        let token = Self::lex_url(src)?;
+        // Re-lex the bare URL prefix so Marked still trims trailing ASCII punctuation.
+        let punctuation = token
+            .raw()
+            .char_indices()
+            .find_map(|(index, ch)| is_cjk_punctuation(ch).then_some(index));
+        match punctuation {
+            Some(index) => Self::lex_url(&token.raw()[..index]),
+            None => Some(token),
+        }
+    }
+
+    fn lex_url(src: &str) -> Option<Token> {
         let captures = R_URL.exec(src)?;
         let mut whole = captures.whole().to_string();
         let (text, href) = if captures.group(2) == Some("@") {

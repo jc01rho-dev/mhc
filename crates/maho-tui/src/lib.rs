@@ -23,6 +23,7 @@ pub mod kill_ring; // todo 8
 pub mod kitty_graphics_probe;
 pub mod layout; // todo 7
 pub mod layout_node; // todo 7
+pub mod main_screen_kitty_cache; // senpi main-screen-kitty-cache.ts (senpi#9404)
 pub mod mouse_input; // todo 7
 pub mod mux; // todo 6
 pub mod native_modifiers; // todo 6
@@ -34,7 +35,9 @@ pub mod native_platform_darwin;
 pub mod native_platform_linux_x11;
 #[cfg(windows)]
 pub mod native_platform_win32;
+
 pub mod oklab; // ledger sync-5152
+pub mod overlay_images;
 pub mod paste_markers; // todo 8
 pub mod process_env; // todo 6
 pub mod process_stdio; // todo 6
@@ -54,6 +57,7 @@ pub mod tmux_cursor_query; // todo 6
 pub mod tmux_focus; // todo 6
 pub mod tmux_image_capability; // todo 9
 pub mod tmux_image_probe; // todo 9
+pub mod tmux_reflow; // senpi tmux-reflow.ts
 pub mod tui; // todo 7
 pub mod tui_alt_screen; // todo 7
 pub mod tui_main_screen; // todo 7
@@ -65,4 +69,5 @@ pub mod viewport_insert_scroll; // ledger sync-5152
 pub mod viewport_shift; // ledger sync-5152
 pub mod wezterm_windows_images; // ledger sync-5152
 pub mod word_navigation; // todo 6
+pub mod write_backpressure; // senpi#9405 / senpi#9545
 pub mod wsl_session; // ledger sync-5152

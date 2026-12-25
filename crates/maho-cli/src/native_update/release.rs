@@ -393,7 +393,7 @@ pub async fn latest_from_endpoint_with_token(
     let expected_checksum_name = format!("{expected_asset_name}.sha256");
     let expected_signature_name = format!("{expected_asset_name}.minisig");
 
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -541,7 +541,9 @@ struct CacheRecord {
 }
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
-const SUCCESS_CACHE_TTL_SECS: u64 = 86_400;
+/// Bounds the lookups of running sessions, which share the cache: GitHub allows an address 60
+/// anonymous API requests an hour.
+const SUCCESS_CACHE_TTL_SECS: u64 = 300;
 const FAILURE_CACHE_TTL_SECS: u64 = 300;
 
 fn write_cache_atomic(path: &Path, record: &CacheRecord) -> Result<(), String> {
@@ -578,8 +580,10 @@ fn is_env_truthy(val: Option<&str>) -> bool {
     val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes")
 }
 
-pub async fn available_cached() -> Option<Release> {
-    available_cached_with(&version_cache_path(), None, None, None).await
+/// The newest release when it is newer than this installation. `recheck` asks the release server even
+/// when a recent successful answer is cached; a recent failure is always respected.
+pub async fn available_cached(recheck: bool) -> Option<Release> {
+    available_cached_with(&version_cache_path(), None, None, None, recheck).await
 }
 
 pub async fn available_cached_with(
@@ -587,12 +591,16 @@ pub async fn available_cached_with(
     endpoint_override: Option<&str>,
     target_override: Option<&str>,
     offline_override: Option<bool>,
+    recheck: bool,
 ) -> Option<Release> {
     let env = maho_core::config::current_env();
     let is_offline = match offline_override {
         Some(off) => off,
         None => is_env_truthy(maho_core::brand::env_value("OFFLINE", &env).as_deref()),
     };
+
+    let skip_lookup = is_offline
+        || is_env_truthy(maho_core::brand::env_value("SKIP_VERSION_CHECK", &env).as_deref());
 
     let endpoint = endpoint_override
         .map(str::to_string)
@@ -621,7 +629,8 @@ pub async fn available_cached_with(
         if key_match && record.checked_at <= now {
             let age = now.saturating_sub(record.checked_at);
             if record.success {
-                if age < SUCCESS_CACHE_TTL_SECS
+                if (skip_lookup || !recheck)
+                    && age < SUCCESS_CACHE_TTL_SECS
                     && let Some(rel) = record.release
                 {
                     return (installed_version()
@@ -635,9 +644,7 @@ pub async fn available_cached_with(
         }
     }
 
-    if is_offline
-        || is_env_truthy(maho_core::brand::env_value("SKIP_VERSION_CHECK", &env).as_deref())
-    {
+    if skip_lookup {
         return None;
     }
 

@@ -95,6 +95,8 @@ fn window_still_live(resets_at: Option<&str>, reported_at: &str, now: i64) -> bo
 /// What a headroom preference reads (senpi `SlotHeadroom`).
 #[derive(Debug, Clone, Default)]
 pub struct HeadroomPreference {
+    /// The requested model: a model-scoped window only counts for its own family (senpi#9060).
+    pub model: Option<String>,
     pub provider: String,
     pub limits: Vec<AccountLimits>,
     /// Epoch milliseconds.
@@ -121,7 +123,14 @@ pub fn prefer_headroom<T: NamedSlot + Clone>(
         .filter(|limit| {
             limit.provider == preference.provider
                 && limit.windows.iter().any(|window| {
-                    window.used_percent >= NEAR_LIMIT_PERCENT
+                    let family = crate::subscription_limits::limit_windows::window_model(window);
+                    let applies = family.is_none_or(|family| {
+                        preference.model.as_deref().is_some_and(|model| {
+                            crate::credential_pool::model_scope::model_block_applies(family, model)
+                        })
+                    });
+                    applies
+                        && window.used_percent >= NEAR_LIMIT_PERCENT
                         && window_still_live(
                             window.resets_at.as_deref(),
                             &limit.reported_at,
@@ -227,6 +236,7 @@ mod tests {
             }],
             reported_at: iso(reported_at),
             plan: None,
+            codex_plan_allowed: false,
             error: None,
         }
     }
@@ -370,6 +380,42 @@ mod tests {
         assert_eq!(
             names(&prefer_headroom(&ordered, &first_free)),
             ["alpha", "gamma"]
+        );
+    }
+
+    /// senpi#9060: a near-limit weekly model window only moves the pick for that model family.
+    #[test]
+    fn a_model_scoped_window_prefers_a_spare_only_for_the_requested_family() {
+        let ordered = accounts(&["alpha", "beta"]);
+        let scoped = AccountLimits {
+            provider: "p".into(),
+            account: "alpha".into(),
+            windows: vec![LimitWindow {
+                id: "claude:7d_fable".into(),
+                label: "7d fable".into(),
+                window_minutes: Some(10080),
+                used_percent: 100.0,
+                resets_at: Some(iso(NOW + HOUR_MS)),
+            }],
+            reported_at: iso(NOW),
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+        };
+        let choose = |model: Option<&str>| {
+            let preference = HeadroomPreference {
+                model: model.map(str::to_owned),
+                ..preference(vec![scoped.clone()])
+            };
+            names(&prefer_headroom(&ordered, &preference))[0]
+        };
+        assert_eq!(
+            [
+                choose(Some("claude-opus-5-5")),
+                choose(Some("claude-fable-5-2")),
+                choose(None),
+            ],
+            ["alpha", "beta", "alpha"]
         );
     }
 }

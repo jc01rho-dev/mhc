@@ -3,18 +3,23 @@
 // senpi#7528: grep refuses protected identity roots/directories and skips them under a broader parent.
 
 use maho_machine_ops::with_device_identity_directory;
-use maho_tools::definition::{AbortSignal, ToolCall, ToolDefinition, ToolError, ToolResult};
+use maho_tools::definition::{
+    AbortSignal, ToolCall, ToolContent, ToolDefinition, ToolError, ToolFuture, ToolResult,
+};
 use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
 use maho_tools::edit_diff::{self, Edit};
+use maho_tools::find::{FindOperations, FindToolOptions, create_find_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
 use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, native_engine, rg_engine};
+use maho_tools::ls::{LsToolOptions, create_ls_tool_definition};
 use maho_tools::read::{ReadToolOptions, create_read_tool_definition};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
 use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::tempdir;
 
 async fn execute(
@@ -214,6 +219,49 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ls_find_and_grep_refuse_an_unreadable_protected_directory() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let directory = tempdir().expect("tempdir");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let service = root.join("svc");
+    fs::create_dir_all(service.join("sub")).expect("create service dir");
+    fs::write(service.join("notes.txt"), "needle\n").expect("write notes");
+    fs::write(service.join("sub/deep.txt"), "needle\n").expect("write deep");
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let _restore = RestoreMode(service.clone());
+    if fs::read_dir(&service).is_ok() {
+        return;
+    }
+    let ls = create_ls_tool_definition(root.clone(), LsToolOptions::default());
+    let find = create_find_tool_definition(root.clone(), FindToolOptions::default());
+    let grep = create_grep_tool_definition(root.clone(), GrepToolOptions::default());
+    with_device_identity_directory(Some(service.clone()), async {
+        for target in [service.clone(), service.join("sub")] {
+            for tool in [&ls, &find, &grep] {
+                let error = run(
+                    tool,
+                    json!({"pattern": "needle", "path": target.to_string_lossy()}),
+                )
+                .await
+                .expect_err("an unreadable protected directory is refused");
+                assert!(
+                    error.to_string().contains("IDENTITY_FILE_REFUSED"),
+                    "{error}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
     // Given: the identity (inside svc/) and its hard link alias.txt both hold the word, as does a normal file
@@ -387,5 +435,255 @@ async fn the_native_engine_excludes_the_identity_directory_and_refuses_it_as_roo
             .unwrap_err()
             .to_string()
             .contains("IDENTITY_FILE_REFUSED")
+    );
+}
+
+fn text_of(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            ToolContent::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+struct FixedFindResults {
+    results: Vec<String>,
+}
+
+impl FindOperations for FixedFindResults {
+    fn exists<'a>(&'a self, _path: &'a Path) -> ToolFuture<'a, bool> {
+        Box::pin(async move { Ok(true) })
+    }
+
+    fn glob<'a>(
+        &'a self,
+        _pattern: &'a str,
+        _cwd: &'a Path,
+        _ignore: &'a [&'a str],
+        _limit: usize,
+    ) -> ToolFuture<'a, Vec<String>> {
+        let results = self.results.clone();
+        Box::pin(async move { Ok(results) })
+    }
+}
+
+struct TreeFindResults;
+
+fn collect_files(dir: &Path, files: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).expect("read fixture dir") {
+        let entry = entry.expect("fixture entry");
+        let path = entry.path();
+        let kind = entry.file_type().expect("fixture type");
+        if kind.is_dir() {
+            collect_files(&path, files);
+        } else if kind.is_file() {
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+impl FindOperations for TreeFindResults {
+    fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool> {
+        Box::pin(async move { Ok(path.exists()) })
+    }
+
+    fn glob<'a>(
+        &'a self,
+        _pattern: &'a str,
+        cwd: &'a Path,
+        _ignore: &'a [&'a str],
+        _limit: usize,
+    ) -> ToolFuture<'a, Vec<String>> {
+        let root = cwd.to_path_buf();
+        Box::pin(async move {
+            let mut files = Vec::new();
+            collect_files(&root, &mut files);
+            Ok(files)
+        })
+    }
+}
+
+#[tokio::test]
+async fn find_reports_the_limit_when_a_hidden_identity_used_it_up() {
+    let directory = tempdir().expect("tempdir");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let service = root.join("svc");
+    fs::create_dir_all(&service).expect("create service dir");
+    let identity = service.join("device-identity.json");
+    fs::write(&identity, IDENTITY_TEXT).expect("write identity");
+    let alias = root.join("alias.txt");
+    fs::hard_link(&identity, &alias).expect("hard link alias");
+    let operations = Arc::new(FixedFindResults {
+        results: vec![alias.to_string_lossy().into_owned()],
+    });
+    let find = create_find_tool_definition(
+        root.clone(),
+        FindToolOptions {
+            operations: Some(operations),
+            ..Default::default()
+        },
+    );
+
+    let result = with_device_identity_directory(Some(service), async {
+        run(&find, json!({"pattern": "*.txt", "limit": 1})).await
+    })
+    .await
+    .expect("find reports a limit used up by a hidden identity");
+    let text = text_of(&result);
+    assert!(text.contains("No files found matching pattern"), "{text}");
+    assert!(text.contains("1 results limit reached"), "{text}");
+    assert!(
+        !text.contains("alias.txt"),
+        "the hidden alias must not be listed: {text}"
+    );
+    assert_eq!(
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("resultLimitReached")),
+        Some(&json!(1))
+    );
+}
+
+const SHARED_HOME_TOOLS_PROBE: &str = "MAHO_TOOLS_IDENTITY_SHARED_HOME_PROBE";
+
+async fn check_shared_home_tools(home: &Path) {
+    let omo = home.join(".omo");
+    let worktree = omo.join("agent").join("wt").join("x");
+    let service = omo.join("device-service");
+    fs::create_dir_all(&worktree).expect("mkdir worktree");
+    fs::create_dir(&service).expect("mkdir service");
+    let identities = [
+        "device-identity.json",
+        "device-identity.pending",
+        "device-identity.json.bak",
+        "device-identity.json.12.tmp",
+    ]
+    .map(|name| omo.join(name));
+    for (index, identity) in identities.iter().enumerate() {
+        fs::write(identity, format!("needle {index}\n")).expect("write identity");
+        #[cfg(unix)]
+        fs::hard_link(identity, worktree.join(format!("alias{index}.txt"))).expect("hard link");
+    }
+    #[cfg(unix)]
+    for (name, target) in [
+        ("device-link.txt", omo.join("device-identity.json")),
+        ("pending-link.txt", omo.join("device-identity.pending")),
+        ("service-link", service.clone()),
+    ] {
+        std::os::unix::fs::symlink(&target, worktree.join(name)).expect("symlink");
+    }
+    for path in [
+        omo.join("settings.txt"),
+        service.join("notes.txt"),
+        worktree.join("plain.txt"),
+    ] {
+        fs::write(path, "needle\n").expect("write fixture");
+    }
+
+    let ls = create_ls_tool_definition(worktree.clone(), LsToolOptions::default());
+    let find = create_find_tool_definition(
+        omo.clone(),
+        FindToolOptions {
+            operations: Some(Arc::new(TreeFindResults)),
+            ..Default::default()
+        },
+    );
+    let grep = create_grep_tool_definition(omo.clone(), GrepToolOptions::default());
+
+    let listed_worktree = text_of(
+        &run(&ls, json!({"path": worktree.to_string_lossy()}))
+            .await
+            .expect("ls worktree"),
+    );
+    assert_eq!(listed_worktree.trim_end(), "plain.txt");
+    let listed_omo = text_of(
+        &run(&ls, json!({"path": omo.to_string_lossy()}))
+            .await
+            .expect("ls ~/.omo"),
+    );
+    assert_eq!(listed_omo.trim_end(), "agent/\nsettings.txt");
+
+    let found = text_of(
+        &run(
+            &find,
+            json!({"pattern": "*.*", "path": worktree.to_string_lossy()}),
+        )
+        .await
+        .expect("find worktree"),
+    );
+    assert_eq!(found.trim_end(), "plain.txt");
+    let found_omo = text_of(
+        &run(
+            &find,
+            json!({"pattern": "*.*", "path": omo.to_string_lossy()}),
+        )
+        .await
+        .expect("find ~/.omo"),
+    );
+    let mut found_names: Vec<&str> = found_omo.lines().collect();
+    found_names.sort_unstable();
+    assert_eq!(found_names, ["agent/wt/x/plain.txt", "settings.txt"]);
+
+    let grepped = text_of(
+        &run(
+            &grep,
+            json!({"pattern": "needle", "path": omo.to_string_lossy()}),
+        )
+        .await
+        .expect("grep ~/.omo"),
+    );
+    assert!(grepped.contains("plain.txt"), "{grepped}");
+    assert!(grepped.contains("settings.txt"), "{grepped}");
+    assert!(!grepped.contains("device-identity"), "{grepped}");
+    assert!(!grepped.contains("alias"), "{grepped}");
+    assert!(!grepped.contains("notes.txt"), "{grepped}");
+
+    for tool in [&ls, &find, &grep] {
+        let error = run(
+            tool,
+            json!({"pattern": "needle", "path": service.to_string_lossy()}),
+        )
+        .await
+        .expect_err("the protected service directory is refused");
+        assert!(
+            error.to_string().contains("IDENTITY_FILE_REFUSED"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_shared_home_is_searchable_from_ls_find_and_grep() {
+    if let Some(home) = std::env::var_os(SHARED_HOME_TOOLS_PROBE) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(check_shared_home_tools(Path::new(&home)));
+        return;
+    }
+    let home = tempfile::tempdir().expect("tempdir");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "identity_files::a_shared_home_is_searchable_from_ls_find_and_grep",
+            "--nocapture",
+        ])
+        .env(SHARED_HOME_TOOLS_PROBE, home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("OMO_HOME")
+        .env_remove("OMO_DEVICE_SERVICE_STATE_DIR")
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

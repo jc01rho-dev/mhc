@@ -41,6 +41,7 @@ rustix = { version = "=1.1.6", features = ["process"] }
 tempfile = "=3.27.0"
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 maho-ext-host = { path = "../maho-ext-host" }
+maho-ext-builtin-loose = { path = "../builtins/maho-ext-builtin-loose" }
 
 [lints]
 workspace = true

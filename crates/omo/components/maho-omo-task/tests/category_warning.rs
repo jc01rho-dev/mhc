@@ -366,7 +366,7 @@ fn session_switch_allows_one_new_warning_without_mutating_error() {
     let mut error = PlanResolutionError::new(PlanResolutionCode::ModelUnavailable, "unavailable");
     error.category = Some("quick".into());
     error.attempted_chain = Some(vec![]);
-    error.available_categories = Some(vec!["writing".into()]);
+    error.available_categories = Some(vec!["visual-engineering".into()]);
     let expected = error.clone();
     let planner = create_category_unavailable_warning_planner(
         Arc::new(move |_| Err(Box::new(error.clone()))),
@@ -390,5 +390,8 @@ fn session_switch_allows_one_new_warning_without_mutating_error() {
     let calls = calls.lock().expect("calls");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["missing_providers"], json!([]));
-    assert_eq!(calls[0]["available_categories"], json!(["writing"]));
+    assert_eq!(
+        calls[0]["available_categories"],
+        json!(["visual-engineering"])
+    );
 }

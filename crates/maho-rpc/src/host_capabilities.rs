@@ -233,6 +233,7 @@ pub fn multi_session_host_capabilities(
         BROWSER_ENGINE_CAPABILITY,
         SESSION_ENV_CAPABILITY,
         RETRY_FALLBACK_PROFILE_CAPABILITY,
+        RETRY_FALLBACK_REASONS_CAPABILITY,
         // A no-tools session's `bash` is refused with `tools_disabled`, not only hidden from its model (senpi#7580).
         crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
         // A session can be opened in memory only: no file, no record, gone with its last attachment (senpi#7580).

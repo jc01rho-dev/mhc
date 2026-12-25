@@ -201,7 +201,7 @@ impl ToolFetch for ReqwestToolFetch {
         request: ToolFetchRequest,
     ) -> futures::future::BoxFuture<'_, Result<ToolFetchResponse, ToolFetchError>> {
         Box::pin(async move {
-            let client = reqwest::Client::new();
+            let client = maho_ai::utils::http_client::client();
             let built = client
                 .get(&request.url)
                 .build()

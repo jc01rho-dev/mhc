@@ -1,8 +1,6 @@
 //! Port of senpi `packages/tui/src/tui-main-screen.ts`.
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::image_stub::is_image_line;
@@ -47,9 +45,7 @@ pub struct TuiMainScreen {
     clicks: MouseClickSynthesizer,
     mouse_press: Option<MousePress>,
     layout_revision: u64,
-    /// Fingerprint of the last committed `previous_lines` (see [`lines_fingerprint`]); only used
-    /// to detect line changes for `layout_revision`, so a full copy is not kept.
-    committed_mouse_lines: (usize, u64),
+    committed_mouse_generation: u64,
     committed_mouse_components: Vec<Rc<RefCell<dyn Component>>>,
     /// Screen cell of the last left-button press, kept even when the press hits no component so
     /// a drag can still be measured against where it started (see
@@ -69,14 +65,16 @@ pub struct MouseTrackingSupport {
 
 impl TuiMainScreen {
     pub fn new() -> Self {
+        let mut base = TuiBase::new();
+        base.regular_mode = true;
         Self {
-            base: TuiBase::new(),
+            base,
             tracking_enabled: false,
             yielded: false,
             clicks: MouseClickSynthesizer::new(),
             mouse_press: None,
             layout_revision: 0,
-            committed_mouse_lines: lines_fingerprint(&[]),
+            committed_mouse_generation: 0,
             committed_mouse_components: Vec::new(),
             press_origin: None,
         }
@@ -134,7 +132,7 @@ impl TuiMainScreen {
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) -> u64 {
-        let (token, should_apply) = self.base.acquire_mouse_capture(reason);
+        let (token, should_apply) = self.base.acquire_mouse_capture(reason, terminal);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
             self.apply_mouse_tracking(enabled, support, terminal);
@@ -192,9 +190,9 @@ impl TuiMainScreen {
         }
 
         let lines_changed = {
-            let fingerprint = lines_fingerprint(&self.base.state.borrow().previous_lines);
-            let lines_changed = fingerprint != self.committed_mouse_lines;
-            self.committed_mouse_lines = fingerprint;
+            let generation = self.base.lines_generation();
+            let lines_changed = self.committed_mouse_generation != generation;
+            self.committed_mouse_generation = generation;
             lines_changed
         };
         let components_changed = components.len() != self.committed_mouse_components.len()
@@ -209,6 +207,26 @@ impl TuiMainScreen {
         self.base.calibrate_mouse_anchor(terminal);
     }
 
+    /// senpi `TuiMainScreen.doRender`: when an external write displaced the old frame, restore
+    /// the render state so the fresh frame appends below the diagnostics instead of overwriting it.
+    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+        self.base.sync_mouse_external_write();
+        let pending = self.base.state.borrow().mouse_external_write_pending;
+        if pending {
+            self.restore_render_state(TuiMainScreenRenderState {
+                previous_lines: Vec::new(),
+                previous_width: 0,
+                previous_height: 0,
+                cursor_row: 0,
+                hardware_cursor_row: 0,
+                max_lines_rendered: 0,
+                previous_viewport_top: 0,
+            });
+        }
+        self.base.do_render_with_external_write(terminal, pending);
+        self.note_render(terminal);
+    }
+
     /// Called before `TuiBase::do_render` when a pending external write requires appending a
     /// fresh working frame instead of overwriting a displaced old one (senpi's
     /// `mouseExternalWritePending` branch at the top of `doRender`).
@@ -216,6 +234,7 @@ impl TuiMainScreen {
         &mut self,
         terminal: &mut dyn Terminal,
     ) -> Option<TuiMainScreenRenderState> {
+        self.base.sync_mouse_external_write();
         let pending = self.base.state.borrow().mouse_external_write_pending;
         if !pending {
             return None;
@@ -264,6 +283,7 @@ impl TuiMainScreen {
         now_ms: i64,
         terminal: &mut dyn Terminal,
     ) -> bool {
+        self.base.sync_mouse_external_write();
         if !is_mouse_sequence(data) {
             let cell_report = data
                 .strip_prefix("\x1b[")
@@ -384,7 +404,7 @@ impl TuiMainScreen {
     ) {
         let (hit, overlay_result) = self.base.dispatch_mouse_to_overlay(&event);
         let placement_epoch = self.base.state.borrow().placement_epoch;
-        let previous_lines_len = self.base.state.borrow().previous_lines.len();
+        let previous_lines_len = self.base.state.borrow().previous_lines().len();
 
         let result = if let Some(overlay_result) = overlay_result {
             Some(overlay_result)
@@ -414,7 +434,7 @@ impl TuiMainScreen {
             self.mouse_press = Some(MousePress {
                 target: result.target,
                 epoch: placement_epoch,
-                frame: self.base.state.borrow().previous_lines.clone(),
+                frame: self.base.state.borrow().previous_lines().to_vec(),
                 components: self.collect_mouse_components(),
                 x: raw.x,
                 y: raw.y,
@@ -485,7 +505,7 @@ impl TuiMainScreen {
 
     fn press_layout_unchanged(&self, press: &MousePress) -> bool {
         let components = self.collect_mouse_components();
-        press.frame == self.base.state.borrow().previous_lines
+        press.frame == self.base.state.borrow().previous_lines()
             && components.len() == press.components.len()
             && components
                 .iter()
@@ -524,7 +544,7 @@ impl TuiMainScreen {
     pub fn capture_render_state(&self) -> TuiMainScreenRenderState {
         let state = self.base.state.borrow();
         TuiMainScreenRenderState {
-            previous_lines: state.previous_lines.clone(),
+            previous_lines: state.previous_lines().to_vec(),
             previous_width: state.previous_width,
             previous_height: state.previous_height,
             cursor_row: state.cursor_row,
@@ -566,14 +586,6 @@ impl Default for TuiMainScreen {
     }
 }
 
-/// Allocation-free `(len, hash)` fingerprint of a committed frame's lines; `Hash` for a slice of
-/// strings covers the length and per-line boundaries, so line splits are distinguished.
-fn lines_fingerprint(lines: &[String]) -> (usize, u64) {
-    let mut hasher = DefaultHasher::new();
-    lines.hash(&mut hasher);
-    (lines.len(), hasher.finish())
-}
-
 /// Pointer identity for [`MouseClickSynthesizer`]'s target-equality checks.
 fn component_key(component: &Rc<RefCell<dyn Component>>) -> usize {
     Rc::as_ptr(component) as *const () as usize
@@ -581,8 +593,6 @@ fn component_key(component: &Rc<RefCell<dyn Component>>) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::lines_fingerprint;
-
     #[test]
     fn release_rejects_changed_frame_even_without_note_render() {
         use super::*;
@@ -608,9 +618,17 @@ mod tests {
             x: 0,
             y: 0,
         };
-        screen.base.state.borrow_mut().previous_lines = vec!["after".into()];
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["after".into()]);
         assert!(!screen.press_layout_unchanged(&press));
-        screen.base.state.borrow_mut().previous_lines = vec!["before".into()];
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["before".into()]);
         assert!(screen.press_layout_unchanged(&press));
         let mut stale = press;
         stale.components.push(Rc::new(RefCell::new(Target)));
@@ -618,21 +636,140 @@ mod tests {
     }
 
     #[test]
-    fn lines_fingerprint_tracks_line_content_and_boundaries() {
-        let a = vec!["ab".to_string(), "c".to_string()];
-        assert_eq!(lines_fingerprint(&a), lines_fingerprint(&a.clone()));
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["a".to_string(), "bc".to_string()])
+    fn pending_external_write_resets_render_state_and_marks_append_line() {
+        use crate::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
+
+        #[derive(Default)]
+        struct WriteTerminal {
+            out: String,
+        }
+        impl Terminal for WriteTerminal {
+            fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+            fn stop(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+            fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+            fn write(&mut self, data: &str) {
+                self.out.push_str(data);
+            }
+            fn columns(&self) -> u16 {
+                80
+            }
+            fn rows(&self) -> u16 {
+                24
+            }
+            fn kitty_protocol_active(&self) -> bool {
+                false
+            }
+            fn move_by(&mut self, _lines: i64) {}
+            fn hide_cursor(&mut self) {}
+            fn show_cursor(&mut self) {}
+            fn clear_line(&mut self) {}
+            fn clear_from_cursor(&mut self) {}
+            fn clear_screen(&mut self) {}
+            fn set_title(&mut self, _title: &str) {}
+            fn set_progress(&mut self, _active: bool) {}
+        }
+
+        let mut screen = super::TuiMainScreen::new();
+        let mut terminal = WriteTerminal::default();
+        {
+            let mut state = screen.base.state.borrow_mut();
+            state.replace_previous_lines(vec!["old".into()]);
+            state.previous_width = 80;
+            state.previous_height = 24;
+            state.mouse_external_write_pending = true;
+        }
+        let reset = screen
+            .take_mouse_external_write_pending(&mut terminal)
+            .expect("pending external write");
+        assert_eq!(terminal.out, "\r\n");
+        assert!(reset.previous_lines.is_empty());
+        assert_eq!(reset.previous_width, 0);
+        assert!(!screen.base.state.borrow().mouse_external_write_pending);
+        assert!(
+            screen
+                .take_mouse_external_write_pending(&mut terminal)
+                .is_none()
         );
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["ab".to_string(), "d".to_string()])
+    }
+
+    #[test]
+    fn lines_generation_tracks_line_replacement() {
+        let screen = super::TuiMainScreen::new();
+        let initial = screen.base.lines_generation();
+        assert_eq!(
+            initial, screen.committed_mouse_generation,
+            "an untouched empty frame is not a line change"
         );
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["abc".to_string()])
+        assert_eq!(screen.base.lines_generation(), initial);
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let replaced = screen.base.lines_generation();
+        assert_ne!(replaced, initial);
+        assert_eq!(screen.base.lines_generation(), replaced);
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "c".into()]);
+        let substituted = screen.base.lines_generation();
+        assert_ne!(substituted, replaced);
+        screen.base.state.borrow_mut().replace_previous_lines(vec![
+            "a".into(),
+            "c".into(),
+            "c".into(),
+        ]);
+        assert_ne!(screen.base.lines_generation(), substituted);
+    }
+
+    #[test]
+    fn replacing_one_row_in_place_refreshes_generation_and_bytes() {
+        let screen = super::TuiMainScreen::new();
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let generation = screen.base.lines_generation();
+
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_line(1, "longer".into());
+
+        assert_ne!(screen.base.lines_generation(), generation);
+        assert_eq!(screen.base.state.borrow().previous_lines(), ["a", "longer"]);
+        assert_eq!(
+            screen.base.previous_lines_bytes(),
+            crate::tui::frame_line_bytes("a") + crate::tui::frame_line_bytes("longer")
         );
-        assert_ne!(lines_fingerprint(&[]), lines_fingerprint(&[String::new()]));
+    }
+
+    #[test]
+    fn clearing_and_refilling_the_same_length_is_a_line_change() {
+        let screen = super::TuiMainScreen::new();
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .replace_previous_lines(vec!["a".into(), "b".into()]);
+        let generation = screen.base.lines_generation();
+
+        {
+            let mut state = screen.base.state.borrow_mut();
+            state.clear_previous_lines();
+            state.replace_previous_lines(vec!["cc".into(), "ddd".into()]);
+        }
+
+        assert_ne!(screen.base.lines_generation(), generation);
+        assert_eq!(
+            screen.base.previous_lines_bytes(),
+            crate::tui::frame_line_bytes("cc") + crate::tui::frame_line_bytes("ddd")
+        );
     }
 }

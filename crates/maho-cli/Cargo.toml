@@ -40,10 +40,10 @@ maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
 maho-process-env = { path = "../maho-process-env" }
-maho-support = { path = "../maho-support" }
 maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
 maho-machine-ops = { path = "../maho-machine-ops" }
+maho-support = { path = "../maho-support" }
 maho-interactive = { path = "../maho-interactive" }
 maho-rpc = { path = "../maho-rpc" }
 maho-tool-child = { path = "../maho-tool-child" }
@@ -126,6 +126,7 @@ rpassword = "=7.5.4"
 maho-omo-task = { path = "../omo/components/maho-omo-task", optional = true }
 maho-omo-idle-injection = { path = "../omo/idle-injection", optional = true }
 maho-ext-loop-guard = { path = "../builtins/maho-ext-loop-guard" }
+maho-ext-moved-path-guard = { path = "../builtins/maho-ext-moved-path-guard" }
 maho-ext-kill-guard = { path = "../builtins/maho-ext-kill-guard" }
 maho-ext-hooks = { path = "../builtins/maho-ext-hooks", default-features = false }
 maho-ext-relocate-session = { path = "../builtins/maho-ext-relocate-session" }
@@ -201,14 +202,25 @@ tokio = { workspace = true, features = ["time", "macros", "rt", "process", "io-u
 winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
 libproc = "=0.14.11"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# system_certificates.rs counts the reads of the certificate store.
+nix = { version = "=0.28.0", features = ["inotify"] }
 
 [dev-dependencies]
 minisign = "=0.7.9"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+tokio-rustls = "=0.26.4"
 maho-ext-host = { path = "../maho-ext-host" }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "net"] }
+
+# mhc_launcher.rs compiles its signal relay, which only macOS ships, on every Unix for its tests.
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
 
 [[bin]]
 name = "mhc"
@@ -222,8 +234,14 @@ path = "src/bin/mhc_launcher.rs"
 name = "mhc-update-probe"
 path = "src/bin/mhc_update_probe.rs"
 
-[lints]
-workspace = true
+# unsafe_code = "deny" instead of the workspace "forbid": on macOS mhc_launcher.rs restarts itself with
+# posix_spawn and the private responsibility_spawnattrs_setdisclaim attribute, which std's Command
+# cannot attach, each call behind a local allow with a SAFETY comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"

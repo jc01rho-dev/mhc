@@ -1632,7 +1632,8 @@ pub trait SessionManager: ToolSessionManager {
     /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
     /// an entry's resident form before materializing it, so rejected entries are never copied. In
     /// that form a large string may be a resident token (the session resident store replaces a
-    /// string of 32 KiB and more with a content-hash token): `keep` must read only short
+    /// string of 32 KiB and more with a content-hash token), and so may be an object or array field of
+    /// an entry before the latest compaction: `keep` must read only short
     /// identifying fields (`type`, `customType`, `message.role`), or also accept every entry that
     /// holds a token when it inspects content.
     fn for_each_entry_where(
@@ -1652,6 +1653,13 @@ pub trait SessionManager: ToolSessionManager {
         None
     }
     fn get_branch(&self) -> Vec<SessionEntry>;
+    /// senpi `sessionManager.getFullBranch()`: the root-to-current-leaf path over the whole
+    /// persisted history, including entries before a compaction trim. Hosts without a trimmed
+    /// mirror answer with `get_branch()`; callers that must exclude branches the session navigated
+    /// away from use this instead of `get_entries()`.
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.get_branch()
+    }
     /// Whether the live branch still holds `id`. Callers that only validate a remembered leaf must
     /// ask this instead of cloning the branch with `get_branch()`; on long sessions that clone is
     /// megabytes of JSON on the interactive thread (measured part of the post-Enter freeze).
@@ -1730,6 +1738,21 @@ pub trait SessionManager: ToolSessionManager {
     ) -> Vec<SessionEntry> {
         let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
         tail.into_iter().filter(|entry| keep(&entry.data)).collect()
+    }
+    /// Visits the entries of `get_branch()` that `keep` accepts, newest first, until `visit` breaks.
+    /// Hosts materialize each entry only for its own visit, so a reader that takes a few texts from
+    /// each message never holds a copy of the branch. `keep` runs on every entry up to the break, on
+    /// its resident form, and follows the rules of `for_each_entry_where`.
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        for entry in self.get_branch().into_iter().rev() {
+            if keep(&entry.data) && visit(entry).is_break() {
+                return;
+            }
+        }
     }
     /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
     /// materialize only that entry instead of copying the whole branch.
@@ -1827,6 +1850,8 @@ pub struct AskUserSettings {
 pub struct ImageSettings {
     pub auto_resize: bool,
     pub block_images: bool,
+    /// senpi#9482: the historical-image limit compaction requests also honour.
+    pub max_historical_images: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedHookSources {
@@ -2153,6 +2178,10 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn abort(&self, source: Option<AbortSource>);
+    /// A stream rule stops the running turn: a system abort whose message names the rule as its owner.
+    fn interrupt_for_stream_rule(&self, _rule: &str) {
+        self.abort(Some(AbortSource::System));
+    }
     fn has_pending_messages(&self) -> bool;
     /// Person input releases holds; extension-originated messages do not.
     fn has_queued_person_input(&self) -> bool {
@@ -2614,6 +2643,10 @@ pub trait ExtensionTuiHost {
     }
     fn full_redraws(&self) -> u64 {
         0
+    }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
     }
 }
 pub trait ReadonlyFooterDataProvider {
@@ -3178,6 +3211,12 @@ impl ExtensionContext {
     }
     pub fn abort(&self, source: Option<AbortSource>) -> Result<(), ExtensionFailure> {
         self.actions()?.abort(source);
+        Ok(())
+    }
+    /// Stops the running turn on behalf of the stream rule `rule`; continue it with
+    /// [`ExtensionApi::continue_interrupted_turn`].
+    pub fn interrupt_for_stream_rule(&self, rule: &str) -> Result<(), ExtensionFailure> {
+        self.actions()?.interrupt_for_stream_rule(rule);
         Ok(())
     }
     pub fn has_queued_person_input(&self) -> Result<bool, ExtensionFailure> {
@@ -4067,6 +4106,13 @@ pub enum AutoRetryWaitKind {
     Retry,
 }
 
+/// senpi `AgentSettledEvent.fallbackExhausted` (senpi#3709): a run settled after its fallback ladder ran out on a
+/// limit. `resume_at` (epoch ms) is the soonest future reset the run named, or the latest past reset when every
+/// collected reset had passed; `None` when no reset was collected. Outage-only exhaustion is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackExhausted {
+    pub resume_at: Option<i64>,
+}
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -4170,7 +4216,11 @@ pub enum ExtensionEvent {
         will_retry: Option<bool>,
         abort_source: Option<AbortSource>,
     },
-    AgentSettled,
+    /// `fallbackExhausted` is present when every fallback rung of the run failed and at least one failure
+    /// was limit-shaped (senpi#3709).
+    AgentSettled {
+        fallback_exhausted: Option<FallbackExhausted>,
+    },
     /// The run waits before it tries the provider again (senpi#8791): how long, which attempt, and whether the
     /// provider named a rate or usage limit (`rate_limit`) or another failure (`retry`). Never the provider's words.
     AutoRetryStart {
@@ -4324,7 +4374,7 @@ impl ExtensionEvent {
             Self::BeforeAgentStart(_) => EventKind::BeforeAgentStart,
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
-            Self::AgentSettled => EventKind::AgentSettled,
+            Self::AgentSettled { .. } => EventKind::AgentSettled,
             Self::AutoRetryStart { .. } => EventKind::AutoRetryStart,
             Self::AutoRetryEnd { .. } => EventKind::AutoRetryEnd,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,
@@ -5185,6 +5235,17 @@ pub trait ExtensionActions: Send + Sync {
         message: CustomMessage,
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure>;
+    /// Starts the turn that carries on the one a stream rule interrupted. It is that turn's own
+    /// continuation, not an outside update, so a hold the turn already ran under does not keep it.
+    fn continue_interrupted_turn(&self, message: CustomMessage) -> Result<(), ExtensionFailure> {
+        self.send_message(
+            message,
+            SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+    }
     fn send_user_message(
         &self,
         content: UserMessageContent,
@@ -8044,6 +8105,13 @@ impl ExtensionApi {
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
         self.runtime.actions()?.send_message(message, options)
+    }
+    /// See [`ExtensionActions::continue_interrupted_turn`].
+    pub fn continue_interrupted_turn(
+        &self,
+        message: CustomMessage,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime.actions()?.continue_interrupted_turn(message)
     }
     pub fn send_message_with_receipt(
         &self,

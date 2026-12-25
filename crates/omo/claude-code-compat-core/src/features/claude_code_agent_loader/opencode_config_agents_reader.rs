@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(result["duplicate"].mode, Some(AgentMode::Primary));
         assert_eq!(
             result["duplicate"].model,
-            Some(AgentModel::String("anthropic/claude-opus-5-5".into()))
+            Some(AgentModel::String("anthropic/claude-opus-5-6".into()))
         );
         assert_eq!(result["defaulted"].mode, Some(AgentMode::Subagent));
         assert_eq!(result["defaulted"].tools.as_ref().expect("tools").len(), 2);

@@ -8,7 +8,7 @@ use omo_config_core::{
 };
 use serde_json::{Map, Value};
 
-use crate::category_deep_merge::{CATEGORY_DEEP_MERGE_MIGRATION_ID, transform_category_deep_merge};
+use crate::category_deep_merge::{CATEGORY_RETIREMENT_MIGRATION_ID, transform_category_deep_merge};
 use crate::discovery::{
     CONFIG_JSONC_MIGRATION_ID, OPENCODE_CONFIG_MIGRATION_ID, discover_legacy_config_groups,
 };
@@ -265,7 +265,7 @@ fn category_deep_merge_plan(target_path: String) -> LegacyConfigMigrationPlan {
         Ok(transform_category_deep_merge(&value))
     });
     LegacyConfigMigrationPlan {
-        id: CATEGORY_DEEP_MERGE_MIGRATION_ID.to_string(),
+        id: CATEGORY_RETIREMENT_MIGRATION_ID.to_string(),
         inspect: Rc::clone(&transform),
         mode: MigrationMode::ReplaceTarget,
         should_run: Some(Rc::new(has_legacy_category_names as fn(&Value) -> bool)),

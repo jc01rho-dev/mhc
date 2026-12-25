@@ -11,6 +11,9 @@ use crate::auth::types::{
 };
 use crate::types::ProviderEnv;
 use crate::utils::abort::{AbortSignal, race_with_abort_signal};
+use crate::utils::config_reference_error::{
+    ConfigReferenceReason, config_reference_reason_of_anyhow,
+};
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -33,6 +36,8 @@ pub fn provider_not_configured_message(provider_id: &str) -> String {
 pub struct ModelsError {
     pub code: ModelsErrorCode,
     pub message: String,
+    /// The refused config reference, when that is why auth resolution failed (senpi#9465).
+    pub config_reference_reason: Option<ConfigReferenceReason>,
 }
 
 impl std::fmt::Display for ModelsError {
@@ -48,7 +53,13 @@ impl ModelsError {
         Self {
             code,
             message: message.into(),
+            config_reference_reason: None,
         }
+    }
+
+    pub fn with_config_reference_reason(mut self, reason: Option<ConfigReferenceReason>) -> Self {
+        self.config_reference_reason = reason;
+        self
     }
 }
 
@@ -405,7 +416,8 @@ pub async fn resolve_stored_oauth(
                     &format!("OAuth auth check failed for provider {provider_id}"),
                     Some(&error.to_string()),
                 ),
-            ));
+            )
+            .with_config_reference_reason(config_reference_reason_of_anyhow(&error)));
         }
     }
 
@@ -417,6 +429,7 @@ pub async fn resolve_stored_oauth(
                 Some(&e.to_string()),
             ),
         )
+        .with_config_reference_reason(config_reference_reason_of_anyhow(&e))
     })?;
     Ok(Some(AuthResult {
         ambient: false,
@@ -452,6 +465,7 @@ pub async fn resolve_api_key(
                 Some(&e.to_string()),
             ),
         )
+        .with_config_reference_reason(config_reference_reason_of_anyhow(&e))
     })
 }
 

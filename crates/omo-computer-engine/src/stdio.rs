@@ -1,10 +1,12 @@
 //! `--stdio`: one JSON-RPC message per line in, one reply line out, until stdin closes. Lines
 //! are read as raw bytes, so a line that is not UTF-8 answers -32700 and the loop goes on.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::thread;
 
-use omo_computer_core::paths;
+use omo_computer_core::{hello::Limits, paths};
 use omo_computer_session::Session;
 
 use crate::{route, rpc};
@@ -32,8 +34,8 @@ pub fn run() -> ExitCode {
     };
     match serve(
         &mut Session::for_roots(backend, &roots),
-        io::stdin().lock(),
-        &mut io::stdout().lock(),
+        io::BufReader::new(io::stdin()),
+        &mut io::stdout(),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -43,32 +45,191 @@ pub fn run() -> ExitCode {
     }
 }
 
+enum Event {
+    Line(Vec<u8>),
+    InputClosed(io::Result<()>),
+    Flushed(io::Result<()>),
+}
+
 /// # Errors
-/// Reading the input or writing a reply failed.
+/// Starting a worker, reading the input or writing a reply failed.
 pub fn serve(
     session: &mut Session,
-    input: impl BufRead,
-    output: &mut impl Write,
+    input: impl BufRead + Send + 'static,
+    output: &mut (impl Write + Send),
 ) -> io::Result<()> {
-    for line in input.split(b'\n') {
-        let line = line?;
+    let (events, inbox) = sync_channel(0);
+    let (advance, permit) = sync_channel(1);
+    let incoming = events.clone();
+    // A broken output must not force us to join a reader blocked on stdin.
+    thread::Builder::new().spawn(move || {
+        let result = read_lines(input, &incoming, permit);
+        let _ = incoming.send(Event::InputClosed(result));
+    })?;
+    thread::scope(|scope| {
+        let (send, replies) = sync_channel::<String>(1);
+        thread::Builder::new().spawn_scoped(scope, move || {
+            for reply in replies {
+                let result = writeln!(output, "{reply}").and_then(|()| output.flush());
+                if events.send(Event::Flushed(result)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        drive(session, inbox, advance, send)
+    })
+}
+
+fn read_lines(
+    mut input: impl BufRead,
+    incoming: &SyncSender<Event>,
+    permit: Receiver<()>,
+) -> io::Result<()> {
+    let limit = Limits::local().max_request_bytes as usize;
+    loop {
+        let mut line = Vec::new();
+        let mut frame = input.by_ref().take(limit as u64 + 1);
+        if frame.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        } else if line.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request too large",
+            ));
+        }
         if line.trim_ascii().is_empty() {
             continue;
         }
-        if let Some(reply) = rpc::handle_line(session, &line) {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
+        if incoming.send(Event::Line(line)).is_err() || permit.recv().is_err() {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+fn drive(
+    session: &mut Session,
+    inbox: Receiver<Event>,
+    advance: SyncSender<()>,
+    replies: SyncSender<String>,
+) -> io::Result<()> {
+    // One line of lookahead lets EOF close the session during the final write. Never
+    // dispatch that line until the preceding reply has been flushed successfully.
+    let mut pending = None;
+    let mut writing = false;
+    loop {
+        let event = match session.expire_idle_lease() {
+            Some(wait) => match inbox.recv_timeout(wait) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(worker_stopped()),
+            },
+            None => inbox.recv().map_err(|_| worker_stopped())?,
+        };
+        match event {
+            Event::Line(line) => pending = Some(line),
+            Event::Flushed(Ok(())) => writing = false,
+            Event::Flushed(Err(error)) => {
+                // A broken output ends the serve like a closed input: the session closes first.
+                session.close();
+                return Err(error);
+            }
+            Event::InputClosed(result) => {
+                session.close();
+                if writing {
+                    let Ok(Event::Flushed(flushed)) = inbox.recv() else {
+                        return Err(worker_stopped());
+                    };
+                    flushed?;
+                }
+                return result;
+            }
+        }
+        if !writing {
+            if let Some(line) = pending.take() {
+                advance.try_send(()).map_err(|_| worker_stopped())?;
+                if let Some(reply) = rpc::handle_line(session, &line) {
+                    replies.try_send(reply).map_err(|_| worker_stopped())?;
+                    writing = true;
+                }
+            }
+        }
+    }
+}
+
+fn worker_stopped() -> io::Error {
+    io::Error::other("stdio worker stopped unexpectedly")
 }
 
 #[cfg(test)]
 mod tests {
     use omo_computer_backend_fake::FakeBackend;
+    use omo_computer_session::NOT_OPEN;
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn unterminated_input_stops_at_the_request_limit() {
+        let backend = FakeBackend::from_json("{}").expect("empty scenario");
+        let mut session = Session::new(Box::new(backend));
+        let oversized = io::repeat(b'x').take(u64::from(Limits::local().max_request_bytes) + 1);
+        let mut output = Vec::new();
+        let error = serve(&mut session, io::BufReader::new(oversized), &mut output)
+            .expect_err("oversized frame");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
+    }
+
+    /// One request, then an input that stays open until the test drops its sender.
+    struct OpenInput {
+        line: io::Cursor<&'static [u8]>,
+        held: Receiver<()>,
+    }
+
+    impl Read for OpenInput {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.line.read(buffer)?;
+            if count == 0 {
+                let _ = self.held.recv();
+            }
+            Ok(count)
+        }
+    }
+
+    struct BrokenOutput;
+
+    impl Write for BrokenOutput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_broken_output_closes_the_session_while_input_is_still_open() {
+        let backend = FakeBackend::from_json("{}").expect("empty scenario");
+        let mut session = Session::new(Box::new(backend));
+        let (hold, held) = sync_channel(0);
+        let input = OpenInput {
+            line: io::Cursor::new(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{}}\n",
+            ),
+            held,
+        };
+        let error = serve(&mut session, io::BufReader::new(input), &mut BrokenOutput)
+            .expect_err("the reply cannot be written");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let capture = serde_json::from_value(serde_json::json!({"target":"desktop"}))
+            .expect("capture params");
+        assert_eq!(session.capture(capture).err(), Some(NOT_OPEN));
+        drop(hold);
+    }
 
     #[test]
     fn a_non_utf8_line_answers_a_parse_error_and_the_loop_goes_on() {
@@ -78,7 +239,8 @@ mod tests {
         input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"capabilities","params":{}}"#);
         input.push(b'\n');
         let mut output = Vec::new();
-        serve(&mut session, input.as_slice(), &mut output).expect("the loop survives the bad line");
+        serve(&mut session, io::Cursor::new(input), &mut output)
+            .expect("the loop survives the bad line");
         let replies: Vec<Value> = String::from_utf8(output)
             .expect("replies are UTF-8")
             .lines()

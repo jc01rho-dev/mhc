@@ -44,11 +44,7 @@ impl InteractiveTui {
 
     pub fn do_render(&mut self, terminal: &mut dyn maho_tui::terminal::Terminal) {
         match self {
-            Self::Regular(tui) => {
-                let _ = tui.take_mouse_external_write_pending(terminal);
-                tui.base.do_render(terminal);
-                tui.note_render(terminal);
-            }
+            Self::Regular(tui) => tui.do_render(terminal),
             Self::Fullscreen(tui) => tui.do_render(terminal),
         }
         let bytes = self.base().previous_lines_bytes();
@@ -123,7 +119,7 @@ impl InteractiveTui {
             Self::Regular(tui) => {
                 tui.acquire_mouse_capture(reason, &main_screen_mouse_support(), terminal)
             }
-            Self::Fullscreen(tui) => tui.base.acquire_mouse_capture(reason).0,
+            Self::Fullscreen(tui) => tui.base.acquire_mouse_capture(reason, terminal).0,
         }
     }
 

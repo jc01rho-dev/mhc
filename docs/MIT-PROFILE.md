@@ -155,6 +155,11 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     `$MAHO_COMPUTER_PYTHON`, default `python3`; needs Python 3.12/3.13 with `pip install cua`;
     `status`, `sandbox_start|stop|list`, cloud sandboxes read `CUA_API_KEY`). Without `cua` the
     desktop actions fail with the daemon's "cua Python package is not installed" error.
+    Host desktop actions are refused until the user runs `/computer on`, and after `/computer stop`
+    until `/computer resume`; sandbox actions are not affected. There is no global stop chord here.
+    The `desktop` backend asks for the `computer` permission (`read` or `exec`). The daemon folder
+    is owner-only (0700); a symbolic link in its place, or a file in it that the daemon did not put
+    there, is refused.
   - Not ported: oh-my-pi's JavaScript-execution browser runtime, relay/Tern/cmux browsers, stealth
     patches and Chrome for Testing download; omowright's network capture, frames, HAR and tracing.
     The default (`omo`) build does not mount these tools (its browser bridge and computer-use
@@ -201,7 +206,7 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     `apply: false` nothing touches the parent. Outside git, changed files are written back only
     if the parent's copies are unchanged since the start (all or nothing; otherwise the copy is
     kept).
-  - A failed or cancelled child's changes are discarded. If capturing fails, the isolation is
+  - A failed or cancelled child's changes are kept as a patch and never applied. If capturing fails, the isolation is
     kept as `<root>/t<hash>.retained-*` and named in the result. Otherwise the isolation (and its
     worktree registration) is removed. Each isolation carries an owner marker (pid + start token);
     isolations of processes that are gone are swept when `mhc` starts.

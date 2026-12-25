@@ -627,7 +627,9 @@ pub fn stream_anthropic_subscription(
             let outcome = outcome.and(cleanup);
             let Err(error) = outcome else {
                 if let (Some(failover), Some(slot)) = (failover.as_ref(), selected.as_ref()) {
-                    failover.on_success(&slot.name, started_at).await;
+                    failover
+                        .on_success(&slot.name, started_at, (deps.now)() as f64)
+                        .await;
                 }
                 break Ok(());
             };

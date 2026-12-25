@@ -48,6 +48,9 @@ fn every_service_error_code_has_a_typed_refusal_and_nothing_else_does() {
             contract.push(code.to_owned());
         }
     }
+    // Upstream's submit.ts maps `reports_disabled` as service-unavailable even though its pinned
+    // errors.ts snapshot predates the code, so it is the one code allowed beyond the fixture.
+    contract.push("reports_disabled".to_owned());
     contract.sort();
     let mut mapped: Vec<String> = service_refusal_codes()
         .into_iter()

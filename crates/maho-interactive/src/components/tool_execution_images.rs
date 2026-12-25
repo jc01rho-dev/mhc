@@ -388,7 +388,12 @@ impl Component for ToolExecutionImages {
                 cache.delete(&(self.images_key, index));
             }
         });
+        // senpi#9310: a disposed card holds no payload, source or converted.
+        self.result = None;
+        self.converted.clear();
+        self.blocks.get_mut().clear();
         self.content.dispose();
+        self.content.clear();
     }
 }
 
@@ -531,6 +536,30 @@ mod tests {
             first.dispose();
             other.dispose();
             assert!(CONVERTED_IMAGES.with_borrow(BoundedCache::is_empty));
+        });
+    }
+
+    /// senpi#9310: a disposed card keeps no image payload.
+    #[test]
+    fn dispose_releases_the_card_payloads() {
+        let kitty = maho_tui::terminal_image::TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            true_color: true,
+            hyperlinks: true,
+            ..Default::default()
+        };
+        maho_tui::terminal_image::with_capabilities(kitty, || {
+            let source = result(vec![image("aGVsbG8=", "image/png")]);
+            let mut component = ToolExecutionImages::new(theme());
+            component.update_result(Rc::clone(&source));
+            let payload = Rc::clone(&component.image_blocks()[0].0);
+            assert!(Rc::strong_count(&payload) > 1);
+
+            component.dispose();
+
+            assert_eq!(Rc::strong_count(&payload), 1);
+            assert_eq!(Rc::strong_count(&source), 1);
+            assert!(component.render(80).is_empty());
         });
     }
 

@@ -104,32 +104,31 @@ pub fn next_in_turn_delay_ms(
     }
 }
 
+/// The longest wait a server names that a turn sleeps through when no fallback model can take it
+/// (senpi#9495). Above it the turn stops at once and names the time.
+pub const NO_FALLBACK_WAIT_LIMIT_MS: u64 = 30 * 60_000;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DegradedRateLimitAction {
     InTurn { delay_ms: f64 },
     Fail { hint_ms: f64 },
 }
 
+/// Policy for a 429-class failure when no fallback candidate is usable: the same model is asked
+/// again after the wait the server named, floored by the exponential schedule, unless that wait
+/// is above `NO_FALLBACK_WAIT_LIMIT_MS`.
 pub fn degrade_without_fallback(
-    tier: HintTier,
     hint_ms: Option<f64>,
     attempt: u32,
     base_delay_ms: f64,
-    hinted_wait_cap_ms: f64,
 ) -> DegradedRateLimitAction {
+    if let Some(hint_ms) = hint_ms
+        && hint_ms > NO_FALLBACK_WAIT_LIMIT_MS as f64
+    {
+        return DegradedRateLimitAction::Fail { hint_ms };
+    }
     let floor = base_delay_ms * 2.0_f64.powf(f64::from(attempt) - 1.0);
-    match tier {
-        HintTier::Tier3FallbackOnly => DegradedRateLimitAction::Fail {
-            hint_ms: hint_ms.unwrap_or(0.0),
-        },
-        HintTier::Tier2FallbackProbeBack => DegradedRateLimitAction::InTurn {
-            delay_ms: hint_ms
-                .unwrap_or(hinted_wait_cap_ms)
-                .min(hinted_wait_cap_ms)
-                .max(floor),
-        },
-        HintTier::NoHintFastFallback | HintTier::Tier1InTurn => {
-            DegradedRateLimitAction::InTurn { delay_ms: floor }
-        }
+    DegradedRateLimitAction::InTurn {
+        delay_ms: hint_ms.unwrap_or(0.0).max(floor),
     }
 }

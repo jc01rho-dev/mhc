@@ -19,6 +19,11 @@ use serde_json::Value;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 pub struct TerminalExtension;
+/// The terminal an in-process task child loads. `env_passthrough` is the parent's `bashEnvScrub` rule: the
+/// child's plain bash follows it, so the PTY bash that takes its place does too.
+pub struct TaskChildTerminalExtension {
+    pub env_passthrough: Option<Vec<String>>,
+}
 fn bind_completion(
     id: String,
     manager: Arc<Mutex<TerminalManager>>,
@@ -770,11 +775,25 @@ impl Extension for TerminalExtension {
     }
 }
 
+impl Extension for TaskChildTerminalExtension {
+    fn register(&self, api: &mut ExtensionApi) {
+        TerminalExtension.register_for(api, Some(self));
+    }
+}
+
 impl TerminalExtension {
     /// [`Extension::register`] that hands back the completion signal of the telemetry handler's
     /// first manifest sync, so a test waits for that task instead of guessing how many scheduler
     /// turns it needs.
     pub fn register_with_first_sync(&self, api: &mut ExtensionApi) -> FirstMonitorSync {
+        self.register_for(api, None)
+    }
+
+    fn register_for(
+        &self,
+        api: &mut ExtensionApi,
+        task_child: Option<&TaskChildTerminalExtension>,
+    ) -> FirstMonitorSync {
         // The session cwd the child placement reads, set by the first session-start handler.
         let session_cwd: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
@@ -784,6 +803,7 @@ impl TerminalExtension {
             crate::settings::ShellPolicy::default(),
         )));
         let start_configuration = configuration.clone();
+        let parent_environment = task_child.map(|child| child.env_passthrough.clone());
         let configuration_manager = manager.clone();
         let start_cwd = session_cwd.clone();
         // Upstream `state.ctx`, read by the monitor-ended sink at call time.
@@ -794,6 +814,7 @@ impl TerminalExtension {
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
                 let configuration = start_configuration.clone();
+                let parent_environment = parent_environment.clone();
                 let manager = configuration_manager.clone();
                 let context_cwd = start_cwd.clone();
                 let session_ctx = start_ctx.clone();
@@ -805,7 +826,11 @@ impl TerminalExtension {
                     *session_ctx
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
-                    let loaded = crate::settings::load_session_settings(ctx);
+                    let mut loaded = crate::settings::load_session_settings(ctx);
+                    // The settings files do not hold what the parent's session changed for itself.
+                    if let Some(env_passthrough) = parent_environment {
+                        loaded.1.env_passthrough = env_passthrough;
+                    }
                     let load_error = loaded.1.load_error.clone();
                     manager
                         .lock()
@@ -1394,8 +1419,7 @@ impl TerminalExtension {
         let lifecycle_monitors = monitors.clone();
         let lifecycle_configuration = configuration.clone();
         let start_sender = sender.clone();
-        api.on(
-            EventKind::SessionStart,
+        let start_monitor_notifier: maho_ext_api::types::ExtensionHandler =
             Arc::new(move |_, ctx| {
                 let notifier = lifecycle_notifier.clone();
                 let monitors = lifecycle_monitors.clone();
@@ -1503,6 +1527,28 @@ impl TerminalExtension {
                         Some(delivery);
                     Ok(EventResult::None)
                 })
+            });
+        api.on(EventKind::SessionStart, start_monitor_notifier.clone());
+        // Upstream reads `ctx.mode` when a line arrives. An in-process task child starts as "print", where no
+        // monitor wakes the session, and is "rpc" from its first run on (omo#17785): its notifier starts there.
+        let run_notifier = notifier.clone();
+        api.on(
+            EventKind::AgentStart,
+            Arc::new(move |event, ctx| {
+                let started = run_notifier
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if started
+                    || matches!(
+                        ctx.mode,
+                        maho_ext_api::types::ExtensionMode::Print
+                            | maho_ext_api::types::ExtensionMode::Json
+                    )
+                {
+                    return Box::pin(async { Ok(EventResult::None) });
+                }
+                start_monitor_notifier(event, ctx)
             }),
         );
         let delivery_monitors = monitors.clone();

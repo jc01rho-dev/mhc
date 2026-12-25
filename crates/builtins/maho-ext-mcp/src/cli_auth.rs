@@ -120,7 +120,7 @@ pub async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsag
         on_reconnect: no_reconnect,
         pending: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         interactive_guard: None,
-        client: reqwest::Client::new(),
+        client: maho_ai::utils::http_client::client(),
     };
     let sign_in = run_auth(&auth_deps);
     // The flow waits for a browser redirect that may never come; the bound is the CLI's own.

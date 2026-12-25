@@ -23,6 +23,8 @@ struct EditorHost {
     rows: Cell<usize>,
     render: Cell<bool>,
     full_redraws: Cell<u64>,
+    invalidate: Cell<bool>,
+    full_redraw: Cell<bool>,
 }
 impl EditorTuiHost for EditorHost {
     fn request_render(&self) {
@@ -33,6 +35,13 @@ impl EditorTuiHost for EditorHost {
     }
     fn full_redraws(&self) -> u64 {
         self.full_redraws.get()
+    }
+    fn invalidate(&self) {
+        self.invalidate.set(true);
+    }
+    fn request_full_redraw(&self) {
+        self.render.set(true);
+        self.full_redraw.set(true);
     }
 }
 
@@ -197,7 +206,7 @@ pub async fn run(
     // senpi#7494: read and removed from the process environment on the single-threaded entry thread in
     // `main::run`, before the runtime and any child exist. `None` when the terminal exported no usable token.
     resume_token: Option<String>,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
         tui_renderer::TuiMode,
@@ -209,11 +218,11 @@ pub async fn run(
     let auto_update = session
         .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
         .unwrap_or(true);
-    tokio::spawn(async move {
-        if let Some(release) = crate::native_update::release::available_cached().await {
-            let _ = version_sender.send(startup_update(release, auto_update).await);
-        }
-    });
+    tokio::spawn(watch_releases(
+        version_sender,
+        crate::native_update::release::available_cached,
+        move |release| startup_update(release, auto_update),
+    ));
     let theme_setting = parsed
         .use_theme
         .clone()
@@ -227,6 +236,8 @@ pub async fn run(
         rows: Cell::new(usize::from(terminal.rows())),
         render: Cell::new(true),
         full_redraws: Cell::new(0),
+        invalidate: Cell::new(false),
+        full_redraw: Cell::new(false),
     });
     // senpi main.ts:1192-1195 `autoTrustOnReloadCwd`.
     let session_cwd = session.with_session_manager(|manager| manager.cwd().to_owned());
@@ -326,7 +337,7 @@ pub async fn run(
         .clone()
         .or_else(|| session.with_settings_manager(|settings| settings.get_string("tuiMode")))
         .as_deref()
-        == Some("fullscreen");
+        != Some("regular");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
@@ -357,8 +368,8 @@ pub async fn run(
     maho_tui::tui::Component::focusable_set(&mut mode, true);
     let input = Rc::new(RefCell::new(Vec::<String>::new()));
     let captured = input.clone();
-    // senpi `registerSignalHandlers`: SIGTERM/SIGHUP shut down gracefully (terminal restore, then
-    // the caller's `session_shutdown`).
+    // senpi `registerSignalHandlers`: SIGINT/SIGTERM/SIGHUP shut down gracefully (terminal restore,
+    // then the caller's `session_shutdown`). SIGINT exits with the shell convention 130.
     #[cfg(unix)]
     let mut signals = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -366,6 +377,7 @@ pub async fn run(
         (
             install(SignalKind::terminate())?,
             install(SignalKind::hangup())?,
+            install(SignalKind::interrupt())?,
         )
     };
     // senpi `run()`: the version check and tmux probe start asynchronously; their notices land in
@@ -403,6 +415,7 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
+        screen.base_mut().clear_staged_raw_tail();
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
@@ -458,12 +471,16 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
+                screen.base_mut().clear_staged_raw_tail();
                 rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
             }
-            if screen.base_mut().take_due_render(now) {
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
             }
             // The binding's session_start handlers progress during the input wait and end it.
@@ -534,9 +551,9 @@ pub async fn run(
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0)
             },
-            |sequence| {
-                maho_tui::process_stdio::stdout_write(sequence);
-            },
+            // senpi writes the record with `ui.terminal.write`: clearing it on quit must not block
+            // on a terminal that stopped reading.
+            maho_tui::write_backpressure::write_terminal_sequence,
         )
     });
     let mut last_resume_session_file: Option<String> = None;
@@ -565,6 +582,10 @@ pub async fn run(
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
+    #[cfg(unix)]
+    let mut exit_code = 0_i32;
+    // Shared with the stop path below, which stamps the last deferred frame with the same clock.
+    let clock = std::time::Instant::now();
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -575,14 +596,13 @@ pub async fn run(
             // senpi's `start()` requests an ordinary (unforced) first frame; paint it now.
             screen.do_render(&mut terminal);
             terminal.pump(150).map_err(|error| error.to_string())?;
-            return Ok(());
+            return Ok(0);
         }
         let progress_active = &mut progress_active;
         // The first code block would otherwise load the syntax grammars on the render thread.
         maho_interactive::theme::highlight::warm_syntax_set();
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images, initial.initial_content); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
-        let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let mut installed_native_renderers = Vec::new();
@@ -594,7 +614,14 @@ pub async fn run(
             #[cfg(unix)]
             {
                 let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let (terminate, hangup) = &mut signals;
+                let (terminate, hangup, interrupt) = &mut signals;
+                if interrupt.poll_recv(&mut context).is_ready() {
+                    crate::utils::shell::kill_tracked_detached_children();
+                    signal_exit = true;
+                    exit_code = 130;
+                    mode.shutdown_requested = true;
+                    break;
+                }
                 if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
                     signal_exit = true;
@@ -706,11 +733,27 @@ pub async fn run(
                 screen.before_terminal_stop(&mut terminal, mouse_enabled);
                 screen.base_mut().finish_stop_output(&mut terminal, fullscreen);
                 terminal.stop().map_err(|error| error.to_string())?;
-                screen.after_terminal_stop(&mut terminal, false);
+                screen.after_terminal_stop(&mut terminal, fullscreen);
                 maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
                 match request {
                     maho_interactive::interactive_mode::TerminalRequest::ExternalEditor => mode.open_external_editor().await,
-                    maho_interactive::interactive_mode::TerminalRequest::Suspend => suspend_process()?,
+                    maho_interactive::interactive_mode::TerminalRequest::Suspend => {
+                        #[cfg(unix)]
+                        loop {
+                            suspend_process()?;
+                            // A shell can continue a job without giving it the terminal (bg vs fg).
+                            if owns_foreground_terminal() {
+                                break;
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        suspend_process()?;
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    let (_, _, interrupt) = &mut signals;
+                    drain_interrupt_signals(interrupt).await;
                 }
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
                 screen.base_mut().reset_for_stop();
@@ -722,7 +765,9 @@ pub async fn run(
                 mode.resume_question_mouse_capture(&mut screen, &mut terminal);
                 screen.base_mut().invalidate();
                 mode.mark_frame_dirty();
-                screen.base_mut().request_render(true, now);
+                if !fullscreen {
+                    screen.base_mut().request_render(true, now);
+                }
             }
             mode.sync_question_mouse_capture(&mut screen, &mut terminal);
             // senpi `switchTuiMode` for `/settings` `tuiMode` / `terminalMouse`: refused while an
@@ -787,16 +832,23 @@ pub async fn run(
             let resized = size != last_size;
             last_size = size;
             let host_requested = host.render.replace(false);
+            let host_invalidate = host.invalidate.replace(false);
+            let full_redraw_requested = host.full_redraw.replace(false);
+            if host_invalidate {
+                mode.invalidate();
+                mode.mark_frame_dirty();
+                screen.base_mut().invalidate();
+            }
             let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
             let mut content_changed = false;
-            if had_input || resized || host_requested || mode_requested || backstop {
-                if resized || host_requested || mode_requested || backstop {
+            if had_input || resized || host_requested || full_redraw_requested || mode_requested || backstop {
+                if resized || host_requested || full_redraw_requested || mode_requested || backstop {
                     mode.clear_cached_document_reuse();
                 }
                 last_rebuild_ms = now;
                 let width = usize::from(terminal.columns());
-                let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
+                let cached_dock = if had_input && !resized && !host_requested && !full_redraw_requested && !mode_requested && !backstop {
                     mode.render_dialog_dock_if_cached(width, !fullscreen)
                 } else {
                     None
@@ -807,7 +859,8 @@ pub async fn run(
                     } else if !fullscreen && rendered.borrow().0.lines().len() >= doc_len {
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines()[doc_len..] != dock[..] {
-                            rendered.0.replace_rows_from(doc_len, dock);
+                            rendered.0.replace_rows_from(doc_len, dock.clone());
+                            screen.base_mut().stage_raw_tail_update(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -815,6 +868,7 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
+                        screen.base_mut().clear_staged_raw_tail();
                         let frame = mode.render_frame(width);
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -825,6 +879,7 @@ pub async fn run(
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
+                    screen.base_mut().clear_staged_raw_tail();
                     let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -838,8 +893,13 @@ pub async fn run(
             // `/settings` persists fullscreenCopyOnSelect; senpi pushes it with setCopyOnSelect.
             screen.set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
             screen.base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
-            if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
-            if screen.base_mut().take_due_render(now) {
+            if full_redraw_requested {
+                screen.base_mut().request_render(true, now);
+            } else if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
+            if screen
+                .base_mut()
+                .take_due_render_for_terminal(now, &terminal)
+            {
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
@@ -887,7 +947,12 @@ pub async fn run(
                 frame_ms,
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
-            let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
+            let wait_ms = if terminal.is_write_backpressured() {
+                // Coalesced frame: wake promptly to notice the drain (senpi#9405).
+                wait_ms.min(WRITE_BACKPRESSURE_POLL_MS)
+            } else {
+                screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms))
+            };
             // A widget request raised off the render loop ends the wait like the parked waker:
             // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
             #[cfg(unix)]
@@ -895,27 +960,32 @@ pub async fn run(
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
-                    let (terminate, hangup) = &mut signals;
+                    let (terminate, hangup, interrupt) = &mut signals;
                     let signalled = tokio::select! {
                         biased;
                         signalled = std::future::poll_fn(|context| {
-                            if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
+                            if interrupt.poll_recv(context).is_ready() {
                                 std::task::Poll::Ready(true)
+                            } else if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
+                                std::task::Poll::Ready(false)
                             } else {
                                 std::task::Poll::Pending
                             }
-                        }) => signalled,
-                        () = parked_wake.notify.notified() => false,
+                        }) => Some(signalled),
+                        () = parked_wake.notify.notified() => None,
                         request = recv_widget_request(&mut widget_requests) => {
                             widget_request = Some(request);
-                            false
+                            None
                         }
-                        () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
+                        () = input.wait(terminal.input_wait_ms(wait_ms)) => None,
                     };
-                    if signalled {
+                    if let Some(interrupted) = signalled {
                         crate::utils::shell::kill_tracked_detached_children();
                         signal_exit = true;
                         mode.shutdown_requested = true;
+                        if interrupted {
+                            exit_code = 130;
+                        }
                         break;
                     }
                     terminal.pump(0)
@@ -947,7 +1017,7 @@ pub async fn run(
             }
             tokio::task::yield_now().await;
         }
-        Ok(())
+        Ok(0)
     }.await;
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
@@ -983,18 +1053,15 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
-    // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse
-    // leases, disable color-scheme notifications, hand terminal modes back, park the cursor below
-    // the last frame, show it.
+    // senpi `stopInteractiveTui`: release mouse leases, then `ui.stop({ preserveScreen: fullscreen })`.
     mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-    screen.base_mut().begin_stop(&mut terminal);
-    screen.before_terminal_stop(&mut terminal, mouse_enabled);
-    screen
-        .base_mut()
-        .finish_stop_output(&mut terminal, fullscreen);
-    let stopped = terminal.stop().map_err(|error| error.to_string());
-    screen.after_terminal_stop(&mut terminal, fullscreen);
-    screen.base_mut().reset_for_stop();
+    let (stopped, last_write_ok) = stop_terminal_for_exit(
+        &mut screen,
+        &mut terminal,
+        mouse_enabled,
+        fullscreen,
+        u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
     if startup_benchmark {
         // senpi: `interactiveMode.stop(); stopThemeWatcher(); printTimings(); process.exit(0)`.
         maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
@@ -1009,18 +1076,70 @@ pub async fn run(
         std::process::exit(1);
     }
     // senpi `shutdown`: after the terminal stops, tell the user how to reopen this session.
-    let resume_command = session.with_session_manager(|manager| {
-        maho_interactive::interactive_mode::format_resume_command(
-            manager,
-            std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        )
-    });
+    // A terminal nobody reads gets no further line (senpi#9545).
+    let resume_command = if last_write_ok {
+        session.with_session_manager(|manager| {
+            maho_interactive::interactive_mode::format_resume_command(
+                manager,
+                std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            )
+        })
+    } else {
+        None
+    };
+    // Through the terminal's non-blocking writer: a terminal that stopped reading before its buffer
+    // filled still reports the last write as taken, and a blocking write here would hold the exit.
     if let Some(command) = resume_command {
-        maho_core::output_guard::maho_write_stdout(&format!(
+        terminal.write(&format!(
             "\x1b[2mTo resume this session:\x1b[22m {command}\n"
         ));
+        terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     }
-    result.and(stopped)
+    result.and(stopped)?;
+    // The caller exits with this code after its `session_shutdown` and dispose. SIGINT keeps the
+    // shell convention 130; every other exit here is 0.
+    #[cfg(unix)]
+    {
+        Ok(exit_code)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(0)
+    }
+}
+
+/// How long a coalesced frame waits for a backpressured terminal to drain before checking again.
+const WRITE_BACKPRESSURE_POLL_MS: u64 = 10;
+/// How long an exit waits for the terminal to take the last output (senpi's `LAST_WRITE_WAIT_MS`).
+const LAST_WRITE_WAIT_MS: u64 = 1_000;
+
+/// senpi `TuiBase.stop({ preserveScreen: fullscreen })`, then `waitForLastWrite`: paint the frame
+/// write backpressure held back (senpi#9405), disable color-scheme notifications, hand terminal
+/// modes back, park the cursor below the last frame and show it.
+///
+/// A process exit drops what the terminal has not taken yet, those sequences included
+/// (senpi#9545), so the wait is part of the stop: every way out of [`run`] comes after it. A
+/// terminal nobody reads holds the exit up for [`LAST_WRITE_WAIT_MS`] at most.
+///
+/// Returns what `Terminal::stop` returned and whether the terminal took the last write.
+fn stop_terminal_for_exit(
+    screen: &mut maho_interactive::tui_renderer::InteractiveTui,
+    terminal: &mut dyn Terminal,
+    mouse_enabled: bool,
+    fullscreen: bool,
+    now_ms: u64,
+) -> (Result<(), String>, bool) {
+    if !fullscreen && screen.base_mut().take_deferred_render_for_stop(now_ms) {
+        screen.do_render(terminal);
+    }
+    screen.base_mut().begin_stop(terminal);
+    screen.before_terminal_stop(terminal, mouse_enabled);
+    screen.base_mut().finish_stop_output(terminal, fullscreen);
+    let stopped = terminal.stop().map_err(|error| error.to_string());
+    screen.after_terminal_stop(terminal, fullscreen);
+    screen.base_mut().reset_for_stop();
+    let last_write_ok = terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
+    (stopped, last_write_ok)
 }
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
@@ -1038,12 +1157,51 @@ enum StartupNotice {
     Warning(String),
 }
 
+/// How often a running session looks for a newer release. Sessions share the release cache, whose
+/// lifetime bounds the actual requests.
+const RELEASE_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Looks for a newer release at startup and then for as long as the session runs, and handles each
+/// one once. `lookup` takes whether to bypass the cached answer, which only the first check does;
+/// `handle` returns `None` while another updater is running, leaving the release for the next check.
+async fn watch_releases<L, F, H, Fut>(
+    sender: tokio::sync::mpsc::UnboundedSender<StartupNotice>,
+    lookup: L,
+    handle: H,
+) where
+    L: Fn(bool) -> F,
+    F: std::future::Future<Output = Option<crate::native_update::release::Release>>,
+    H: Fn(crate::native_update::release::Release) -> Fut,
+    Fut: std::future::Future<Output = Option<StartupNotice>>,
+{
+    let mut handled = None;
+    let mut recheck = true;
+    loop {
+        if let Some(release) = lookup(recheck).await
+            && handled.as_ref() != Some(&release.tag)
+        {
+            let tag = release.tag.clone();
+            // While another session installs it, leave the release for the next check.
+            if let Some(notice) = handle(release).await {
+                handled = Some(tag);
+                let _ = sender.send(notice);
+            }
+        }
+        recheck = false;
+        tokio::select! {
+            () = sender.closed() => return,
+            () = tokio::time::sleep(RELEASE_CHECK_PERIOD) => {}
+        }
+    }
+}
+
 /// The notice for a newer `release`: installed in the background when `auto_update` (the `autoUpdate`
 /// setting, default on) allows it and this install can update itself, else the manual-update notice.
+/// `None` while another updater is running.
 async fn startup_update(
     release: crate::native_update::release::Release,
     auto_update: bool,
-) -> StartupNotice {
+) -> Option<StartupNotice> {
     startup_update_with(release, auto_update, |release| async move {
         crate::native_update::auto_update(&release).await
     })
@@ -1055,18 +1213,16 @@ async fn startup_update_with<F, Fut>(
     release: crate::native_update::release::Release,
     auto_update: bool,
     install: F,
-) -> StartupNotice
+) -> Option<StartupNotice>
 where
     F: FnOnce(crate::native_update::release::Release) -> Fut,
-    Fut: std::future::Future<
-            Output = Result<Option<crate::native_update::install::Installed>, String>,
-        >,
+    Fut: std::future::Future<Output = Result<crate::native_update::AutoUpdate, String>>,
 {
     if !auto_update {
-        return StartupNotice::NewVersion {
+        return Some(StartupNotice::NewVersion {
             release,
             failure: None,
-        };
+        });
     }
     let installed = install(release.clone()).await;
     update_notice(release, installed)
@@ -1074,23 +1230,26 @@ where
 
 /// The notice an attempted background install leaves: the installed release, or the manual-update
 /// notice carrying why the install did not happen (`None` when this install cannot update itself).
+/// `None` while another updater is running.
 fn update_notice(
     release: crate::native_update::release::Release,
-    installed: Result<Option<crate::native_update::install::Installed>, String>,
-) -> StartupNotice {
+    installed: Result<crate::native_update::AutoUpdate, String>,
+) -> Option<StartupNotice> {
+    use crate::native_update::AutoUpdate;
     match installed {
-        Ok(Some(installed)) => StartupNotice::Updated {
+        Ok(AutoUpdate::Installed(installed)) => Some(StartupNotice::Updated {
             installed,
             tag: release.tag,
-        },
-        Ok(None) => StartupNotice::NewVersion {
+        }),
+        Ok(AutoUpdate::Busy) => None,
+        Ok(AutoUpdate::Unsupported) => Some(StartupNotice::NewVersion {
             release,
             failure: None,
-        },
-        Err(error) => StartupNotice::NewVersion {
+        }),
+        Err(error) => Some(StartupNotice::NewVersion {
             release,
             failure: Some(error),
-        },
+        }),
     }
 }
 
@@ -1246,9 +1405,14 @@ fn route_terminal_input(
             .get_focused_component()
             .is_some_and(|focused| Rc::ptr_eq(&focused, root))
     };
+    // The mounted root is a line buffer, so the mode answers for the editor or dialog behind it.
     if root_focused(&*screen)
         && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
-        && alt.handle_viewport_input(&data, maho_tui::keys::is_key_release(&data))
+        && alt.handle_viewport_input_for(
+            &data,
+            maho_tui::keys::is_key_release(&data),
+            mode.captures_viewport_input(),
+        )
     {
         return None;
     }
@@ -1273,6 +1437,71 @@ fn route_terminal_input(
         .base_mut()
         .handle_terminal_input(&data, maho_tui::keys::is_key_release(&data));
     None
+}
+
+/// senpi `terminal-foreground.ts` `ownsForegroundTerminal`: only a confirmed background job
+/// should stop again; otherwise every `fg` could re-suspend the TUI.
+#[cfg(unix)]
+fn same_process_group(group: &str, foreground: &str) -> Option<bool> {
+    let valid = |value: &str| {
+        !value.is_empty()
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && !value.starts_with('0')
+    };
+    (valid(group) && valid(foreground)).then(|| group == foreground)
+}
+
+#[cfg(unix)]
+fn owns_foreground_terminal() -> bool {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+            && let Some(end) = stat.rfind(") ")
+        {
+            // Fields 5 (pgrp) and 8 (tpgid); comm can itself contain spaces and parentheses.
+            let rest = &stat[end + 2..];
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if let (Some(group), Some(foreground)) = (fields.get(2), fields.get(5))
+                && let Some(matches) = same_process_group(group, foreground)
+            {
+                return matches;
+            }
+        }
+    }
+    let pid = std::process::id().to_string();
+    let args: Vec<String> = vec![
+        "-p".to_string(),
+        pid,
+        "-o".to_string(),
+        "pgid=".to_string(),
+        "-o".to_string(),
+        "tpgid=".to_string(),
+    ];
+    let Ok(output) = maho_tui::tmux_cursor_query::exec_file_sync("ps", &args, 1000) else {
+        return true;
+    };
+    let groups: Vec<&str> = output.split_whitespace().collect();
+    if groups.len() != 2 {
+        return true;
+    }
+    same_process_group(groups[0], groups[1]).unwrap_or(true)
+}
+
+/// Discards SIGINT delivered while the terminal was handed to an external editor or a suspended
+/// shell: that Ctrl+C belonged to the other program, not to this session. Yielding first lets
+/// tokio's signal driver move a pending signal from the handler pipe into the stream.
+#[cfg(unix)]
+async fn drain_interrupt_signals(interrupt: &mut tokio::signal::unix::Signal) {
+    loop {
+        tokio::task::yield_now().await;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if interrupt.poll_recv(&mut context).is_pending() {
+            return;
+        }
+    }
 }
 
 /// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`. The kernel stops this process
@@ -1411,6 +1640,42 @@ fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn same_process_group_rejects_unparsed_ids_and_matches_only_equal_groups() {
+        assert_eq!(same_process_group("123", "123"), Some(true));
+        assert_eq!(same_process_group("123", "456"), Some(false));
+        assert_eq!(same_process_group("", "123"), None);
+        assert_eq!(same_process_group("123", ""), None);
+        assert_eq!(same_process_group("0123", "0123"), None);
+        assert_eq!(same_process_group("-1", "123"), None);
+        assert_eq!(same_process_group("12a", "123"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_interrupt_signals_discards_a_sigint_delivered_while_the_terminal_was_handed_over()
+     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).expect("interrupt stream");
+        let mut probe = signal(SignalKind::interrupt()).expect("probe stream");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(std::process::id()).expect("pid fits i32")),
+            nix::sys::signal::Signal::SIGINT,
+        )
+        .expect("raise SIGINT");
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe.recv())
+            .await
+            .expect("signal delivered")
+            .expect("signal stream open");
+        drain_interrupt_signals(&mut interrupt).await;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            interrupt.poll_recv(&mut context).is_pending(),
+            "the handed-over program's Ctrl+C must not end the session"
+        );
+    }
 
     #[test]
     fn release_url_points_at_our_repository() {
@@ -1570,15 +1835,19 @@ mod tests {
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
     }
 
-    fn test_release() -> crate::native_update::release::Release {
+    fn newer_release(version: &str) -> crate::native_update::release::Release {
         crate::native_update::release::Release {
-            version: "2099.1.1".into(),
-            tag: "v2099.1.1".into(),
+            version: version.into(),
+            tag: format!("v{version}"),
             asset_url: "https://invalid.example/mhc.tar.gz".into(),
             checksum_url: "https://invalid.example/SHA256SUMS".into(),
             signature_url: None,
             asset_name: "mhc.tar.gz".into(),
         }
+    }
+
+    fn test_release() -> crate::native_update::release::Release {
+        newer_release("2099.1.1")
     }
 
     /// `autoUpdate: false` returns the manual notice without calling the installer; `true` calls it
@@ -1588,23 +1857,25 @@ mod tests {
         let called = std::sync::atomic::AtomicBool::new(false);
         let notice = super::startup_update_with(test_release(), false, |_| {
             called.store(true, std::sync::atomic::Ordering::SeqCst);
-            async { Ok(None) }
+            async { Ok(crate::native_update::AutoUpdate::Unsupported) }
         })
         .await;
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(
             notice,
-            super::StartupNotice::NewVersion { failure: None, .. }
+            Some(super::StartupNotice::NewVersion { failure: None, .. })
         ));
         let notice = super::startup_update_with(test_release(), true, |release| async move {
-            Ok(Some(crate::native_update::install::Installed {
-                version: release.version,
-                warnings: Vec::new(),
-            }))
+            Ok(crate::native_update::AutoUpdate::Installed(
+                crate::native_update::install::Installed {
+                    version: release.version,
+                    warnings: Vec::new(),
+                },
+            ))
         })
         .await;
         match notice {
-            super::StartupNotice::Updated { installed, tag } => {
+            Some(super::StartupNotice::Updated { installed, tag }) => {
                 assert_eq!(installed.version, "2099.1.1");
                 assert_eq!(tag, "v2099.1.1");
             }
@@ -1618,28 +1889,132 @@ mod tests {
             version: "2099.1.1".into(),
             warnings: vec!["w".into()],
         };
-        match super::update_notice(test_release(), Ok(Some(installed))) {
-            super::StartupNotice::Updated {
+        match super::update_notice(
+            test_release(),
+            Ok(crate::native_update::AutoUpdate::Installed(installed)),
+        ) {
+            Some(super::StartupNotice::Updated {
                 installed: got,
                 tag,
-            } => {
+            }) => {
                 assert_eq!(got.version, "2099.1.1");
                 assert_eq!(got.warnings, ["w"]);
                 assert_eq!(tag, "v2099.1.1");
             }
             _ => panic!("an install is reported as installed"),
         }
-        match super::update_notice(test_release(), Ok(None)) {
-            super::StartupNotice::NewVersion { failure: None, .. } => {}
+        match super::update_notice(
+            test_release(),
+            Ok(crate::native_update::AutoUpdate::Unsupported),
+        ) {
+            Some(super::StartupNotice::NewVersion { failure: None, .. }) => {}
             _ => panic!("a non-self-updatable install falls back to the manual notice"),
         }
+        assert!(
+            super::update_notice(test_release(), Ok(crate::native_update::AutoUpdate::Busy))
+                .is_none(),
+            "another updater at work leaves the release for the next check"
+        );
         match super::update_notice(test_release(), Err("boom".into())) {
-            super::StartupNotice::NewVersion {
+            Some(super::StartupNotice::NewVersion {
                 failure: Some(failure),
                 ..
-            } => assert_eq!(failure, "boom"),
+            }) => assert_eq!(failure, "boom"),
             _ => panic!("a failed install keeps its reason for the warning"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_session_hears_of_each_new_release_once() {
+        let answers = std::cell::RefCell::new(std::collections::VecDeque::from([
+            None,
+            Some("2099.1.1"),
+            Some("2099.1.1"),
+            Some("2099.1.2"),
+        ]));
+        let rechecks = std::cell::RefCell::new(Vec::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch = super::watch_releases(
+            tx,
+            |recheck| {
+                rechecks.borrow_mut().push(recheck);
+                let answer = answers.borrow_mut().pop_front().flatten();
+                std::future::ready(answer.map(newer_release))
+            },
+            |release| {
+                super::startup_update_with(release, false, |_| async {
+                    Ok(crate::native_update::AutoUpdate::Unsupported)
+                })
+            },
+        );
+        let listen = async {
+            let mut heard = Vec::new();
+            while heard.len() < 2 {
+                match rx.recv().await {
+                    Some(super::StartupNotice::NewVersion { release, .. }) => {
+                        heard.push(release.version);
+                    }
+                    _ => panic!("expected a new version notice"),
+                }
+            }
+            drop(rx);
+            heard
+        };
+        // The watch ends by itself once the session stops listening.
+        let ((), heard) = tokio::join!(watch, listen);
+        assert_eq!(heard, ["2099.1.1", "2099.1.2"]);
+        assert_eq!(*rechecks.borrow(), [true, false, false, false]);
+    }
+
+    /// Another updater holding the install root leaves the release for the next check, which
+    /// handles the same tag once the updater is done.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_another_updater_is_installing_is_handled_by_the_next_check() {
+        let attempts = std::cell::Cell::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch = super::watch_releases(
+            tx,
+            |_| std::future::ready(Some(newer_release("2099.1.1"))),
+            |release| {
+                attempts.set(attempts.get() + 1);
+                let busy = attempts.get() == 1;
+                super::startup_update_with(release, true, move |release| async move {
+                    if busy {
+                        Ok(crate::native_update::AutoUpdate::Busy)
+                    } else {
+                        Ok(crate::native_update::AutoUpdate::Installed(
+                            crate::native_update::install::Installed {
+                                version: release.version,
+                                warnings: Vec::new(),
+                            },
+                        ))
+                    }
+                })
+            },
+        );
+        let listen = async {
+            let notice = rx
+                .recv()
+                .await
+                .expect("a notice once the release is installed");
+            drop(rx);
+            notice
+        };
+        // The watch ends by itself once the session stops listening; one that never handled the
+        // release would keep sleeping on the paused clock.
+        let ((), notice) = tokio::time::timeout(std::time::Duration::from_secs(3600), async {
+            tokio::join!(watch, listen)
+        })
+        .await
+        .expect("the next check handles the release");
+        match notice {
+            super::StartupNotice::Updated { installed, tag } => {
+                assert_eq!(installed.version, "2099.1.1");
+                assert_eq!(tag, "v2099.1.1");
+            }
+            _ => panic!("expected an installed notice"),
+        }
+        assert_eq!(attempts.get(), 2);
     }
 
     fn resume_target() -> maho_tui::program_resume_reporter::ProgramResumeTarget {
@@ -1683,6 +2058,132 @@ mod tests {
         assert!(!released.as_ref().expect("reporter").is_reporting());
     }
 
+    /// What an exit sends to the terminal, in order, with its stop and its last wait.
+    #[derive(Default)]
+    struct ExitTerminal {
+        log: String,
+        backpressured: bool,
+    }
+
+    impl Terminal for ExitTerminal {
+        fn start(
+            &mut self,
+            _on_input: maho_tui::terminal::InputHandler,
+            _on_resize: maho_tui::terminal::ResizeHandler,
+        ) {
+        }
+        fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+            self.log.push_str("<stop>");
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, data: &str) {
+            self.log.push_str(data);
+        }
+        fn columns(&self) -> u16 {
+            40
+        }
+        fn rows(&self) -> u16 {
+            10
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {
+            self.log.push_str("<show cursor>");
+        }
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+        fn is_write_backpressured(&self) -> bool {
+            self.backpressured
+        }
+        fn wait_for_last_write(&mut self, _timeout_ms: u64) -> bool {
+            self.log.push_str("<wait>");
+            true
+        }
+    }
+
+    fn started_screen(
+        mut screen: maho_interactive::tui_renderer::InteractiveTui,
+        lines: &Rc<RefCell<Vec<String>>>,
+        terminal: &mut ExitTerminal,
+    ) -> maho_interactive::tui_renderer::InteractiveTui {
+        screen.set_render_root(Rc::new(RefCell::new(LinesBuffer(Rc::clone(lines)))));
+        screen.base_mut().prepare_start();
+        screen.before_terminal_start(terminal, true, false);
+        screen.base_mut().after_terminal_start(terminal);
+        screen.do_render(terminal);
+        terminal.log.clear();
+        screen
+    }
+
+    /// senpi#9545: an exit drops what the terminal has not taken yet. The wait therefore follows the
+    /// very last restore sequence, and the fullscreen renderer writes its own after the stop.
+    #[test]
+    fn an_exit_waits_for_the_terminal_after_the_last_restore_sequence() {
+        use maho_interactive::tui_renderer::InteractiveTui;
+        for (screen, fullscreen) in [
+            (InteractiveTui::Regular(Box::default()), false),
+            (
+                InteractiveTui::Fullscreen(Box::new(maho_tui::tui_alt_screen::TuiAltScreen::new())),
+                true,
+            ),
+        ] {
+            let lines = Rc::new(RefCell::new(vec!["frame".to_owned()]));
+            let mut terminal = ExitTerminal::default();
+            let mut screen = started_screen(screen, &lines, &mut terminal);
+
+            let (stopped, last_write_ok) =
+                stop_terminal_for_exit(&mut screen, &mut terminal, true, fullscreen, 0);
+
+            assert_eq!(stopped, Ok(()));
+            assert!(last_write_ok);
+            let log = &terminal.log;
+            let (output, after_stop) = log.split_once("<stop>").expect("the terminal stopped");
+            assert!(output.contains("<show cursor>"), "{log:?}");
+            assert_eq!(after_stop.contains("\x1b[?1049l"), fullscreen, "{log:?}");
+            assert!(after_stop.ends_with("<wait>"), "{log:?}");
+            assert_eq!(log.matches("<wait>").count(), 1, "{log:?}");
+        }
+    }
+
+    /// senpi#9405: the writer thread can drain the terminal between the loop's last look and the
+    /// stop. The frame that waited for it still goes out, ahead of the stop sequences.
+    #[test]
+    fn a_frame_held_back_by_backpressure_survives_a_drain_right_before_the_stop() {
+        let lines = Rc::new(RefCell::new(vec!["first frame".to_owned()]));
+        let mut terminal = ExitTerminal::default();
+        let mut screen = started_screen(
+            maho_interactive::tui_renderer::InteractiveTui::Regular(Box::default()),
+            &lines,
+            &mut terminal,
+        );
+
+        *lines.borrow_mut() = vec!["held frame".to_owned()];
+        screen.base_mut().request_render(false, 100);
+        terminal.backpressured = true;
+        assert!(
+            !screen
+                .base_mut()
+                .take_due_render_for_terminal(100, &terminal)
+        );
+        terminal.backpressured = false;
+        let (stopped, _) = stop_terminal_for_exit(&mut screen, &mut terminal, true, false, 101);
+
+        assert_eq!(stopped, Ok(()));
+        let log = &terminal.log;
+        let frame = log.find("held frame").expect("the held frame is painted");
+        assert!(
+            log.find("<show cursor>").is_some_and(|stop| frame < stop),
+            "{log:?}"
+        );
+    }
+
     #[test]
     fn frame_wait_ms_chooses_zero_frame_or_idle_interval() {
         assert_eq!(frame_wait_ms(true, false, false, false, false, 16), 0);
@@ -1700,6 +2201,23 @@ mod tests {
             frame_wait_ms(false, false, false, false, false, long_frame),
             long_frame
         );
+    }
+
+    #[test]
+    fn editor_host_records_invalidate_and_full_redraw_requests() {
+        let host = EditorHost {
+            rows: std::cell::Cell::new(36),
+            render: std::cell::Cell::new(false),
+            full_redraws: std::cell::Cell::new(0),
+            invalidate: std::cell::Cell::new(false),
+            full_redraw: std::cell::Cell::new(false),
+        };
+        host.invalidate();
+        assert!(host.invalidate.get());
+        assert!(!host.render.get());
+        host.request_full_redraw();
+        assert!(host.render.get());
+        assert!(host.full_redraw.get());
     }
 
     #[tokio::test]

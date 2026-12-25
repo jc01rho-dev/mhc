@@ -559,6 +559,14 @@ fn client_input_identity(value: &serde_json::Value) -> Option<serde_json::Value>
     }
     (!fields.is_empty()).then_some(serde_json::Value::Object(fields))
 }
+/// senpi `RpcAccountSignInEndingEvent` (senpi#5350): `ends_at` is epoch milliseconds, ISO 8601 on the wire.
+fn sign_in_ending_record(provider: &str, account: &str, ends_at: u64) -> serde_json::Value {
+    let ends_at = i64::try_from(ends_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    serde_json::json!({"type":"account_sign_in_ending","provider":provider,"account":account,"ends_at":ends_at})
+}
 /// senpi `CredentialAccountSummary` on the wire: optional fields only when present.
 fn credential_account_json(
     account: maho_core::credential_accounts::CredentialAccountSummary,
@@ -2396,20 +2404,29 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::GetAuthProviders=>{
             let registry=session.model_registry();
-            let providers=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
+            let infos=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
                 let api_keys=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::ApiKey))?;
-                Ok(oauth.into_iter().chain(api_keys).map(|info|{
-                let status=registry.get_provider_auth_status(&info.id);
-                let auth_type=match info.auth_type{maho_core::auth_storage::CredentialKind::Oauth=>"oauth",maho_core::auth_storage::CredentialKind::ApiKey=>"api_key"};
-                let mut provider=serde_json::json!({"id":info.id,"name":info.name,"authType":auth_type,"status":{"configured":status.configured,"source":status.source,"label":status.label}});
-                // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
-                if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
-                if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
-                // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
-                if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
-                provider
-                }).collect::<Vec<_>>())
+                Ok(oauth.into_iter().chain(api_keys).collect::<Vec<_>>())
             }).map_err(|error|error.to_string());
+            let providers=match infos{
+                Err(error)=>Err(error),
+                Ok(infos)=>Ok(futures::future::join_all(infos.into_iter().map(|info|async move{
+                    let status=registry.get_provider_auth_status(&info.id);
+                    let is_api_key=matches!(info.auth_type,maho_core::auth_storage::CredentialKind::ApiKey);
+                    let auth_type=match info.auth_type{maho_core::auth_storage::CredentialKind::Oauth=>"oauth",maho_core::auth_storage::CredentialKind::ApiKey=>"api_key"};
+                    // senpi#9465: an API-key row names why the reference holding its key is not usable.
+                    let config_reference_reason=if is_api_key{registry.api_key_reference_refusal(&info.id).await}else{None};
+                    let mut status_value=serde_json::json!({"configured":status.configured,"source":status.source,"label":status.label});
+                    if let Some(reason)=config_reference_reason{status_value["configReferenceReason"]=serde_json::Value::String(reason.as_str().to_owned());}
+                    let mut provider=serde_json::json!({"id":info.id,"name":info.name,"authType":auth_type,"status":status_value});
+                    // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
+                    if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
+                    if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
+                    // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
+                    if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
+                    provider
+                })).await),
+            };
             ("get_auth_providers",providers.map(|providers|Some(serde_json::json!({"providers":providers}))))
         },
         RpcCommandBody::LoginStart{provider}=>{
@@ -3343,6 +3360,9 @@ pub struct RpcConnectionHandler {
     dialog_binding: std::sync::Arc<
         std::sync::Mutex<Option<crate::session_extension_ui_requests::DialogBindingRegistration>>,
     >,
+    /// True when this handler enabled `DEFAULT_ERROR_SETTLE_WAKE_HOLD` on the session so `release`
+    /// disables and releases it once the external RPC controller detaches.
+    enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -3441,6 +3461,15 @@ impl RpcConnectionHandler {
                 }),
             ));
         session.set_control_endpoint_host(Some(session_control.clone()));
+        let enabled_error_settle_wake_hold = if session.error_settle_wake_hold_duration().is_zero()
+        {
+            session.set_error_settle_wake_hold_duration(
+                maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD,
+            );
+            true
+        } else {
+            false
+        };
         let pending: std::sync::Arc<
             std::sync::Mutex<crate::session_extension_ui_requests::SessionExtensionUiRequests>,
         > = Default::default();
@@ -3489,6 +3518,11 @@ impl RpcConnectionHandler {
                         }
                         record
                     }
+                    maho_core::ProviderAccountEvent::SignInEnding {
+                        provider,
+                        account,
+                        ends_at,
+                    } => sign_in_ending_record(&provider, &account, ends_at),
                 });
             }),
         );
@@ -3653,6 +3687,9 @@ impl RpcConnectionHandler {
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
             dialog_binding,
+            enabled_error_settle_wake_hold: std::sync::atomic::AtomicBool::new(
+                enabled_error_settle_wake_hold,
+            ),
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -4404,6 +4441,13 @@ impl RpcConnectionHandler {
         }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        if self
+            .enabled_error_settle_wake_hold
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.session
+                .set_error_settle_wake_hold_duration(std::time::Duration::ZERO);
+        }
         self.grant_presentation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4496,6 +4540,12 @@ mod new_session_tests {
             },
         )
         .expect("model runtime");
+        session_with_manager_runtime(session_manager, runtime)
+    }
+    fn session_with_manager_runtime(
+        session_manager: maho_core::session_manager::SessionManager,
+        runtime: maho_core::model_runtime::ModelRuntime,
+    ) -> AgentSession {
         AgentSession::new(maho_core::agent_session::AgentSessionConfig {
             agent: maho_agent::Agent::new(maho_agent::AgentOptions {
                 stream_fn: Some(Arc::new(|_, _, _| {
@@ -5939,6 +5989,92 @@ mod new_session_tests {
         assert_eq!(response["success"], true);
         assert!(response["data"]["providers"].is_array());
     }
+    fn referenced_fixture_session(
+        dir: &std::path::Path,
+        provider: serde_json::Value,
+        auth: serde_json::Value,
+    ) -> AgentSession {
+        let models_path = dir.join("models.json");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({ "providers": { "fixture": provider } }).to_string(),
+        )
+        .expect("models.json");
+        std::fs::write(&auth_path, auth.to_string()).expect("auth.json");
+        let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                models_path: Some(models_path),
+                auth_path: Some(auth_path),
+                providers: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        session_with_manager_runtime(
+            maho_core::session_manager::SessionManager::in_memory("/tmp", None, None),
+            runtime,
+        )
+    }
+
+    fn fixture_provider(api_key: Option<serde_json::Value>) -> serde_json::Value {
+        let mut provider = serde_json::json!({
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "api": "openai-completions",
+            "models": [{ "id": "fixture-model" }]
+        });
+        if let Some(api_key) = api_key {
+            provider["apiKey"] = api_key;
+        }
+        provider
+    }
+
+    #[tokio::test]
+    async fn get_auth_providers_names_a_refused_key_reference_without_leaking_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = referenced_fixture_session(
+            dir.path(),
+            fixture_provider(Some(serde_json::json!({ "$file": "missing.txt" }))),
+            serde_json::json!({
+                "fixture": { "type": "api_key", "key": "$MAHO_RPC_9465_UNSET" }
+            }),
+        );
+        let response = send(
+            &session,
+            serde_json::json!({"id":"auth-models","type":"get_auth_providers"}),
+        )
+        .await;
+        assert_eq!(response["success"], true, "{response}");
+        let rows = response["data"]["providers"].as_array().expect("providers");
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "fixture")
+            .unwrap_or_else(|| panic!("fixture row missing: {response}"));
+        assert_eq!(row["status"]["configReferenceReason"], "missing", "{row}");
+        assert!(!response.to_string().contains("missing.txt"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = referenced_fixture_session(
+            dir.path(),
+            fixture_provider(None),
+            serde_json::json!({
+                "fixture": { "type": "api_key", "key": { "$file": "missing.txt" } }
+            }),
+        );
+        let response = send(
+            &session,
+            serde_json::json!({"id":"auth-stored","type":"get_auth_providers"}),
+        )
+        .await;
+        let rows = response["data"]["providers"].as_array().expect("providers");
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "fixture")
+            .unwrap_or_else(|| panic!("fixture row missing: {response}"));
+        assert_eq!(row["status"]["configReferenceReason"], "missing", "{row}");
+        assert!(!response.to_string().contains("missing.txt"));
+    }
+
     #[tokio::test]
     async fn login_api_key_persists_api_key_credential() {
         let session = session();
@@ -6961,6 +7097,11 @@ mod connection_events_tests {
             "rate_limit",
             false,
         );
+        maho_core::emit_provider_account_sign_in_ending(
+            "rpc-account-fixture",
+            "first",
+            1_797_638_400_000,
+        );
         let mine = records
             .lock()
             .expect("records")
@@ -6973,6 +7114,7 @@ mod connection_events_tests {
             vec![
                 serde_json::json!({"type":"auth_accounts_changed","provider":"rpc-account-fixture"}),
                 serde_json::json!({"type":"account_failover","provider":"rpc-account-fixture","from":"first","to":"second","reason":"rate_limit"}),
+                serde_json::json!({"type":"account_sign_in_ending","provider":"rpc-account-fixture","account":"first","ends_at":"2026-12-19T00:00:00.000Z"}),
             ]
         );
         handler.release().await;
@@ -6984,7 +7126,7 @@ mod connection_events_tests {
                 .iter()
                 .filter(|record| record["provider"] == "rpc-account-fixture")
                 .count(),
-            2
+            3
         );
     }
 
@@ -8531,5 +8673,35 @@ mod usage_limit_refusal_tests {
                 "{response}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_enables_error_settle_wake_hold_while_attached_and_releases_on_detach() {
+        let session = new_session_tests::session();
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+        let handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            maho_core::error_settle_wake_hold::DEFAULT_ERROR_SETTLE_WAKE_HOLD
+        );
+        handler.release().await;
+        assert_eq!(
+            session.error_settle_wake_hold_duration(),
+            std::time::Duration::ZERO
+        );
+
+        let custom = std::time::Duration::from_secs(12);
+        session.set_error_settle_wake_hold_duration(custom);
+        let custom_handler =
+            RpcConnectionHandler::create(session.clone(), std::sync::Arc::new(|_| {}), Vec::new())
+                .await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
+        custom_handler.release().await;
+        assert_eq!(session.error_settle_wake_hold_duration(), custom);
     }
 }

@@ -29,6 +29,8 @@ pub const PROMPT_SURFACE_CAPABILITY: &str = "prompt_surface";
 pub const BROWSER_ENGINE_CAPABILITY: &str = "browser_engine";
 pub const SESSION_ENV_CAPABILITY: &str = "session_env";
 pub const RETRY_FALLBACK_PROFILE_CAPABILITY: &str = "retry_fallback_profile";
+/// Host or command validates and enforces `retryFallback.retryReasons` (senpi#9073).
+pub const RETRY_FALLBACK_REASONS_CAPABILITY: &str = "retry_fallback_reasons";
 pub const RETRY_FALLBACK_COMMAND_CAPABILITY: &str = "retry_fallback_command";
 pub const PROMPT_SURFACE_CHAT_CAPABILITY: &str = "prompt_surface_chat";
 pub const SESSION_HELD_CAPABILITY: &str = "session_held";
@@ -203,6 +205,7 @@ mod tests {
                 BROWSER_ENGINE_CAPABILITY,
                 RETRY_FALLBACK_PROFILE_CAPABILITY,
                 RETRY_FALLBACK_COMMAND_CAPABILITY,
+                RETRY_FALLBACK_REASONS_CAPABILITY,
                 PROMPT_SURFACE_CHAT_CAPABILITY
             ],
             [
@@ -214,6 +217,7 @@ mod tests {
                 "browser_engine",
                 "retry_fallback_profile",
                 "retry_fallback_command",
+                "retry_fallback_reasons",
                 "prompt_surface_chat"
             ]
         );

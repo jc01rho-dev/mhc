@@ -7,9 +7,8 @@
 use serde_json::Value;
 
 /// Prompt-free builtin agent names (`agents/builtin/names.ts`).
-const BUILTIN_AGENT_NAMES: [&str; 7] = [
+const BUILTIN_AGENT_NAMES: [&str; 6] = [
     "explore",
-    "librarian",
     "plan-consultant",
     "plan-reviewer",
     "omo-native-code-reviewer",
