@@ -357,6 +357,49 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_models_json_is_read_and_an_unreadable_one_is_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("models.json");
+        assert!(!read_models_target(&path).malformed);
+        let text = r#"{"providers":{"kept":{}}}"#;
+        let marked = format!("\u{feff}{text}");
+        let utf16 = marked.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [marked.clone().into_bytes(), utf16] {
+            std::fs::write(&path, bytes).expect("write");
+            let target = read_models_target(&path);
+            assert!(!target.malformed);
+            assert_eq!(target.bytes.as_deref(), Some(text));
+            assert_eq!(target.document["providers"]["kept"], json!({}));
+        }
+        std::fs::write(&path, b"{\"a\":\"\xff\"}").expect("write");
+        assert!(read_models_target(&path).malformed);
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("a directory cannot be read as a file");
+        assert!(read_models_target(&path).malformed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_models_json_is_written_through_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let dotfile = dir.path().join("models.json");
+        std::fs::write(&dotfile, r#"{"providers":{}}"#).expect("write");
+        let link = agent.join("models.json");
+        std::os::unix::fs::symlink(&dotfile, &link).expect("symlink");
+        let source = OpencodeProviders {
+            providers: vec![provider("myco", None)],
+            ..OpencodeProviders::default()
+        };
+        apply_providers(&plan_providers(&source, &agent), None).expect("apply");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), dotfile);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dotfile).expect("read")).expect("json");
+        assert!(written["providers"].get("myco").is_some());
+    }
+
+    #[test]
     fn a_malformed_models_json_blocks_every_provider() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("models.json"), r#"{"providers": []}"#).expect("write");
