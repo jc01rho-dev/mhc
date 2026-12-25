@@ -4,8 +4,8 @@ use super::commands_auth::{
     AuthCommandDeps, McpAuthNotify, McpAuthReconnect, run_auth, run_auth_complete_command,
     run_auth_start_command, run_logout_command,
 };
-use crate::service::McpService;
-use maho_ext_api::{ExtensionUi, NotificationType};
+use crate::{commands::is_session_gone, service::McpService};
+use maho_ext_api::{ExtensionUi, NotificationType, SessionManager};
 use std::sync::Arc;
 
 pub type McpAuthAppendEntry = Arc<dyn Fn(&str) + Send + Sync>;
@@ -13,6 +13,8 @@ pub type McpAuthAppendEntry = Arc<dyn Fn(&str) + Send + Sync>;
 /// The session pieces upstream reads from `ctx` and `pi`.
 pub struct McpAuthCommandContext {
     pub ui: Arc<dyn ExtensionUi>,
+    /// The session the notices go to: none is sent once it is closed or replaced (senpi#9563).
+    pub session: Arc<dyn SessionManager>,
     pub has_ui: bool,
     /// Upstream `pi.appendEntry("mcp-auth", message)`: with UI, auth progress is a session notice entry.
     pub append_entry: Option<McpAuthAppendEntry>,
@@ -40,6 +42,9 @@ pub async fn handle_mcp_auth_command(
             service.interactive_auth_guard(),
         )
     };
+    if is_session_gone(ctx.session.as_ref()) {
+        return;
+    }
     let Some(target) = target else {
         ctx.ui.notify(
             &format!(
@@ -53,9 +58,15 @@ pub async fn handle_mcp_auth_command(
     let notify: McpAuthNotify = {
         let ui = ctx.ui.clone();
         let append = ctx.append_entry.clone().filter(|_| ctx.has_ui);
-        Arc::new(move |message, kind| match &append {
-            Some(append) => append(message),
-            None => ui.notify(message, kind),
+        let session = ctx.session.clone();
+        Arc::new(move |message, kind| {
+            if is_session_gone(session.as_ref()) {
+                return;
+            }
+            match &append {
+                Some(append) => append(message),
+                None => ui.notify(message, kind),
+            }
         })
     };
     let deps = AuthCommandDeps {
@@ -96,7 +107,9 @@ pub async fn handle_mcp_auth_command(
         }
     };
     // commands.ts: a thrown flow error reaches the command's catch and is shown redacted.
-    if let Err(error) = result {
+    if let Err(error) = result
+        && !is_session_gone(ctx.session.as_ref())
+    {
         ctx.ui.notify(
             &maho_core::config_reference_redaction::redact_resolved_reference_values(
                 &error.to_string(),

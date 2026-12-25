@@ -210,6 +210,12 @@ impl Extension for OmoExtension {
         }
         drop(environment);
 
+        // Before the disabled gate: a reflection child that loads extensions runs with omo switched
+        // off, and its write confinement must still hold.
+        maho_omo_memory::child_write_confinement::register_child_write_confinement(api, |name| {
+            self.provisioning.read(name)
+        });
+
         api.register_flag(
             OMO_DISABLED_FLAG,
             FlagType::Boolean {

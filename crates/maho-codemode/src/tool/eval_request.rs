@@ -152,14 +152,31 @@ pub fn is_eval_control_request(request: &EvalToolRequest) -> bool {
     )
 }
 
-pub fn eval_timeout_behavior(input: &EvalToolInput, mode: &str) -> TimeoutBehavior {
-    input
-        .on_timeout
-        .unwrap_or(if matches!(mode, "print" | "json") {
-            TimeoutBehavior::Error
+/// How long a run call may hold its turn: `Idle` until the idle detach budget, `Window` for the whole foreground
+/// window, `Settle` until the cell ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalTurnHold {
+    Idle,
+    Window,
+    Settle,
+}
+
+/// Only a print/json run may hold its turn until the cell ends: its process has no later turn for a notification.
+/// An interactive `on_timeout: "error"` waits longer than the default, but a person is waiting too, so the window
+/// still ends the hold (senpi#9412).
+pub fn eval_turn_hold(input: &EvalToolInput, mode: &str) -> EvalTurnHold {
+    if matches!(mode, "print" | "json") {
+        return if input.on_timeout == Some(TimeoutBehavior::Detach) {
+            EvalTurnHold::Idle
         } else {
-            TimeoutBehavior::Detach
-        })
+            EvalTurnHold::Settle
+        };
+    }
+    if input.on_timeout == Some(TimeoutBehavior::Error) {
+        EvalTurnHold::Window
+    } else {
+        EvalTurnHold::Idle
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

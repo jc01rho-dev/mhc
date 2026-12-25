@@ -53,17 +53,38 @@ fn physical_parent(physical: &str) -> String {
 
 type PathDecision<'a> = dyn FnMut(&str, &str, &dyn Fn(&str) -> String) -> Decision + 'a;
 
+/// A lookup refused for lack of permission (EACCES or EPERM, Windows access denied).
+fn refused(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// A refused lookup alone does not prove the path is behind a folder closed to this user: macOS follows a link
+/// whose mode or ACL hides its target or attributes. The trailing separator makes the system walk the whole path:
+/// a file it reaches is ENOTDIR, whatever its attributes allow (senpi#6825).
+fn closed_with(spelling: &str, stat: impl FnOnce(&str) -> io::Result<()>) -> bool {
+    stat(&format!("{spelling}{MAIN_SEPARATOR}.")).is_err_and(|error| refused(&error))
+}
+
+fn closed(spelling: &str) -> bool {
+    closed_with(spelling, |path| {
+        crate::path_facts::stat_identity(path).map(|_| ())
+    })
+}
+
 /// Walk a component queue like the kernel: the position is always physical, and link targets are
 /// prepended without normalizing away dots. A `..` moves to the physical parent's directory. Keep
 /// the absolute request, the physical prefix plus unresolved suffix at each followed link, and the
 /// final physical path, with proven case forms. Never combine a relative target with an unresolved
 /// lexical parent. Discovery uses only lstat/readlink; case recovery is separate. A network root is
 /// decided on its text and never probed; a path the walk cannot resolve is still decided by the
-/// rules, never asked ahead of them (senpi#6509).
+/// rules, never asked ahead of them (senpi#6509). `allows_every_path` says the rules allow whatever
+/// path they are given, so a path in a folder closed to this user cannot hide a spelling that changes
+/// the answer (senpi#6825).
 pub fn decide_external_paths(
     targets: &[&str],
     aliases: &[String],
     decide: &mut PathDecision<'_>,
+    allows_every_path: bool,
 ) -> Decision {
     let directories: RefCell<HashMap<String, Vec<String>>> = RefCell::default();
     let cases: RefCell<HashMap<String, String>> = RefCell::default();
@@ -148,13 +169,12 @@ pub fn decide_external_paths(
     // deny but never allow (senpi#6509). `complete` only ever goes from true to false, so the order of the
     // paths does not matter.
     let mut complete = true;
+    // Only a path behind a folder closed to this user may still allow, when the rules allow every path
+    // (senpi#6825).
     // Settle one unresolvable path on its own: the rules still decide its lexical spelling and the physical
     // prefix the walk reached, so a deny on a followed link's target applies.
     let mut settle_unresolved =
         |spellings: &mut Vec<(String, String)>, value: &str, error: &io::Error| -> bool {
-            if error.kind() != io::ErrorKind::InvalidFilename {
-                complete = false;
-            }
             let spelling = absolute(value);
             if !add(spellings, spelling.clone(), &spelling) {
                 return false;
@@ -162,7 +182,15 @@ pub fn decide_external_paths(
             let reached = crate::external_dir::resolve_without_open(Path::new(&spelling))
                 .to_string_lossy()
                 .into_owned();
-            add(spellings, reached.clone(), &reached)
+            if !add(spellings, reached.clone(), &reached) {
+                return false;
+            }
+            if error.kind() != io::ErrorKind::InvalidFilename
+                && !(allows_every_path && refused(error) && closed(&spelling))
+            {
+                complete = false;
+            }
+            true
         };
     let mut resolved_targets: Vec<String> = Vec::new();
     let mut unresolved_targets: HashSet<&str> = HashSet::new();
@@ -306,4 +334,53 @@ pub fn decide_external_paths(
         action = Action::Ask;
     }
     Decision { action, rules }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// senpi#6825: a lookup refused for lack of permission is only excused when the trailing-separator probe of
+    /// the whole path is refused too.
+    #[test]
+    fn a_closed_folder_is_detected_by_a_refused_trailing_separator_probe() {
+        assert!(refused(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(!refused(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+        let probed = RefCell::new(Vec::new());
+        assert!(closed_with("/root/link", |path| {
+            probed.borrow_mut().push(path.to_owned());
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        }));
+        assert_eq!(
+            probed.borrow().as_slice().to_vec(),
+            vec![format!("/root/link{MAIN_SEPARATOR}.")]
+        );
+    }
+
+    /// macOS follows a link whose mode or ACL hides its target or attributes: the trailing-separator probe reaches
+    /// the file the link names and fails ENOTDIR (or another error), not EACCES, so the path is not closed and the
+    /// decision asks (senpi#6825).
+    #[test]
+    fn a_followed_link_whose_lookup_failed_is_not_a_closed_folder() {
+        assert!(!closed_with("/root/link", |_| Err(
+            io::Error::from_raw_os_error(20)
+        )));
+        assert!(!closed_with("/root/link", |_| Ok(())));
+        assert!(!closed_with("/root/link", |_| Err(io::Error::other("EIO"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_matches_eacces_and_eperm_and_nothing_else() {
+        assert!(refused(&io::Error::from_raw_os_error(13)));
+        assert!(refused(&io::Error::from_raw_os_error(1)));
+        assert!(!refused(&io::Error::from_raw_os_error(5)));
+        assert!(!refused(&io::Error::from_raw_os_error(36)));
+    }
 }
