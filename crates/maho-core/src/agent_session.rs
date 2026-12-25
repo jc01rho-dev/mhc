@@ -9851,6 +9851,7 @@ impl AgentSession {
             state.prompt_start_pending = false;
         }
         self.end_prompt_start_hold(id);
+        self.prompt_start_settled.notify_waiters();
         true
     }
 
@@ -29703,11 +29704,6 @@ impl AgentSession {
             start_settled.await;
             self.wait_for_settled_work().await;
         }
-    }
-
-    fn end_prompt_start(&self) {
-        self.state().prompt_start_pending = false;
-        self.prompt_start_settled.notify_waiters();
     }
 
     /// The barrier half of `wait_for_idle`, without completing a retained off-runtime abort.

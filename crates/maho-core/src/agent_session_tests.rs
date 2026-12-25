@@ -17350,14 +17350,14 @@ fn wait_for_session_work_sleeps_until_the_pending_prompt_start_ends() {
         }
     }
     let session = test_session();
-    session.state().prompt_start_pending = true;
+    let start = session.claim_prompt_start(&mut session.state());
     let wakes = Arc::new(Wakes(Default::default()));
     let waker = std::task::Waker::from(Arc::clone(&wakes));
     let mut context = std::task::Context::from_waker(&waker);
     let mut wait = std::pin::pin!(session.wait_for_session_work());
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    session.end_prompt_start();
+    drop(start);
     assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(wait.as_mut().poll(&mut context).is_ready());
 }
