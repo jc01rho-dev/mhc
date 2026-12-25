@@ -68,3 +68,5 @@ pub mod terminal_state;
 pub mod terminal_state_gc;
 pub mod tools;
 pub use extension::TerminalExtension;
+#[cfg(test)]
+mod shell_policy_tests;
