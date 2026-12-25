@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::MovedPathGuard;
 #[cfg(unix)]
 use crate::command_paths::is_own_stream;
-use crate::network::{bound_here, without_lookup};
+use crate::network::{HostResolver, bound_here, without_lookup};
+use crate::{MovedPathGuard, STOPPED, unless_stopped};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -31,22 +31,8 @@ impl Fixture {
         let (old, new) = (fixture.old(), fixture.new_root());
         private_dir(&old);
         private_dir(&new);
-        private_file(
-            &old.join("omo-desktop-moved.json"),
-            &json!({
-                "kind": "omo-desktop-moved", "schemaVersion": 1, "homeId": "home-a",
-                "movedTo": new, "moved": ["userdata", "worktrees/project"],
-            })
-            .to_string(),
-        );
-        private_file(
-            &new.join("omo-desktop-home.json"),
-            &json!({
-                "kind": "omo-desktop-data-home", "schemaVersion": 1, "appId": "com.omo.desktop",
-                "homeId": "home-a",
-            })
-            .to_string(),
-        );
+        breadcrumb(&old, &new, "home-a", &["userdata", "worktrees/project"]);
+        marker(&new, "home-a");
         fixture
     }
 
@@ -71,6 +57,30 @@ impl Fixture {
     fn moved_to(&self, rest: &str) -> String {
         format!("Use {}.", under(self.new_root(), rest).display())
     }
+}
+
+/// The breadcrumb at `root` for the folders `moved` to `moved_to`.
+fn breadcrumb(root: &Path, moved_to: &Path, home_id: &str, moved: &[&str]) {
+    private_file(
+        &root.join("omo-desktop-moved.json"),
+        &json!({
+            "kind": "omo-desktop-moved", "schemaVersion": 1, "homeId": home_id,
+            "movedTo": moved_to, "moved": moved,
+        })
+        .to_string(),
+    );
+}
+
+/// The ownership marker of the data home at `home`.
+fn marker(home: &Path, home_id: &str) {
+    private_file(
+        &home.join("omo-desktop-home.json"),
+        &json!({
+            "kind": "omo-desktop-data-home", "schemaVersion": 1, "appId": "com.omo.desktop",
+            "homeId": home_id,
+        })
+        .to_string(),
+    );
 }
 
 /// `root` joined name by name: a `/` inside a `\\?\` path, as the real home is spelled on Windows, is no
@@ -111,6 +121,167 @@ async fn file_tools_refuse_writes_and_missing_reads_below_a_moved_folder() {
     private_dir(&under(fixture.old(), "worktrees/project/.git"));
     let reused = under(fixture.old(), "worktrees/project/src");
     assert_eq!(guard.check_path(&reused, true).await, None);
+}
+
+#[tokio::test]
+async fn a_breadcrumb_moves_nothing_unless_its_home_is_proven() {
+    let outside = Fixture::new();
+    for case in [
+        "no marker",
+        "other home",
+        "outside the home",
+        "inside the old root",
+    ] {
+        let fixture = Fixture::moved();
+        let guard = fixture.guard();
+        let gone = under(fixture.old(), "userdata/db");
+        assert!(guard.check_path(&gone, true).await.is_some(), "{case}");
+        match case {
+            "no marker" => {
+                fs::remove_file(fixture.new_root().join("omo-desktop-home.json")).expect("marker");
+            }
+            "other home" => marker(&fixture.new_root(), "home-b"),
+            _ => {
+                let moved_to = if case == "outside the home" {
+                    outside.home.join("desktop")
+                } else {
+                    fixture.old().join("desktop")
+                };
+                private_dir(&moved_to);
+                marker(&moved_to, "home-a");
+                breadcrumb(&fixture.old(), &moved_to, "home-a", &["userdata"]);
+            }
+        }
+        assert_eq!(guard.check_path(&gone, true).await, None, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_breadcrumb_others_can_write_or_that_is_a_link_is_ignored() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let gone = under(fixture.old(), "userdata/db");
+    let file = fixture.old().join("omo-desktop-moved.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).expect("mode");
+    assert_eq!(guard.check_path(&gone, true).await, None);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("mode");
+    assert!(guard.check_path(&gone, true).await.is_some());
+    let real = fixture.home.join("breadcrumb.json");
+    fs::rename(&file, &real).expect("moved away");
+    symlink(&real, &file).expect("link");
+    assert_eq!(guard.check_path(&gone, true).await, None);
+}
+
+#[tokio::test]
+async fn a_folder_that_moved_twice_is_followed_to_the_end() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let last = fixture.home.join("third");
+    private_dir(&last);
+    marker(&last, "home-b");
+    breadcrumb(&fixture.new_root(), &last, "home-b", &["userdata"]);
+    let gone = under(fixture.old(), "userdata/db");
+    let reason = guard.check_path(&gone, true).await.expect("refused");
+    let expected = format!("Use {}.", under(last, "userdata/db").display());
+    assert!(reason.ends_with(&expected), "{reason}");
+}
+
+#[tokio::test]
+async fn image_tools_are_judged_for_what_they_write_and_miss() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let kept = under(fixture.old(), "userdata/kept");
+    private_dir(&fixture.old().join("userdata"));
+    private_file(&kept, "old");
+    let gone = under(fixture.old(), "userdata/gone");
+    for (tool, input, refused) in [
+        ("generate_image", json!({ "output_path": kept }), true),
+        (
+            "generate_image",
+            json!({ "reference_image_paths": [kept] }),
+            false,
+        ),
+        ("generate_image", json!({ "mask_image_path": gone }), true),
+        ("look_at", json!({ "file_paths": [kept, gone] }), true),
+        ("read_video", json!({ "path": kept }), false),
+    ] {
+        let reason = guard.check_call(tool, &input, &fixture.home).await;
+        assert_eq!(reason.is_some(), refused, "{tool} {input}: {reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_with_too_many_strings_is_refused_whole() {
+    let guard = Fixture::new().guard();
+    let cwd = guard.home.clone();
+    for (count, refused) in [(4096, false), (4097, true)] {
+        let input = json!({ "items": vec!["x"; count] });
+        let reason = guard.check_call("third_party", &input, &cwd).await;
+        assert_eq!(reason.is_some(), refused, "{count}: {reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_url_names_no_local_path_but_what_stands_beside_it_does() {
+    let fixture = Fixture::moved();
+    let guard = fixture.guard();
+    let old = under(fixture.old(), "userdata/db").display().to_string();
+    let url = format!("curl https://host{}", old.replace('\\', "/"));
+    assert_eq!(fixture.bash(&guard, url).await, None);
+    for command in [
+        format!("curl \"https://host/$(cat {old})\""),
+        format!("curl https://host,{old}"),
+        format!("curl -d @{old} https://host"),
+        format!("tar -xf{old}"),
+    ] {
+        let reason = fixture.bash(&guard, command.clone()).await;
+        assert!(reason.is_some(), "{command}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_passes_only_when_it_is_elsewhere_or_does_not_exist() {
+    let fixture = Fixture::moved();
+    let resolvers: [(HostResolver, Option<&str>); 3] = [
+        (
+            |_| Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
+            Some("is this computer"),
+        ),
+        // `WSAHOST_NOT_FOUND`, then `WSATRY_AGAIN`.
+        (|_| Err(io::Error::from_raw_os_error(11001)), None),
+        (
+            |_| Err(io::Error::from_raw_os_error(11002)),
+            Some("looking up the server server failed"),
+        ),
+    ];
+    for (resolver, why) in resolvers {
+        let mut guard = fixture.guard();
+        guard.windows = true;
+        guard.hosts = resolver;
+        let reason = fixture
+            .bash(&guard, "cat //server/share/x".to_owned())
+            .await;
+        match why {
+            Some(why) => assert!(
+                reason.as_ref().is_some_and(|reason| reason.contains(why)),
+                "{why}: {reason:?}"
+            ),
+            None => assert_eq!(reason, None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_call_is_refused_without_waiting_for_its_check() {
+    let bounded = Duration::from_secs(5);
+    let stopped = unless_stopped(Some(std::future::ready(())), std::future::pending());
+    let reason = tokio::time::timeout(bounded, stopped).await.expect("ended");
+    assert_eq!(reason.as_deref(), Some(STOPPED));
+    let running = unless_stopped(Some(std::future::pending()), async { None });
+    let reason = tokio::time::timeout(bounded, running).await.expect("ended");
+    assert_eq!(reason, None);
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ mod tests;
 pub mod tool_classes;
 mod walk;
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,6 +23,21 @@ use maho_ext_api::{
 pub use guard::MovedPathGuard;
 
 const STOPPED: &str = "The call was stopped before its paths were checked.";
+
+/// The answer of `check`, or [`STOPPED`] when the call is stopped first.
+async fn unless_stopped(
+    stopped: Option<impl Future<Output = ()>>,
+    check: impl Future<Output = Option<String>>,
+) -> Option<String> {
+    match stopped {
+        Some(stopped) => tokio::select! {
+            biased;
+            () = stopped => Some(STOPPED.to_owned()),
+            reason = check => reason,
+        },
+        None => check.await,
+    }
+}
 
 pub struct MovedPathGuardExtension;
 
@@ -72,14 +88,8 @@ fn register_guard(api: &mut ExtensionApi, guard: Arc<MovedPathGuard>) {
                     return Ok(EventResult::None);
                 };
                 let check = guard.check_call(&tool_name, &input, &cwd);
-                let reason = match signal {
-                    Some(signal) => tokio::select! {
-                        biased;
-                        () = signal.cancelled() => Some(STOPPED.to_owned()),
-                        reason = check => reason,
-                    },
-                    None => check.await,
-                };
+                let stopped = signal.as_ref().map(|signal| signal.cancelled());
+                let reason = unless_stopped(stopped, check).await;
                 Ok(reason.map_or(EventResult::None, |reason| {
                     EventResult::ToolCall(ToolCallEventResult {
                         block: Some(true),
