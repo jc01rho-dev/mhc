@@ -41,6 +41,13 @@ struct Waiting {
     id: u64,
 }
 
+impl Waiting {
+    /// A closure that calls this takes the whole record, so it lives exactly as long as the lookup.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl Drop for Waiting {
     fn drop(&mut self) {
         let mut in_flight = self
@@ -131,9 +138,9 @@ impl Lookups {
         let work = move || {
             #[cfg(test)]
             if let Some(before) = before {
-                before(&waiting.path);
+                before(waiting.path());
             }
-            lookup(&waiting.path)
+            lookup(waiting.path())
         };
         let spawned = std::thread::Builder::new()
             .name("moved-path-lookup".to_owned())
