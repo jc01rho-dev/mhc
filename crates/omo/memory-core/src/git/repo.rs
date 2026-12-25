@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::config_lock::{with_git_lock_retry, with_serialized_git_config_mutation};
 use super::errors::GitError;
 use super::exec::{GitExec, GitExecOptions, GitExecResult, system_git_exec};
+use super::lock_scans::{GitLockScans, ProductionLockScans};
 use super::path_state::GitPathStateStore;
 use super::porcelain::describe_dirty_markdown_encoding_issues;
 use super::repo_arguments::{
@@ -22,6 +23,7 @@ use super::repo_types::{
 };
 use super::secret::assert_no_secret_like_staging;
 use super::worktree_mutation_queue::with_serialized_git_worktree_mutation;
+use super::worktree_swap_debris::{StrandedWorktreeSwapError, recover_stranded_worktree_swaps};
 
 const INITIAL_COMMIT: &str = "Initialize memory repository";
 const EMPTY_INITIAL_COMMIT: &str = "Initialize empty memory repository";
@@ -193,7 +195,7 @@ impl GitMemoryRepo {
         if let Some(installer) = &self.hook_installer {
             installer(&self.dir)?;
         }
-        let porcelain = self.status(&[] as &[&str])?;
+        let porcelain = self.status_after_swap_recovery()?;
         if porcelain.trim().is_empty() {
             return Ok(());
         }
@@ -217,7 +219,7 @@ impl GitMemoryRepo {
             return Err(GitError::NoEffectiveChanges { paths: normalized });
         }
 
-        assert_no_unrelated_changes(&self.dir, &normalized, || self.status(&[] as &[&str]))?;
+        assert_no_unrelated_changes(&self.dir, &normalized, || self.status_after_swap_recovery())?;
         self.stage(&normalized)?;
         // The hook installer and the full-tree unrelated-change assertion already ran above; only
         // the pathspec change check remains before committing.
@@ -242,7 +244,7 @@ impl GitMemoryRepo {
             return Err(GitError::NoEffectiveChanges { paths: normalized });
         }
 
-        assert_no_unrelated_changes(&self.dir, &normalized, || self.status(&[] as &[&str]))?;
+        assert_no_unrelated_changes(&self.dir, &normalized, || self.status_after_swap_recovery())?;
         if !self.has_path_changes(&normalized)? {
             return Err(GitError::NoEffectiveChanges { paths: normalized });
         }
@@ -265,6 +267,27 @@ impl GitMemoryRepo {
         }
         let res = self.git(&argv)?;
         Ok(res.stdout)
+    }
+
+    /// `status()` after settling what an interrupted worktree swap left behind; kept debris is a
+    /// [`GitError::StrandedWorktreeSwap`]. Call it only under the memory-write lock.
+    pub fn status_after_swap_recovery(&self) -> Result<String, GitError> {
+        let porcelain = self.status(&[] as &[&str])?;
+        let recovery = recover_stranded_worktree_swaps(
+            &self.dir,
+            &|argv| self.git_result(argv),
+            &porcelain,
+            &|dir| ProductionLockScans.find_repo_users(dir),
+        )?;
+        if !recovery.kept.is_empty() {
+            return Err(GitError::StrandedWorktreeSwap(StrandedWorktreeSwapError {
+                kept: recovery.kept,
+            }));
+        }
+        if recovery.restored.is_empty() && recovery.removed.is_empty() {
+            return Ok(porcelain);
+        }
+        self.status(&[] as &[&str])
     }
 
     pub fn head(&self) -> Result<Option<String>, GitError> {
