@@ -571,4 +571,63 @@ mod tests {
         }
         assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sizes_only_start_looks_nothing_up_and_an_absent_checker_is_looked_up_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bound = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("dir");
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&lookups);
+        let lookup: maho_ext_pi_comment_checker::CheckerLookup = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let mut runner = maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(Located(lookup))],
+            context(Arc::new(Ui::default()), dir.path()),
+        );
+        runner
+            .emit(ExtensionEvent::SessionStart(SessionStartEvent {
+                sizes_only: true,
+                reason: SessionReason::Startup,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            }))
+            .await
+            .expect("session start");
+        // Nothing was spawned, so no lookup can still be on its way.
+        assert_eq!(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks(),
+            0
+        );
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        for path in ["a.py", "b.py"] {
+            let result = tokio::time::timeout(
+                bound,
+                runner.emit_tool_result(ToolResultEvent {
+                    tool_call_id: "write-1".into(),
+                    parent_tool_call_id: None,
+                    tool_name: "write".into(),
+                    input: serde_json::json!({"path":path,"content":"x"}),
+                    content: vec![ToolContent::text("written")],
+                    details: None,
+                    is_error: false,
+                    usage: None,
+                }),
+            )
+            .await
+            .expect("bounded edit")
+            .expect("emit");
+            assert!(
+                result.and_then(|result| result.content).is_none(),
+                "an absent checker changes nothing"
+            );
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    }
 }

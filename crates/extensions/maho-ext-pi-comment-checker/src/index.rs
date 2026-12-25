@@ -136,16 +136,23 @@ struct LocatedChecker {
 }
 
 impl LocatedChecker {
+    /// `None` also when a closing runtime cancelled the lookup; that attempt is not cached, so a later call
+    /// looks again.
     async fn get(&self) -> Option<PathBuf> {
         self.found
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let lookup = Arc::clone(&self.lookup);
                 tokio::task::spawn_blocking(move || lookup())
                     .await
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+                    .map_err(|error| match error.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(cancelled) => cancelled,
+                    })
             })
             .await
-            .clone()
+            .ok()
+            .cloned()
+            .flatten()
     }
 
     /// Starts the lookup in the background unless it already ran; an edit result that needs the
@@ -225,5 +232,45 @@ impl Extension for CommentChecker {
                 Ok(())
             })
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_a_closing_runtime_cancelled_reads_as_absent_and_is_looked_up_again() {
+        let checker = LocatedChecker {
+            lookup: Arc::new(|| Some(PathBuf::from("/checker"))),
+            found: Arc::new(OnceCell::new()),
+        };
+        let closing = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let closed = closing.handle().clone();
+        drop(closing);
+        // A blocking task spawned on a runtime that shut down ends as cancelled, not as a panic.
+        let (done, finished) = std::sync::mpsc::channel();
+        let probe = checker.clone();
+        std::thread::spawn(move || {
+            let _closed = closed.enter();
+            done.send(futures::executor::block_on(probe.get()))
+                .expect("the test is still waiting");
+        });
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the cancelled lookup resolves"),
+            None
+        );
+        assert!(!checker.found.initialized());
+        let live = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        assert_eq!(
+            live.block_on(checker.get()),
+            Some(PathBuf::from("/checker"))
+        );
     }
 }
