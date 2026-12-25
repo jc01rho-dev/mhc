@@ -7,6 +7,8 @@ mod account_facade;
 mod account_storage;
 #[path = "exec.rs"]
 mod exec;
+#[path = "full_branch.rs"]
+mod full_branch;
 #[path = "notice.rs"]
 mod notice;
 #[path = "provider_login.rs"]

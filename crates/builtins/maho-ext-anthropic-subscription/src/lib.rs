@@ -88,6 +88,7 @@ pub mod session_turn_attempt;
 pub mod session_turn_claim;
 pub mod settings;
 pub mod sign_in_again;
+pub mod sign_in_end;
 pub mod stream;
 pub mod stream_events;
 pub mod stream_guidance;

@@ -417,9 +417,16 @@ pub fn native_child_sdk_options(
 pub fn native_child_settings(
     retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
 ) -> maho_core::settings_manager::SettingsManager {
+    native_child_settings_with_project_trust(retry, false)
+}
+
+pub fn native_child_settings_with_project_trust(
+    retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
+    project_trusted: bool,
+) -> maho_core::settings_manager::SettingsManager {
     let mut settings = maho_core::settings_manager::SettingsManager::from_storage(
         Box::<maho_core::settings_manager::InMemorySettingsStorage>::default(),
-        false,
+        project_trusted,
     );
     let mut retry_block = serde_json::Map::new();
     retry_block.insert(

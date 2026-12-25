@@ -315,7 +315,9 @@ async fn missing_session_identity_skips_silently() -> Result<(), Box<dyn std::er
         will_retry: Some(false),
     };
     api.registered.handlers[&EventKind::AgentEnd][0](&mut end, &ctx).await?;
-    let mut settled = ExtensionEvent::AgentSettled;
+    let mut settled = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     api.registered.handlers[&EventKind::AgentSettled][0](&mut settled, &ctx).await?;
     assert!(actions.0.lock().expect("messages").is_empty());
     Ok(())

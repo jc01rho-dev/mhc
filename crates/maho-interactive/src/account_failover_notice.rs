@@ -34,6 +34,18 @@ pub fn format_account_failover_notice(
     )
 }
 
+/// senpi `formatSignInEndingNotice`: `ends_at` is epoch milliseconds, shown in UTC to the minute.
+pub fn format_sign_in_ending_notice(provider: &str, account: &str, ends_at: u64) -> String {
+    let when = i64::try_from(ends_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "an unknown time".to_owned());
+    format!(
+        "The {provider} sign-in for account {account} ends at {when} UTC. Run /login {provider} before then."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +89,13 @@ mod tests {
             ),
             "A background request switched anthropic-subscription account default -> team: this process could not read its login."
         );
+    }
+
+    #[test]
+    fn the_sign_in_ending_notice_names_the_account_and_the_utc_minute() {
+        let notice = format_sign_in_ending_notice("p", "work", 1_797_638_400_000);
+        assert!(notice.contains("account work"));
+        assert!(notice.contains("2026-12-19 00:00 UTC"));
+        assert!(notice.contains("/login p"));
     }
 }
