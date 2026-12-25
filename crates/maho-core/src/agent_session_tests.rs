@@ -35597,11 +35597,12 @@ async fn a_ticket_message_start_flushes_pending_message_ends_first() {
     session.dispose().await;
 }
 
-/// A persisted session whose live transcript is parked with its token.
-fn spilled_parked_session(dir: &str, large: &str) -> AgentSession {
+/// A manager whose session file exists: it holds `first` and an answer to it. Only then does the resident store
+/// have a folder for its blobs.
+fn saved_session_manager(dir: &str, first: &str) -> SessionManager {
     let mut manager = SessionManager::create("/workspace", Some(dir), None);
     manager.append_message(
-        session_message_to_value(&make_user_message(large, None, None, None)).expect("message"),
+        session_message_to_value(&make_user_message(first, None, None, None)).expect("message"),
     );
     // A session reaches its file with its first assistant message.
     manager.append_message(json!({
@@ -35620,7 +35621,12 @@ fn spilled_parked_session(dir: &str, large: &str) -> AgentSession {
             .is_some_and(|file| std::path::Path::new(file).exists()),
         "the session file holds the message"
     );
-    let session = test_session_with_manager(manager);
+    manager
+}
+
+/// A persisted session whose live transcript is parked with its token.
+fn spilled_parked_session(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(saved_session_manager(dir, large));
     session.agent.set_model(test_model());
     session.agent.set_messages(vec![
         make_user_message(large, None, None, None),
@@ -35715,7 +35721,7 @@ async fn a_lost_image_is_replaced_in_the_request_even_with_the_flag_clear() {
         "timestamp": 1
     }))
     .expect("image message");
-    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let session = test_session_with_manager(saved_session_manager(&dir, "before the image"));
     session.agent.set_model(test_model());
     session.agent.set_messages(vec![image]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
