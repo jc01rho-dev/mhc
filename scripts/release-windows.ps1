@@ -27,11 +27,11 @@ param(
 # ordinary progress to stderr, so Stop would abort on the first progress line.
 $ErrorActionPreference = "Continue"
 
-# Either variable replaces the target rustflags in .cargo/config.toml, even when empty, and
-# the executables would then need the VC++ runtime.
-foreach ($name in "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS") {
+# These variables replace or override the target rustflags in .cargo/config.toml, even when
+# empty, and the executables would then need the VC++ runtime.
+foreach ($name in "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS") {
     if (Test-Path "Env:$name") {
-        throw "$name is set. Unset it: it replaces the static C runtime flags in .cargo/config.toml."
+        throw "$name is set. Unset it: it can replace the static C runtime flags in .cargo/config.toml."
     }
 }
 

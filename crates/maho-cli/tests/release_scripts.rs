@@ -53,7 +53,7 @@ fn release_configuration_does_not_expose_private_addresses_or_user_directories()
 fn windows_builds_link_the_c_runtime_statically() {
     assert!(
         cfg!(target_feature = "crt-static"),
-        ".cargo/config.toml must set +crt-static for x86_64-pc-windows-msvc"
+        ".cargo/config.toml must set +crt-static for Windows MSVC targets"
     );
 }
 
@@ -61,8 +61,14 @@ fn windows_builds_link_the_c_runtime_statically() {
 #[test]
 fn windows_release_refuses_variables_that_replace_the_target_rustflags() {
     let root = tempfile::tempdir().expect("scratch output directory");
-    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
-        let result = std::process::Command::new("powershell.exe")
+    let names = [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+    ];
+    for name in names {
+        let mut command = std::process::Command::new("powershell.exe");
+        command
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -72,9 +78,11 @@ fn windows_release_refuses_variables_that_replace_the_target_rustflags() {
             .arg(root.path().join("out"))
             // Stops the script before any build if the refusal is missing.
             .arg("-ProtocPath")
-            .arg(root.path().join("missing-protoc.exe"))
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .arg(root.path().join("missing-protoc.exe"));
+        for cleared in names {
+            command.env_remove(cleared);
+        }
+        let result = command
             .env(name, "-Copt-level=3")
             .output()
             .expect("run release-windows.ps1");
