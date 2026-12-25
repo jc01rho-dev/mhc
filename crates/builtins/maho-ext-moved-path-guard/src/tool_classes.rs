@@ -45,6 +45,7 @@ pub fn moved_path_tool_class(name: &str) -> Option<MovedPathToolClass> {
         | "create_goal"
         | "update_goal"
         | "get_goal"
+        | "stop_session"
         | "schedule_wakeup"
         | "schedule_prompt"
         | "show_html_page"
@@ -57,7 +58,11 @@ pub fn moved_path_tool_class(name: &str) -> Option<MovedPathToolClass> {
 mod tests {
     #[test]
     fn relocation_is_path_free() {
-        for name in ["list_relocation_targets", "relocate_session"] {
+        for name in [
+            "list_relocation_targets",
+            "relocate_session",
+            "stop_session",
+        ] {
             assert_eq!(
                 super::moved_path_tool_class(name),
                 Some(super::MovedPathToolClass::None)

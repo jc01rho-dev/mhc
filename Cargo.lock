@@ -3665,6 +3665,7 @@ dependencies = [
  "maho-ext-loop-guard",
  "maho-ext-mcp",
  "maho-ext-model-fallback",
+ "maho-ext-moved-path-guard",
  "maho-ext-nested-agents-md",
  "maho-ext-omo-cpa",
  "maho-ext-omo-wish",
@@ -4547,7 +4548,13 @@ name = "maho-ext-moved-path-guard"
 version = "0.0.0"
 dependencies = [
  "maho-ext-api",
+ "maho-ext-gpt-apply-patch",
+ "maho-ext-permission-system",
+ "maho-machine-ops",
+ "nix 0.28.0",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

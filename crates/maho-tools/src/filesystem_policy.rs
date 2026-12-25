@@ -3,6 +3,7 @@ use crate::definition::{ToolError, ToolFuture};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -213,10 +214,43 @@ pub async fn canonicalize_filesystem_path(path: &Path) -> Result<PathBuf, ToolEr
         std::env::current_dir()?.join(path)
     };
     let target = path.clone();
-    let task = tokio::task::spawn_blocking(move || canonicalize_missing(&target, 0));
-    match crate::bounded_realpath::with_resolution_deadline(task).await {
+    let opening = tokio::task::spawn_blocking(move || canonicalize_missing(&target, 0));
+    let target = path.clone();
+    // Spawned only when the first resolution misses its deadline: the future is polled lazily.
+    let walking = async move {
+        tokio::task::spawn_blocking(move || {
+            crate::path_utils::realpath_without_open_strict(&target)
+        })
+        .await
+    };
+    resolve_in_time(
+        &path,
+        opening,
+        walking,
+        crate::bounded_realpath::RESOLUTION_DEADLINE_MS,
+    )
+    .await
+}
+/// The answer of `opening`, else of the open-free `walking`, each under `deadline_ms`. The walk still lstats
+/// each component, which a wedged mount can hold just as long, so a path neither answers is refused
+/// (senpi#9428).
+async fn resolve_in_time(
+    path: &Path,
+    opening: impl Future<Output = Result<std::io::Result<PathBuf>, tokio::task::JoinError>>,
+    walking: impl Future<Output = Result<std::io::Result<PathBuf>, tokio::task::JoinError>>,
+    deadline_ms: u64,
+) -> Result<PathBuf, ToolError> {
+    use crate::bounded_realpath::with_resolution_deadline_ms;
+    let answer = match with_resolution_deadline_ms(opening, deadline_ms).await {
+        Some(answer) => Some(answer),
+        None => with_resolution_deadline_ms(walking, deadline_ms).await,
+    };
+    match answer {
         Some(result) => Ok(result.map_err(|e| ToolError::Message(e.to_string()))??),
-        None => Ok(crate::path_utils::realpath_without_open_strict(&path)?),
+        None => Err(ToolError::Message(format!(
+            "{} did not resolve before its deadline, so where it leads is unknown; refused",
+            path.display()
+        ))),
     }
 }
 pub async fn check_filesystem_policy(
@@ -237,4 +271,22 @@ pub async fn check_filesystem_policy(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_path_neither_resolution_answers_is_refused() {
+        let refused = resolve_in_time(
+            Path::new("/wedged/file"),
+            std::future::pending(),
+            std::future::pending(),
+            10,
+        )
+        .await;
+        let error = refused.expect_err("refused").to_string();
+        assert!(error.contains("/wedged/file") && error.contains("refused"));
+    }
 }
