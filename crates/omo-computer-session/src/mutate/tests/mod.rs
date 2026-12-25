@@ -20,7 +20,7 @@ mod untracked;
 use omo_computer_core::error::Reason;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use omo_computer_backend_fake::{
@@ -28,9 +28,11 @@ use omo_computer_backend_fake::{
 };
 use omo_computer_core::backend::{
     Backend, BackendClock, BackendResult, CaptureOptions, Delivered, EpochSource, FrameBytes,
-    PermissionProbe, Presence, Route, StopListener, TaggedInput, Target, WindowFilter, WindowList,
+    PermissionProbe, Presence, Refusal, Route, StopListener, TaggedInput, Target, WindowFilter,
+    WindowList,
 };
 use omo_computer_core::capabilities::Capabilities;
+use omo_computer_core::error::EngineCode;
 use omo_computer_core::paths::Roots;
 use omo_computer_core::results::DisplayInfo;
 use serde_json::{json, Value};
@@ -163,6 +165,8 @@ pub(super) struct Probe {
     on_input: OnInput,
     pub(super) captures: Arc<AtomicU32>,
     input_permission: Option<PermissionProbe>,
+    /// Set by a test to fail the next window listing, once.
+    pub(super) fail_listing: Arc<AtomicBool>,
 }
 
 impl Probe {
@@ -173,6 +177,7 @@ impl Probe {
             on_input,
             captures: Arc::default(),
             input_permission: None,
+            fail_listing: Arc::default(),
         }
     }
 
@@ -219,6 +224,12 @@ impl Backend for Probe {
     }
 
     fn windows(&mut self, filter: &WindowFilter) -> BackendResult<WindowList> {
+        if self.fail_listing.swap(false, Ordering::SeqCst) {
+            return Err(Refusal::new(
+                EngineCode::Internal,
+                Reason::WindowsUnsupported,
+            ));
+        }
         self.inner.windows(filter)
     }
 

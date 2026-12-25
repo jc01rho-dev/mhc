@@ -7,15 +7,16 @@ use omo_computer_core::params::ReportMode;
 use omo_computer_safety::Gate;
 
 use super::super::record::target_id;
-use super::super::route::{Unrouted, UNADDRESSED_BACKGROUND};
+use super::super::route::Unrouted;
 use super::{binding, Admitted, Mutation, Record, Refused};
 use crate::grant::Plan;
+use crate::session_state::{route_refusal, sample};
 use crate::{Session, NOT_OPEN};
 
 impl Session {
     pub(super) fn admit_mutation<'a>(
         &mut self,
-        mutation: Mutation<'a>,
+        mut mutation: Mutation<'a>,
     ) -> Result<(Plan, Admitted<'a>), Refused> {
         let (report_mode, tag, policy, ceiling) = {
             let opened = self.opened.as_ref().ok_or(NOT_OPEN)?;
@@ -127,9 +128,10 @@ impl Session {
     }
 
     /// A call no route serves answers the refusal of the gate that stopped it: the fixed gate
-    /// order runs the gates before the route gate first (a stop latch, the lock, the target, the
-    /// OS permission, consent), so a route refusal never masks one of them. A foreground plan is
-    /// tried only where acquiring control could serve the call.
+    /// order runs the earlier gates first (a stop latch, the lock, the target, the OS
+    /// permission, consent), so a route refusal never masks one of them. A foreground plan is
+    /// tried only for an unpinned call that acquiring control could serve, and a session state
+    /// that refuses the foreground (deactivated, display asleep) answers before the hint.
     fn refuse_unrouted(
         &mut self,
         record: Record,
@@ -143,7 +145,8 @@ impl Session {
             .funnel
             .control
             .consent_plan(self.backend.as_mut(), &mutation.call.target);
-        if unrouted.may_acquire() {
+        let acquirable = mutation.delivery.is_none() && unrouted.may_acquire();
+        if acquirable {
             let call = (mutation.method, &mutation.call.target, Route::ForegroundHid);
             let foreground = self.funnel.control.plan(self.backend.as_mut(), call, epoch);
             plan.stages = foreground.stages;
@@ -153,9 +156,13 @@ impl Session {
             .guard
             .admit_on_with(self.backend.as_mut(), &mutation.call, plan.stages);
         let (stage, refusal) = match admitted {
-            Ok(_) => (unrouted.gate, unrouted.refusal),
-            Err(blocked) if blocked.gate < Gate::Route => (blocked.gate, blocked.refusal),
-            Err(_) => (unrouted.gate, unrouted.refusal),
+            Err(blocked) if blocked.gate < unrouted.gate => (blocked.gate, blocked.refusal),
+            _ => {
+                let held = acquirable
+                    .then(|| sample(self.backend.as_ref()))
+                    .and_then(|state| route_refusal(&state, Route::ForegroundHid));
+                (unrouted.gate, held.unwrap_or(unrouted.refusal))
+            }
         };
         let detail = match stage {
             Gate::Consent => plan.consent_detail,
@@ -166,9 +173,8 @@ impl Session {
             ..refusal.into()
         };
         if stage == Gate::Route
-            && mutation.delivery.is_none()
+            && acquirable
             && out.refusal.code == omo_computer_core::error::EngineCode::BackgroundUnavailable
-            && out.refusal != UNADDRESSED_BACKGROUND
         {
             out.detail = Some(Box::new(
                 serde_json::json!({"nextCall":"computer.control.acquire({ reason })"}),

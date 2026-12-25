@@ -77,8 +77,7 @@ impl Session {
         mutation: &Mutation<'_>,
         epoch: u64,
     ) -> Result<(Route, Option<Escalation>), Unrouted> {
-        let chosen = mutation.route.clone();
-        let Route::BackgroundWindow { window } = match chosen {
+        let route = match mutation.route.clone() {
             Ok(route) => route,
             Err(refusal) => {
                 return Err(Unrouted::of(
@@ -91,6 +90,9 @@ impl Session {
                 ));
             }
         };
+        let Route::BackgroundWindow { window } = &route else {
+            return Ok((route, None));
+        };
         let Some(opened) = self.opened.as_ref() else {
             return Err(Unrouted::of(Gate::Target, UNADDRESSED_BACKGROUND));
         };
@@ -98,10 +100,10 @@ impl Session {
             .backend
             .windows(&WindowFilter::default())
             .map_err(|refusal| Unrouted::of(Gate::Target, refusal))?;
-        let Some(info) = listing.windows.iter().find(|w| w.id == window) else {
+        let Some(info) = listing.windows.iter().find(|w| w.id == *window) else {
             return Err(Unrouted::of(
                 Gate::Target,
-                if crate::liveness::exited(self.backend.as_ref(), Some(&window)).is_some() {
+                if crate::liveness::exited(self.backend.as_ref(), Some(window)).is_some() {
                     crate::liveness::WINDOW_NOT_FOUND
                 } else {
                     UNADDRESSED_BACKGROUND
@@ -138,7 +140,7 @@ impl Session {
             && matches!(
                 control.grant.admit(
                     control.consent.view(),
-                    (mutation.method, Some(&window)),
+                    (mutation.method, Some(window)),
                     control.consent.hand()
                 ),
                 Ok(GrantKind::Human { .. })
