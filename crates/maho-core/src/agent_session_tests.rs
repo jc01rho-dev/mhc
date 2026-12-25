@@ -30625,6 +30625,22 @@ mod model_switch_marker {
         );
     }
 
+    /// Every request passes the payload hook, so outside a recovery it must not copy the request body.
+    #[tokio::test]
+    async fn the_forced_choice_payload_hook_replaces_only_a_recovering_request() {
+        let (session, _calls, _core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        let hook = session.agent.on_payload().expect("payload hook");
+        let model = session.model();
+        let payload = json!({"tool_choice": "required", "model": "faux-1"});
+        assert_eq!(hook(&payload, &model, None), None);
+        lock(&session.forced_tool_choice_recovery).begin(&model, None);
+        assert_eq!(
+            hook(&payload, &model, None),
+            Some(json!({"model": "faux-1"}))
+        );
+    }
+
     /// The refusal belongs to the model that failed: a model the turn moves to before the retry is sent
     /// keeps its own forced choice and is not remembered as refusing one.
     #[tokio::test]

@@ -13972,12 +13972,17 @@ impl AgentSession {
                 let next = previous
                     .as_ref()
                     .and_then(|hook| hook(payload, model, metadata));
-                let value = next.unwrap_or_else(|| payload.clone());
                 let Some(inner) = weak.upgrade() else {
-                    return Some(value);
+                    return next;
                 };
                 let session = AgentSession { inner };
-                Some(lock(&session.forced_tool_choice_recovery).strip_payload(value, Some(model)))
+                let recovery = lock(&session.forced_tool_choice_recovery);
+                // Every request passes here, so the payload is copied only for the one that recovers.
+                if !recovery.is_recovering(Some(model)) {
+                    return next;
+                }
+                let payload = next.unwrap_or_else(|| payload.clone());
+                Some(recovery.strip_payload(payload, Some(model)))
             })));
     }
 
