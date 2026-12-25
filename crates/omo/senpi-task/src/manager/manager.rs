@@ -2165,10 +2165,9 @@ impl TaskManager {
             .resolve_cancel_id(&input.id_or_name)
             .and_then(|id| self.inner.try_load(&id))
         {
-            if input
-                .expected_run_epoch
-                .is_some_and(|epoch| epoch != record.notification.run_epoch)
-            {
+            if input.expected_run_epoch.is_some_and(|epoch| {
+                crate::state::fence_run(&record, epoch) != crate::state::RunFence::Live
+            }) {
                 return Ok(SendOutcome::Stale {
                     task_id: record.task_id,
                     run_epoch: record.notification.run_epoch,
