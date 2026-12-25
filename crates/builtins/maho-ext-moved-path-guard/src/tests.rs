@@ -1,5 +1,6 @@
 use std::fs;
-use std::net::IpAddr;
+use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -8,6 +9,7 @@ use serde_json::json;
 
 use crate::MovedPathGuard;
 use crate::command_paths::is_own_stream;
+use crate::network::{bound_here, without_lookup};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -281,8 +283,55 @@ async fn own_standard_streams_are_not_looked_up() {
     assert!(!is_own_stream(Path::new("/dev/../dev/stdin")));
 }
 
-fn another_server(_host: &str) -> std::io::Result<Vec<IpAddr>> {
-    Ok(vec![IpAddr::from([203, 0, 113, 5])])
+fn another_server(_host: &str) -> io::Result<Vec<SocketAddr>> {
+    Ok(vec![SocketAddr::from(([203, 0, 113, 5], 0))])
+}
+
+#[test]
+fn only_an_unavailable_address_is_another_computers() {
+    assert!(bound_here(Ok(())).is_ok_and(|here| here));
+    let unavailable = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    assert!(bound_here(Err(unavailable)).is_ok_and(|here| !here));
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::Other,
+    ] {
+        assert!(bound_here(Err(io::Error::from(kind))).is_err(), "{kind:?}");
+    }
+}
+
+#[test]
+fn an_ipv6_literal_name_keeps_its_zone() {
+    let found = without_lookup("fe80--1s4.ipv6-literal.net").expect("literal");
+    let [SocketAddr::V6(address)] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(address.scope_id(), 4);
+    assert_eq!(
+        *address.ip(),
+        "fe80::1".parse::<Ipv6Addr>().expect("address")
+    );
+}
+
+/// Binding a link-local address without its zone is an invalid argument there, which answers nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_server_whose_address_cannot_be_judged_is_refused() {
+    let fixture = Fixture::moved();
+    let mut guard = fixture.guard();
+    guard.windows = true;
+    guard.hosts = |_| {
+        Ok(vec![SocketAddr::from((
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            0,
+        ))])
+    };
+    let reason = fixture
+        .bash(&guard, "cat //server/share/x".to_owned())
+        .await;
+    let reason = reason.expect("refused");
+    assert!(reason.contains("server server"), "{reason}");
 }
 
 #[tokio::test]
