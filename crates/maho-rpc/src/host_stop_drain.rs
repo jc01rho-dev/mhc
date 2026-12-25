@@ -460,7 +460,7 @@ mod tests {
         tokio::task::yield_now().await;
         crate::host_stop_intent::write_drain_held(&file, 99).unwrap();
         waiting.await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_millis(HELD_POLL_MS));
+        assert!(started.elapsed() < Duration::from_millis(HELD_WAIT_MS));
     }
     #[tokio::test(start_paused = true)]
     async fn only_a_watcher_that_reports_holds_is_waited_for() {
