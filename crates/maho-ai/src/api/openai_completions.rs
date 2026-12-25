@@ -176,6 +176,8 @@ pub struct OpenAiCompletionsError {
     pub headers: Option<Box<HeaderMap>>,
     pub body: Option<Value>,
     pub provider_error: bool,
+    /// Set when the connection failed while the response was read, so nothing the provider sent did.
+    pub transport_diagnostic: Option<Box<crate::types::ProviderDiagnostic>>,
 }
 
 impl OpenAiCompletionsError {
@@ -186,6 +188,7 @@ impl OpenAiCompletionsError {
             headers: None,
             body: None,
             provider_error: false,
+            transport_diagnostic: None,
         }
     }
 
@@ -199,6 +202,16 @@ impl OpenAiCompletionsError {
             headers: None,
             body: None,
             provider_error,
+            transport_diagnostic: None,
+        }
+    }
+
+    fn body_read(error: &reqwest::Error) -> Self {
+        Self {
+            transport_diagnostic:
+                crate::utils::provider_diagnostic_carrier::diagnostic_from_body_read(error)
+                    .map(Box::new),
+            ..Self::transport(error.to_string())
         }
     }
 
@@ -209,6 +222,7 @@ impl OpenAiCompletionsError {
             headers: Some(Box::new(headers)),
             body: None,
             provider_error: true,
+            transport_diagnostic: None,
         }
     }
 
@@ -470,8 +484,7 @@ fn sse_chunks(
                         }
                         Err(error) => {
                             state.failed = true;
-                            let item = Err(OpenAiCompletionsError::transport(error.to_string()));
-                            return Some((item, state));
+                            return Some((Err(OpenAiCompletionsError::body_read(&error)), state));
                         }
                     }
                 }
@@ -2693,7 +2706,11 @@ pub fn stream_with_transport(
                 }
                 let body = error.body.as_ref().map(Value::to_string);
                 output.provider_diagnostic =
-                    crate::utils::event_stream::StreamError::diagnostic_from_status(error.status);
+                    error.transport_diagnostic.as_deref().cloned().or_else(|| {
+                        crate::utils::event_stream::StreamError::diagnostic_from_status(
+                            error.status,
+                        )
+                    });
                 if tracking.provider_stream_error {
                     record_forced_tool_choice_stream_error(
                         &mut output,
@@ -3003,22 +3020,10 @@ async fn run_stream_inner(
     // `fetch`, which aborts the body read too): an abort while the provider holds the stream open
     // returns at once, and dropping `chunks` drops the response, so the connection is closed
     // instead of left waiting for bytes the aborted turn will never read.
-    loop {
-        let chunk = match next_chunk_or_abort(&mut chunks, signal.as_ref()).await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                tracking.provider_stream_error = true;
-                return Err(error);
-            }
-        };
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                tracking.provider_stream_error = true;
-                return Err(error);
-            }
-        };
+    while let Some(chunk) = next_chunk_or_abort(&mut chunks, signal.as_ref()).await? {
+        let chunk = chunk.inspect_err(|error| {
+            tracking.provider_stream_error = error.transport_diagnostic.is_none();
+        })?;
         // `ChatTransport` is a public trait, so a transport that decodes SSE elsewhere returns
         // chunks its own way and never reaches the wire-level counter in `sse_chunks`. Counting
         // here as well keeps the idle bound re-armed for those; re-arming only needs movement, so

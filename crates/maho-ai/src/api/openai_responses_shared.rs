@@ -130,12 +130,23 @@ impl Default for ResponsesStreamOptions<'_> {
 #[error("{message}")]
 pub struct ResponsesStreamError {
     pub message: String,
+    /// Whether an event the provider sent failed the stream: a broken or silent connection, a stream
+    /// that just ends and a caller's own event hook did not.
+    pub provider_sent: bool,
 }
 
 impl ResponsesStreamError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            provider_sent: true,
+        }
+    }
+
+    fn not_provider_sent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            provider_sent: false,
         }
     }
 }
@@ -1375,7 +1386,7 @@ pub async fn process_responses_stream(
             if let Some(hook) = options.async_on_provider_stream_event {
                 hook(event.value.clone(), model.clone())
                     .await
-                    .map_err(ResponsesStreamError::new)?;
+                    .map_err(ResponsesStreamError::not_provider_sent)?;
             }
             handle_event(event, output, stream, model, options, &mut state)?;
         }
@@ -1395,7 +1406,7 @@ fn finish(
     if !state.saw_terminal_response_event
         && (!has_finalized_tool_call || crate::openai_responses_compat::uses_siwc(model))
     {
-        return Err(ResponsesStreamError::new(
+        return Err(ResponsesStreamError::not_provider_sent(
             "OpenAI Responses stream ended before a terminal response event",
         ));
     }
@@ -1443,7 +1454,7 @@ async fn read_chunk(
             None => Ok(None),
             Some(chunk) => chunk
                 .map(Some)
-                .map_err(|error| ResponsesStreamError::new(error.to_string())),
+                .map_err(|error| ResponsesStreamError::not_provider_sent(error.to_string())),
         };
     };
     let grace_left = Duration::from_millis(RESPONSES_COMPLETION_GRACE_MS)
@@ -1451,7 +1462,7 @@ async fn read_chunk(
         .unwrap_or_default();
     if grace_left.is_zero() {
         // A chunk that is already queued would win a zero timeout, and the budget would never end.
-        return Err(ResponsesStreamError::new(
+        return Err(ResponsesStreamError::not_provider_sent(
             format_responses_completion_stall(RESPONSES_COMPLETION_GRACE_MS),
         ));
     }
@@ -1459,8 +1470,8 @@ async fn read_chunk(
         Ok(None) => Ok(None),
         Ok(Some(chunk)) => chunk
             .map(Some)
-            .map_err(|error| ResponsesStreamError::new(error.to_string())),
-        Err(_) => Err(ResponsesStreamError::new(
+            .map_err(|error| ResponsesStreamError::not_provider_sent(error.to_string())),
+        Err(_) => Err(ResponsesStreamError::not_provider_sent(
             format_responses_completion_stall(RESPONSES_COMPLETION_GRACE_MS),
         )),
     }

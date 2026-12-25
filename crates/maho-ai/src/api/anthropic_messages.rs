@@ -68,6 +68,7 @@ use crate::utils::json_parse::{
 };
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::prompt_cache_ttl::{allows_anthropic_long_cache_retention, get_anthropic_compat};
+use crate::utils::provider_diagnostic_carrier::network_diagnostic;
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
     ProviderErrorStatus, ProviderRequestError, ProviderRetryError, ProviderRetryOptions,
@@ -4002,16 +4003,10 @@ async fn drive(
         {
             return Err(AnthropicStreamError::Message("Request was aborted".into()));
         }
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                tracking.provider_stream_error = true;
-                return Err(AnthropicStreamError::Network {
-                    message: error.to_string(),
-                    timeout: false,
-                });
-            }
-        };
+        let chunk = chunk.map_err(|error| AnthropicStreamError::Network {
+            message: error.to_string(),
+            timeout: false,
+        })?;
         // A keepalive frame carries no content, so it leaves no public event; counting the chunk
         // keeps the agent's idle bound from cancelling a stream the provider is still answering.
         sink.note_provider_chunk();
@@ -4031,9 +4026,7 @@ async fn drive(
             } else if is_anthropic_message_stop(&event) {
                 saw_message_end = true;
             }
-            handle_event(state, model, &event, &sent_model, sink).inspect_err(|_| {
-                tracking.provider_stream_error = true;
-            })?;
+            handle_event(state, model, &event, &sent_model, sink)?;
             if state.server_fallback_receipt.is_some() && state.abort_controller.signal().aborted()
             {
                 return finish_stream(state, options, sink, None);
@@ -4056,9 +4049,7 @@ async fn drive(
         } else if is_anthropic_message_stop(&event) {
             saw_message_end = true;
         }
-        handle_event(state, model, &event, &sent_model, sink).inspect_err(|_| {
-            tracking.provider_stream_error = true;
-        })?;
+        handle_event(state, model, &event, &sent_model, sink)?;
     }
 
     if options
@@ -4074,9 +4065,7 @@ async fn drive(
             "Anthropic stream ended before message_stop".into(),
         ));
     }
-    finish_stream(state, options, sink, None).inspect_err(|_| {
-        tracking.provider_stream_error = true;
-    })
+    finish_stream(state, options, sink, None)
 }
 
 fn map_retry_error(error: ProviderRetryError<AnthropicStreamError>) -> AnthropicStreamError {
@@ -4251,16 +4240,26 @@ async fn run_stream(
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
         };
-        state.output.provider_diagnostic =
-            crate::utils::provider_diagnostic_sources::anthropic_provider_diagnostic_from_error(
-                error.status(),
-                match &error {
-                    AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref(),
-                    _ => None,
-                },
-                error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
-                now_ms(),
-            );
+        state.output.provider_diagnostic = match &error {
+            // The class names the TS SDK throws for a connection that failed.
+            AnthropicStreamError::Network { timeout: true, .. } => {
+                network_diagnostic("APIConnectionTimeoutError")
+            }
+            AnthropicStreamError::Network { timeout: false, .. } => {
+                network_diagnostic("APIConnectionError")
+            }
+            _ => {
+                crate::utils::provider_diagnostic_sources::anthropic_provider_diagnostic_from_error(
+                    error.status(),
+                    match &error {
+                        AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref(),
+                        _ => None,
+                    },
+                    error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
+                    now_ms(),
+                )
+            }
+        };
         if tracking.provider_stream_error {
             let error_value = match &error {
                 AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref().cloned(),

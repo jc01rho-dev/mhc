@@ -168,7 +168,7 @@ pub(crate) fn observe_responses_transport(
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .diagnostic =
-                crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(error);
+                crate::utils::provider_diagnostic_carrier::diagnostic_from_body_read(error);
         }
         chunk
     }))
@@ -2433,8 +2433,6 @@ async fn drive(
     } else {
         options.transport.unwrap_or(Transport::Sse)
     };
-    tracking.sent_forced_tool_choice =
-        is_forced_openai_responses_tool_choice(params.get("tool_choice"));
     let mut refused_allowed_tools_over_websocket = false;
     if transport != Transport::Sse && compat.supports_web_socket {
         let mut websocket_started = false;
@@ -2509,11 +2507,6 @@ async fn drive(
                 if !refused_allowed_tools_over_websocket
                     && (transport == Transport::Websocket || websocket_started)
                 {
-                    if error.to_string()
-                        != "OpenAI Responses stream ended before a terminal response event"
-                    {
-                        tracking.provider_stream_error = true;
-                    }
                     return Err(error);
                 }
             }
@@ -2756,9 +2749,7 @@ async fn drive(
         }),
     };
     if let Err(error) = process_responses_stream(body, output, sink, model, &stream_options).await {
-        if error.message != "OpenAI Responses stream ended before a terminal response event" {
-            tracking.provider_stream_error = true;
-        }
+        tracking.provider_stream_error = error.provider_sent;
         return Err(responses_stream_error(error.message, &attempt_provenance));
     }
 
@@ -3089,6 +3080,7 @@ mod audit_resp2_tests {
         )
         .await
         .expect_err("callback failure");
+        assert!(!error.provider_sent);
         apply_responses_failure(
             &mut output,
             &responses_stream_error(error.message, &provenance),

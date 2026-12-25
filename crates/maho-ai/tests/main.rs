@@ -13,6 +13,8 @@ pub mod core_types;
 pub mod cursor_agent_wire;
 #[path = "devin_agent.rs"]
 pub mod devin_agent;
+#[path = "forced_tool_choice_stream_error.rs"]
+pub mod forced_tool_choice_stream_error;
 #[path = "google_fetch_option.rs"]
 pub mod google_fetch_option;
 #[path = "google_interactions_stream.rs"]
