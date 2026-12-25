@@ -160,8 +160,15 @@ pub fn find_on_windows_path(file_name: &str, search: &WindowsSearch<'_>) -> Opti
 /// The launcher may exit before the shell, losing the live tree root needed to end descendants
 /// that hold stdout and stderr open.
 pub fn shell_behind_git_launcher(bash: &str, exists: &dyn Fn(&str) -> bool) -> String {
-    bash.strip_suffix(r"\bin\bash.exe")
-        .map(|root| format!(r"{root}\usr\bin\bash.exe"))
+    const LAUNCHER: &str = r"\bin\bash.exe";
+    // A `PATH` entry may spell this with `/` or in any case; neither rewrite moves a byte.
+    bash.replace('/', "\\")
+        .to_ascii_lowercase()
+        .ends_with(LAUNCHER)
+        .then(|| {
+            let root = &bash[..bash.len() - LAUNCHER.len()];
+            format!(r"{root}\usr\bin\bash.exe")
+        })
         .filter(|shell| exists(shell))
         .unwrap_or_else(|| bash.to_owned())
 }
@@ -486,6 +493,10 @@ mod tests {
             shell
         );
         assert_eq!(shell_behind_git_launcher(launcher, &|_| false), launcher);
+        assert_eq!(
+            shell_behind_git_launcher(r"D:/Git/BIN\bash.exe", &|_| true),
+            r"D:/Git\usr\bin\bash.exe"
+        );
         let msys = r"D:\msys64\usr\bin\bash.exe";
         assert_eq!(shell_behind_git_launcher(msys, &|path| path == msys), msys);
     }
