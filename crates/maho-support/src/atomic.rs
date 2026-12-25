@@ -113,11 +113,7 @@ pub fn resolve_replace_target(path: &Path) -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         resolved => return resolved,
     }
-    // Not a loop of links: that is a different error above.
-    let mut target = path.to_path_buf();
-    while let Ok(next) = std::fs::read_link(&target) {
-        target = parent_dir(&target).join(next);
-    }
+    let target = end_of_links(path)?;
     if target != path && !parent_dir(&target).is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -129,6 +125,29 @@ pub fn resolve_replace_target(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(target)
+}
+
+/// Links followed by [`end_of_links`] before it gives up, as many as Linux follows.
+const MAX_LINK_HOPS: usize = 40;
+
+/// The first path in the chain of links from `path` that is not a link. A loop of links is already
+/// an error of `canonicalize`, but another process can make one right after that call.
+fn end_of_links(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..=MAX_LINK_HOPS {
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_symlink() => {
+                target = parent_dir(&target).join(std::fs::read_link(&target)?);
+            }
+            Ok(_) => return Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "too many levels of symbolic links at {}",
+        path.display()
+    )))
 }
 
 #[cfg(unix)]
@@ -284,4 +303,22 @@ pub fn write_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn following_links_stops_at_a_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        symlink("b", &a).expect("link");
+        symlink("a", &b).expect("link");
+        let error = end_of_links(&a).expect_err("loop");
+        assert!(error.to_string().contains("too many levels"), "{error}");
+        std::fs::remove_file(&b).expect("remove");
+        assert_eq!(end_of_links(&a).expect("dangling"), b);
+    }
 }
