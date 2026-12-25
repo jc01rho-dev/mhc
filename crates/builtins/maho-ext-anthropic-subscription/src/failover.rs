@@ -543,11 +543,20 @@ async fn persist_block(
                     // A refusal is about the sign-in that failed: the token a token slot sent, or the account dir a
                     // claude CLI slot ran in. When a re-login replaced it meanwhile, nothing is written (senpi#9074).
                     let superseded_material = |stored: &Value| {
-                        if target_is_claude_cli || update.model_block.is_some() {
-                            stored.get("dirId").and_then(Value::as_str) != target_dir_id.as_deref()
-                        } else {
-                            stored["access"] != target_access || stored["refresh"] != target_refresh
+                        let dir_id = stored.get("dirId").and_then(Value::as_str);
+                        if target_is_claude_cli {
+                            return dir_id != target_dir_id.as_deref();
                         }
+                        // A slot is stored without its empty token fields.
+                        let token = |field: &str| {
+                            stored
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                        };
+                        dir_id.is_some()
+                            || token("access") != target_access
+                            || token("refresh") != target_refresh
                     };
                     let auth_error = update.blocked.block_reason.as_deref() == Some("auth_error");
                     if (auth_error || update.model_block.is_some())
@@ -2163,6 +2172,62 @@ mod tests {
         let persisted = stored(&store).await["accounts"][0].clone();
         assert_eq!(persisted["blockedAt"], serde_json::json!(start + 1.0));
         assert_eq!(persisted["blockReason"], "auth_error");
+        assert_eq!(
+            persisted["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
+            Some(start + MAX_RATE_LIMIT_BLOCK_MS),
+            "{persisted}"
+        );
+    }
+
+    /// senpi#9074: on a token slot the sign-in is the token it sent, so a family refusal of the old one is not written
+    /// onto the login that replaced it.
+    #[tokio::test]
+    async fn a_family_verdict_on_a_replaced_token_leaves_the_new_login_alone() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
+        let mut relogin = slot("login");
+        relogin.access = "fresh".into();
+        relogin.refresh = "fresh-refresh".into();
+        for replacement in [relogin, cli_slot_dir("login", CLI_DIR_NEW)] {
+            let store = seeded(std::slice::from_ref(&replacement)).await;
+            let accounts = [slot("login")];
+            let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+            turn.on_failure(
+                &accounts[0],
+                failure.clone(),
+                classify(&failure),
+                false,
+                start,
+            )
+            .await
+            .expect("stop");
+            assert_eq!(
+                stored(&store).await["accounts"][0],
+                serde_json::to_value(&replacement).expect("slot")
+            );
+        }
+    }
+
+    /// A slot is stored without an empty refresh token; the absent field is not a replaced login.
+    #[tokio::test]
+    async fn a_family_verdict_is_kept_on_a_token_slot_without_a_refresh_token() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
+        let mut access_only = slot("login");
+        access_only.refresh.clear();
+        let accounts = [access_only];
+        let store = seeded(&accounts).await;
+        let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+        turn.on_failure(
+            &accounts[0],
+            failure.clone(),
+            classify(&failure),
+            false,
+            start,
+        )
+        .await
+        .expect("stop");
+        let persisted = stored(&store).await["accounts"][0].clone();
         assert_eq!(
             persisted["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
             Some(start + MAX_RATE_LIMIT_BLOCK_MS),
