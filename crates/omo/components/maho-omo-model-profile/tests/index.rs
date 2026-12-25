@@ -17,6 +17,7 @@ use serde_json::json;
 use support::{PRIVATE_MARKER, TestRegistry, model};
 
 const OPUS: (&str, &str) = ("anthropic", "claude-opus-5-6");
+const OPUS_55: (&str, &str) = ("anthropic", "claude-opus-5-5");
 const FABLE: (&str, &str) = ("anthropic", "claude-fable-5-1");
 const FABLE_52: (&str, &str) = ("anthropic", "claude-fable-5-2");
 const SUBSCRIPTION_OPUS: (&str, &str) = ("anthropic-subscription", "claude-opus-5-6");
@@ -454,7 +455,7 @@ async fn daily_normal_with_only_the_third_rung_applies_kimi_max_and_names_the_sk
 async fn daily_heavy_applies_opus_xhigh_ahead_of_fable() {
     let harness = start(
         fable_allowed(json!({"model_profile": "daily-heavy"})),
-        Arc::new(TestRegistry::new(fixture(&[FABLE, OPUS, KIMI]))),
+        Arc::new(TestRegistry::new(fixture(&[FABLE, FABLE_52, OPUS, KIMI]))),
         "session-1",
         ExtensionMode::Rpc,
         STARTUP,
@@ -469,6 +470,34 @@ async fn daily_heavy_applies_opus_xhigh_ahead_of_fable() {
         harness.session_thinking_levels(),
         [ModelThinkingLevel::Xhigh]
     );
+}
+
+#[tokio::test]
+async fn daily_heavy_without_opus_5_6_falls_back_to_fable_past_opus_5_5() {
+    for (available, applied, level) in [
+        (
+            [OPUS_55, FABLE, FABLE_52],
+            "anthropic/claude-fable-5-2",
+            ModelThinkingLevel::High,
+        ),
+        (
+            [OPUS_55, FABLE, KIMI],
+            "anthropic/claude-fable-5-1",
+            ModelThinkingLevel::Xhigh,
+        ),
+    ] {
+        let harness = start(
+            fable_allowed(json!({"model_profile": "daily-heavy"})),
+            Arc::new(TestRegistry::new(fixture(&available))),
+            "session-1",
+            ExtensionMode::Rpc,
+            STARTUP,
+            Some("settings"),
+        )
+        .await;
+        assert_eq!(selectors(&harness.session_models()), [applied]);
+        assert_eq!(harness.session_thinking_levels(), [level]);
+    }
 }
 
 #[tokio::test]

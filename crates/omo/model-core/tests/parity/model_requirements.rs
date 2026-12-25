@@ -38,6 +38,24 @@ fn oracle_has_gpt_5_6_sol_xhigh_as_primary() {
         oracle[1],
         entry(&["github-copilot"], "gpt-5.6-sol", Some("high"))
     );
+    assert_eq!(
+        oracle[4],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-6",
+            Some("max")
+        )
+    );
+    assert_eq!(
+        oracle[5],
+        entry(
+            &["anthropic", "github-copilot", "opencode"],
+            "claude-opus-5-5",
+            Some("max")
+        )
+    );
+    assert_eq!(oracle[6], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(oracle.len(), 7);
 }
 
 #[test]

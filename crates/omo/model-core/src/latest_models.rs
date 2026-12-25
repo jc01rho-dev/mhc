@@ -1,5 +1,5 @@
 //! Current member of each family; aliases read this registry. Deliberate older rungs
-//! (`claude-opus-4-6`, the Opus 5.5 rungs behind Opus 5.6, `gpt-5.6-sol`, `claude-fable-5-1`,
+//! (`claude-opus-4-6`, the Opus 5.5 rungs, `gpt-5.6-sol`, `claude-fable-5-1`,
 //! the GPT-6 / GPT-6.1 Sol rungs behind GPT-6.2 Sol, and the GPT-6.2 Astra rungs behind
 //! GPT-6.3 Astra) stay literal.
 //! `kimiK3` is the previous Kimi generation, kept for the rungs of providers that do not serve

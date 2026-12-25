@@ -122,6 +122,7 @@ mod tests {
             "claude-opus-5-5",
             "claude-opus-5.5",
             "claude-opus-5-6",
+            "claude-opus-5.6",
             "anthropic/claude-opus-5",
             "anthropic/claude-opus-5-fast",
             "anthropic/claude-opus-5.5",
@@ -175,7 +176,12 @@ mod tests {
 
     #[test]
     fn unsupported_opus_ids_keep_default_context() {
-        for model in ["claude-opus-5-fastest", "claude-opus-5-5-202610"] {
+        for model in [
+            "claude-opus-5-7",
+            "claude-opus-5.7",
+            "claude-opus-5-fastest",
+            "claude-opus-5-5-202610",
+        ] {
             assert_eq!(
                 resolve_actual_context_limit_with_env(
                     "anthropic",
