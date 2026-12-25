@@ -698,8 +698,10 @@ mod tests {
     use crate::draft::Redaction;
     use crate::submit::{TransportFuture, TransportRequest, TransportResponse};
     use maho_omo_memory::device_session::account_source::AccountFuture;
+    use maho_omo_telemetry::omo_native_consent_marker::{ConsentAnswer, record_omo_native_consent};
+    use maho_omo_telemetry::product_identity::get_omo_native_state_dir;
     use serde_json::json;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
 
     fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         mutex
@@ -1261,6 +1263,20 @@ mod tests {
                 })
                 .collect()
         }
+
+        /// Accepts the first-run telemetry question and sets `telemetry.enabled` in the omo config.
+        fn set_telemetry(&self, enabled: bool) {
+            let env: HashMap<String, String> = self.env.clone().into_iter().collect();
+            record_omo_native_consent(&get_omo_native_state_dir(&env), ConsentAnswer::Accepted)
+                .expect("consent");
+            let config = self.root.path().join(".omo");
+            std::fs::create_dir_all(&config).expect("config dir");
+            std::fs::write(
+                config.join("omo.json"),
+                json!({"telemetry": {"enabled": enabled}}).to_string(),
+            )
+            .expect("config");
+        }
     }
 
     /// One `/bug` send that fails, then `/bug retry <key>` against an intake that accepts it. A report
@@ -1455,6 +1471,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_no_retry_can_fix_saves_nothing() {
+        for (status, code) in [
+            (400, "secret_detected"),
+            (400, "invalid_request"),
+            (413, "too_large"),
+        ] {
+            let reporter = Reporter::new(vec![refused(status, code)]);
+            let told = reporter.bug("", signed_out(), Some(CHOICE_SEND)).await;
+            assert_eq!(reporter.requests().len(), 1, "{code}");
+            assert!(reporter.saved().is_empty(), "{code}");
+            assert_eq!(told.notices.len(), 1, "{told:?}");
+            assert!(!told.notices[0].0.contains("/bug retry"), "{told:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_failed_retry_keeps_the_saved_report() {
+        let reporter = Reporter::new(vec![
+            refused(503, "reports_disabled"),
+            Err("connection refused".to_string()),
+        ]);
+        let key = reporter.save_anonymous_report().await;
+        let retry = format!("retry {key}");
+        let saved = reporter.saved();
+        assert_eq!(saved.len(), 1);
+
+        for choice in [Some(CHOICE_CANCEL), None] {
+            let told = reporter.bug(&retry, UnreadStore, choice).await;
+            assert_eq!(told.prompts, ["Resend the saved report anonymously?"]);
+            assert!(told.notices.is_empty(), "{told:?}");
+            assert_eq!(reporter.requests().len(), 1);
+            assert_eq!(reporter.saved(), saved);
+        }
+
+        let told = reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await;
+        assert_eq!(
+            told.notices,
+            [(
+                format!(
+                    "The report could not be sent right now. Check your connection and try again. Still saved locally. /bug retry {key}"
+                ),
+                NotificationType::Error
+            )]
+        );
+        assert_eq!(reporter.requests().len(), 2);
+        assert_eq!(reporter.saved(), saved);
+    }
+
+    #[tokio::test]
+    async fn a_retry_without_a_report_saved_for_this_service_sends_nothing() {
+        let usage = "Use /bug retry <saved report key>.";
+        let unreadable =
+            "Cannot read this saved report for the current service. Check the retry key.";
+        let mut reporter = Reporter::new(vec![refused(503, "reports_disabled")]);
+        let key = reporter.save_anonymous_report().await;
+        let saved = reporter.saved();
+        assert_eq!(saved.len(), 1);
+        reporter.env.insert(
+            "OMO_SERVICE_API_URL".to_string(),
+            "https://intake.example".to_string(),
+        );
+        for (args, says) in [
+            ("retry".to_string(), usage),
+            ("retry ../bad".to_string(), usage),
+            ("retry feedback-drf_unknown".to_string(), unreadable),
+            (format!("retry {key}"), unreadable),
+        ] {
+            let told = reporter.bug(&args, UnreadStore, Some(CHOICE_SEND)).await;
+            assert_eq!(told, Told::stopped(says, NotificationType::Error), "{args}");
+        }
+        assert_eq!(reporter.requests().len(), 1);
+        assert_eq!(reporter.saved(), saved);
+    }
+
+    #[tokio::test]
+    async fn a_report_with_identity_hashes_is_resent_only_from_its_project_while_consent_stands() {
+        let install_id = "b".repeat(64);
+        let mut reporter = Reporter::with_env(
+            &[
+                ("OMO_NATIVE_INSTALL_ID", install_id.as_str()),
+                // A temp HOME counts as an automated run under the native gate (#11421); this run opts in.
+                ("OMO_TELEMETRY_ALLOW_AUTOMATION", "1"),
+            ],
+            vec![refused(503, "reports_disabled")],
+        );
+        reporter.set_telemetry(true);
+        let key = reporter.save_anonymous_report().await;
+        let retry = format!("retry {key}");
+        let saved = reporter.saved();
+        assert_eq!(saved.len(), 1);
+        let body: Value = serde_json::from_str(&reporter.requests()[0].body).expect("report json");
+        for hash in ["installHash", "sessionHash"] {
+            assert_eq!(body[hash].as_str().map(str::len), Some(64), "{hash}");
+        }
+        let consent_changed = Told::stopped(
+            "Identity consent changed. Create a new /bug report instead.",
+            NotificationType::Warning,
+        );
+
+        // Consent stands in the other project too, so only the project differs.
+        let other = reporter.root.path().join("other");
+        let project = std::mem::replace(&mut reporter.cwd, other.to_string_lossy().into_owned());
+        assert!(identity_hashes_allowed(&IdentityHashConsentFacts {
+            env: &reporter.env,
+            cwd: Some(&reporter.cwd),
+        }));
+        let told = reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await;
+        assert_eq!(told, consent_changed);
+
+        reporter.cwd = project;
+        reporter.set_telemetry(false);
+        let told = reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await;
+        assert_eq!(told, consent_changed);
+        assert_eq!(reporter.requests().len(), 1);
+        assert_eq!(reporter.saved(), saved);
+
+        reporter.set_telemetry(true);
+        reporter.bug(&retry, UnreadStore, Some(CHOICE_SEND)).await;
+        let requests = reporter.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].body, requests[0].body);
+        assert!(reporter.saved().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_saved_report_is_never_replayed_under_a_different_identity() {
         let dir = tempfile::tempdir().expect("tempdir");
         let env = BTreeMap::from([
@@ -1487,6 +1628,12 @@ mod tests {
             (
                 "feedback-drf_hashed",
                 r#"{"installHash":"ih"}"#,
+                false,
+                "Identity consent changed. Create a new /bug report instead.",
+            ),
+            (
+                "feedback-drf_session",
+                r#"{"sessionHash":"sh"}"#,
                 false,
                 "Identity consent changed. Create a new /bug report instead.",
             ),
