@@ -4129,8 +4129,13 @@ impl SessionManager {
                 .map(|entry| self.resident_store.materialize(entry))
                 .collect();
         }
-        let mut entries = self.entries();
-        entries.split_off(entries.len().saturating_sub(count))
+        let resident: Vec<&Value> = self
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .collect();
+        let start = resident.len().saturating_sub(count);
+        self.materialize_refs(resident.into_iter().skip(start))
     }
 
     /// Visits the same entries as `entries()`, in the same order, without materializing them:
