@@ -208,7 +208,11 @@ fn a_patch_path_in_a_shell_spelling_is_judged_where_it_is_written() {
             .flat_map(|executed| executed.opened)
             .map(|(_, path)| path)
             .collect();
-        assert_eq!(judged, [written], "{raw}");
+        // The edit and the folder outside the project are asked about apart, both for the written file.
+        assert!(
+            !judged.is_empty() && judged.iter().all(|path| *path == written),
+            "{raw} writes {written:?}, judged {judged:?}"
+        );
     }
 }
 
