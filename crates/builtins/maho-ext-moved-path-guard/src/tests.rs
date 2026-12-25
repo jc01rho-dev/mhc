@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::MovedPathGuard;
+#[cfg(unix)]
 use crate::command_paths::is_own_stream;
 use crate::network::{bound_here, without_lookup};
 
