@@ -1626,45 +1626,83 @@ fn carries_image_block(message: &Value) -> bool {
         })
 }
 
-/// `estimate_context_tokens` of `messages` with every resident token hydrated from `store`, while
-/// hydrating only the messages it reads text from: those after the newest counted usage (the
-/// estimated ones) and those with an image block (the measured ones). The counted mask and the
-/// usage come from fields that hold no token (checked first), so they are the same before and
-/// after hydration. `None` when such a field holds a token, or when the store no longer has a
-/// string, which the full build repairs from the session file.
-fn estimate_context_tokens_hydrating(
-    mut messages: Vec<Value>,
-    store: &crate::session_resident_store::ResidentStringStore,
-) -> Option<crate::compaction::ContextUsageEstimate> {
-    if messages.iter().any(estimate_shape_holds_resident_token) {
+/// `estimate_context_tokens` of a context whose resident tokens are not hydrated yet: the estimate of
+/// everything else, plus the messages it still has to read from the store. Drafting reads no file, so
+/// it runs under the session manager lock; [`ContextEstimateDraft::finish`] runs after its release.
+struct ContextEstimateDraft {
+    estimate: crate::compaction::ContextUsageEstimate,
+    /// Each message still to hydrate, and whether its text counts (it follows the newest counted usage).
+    unread: Vec<(Value, bool)>,
+}
+
+/// Drafts the estimate of `messages`. Only the messages whose text the estimate reads are copied out for
+/// hydration: those after the newest counted usage and those with an image block. The counted mask and
+/// the usage come from fields that hold no token (checked first), so they are the same before and after
+/// hydration. `None` when such a field holds a token.
+fn draft_context_estimate(
+    messages: &[std::borrow::Cow<'_, Value>],
+) -> Option<ContextEstimateDraft> {
+    if messages
+        .iter()
+        .any(|message| estimate_shape_holds_resident_token(message))
+    {
         return None;
     }
-    let shape = crate::compaction::estimate_context_tokens(&messages);
-    let mut hydrated = false;
-    for (index, message) in messages.iter_mut().enumerate() {
-        let read =
-            shape.last_usage_index.is_none_or(|last| index > last) || carries_image_block(message);
-        if !read || !crate::session_resident_store::contains_resident_token(message) {
+    let mut estimate = crate::compaction::estimate_context_tokens(messages);
+    let counted = crate::compaction::compaction::counted_message_mask(messages);
+    let last_usage_index = estimate.last_usage_index;
+    let mut unread = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let trailing = last_usage_index.is_none_or(|last| index > last);
+        if !(trailing || carries_image_block(message))
+            || !crate::session_resident_store::contains_resident_token(message)
+        {
             continue;
         }
-        let missing = std::cell::Cell::new(false);
-        *message = store.materialize_with(
-            message,
-            Some(&|_| {
-                missing.set(true);
-                None
-            }),
-        );
-        if missing.get() {
-            return None;
+        // Take the token form's share back out; `finish` adds the hydrated message's share.
+        estimate.media_bytes -=
+            crate::compaction::estimate_messages_media_bytes(std::slice::from_ref(message));
+        let counts = trailing && counted[index];
+        if counts {
+            let tokens = crate::compaction::estimate_tokens(message);
+            estimate.tokens -= tokens;
+            estimate.trailing_tokens -= tokens;
         }
-        hydrated = true;
+        unread.push((Value::clone(message), counts));
     }
-    Some(if hydrated {
-        crate::compaction::estimate_context_tokens(&messages)
-    } else {
-        shape
-    })
+    Some(ContextEstimateDraft { estimate, unread })
+}
+
+impl ContextEstimateDraft {
+    /// The estimate with every unread message hydrated from `store`. `None` when the store no longer has
+    /// a string, which the full build repairs from the session file.
+    fn finish(
+        self,
+        store: &crate::session_resident_store::ResidentStringStore,
+    ) -> Option<crate::compaction::ContextUsageEstimate> {
+        let mut estimate = self.estimate;
+        for (message, counts) in &self.unread {
+            let missing = std::cell::Cell::new(false);
+            let message = store.materialize_with(
+                message,
+                Some(&|_| {
+                    missing.set(true);
+                    None
+                }),
+            );
+            if missing.get() {
+                return None;
+            }
+            estimate.media_bytes +=
+                crate::compaction::estimate_messages_media_bytes(std::slice::from_ref(&message));
+            if *counts {
+                let tokens = crate::compaction::estimate_tokens(&message);
+                estimate.tokens += tokens;
+                estimate.trailing_tokens += tokens;
+            }
+        }
+        Some(estimate)
+    }
 }
 
 /// What an idle release read when it began: the park generation and the open session. The park
@@ -15236,7 +15274,15 @@ impl AgentSession {
         let messages = self.with_session_manager(|manager| {
             manager
                 .current_context_messages_unmaterialized()
-                .unwrap_or_else(|| manager.current_context().messages)
+                .map_or_else(
+                    || manager.current_context().messages,
+                    |messages| {
+                        messages
+                            .into_iter()
+                            .map(std::borrow::Cow::into_owned)
+                            .collect()
+                    },
+                )
         });
         self.boundary_can_continue(
             &crate::llm_context_roles::llm_context_roles(messages),
@@ -25136,26 +25182,23 @@ impl AgentSession {
     ///
     /// The context is projected under the session manager lock without hydrating anything, and
     /// after the lock is released only the messages the estimate reads text from are hydrated (see
-    /// `estimate_context_tokens_hydrating`). A path with a retained-message checkpoint, a token in a
+    /// [`draft_context_estimate`]). A path with a retained-message checkpoint, a token in a
     /// field that picks the counted messages or the usage, or a string the store no longer holds
     /// takes the full build.
     // PERF-DIVERGENCE(senpi agent-session.ts): continuation admission used to materialize every
     // context message (reading spilled blobs) under the session manager lock and serialize-estimate
     // all of them, freezing the footer that takes the same lock every frame.
     fn current_context_estimate(&self) -> crate::compaction::ContextUsageEstimate {
-        let (messages, store) = self.with_session_manager(|manager| {
-            (
-                manager.current_context_messages_unmaterialized(),
+        let draft = self.with_session_manager(|manager| {
+            let messages = crate::messages::filter_context_excluded_messages(
+                manager.current_context_messages_unmaterialized()?,
+            );
+            Some((
+                draft_context_estimate(&messages)?,
                 manager.resident_store().clone(),
-            )
+            ))
         });
-        let hydrated = messages.and_then(|messages| {
-            estimate_context_tokens_hydrating(
-                crate::messages::filter_context_excluded_messages(messages),
-                &store,
-            )
-        });
-        if let Some(estimate) = hydrated {
+        if let Some(estimate) = draft.and_then(|(draft, store)| draft.finish(&store)) {
             return estimate;
         }
         let messages = self.with_session_manager(|manager| manager.current_context().messages);
