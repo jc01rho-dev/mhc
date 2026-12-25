@@ -35714,7 +35714,7 @@ async fn a_request_over_a_subset_restores_its_string_without_replacing_the_trans
 async fn a_lost_image_is_replaced_in_the_request_even_with_the_flag_clear() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().to_str().expect("utf8 dir").to_owned();
-    let large = "A".repeat(8 * 1024);
+    let large = "A".repeat(40 * 1024);
     let image = session_message_from_value(json!({
         "role": "user",
         "content": [{"type": "image", "data": large, "mimeType": "image/png"}],
