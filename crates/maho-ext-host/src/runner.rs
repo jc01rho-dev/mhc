@@ -1861,6 +1861,16 @@ impl ExtensionRunner {
             .mode = Some((mode, has_ui));
         Ok(())
     }
+    /// The mode half of upstream `setUIContext(uiContext, mode)` for a holder of a clone: every clone of this
+    /// runner shows `mode` in the contexts it creates from here on. The bound UI and its presence stay.
+    pub fn switch_live_mode(&self, mode: ExtensionMode) {
+        let mut live = self
+            .live_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_ui = live.mode.map_or(self.context.has_ui, |(_, has_ui)| has_ui);
+        live.mode = Some((mode, has_ui));
+    }
     pub fn bind_session_actions(
         &self,
         actions: Arc<dyn ExtensionSessionActions>,

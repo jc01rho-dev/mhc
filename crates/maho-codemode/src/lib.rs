@@ -445,11 +445,16 @@ pub fn register(
     let turn_options = options.clone();
     api.on(
         EventKind::TurnStart,
-        Arc::new(move |_, _| {
+        Arc::new(move |_, context| {
             let result = (|| {
-                let state = turn_state.lock().expect("extension state");
+                let mut state = turn_state.lock().expect("extension state");
                 if state.runtime.is_none() {
                     return Ok(());
+                }
+                // Upstream reads `ctx.mode` live. An in-process task child starts as "print" and is "rpc" from
+                // its first run on (omo#17785): from there a detached cell's completion wakes it.
+                if let Some(session) = state.context.as_mut() {
+                    session.mode = context.mode;
                 }
                 drop(state);
                 let mut api = turn_host.lock().expect("extension api");
