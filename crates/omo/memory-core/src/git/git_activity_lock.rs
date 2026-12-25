@@ -15,6 +15,13 @@ pub fn identity_locks_dir_for_repo(repo: &Path) -> Option<PathBuf> {
     Some(repo.parent()?.join("runtime/locks"))
 }
 
+/// The inverse of [`identity_locks_dir_for_repo`]: the repository `locks` guards, or `None` when
+/// `locks` is not an identity's lock directory.
+pub(crate) fn identity_repo_for_locks_dir(locks: &Path) -> Option<PathBuf> {
+    let repo = locks.parent()?.parent()?.join("repo");
+    (identity_locks_dir_for_repo(&repo)? == std::path::absolute(locks).ok()?).then_some(repo)
+}
+
 pub struct GitActivityHold(pub File);
 pub enum GitActivityProbe {
     Idle {

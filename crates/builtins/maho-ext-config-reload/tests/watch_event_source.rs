@@ -243,3 +243,48 @@ fn native_watch_delivers_creation_through_symlinked_directory() {
         .unwrap();
     subscription.close().unwrap();
 }
+
+// senpi#9524: a named-entry subscription on macOS stats those entries and never opens a directory watch.
+#[test]
+fn darwin_named_entries_are_stat_polled_without_a_directory_watch() {
+    use maho_ext_config_reload::watch_event_source::{FsWatchEventSource, WatchSubscribeOptions};
+    let root = tempfile::tempdir().unwrap();
+    let (factory_calls, calls) = mpsc::channel();
+    let source = FsWatchEventSource::with_platform_factory(
+        "darwin",
+        Arc::new(move |_, _, _| {
+            factory_calls.send(()).unwrap();
+            Ok(Box::new(()))
+        }),
+    );
+    let (events, received) = mpsc::channel();
+    let mut subscription = source
+        .subscribe_with_options(
+            root.path().into(),
+            WatchSubscribeOptions {
+                recursive: false,
+                entries: Some(vec![".omo".into(), "settings.json".into()]),
+            },
+            Arc::new(move |_, filename| {
+                events.send(filename).unwrap();
+            }),
+            Arc::new(|error, _| panic!("{error}")),
+        )
+        .unwrap();
+    subscription.ready().unwrap();
+    assert!(
+        calls.try_recv().is_err(),
+        "named entries must not open a directory watch"
+    );
+    std::fs::write(root.path().join("unrelated.txt"), "1").unwrap();
+    std::fs::create_dir(root.path().join(".omo")).unwrap();
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(PathBuf::from(".omo"))
+    );
+    assert!(
+        calls.try_recv().is_err(),
+        "named entries must not open a directory watch"
+    );
+    subscription.close().unwrap();
+}

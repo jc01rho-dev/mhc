@@ -210,6 +210,7 @@ fn run_git(
         return Err(GitMaintenanceError::Aborted);
     }
     let mut command = Command::new(executable.unwrap_or_else(|| Path::new("git")));
+    maho_support::clear_repository_env(&mut command);
     command
         .args(args)
         .current_dir(repo)

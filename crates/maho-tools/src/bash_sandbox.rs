@@ -112,10 +112,25 @@ fn profile_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Pure: the quoted shell, its arguments and the command they run.
+fn shell_invocation(shell: &Path, shell_args: &[String], command: &str) -> String {
+    let mut text = sh_quote(&path_text(shell));
+    for arg in shell_args.iter().map(String::as_str).chain([command]) {
+        text.push(' ');
+        text.push_str(&sh_quote(arg));
+    }
+    text
+}
+
 /// Pure: the shell command that runs `command` under bwrap. All paths must already be canonical.
+///
+/// `--unshare-pid` ends everything the command started when bwrap ends; `--die-with-parent` alone ends
+/// only the first process. `--new-session` takes away the controlling terminal, so Ctrl+C typed into the
+/// session does not reach a sandboxed command.
 pub fn linux_command(
     bwrap: &Path,
     shell: &Path,
+    shell_args: &[String],
     cwd: &Path,
     private_tmp: &Path,
     writable: &[PathBuf],
@@ -131,9 +146,8 @@ pub fn linux_command(
         text.push_str(&format!(" --bind {path} {path}"));
     }
     text.push_str(&format!(
-        " --chdir {cwd} --die-with-parent --new-session -- {} -c {}",
-        sh_quote(&path_text(shell)),
-        sh_quote(command)
+        " --chdir {cwd} --unshare-pid --die-with-parent --new-session -- {}",
+        shell_invocation(shell, shell_args, command)
     ));
     text
 }
@@ -158,13 +172,18 @@ pub fn macos_profile(cwd: &Path, private_tmp: &Path, writable: &[PathBuf]) -> St
 }
 
 /// Pure: the shell command that runs `command` under sandbox-exec.
-pub fn macos_command(sandbox_exec: &Path, shell: &Path, profile: &str, command: &str) -> String {
+pub fn macos_command(
+    sandbox_exec: &Path,
+    shell: &Path,
+    shell_args: &[String],
+    profile: &str,
+    command: &str,
+) -> String {
     format!(
-        "{} -p {} {} -c {}",
+        "{} -p {} {}",
         sh_quote(&path_text(sandbox_exec)),
         sh_quote(profile),
-        sh_quote(&path_text(shell)),
-        sh_quote(command)
+        shell_invocation(shell, shell_args, command)
     )
 }
 
@@ -175,6 +194,7 @@ fn wrap_for(
     private_tmp: &Path,
     writable: &[PathBuf],
     which: &dyn Fn(&str) -> Option<PathBuf>,
+    shell_args: &[String],
 ) -> Result<(BashSpawnContext, Option<String>), ToolError> {
     if mode == BashSandboxMode::Off {
         return Ok((ctx, None));
@@ -204,10 +224,18 @@ fn wrap_for(
     let tmp = canonical(private_tmp);
     let writable: Vec<PathBuf> = writable.iter().map(|path| canonical(path)).collect();
     ctx.command = match platform {
-        Platform::Linux => linux_command(&binary, &shell, &cwd, &tmp, &writable, &ctx.command),
+        Platform::Linux => linux_command(
+            &binary,
+            &shell,
+            shell_args,
+            &cwd,
+            &tmp,
+            &writable,
+            &ctx.command,
+        ),
         _ => {
             let profile = macos_profile(&cwd, &tmp, &writable);
-            macos_command(&binary, &shell, &profile, &ctx.command)
+            macos_command(&binary, &shell, shell_args, &profile, &ctx.command)
         }
     };
     ctx.env.insert("TMPDIR".into(), path_text(&tmp));
@@ -222,7 +250,29 @@ pub fn wrap_with_notice(
     writable: &[PathBuf],
     which: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Result<(BashSpawnContext, Option<String>), ToolError> {
-    wrap_for(current_platform(), ctx, mode, private_tmp, writable, which)
+    let shell_args = ["-c".to_owned()];
+    wrap_with_shell_args(ctx, mode, private_tmp, writable, which, &shell_args)
+}
+
+/// [`wrap_with_notice`] for a shell that takes the command after `shell_args` instead of `-c`
+/// (PowerShell, `cmd`).
+pub fn wrap_with_shell_args(
+    ctx: BashSpawnContext,
+    mode: BashSandboxMode,
+    private_tmp: &Path,
+    writable: &[PathBuf],
+    which: &dyn Fn(&str) -> Option<PathBuf>,
+    shell_args: &[String],
+) -> Result<(BashSpawnContext, Option<String>), ToolError> {
+    wrap_for(
+        current_platform(),
+        ctx,
+        mode,
+        private_tmp,
+        writable,
+        which,
+        shell_args,
+    )
 }
 
 /// Wraps the spawn context so the command runs write-confined: writes are allowed only under
@@ -252,12 +302,16 @@ mod tests {
     fn found(name: &str) -> Option<PathBuf> {
         Some(PathBuf::from(format!("/usr/bin/{name}")))
     }
+    fn dash_c() -> [String; 1] {
+        ["-c".to_owned()]
+    }
 
     #[test]
     fn sandbox_linux_arguments_are_exact() {
         let text = linux_command(
             Path::new("/usr/bin/bwrap"),
             Path::new("/bin/bash"),
+            &dash_c(),
             Path::new("/work/proj"),
             Path::new("/a/tmp/bash-s1"),
             &[PathBuf::from("/a/sessions"), PathBuf::from("/a/cache")],
@@ -265,7 +319,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "'/usr/bin/bwrap' --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind '/a/tmp/bash-s1' '/a/tmp/bash-s1' --setenv TMPDIR '/a/tmp/bash-s1' --bind '/work/proj' '/work/proj' --bind '/a/sessions' '/a/sessions' --bind '/a/cache' '/a/cache' --chdir '/work/proj' --die-with-parent --new-session -- '/bin/bash' -c 'echo '\\''hi'\\'''"
+            "'/usr/bin/bwrap' --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind '/a/tmp/bash-s1' '/a/tmp/bash-s1' --setenv TMPDIR '/a/tmp/bash-s1' --bind '/work/proj' '/work/proj' --bind '/a/sessions' '/a/sessions' --bind '/a/cache' '/a/cache' --chdir '/work/proj' --unshare-pid --die-with-parent --new-session -- '/bin/bash' '-c' 'echo '\\''hi'\\'''"
         );
     }
 
@@ -283,10 +337,37 @@ mod tests {
         let text = macos_command(
             Path::new("/usr/bin/sandbox-exec"),
             Path::new("/bin/bash"),
+            &dash_c(),
             "(p)",
             "ls",
         );
-        assert_eq!(text, "'/usr/bin/sandbox-exec' -p '(p)' '/bin/bash' -c 'ls'");
+        assert_eq!(
+            text,
+            "'/usr/bin/sandbox-exec' -p '(p)' '/bin/bash' '-c' 'ls'"
+        );
+    }
+
+    #[test]
+    fn sandbox_passes_the_shells_own_arguments() {
+        let args = ["-NoProfile".to_owned(), "-Command".to_owned()];
+        for platform in [Platform::Linux, Platform::MacOs] {
+            let (out, _) = wrap_for(
+                platform,
+                ctx("ls"),
+                BashSandboxMode::Required,
+                Path::new("/t"),
+                &[],
+                &found,
+                &args,
+            )
+            .expect("test");
+            assert!(
+                out.command
+                    .ends_with(" '/usr/bin/bash' '-NoProfile' '-Command' 'ls'"),
+                "{}",
+                out.command
+            );
+        }
     }
 
     #[test]
@@ -298,6 +379,7 @@ mod tests {
             Path::new("/t"),
             &[],
             &|_| None,
+            &dash_c(),
         )
         .expect("test");
         assert_eq!(out.command, "ls");
@@ -314,6 +396,7 @@ mod tests {
                 Path::new("/t"),
                 &[],
                 &|_| None,
+                &dash_c(),
             )
             .expect("test");
             assert_eq!(out.command, "ls");
@@ -339,6 +422,7 @@ mod tests {
                 Path::new("/t"),
                 &[],
                 &|_| None,
+                &dash_c(),
             )
             .err()
             .expect("test");
@@ -358,6 +442,7 @@ mod tests {
             Path::new("/t/p"),
             &[],
             &found,
+            &dash_c(),
         )
         .expect("test");
         assert!(out.command.starts_with("'/usr/bin/bwrap' --ro-bind / / "));
@@ -369,6 +454,7 @@ mod tests {
             Path::new("/t/p"),
             &[],
             &found,
+            &dash_c(),
         )
         .expect("test");
         assert!(
