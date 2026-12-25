@@ -30757,6 +30757,108 @@ mod model_switch_marker {
         );
     }
 
+    /// The `(success, attempt, final_error)` of every `AutoRetryEnd`.
+    type RetryEnds = Arc<Mutex<Vec<(bool, u32, Option<String>)>>>;
+
+    fn observed_retry_ends(session: &AgentSession) -> (RetryEnds, AgentSessionSubscription) {
+        let ends = RetryEnds::default();
+        let captured = ends.clone();
+        let subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::AutoRetryEnd {
+                success,
+                attempt,
+                final_error,
+            } = event
+            {
+                lock(&captured).push((*success, *attempt, final_error.clone()));
+            }
+        }));
+        (ends, subscription)
+    }
+
+    /// senpi#9239: a continuation the agent refuses ends the retry it was scheduled for, releases
+    /// its wait and drops the forced choice recovery whose request never ran.
+    #[tokio::test]
+    async fn a_failed_continuation_admission_ends_the_retry_episode_and_its_wait() {
+        let (session, calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2})),
+            None,
+            BTreeMap::new(),
+        );
+        let primary = session.model();
+        let (ends, _ends) = observed_retry_ends(&session);
+        // Once the retry is announced nothing is left to continue from, so the agent refuses it.
+        let refusing = session.clone();
+        let _refusal = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                refusing.agent.set_messages(Vec::new());
+            }
+        }));
+        seed_failed_turn(
+            &session,
+            forced_stream_error("The provider failed to complete the request."),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.finish_provider_turn(),
+        )
+        .await
+        .expect("bounded retry")
+        .expect("retry");
+        assert!(lock(&calls).is_empty());
+        assert_eq!(
+            *lock(&ends),
+            vec![(false, 1, Some("No messages to continue from".to_owned()))]
+        );
+        assert!(session.retry_wait().is_none());
+        assert_eq!(session.retry_attempt(), 0);
+        assert!(!lock(&session.forced_tool_choice_recovery).is_recovering(Some(&primary)));
+    }
+
+    /// senpi#9239: a wait that replaced the refused continuation's own owns the retry's end.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_continuation_leaves_a_newer_wait_running() {
+        let (session, calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "baseDelayMs": 1_000})),
+            None,
+            BTreeMap::new(),
+        );
+        let (ends, _ends) = observed_retry_ends(&session);
+        let (retry_started_tx, mut retry_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _starts = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                let _ = retry_started_tx.send(());
+            }
+        }));
+        seed_failed_turn(&session, overloaded());
+        let (finished, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let replaced = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                // The first wait is running now: replace it, and leave nothing to continue from.
+                session.agent.set_messages(Vec::new());
+                session.emit(AgentSessionEvent::AutoRetryStart {
+                    attempt: 2,
+                    max_attempts: 2,
+                    delay_ms: 30_000,
+                    error_message: "overloaded_error".into(),
+                });
+            };
+            tokio::join!(session.finish_provider_turn(), replaced)
+        })
+        .await
+        .expect("bounded retry");
+        finished.expect("retry");
+        assert!(lock(&calls).is_empty());
+        assert!(lock(&ends).is_empty());
+        assert_eq!(
+            session
+                .retry_wait()
+                .map(|wait| (wait.attempt, wait.delay_ms)),
+            Some((2, 30_000))
+        );
+        assert_eq!(session.retry_attempt(), 1);
+    }
+
     /// Every request passes the payload hook, so outside a recovery it must not copy the request body.
     #[tokio::test]
     async fn the_forced_choice_payload_hook_replaces_only_a_recovering_request() {
@@ -35283,44 +35385,6 @@ mod retry_cancellation_queue {
                 .as_ref()
                 .is_some_and(|pending| !pending.retry),
             "a continuation that never started is not a retry"
-        );
-        session.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_continuation_admission_ends_the_retry_episode_and_its_wait() {
-        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
-        session.state().retry_attempt = 2;
-        session.emit(AgentSessionEvent::AutoRetryStart {
-            attempt: 2,
-            max_attempts: 3,
-            delay_ms: 60_000,
-            error_message: "overloaded_error".into(),
-        });
-        assert!(session.retry_wait().is_some());
-        let ends = Arc::new(Mutex::new(Vec::new()));
-        let captured = ends.clone();
-        let _subscription = session.subscribe(Arc::new(move |event| {
-            if let AgentSessionEvent::AutoRetryEnd {
-                success,
-                attempt,
-                final_error,
-            } = event
-            {
-                lock(&captured).push((*success, *attempt, final_error.clone()));
-            }
-        }));
-        session
-            .emit(session.take_retry_failure("fallback model/context admission rejected".into()));
-        assert_eq!(session.state().retry_attempt, 0);
-        assert!(session.retry_wait().is_none());
-        assert_eq!(
-            *lock(&ends),
-            vec![(
-                false,
-                2,
-                Some("fallback model/context admission rejected".to_owned())
-            )]
         );
         session.dispose().await;
     }
