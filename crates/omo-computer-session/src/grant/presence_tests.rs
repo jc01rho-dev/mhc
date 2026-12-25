@@ -1,26 +1,9 @@
+use omo_computer_backend_fake::{FakeBackend, FakeClock, RecordingSink, StopPathScript};
 use omo_computer_core::error::Reason;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-
-use omo_computer_backend_fake::RecordingSink;
-use omo_computer_core::backend::FrameBytes;
-use omo_computer_core::observation::ImageMime;
 use serde_json::json;
 
-use super::session_tests::{capture, params, reason, session};
-use crate::preview::{Dropped, MAX_BYTES};
-
-fn jpeg(width: u32, height: u32, len: usize) -> FrameBytes {
-    FrameBytes {
-        width,
-        height,
-        mime: ImageMime::Jpeg,
-        bytes: vec![0; len],
-        route: None,
-        occluders_visible: None,
-        cursor: None,
-    }
-}
+use super::session_tests::{capture, params, reason, scenario, session};
+use crate::Session;
 
 #[test]
 fn lease_without_presence_surface_refused() {
@@ -83,87 +66,6 @@ fn display_release_ends_lease_user_moved_on_no_suspended() {
         !s.display_released() && !s.holds_lease(),
         "resume restores no lease"
     );
-}
-
-#[test]
-fn preview_only_to_subscriber_only_during_lease_zero_model_bound() {
-    let now = Arc::new(AtomicU64::new(0));
-    let clock = {
-        let now = now.clone();
-        Arc::new(move || now.load(Ordering::SeqCst)) as crate::grant::MachineClock
-    };
-    let mut s = session(&json!({}), &RecordingSink::default(), None).with_clock(clock);
-    assert_eq!(
-        s.offer_preview(jpeg(960, 540, 1_000)),
-        Err(Dropped::NotSubscribed)
-    );
-    s.preview_subscribe();
-    assert_eq!(
-        s.offer_preview(jpeg(960, 540, 1_000)),
-        Err(Dropped::NoLease)
-    );
-    s.control_grant(params(json!({ "reason": "r" })));
-    s.control_acquire().expect("lease");
-    assert_eq!(s.offer_preview(jpeg(960, 540, 1_000)), Ok(()));
-    now.fetch_add(499, Ordering::SeqCst);
-    assert_eq!(
-        s.offer_preview(jpeg(960, 540, 1_000)),
-        Err(Dropped::TooSoon),
-        "<= 2 per second"
-    );
-    now.fetch_add(1, Ordering::SeqCst);
-    assert_eq!(
-        s.offer_preview(jpeg(961, 540, 1_000)),
-        Err(Dropped::TooLarge)
-    );
-    assert_eq!(
-        s.offer_preview(jpeg(540, 961, 1_000)),
-        Err(Dropped::TooLarge)
-    );
-    assert_eq!(
-        s.offer_preview(jpeg(960, 540, MAX_BYTES + 1)),
-        Err(Dropped::TooLarge)
-    );
-    let png = FrameBytes {
-        mime: ImageMime::Png,
-        ..jpeg(10, 10, 10)
-    };
-    assert_eq!(s.offer_preview(png), Err(Dropped::NotJpeg));
-    assert_eq!(s.offer_preview(jpeg(960, 540, MAX_BYTES)), Ok(()));
-    s.control_release();
-    now.fetch_add(500, Ordering::SeqCst);
-    assert_eq!(
-        s.offer_preview(jpeg(960, 540, 1_000)),
-        Err(Dropped::NoLease),
-        "lease-only"
-    );
-    assert_eq!(s.take_preview_frames().len(), 2);
-}
-
-#[test]
-fn preview_frames_never_reach_model_context() {
-    let mut s = session(&json!({ "object": true }), &RecordingSink::default(), None);
-    assert_eq!(
-        s.offer_preview(jpeg(320, 200, 64)),
-        Err(Dropped::NotSubscribed)
-    );
-    s.preview_subscribe();
-    s.control_grant(params(json!({ "reason": "r" })));
-    s.control_acquire().expect("lease");
-    s.offer_preview(jpeg(320, 200, 64))
-        .expect("emitted to the host");
-    capture(&mut s, "desktop");
-    let reply = s
-        .click(params(json!({ "target": "desktop", "x": 5, "y": 5 })))
-        .expect("click");
-    let text = serde_json::to_string(&reply).expect("reply");
-    assert!(
-        !text.contains("preview") && !text.contains("image/jpeg"),
-        "{text}"
-    );
-    let frames = s.take_preview_frames();
-    assert_eq!(frames.len(), 1, "the frame went to the host outbox only");
-    assert!(s.take_preview_frames().is_empty());
 }
 
 #[test]
@@ -409,6 +311,51 @@ fn acquire_refuses_a_tampered_or_consent_less_hand() {
                 .any(|line| line.contains("presence show")),
             "{consent}: {:?}",
             sink.lines()
+        );
+    }
+}
+
+/// The screen locks while the lease lives: whether the gate refuses the call on its first pass or
+/// only after activating the window, the lease ends for the lock, not as the session's release.
+#[test]
+fn a_lock_that_refuses_a_call_ends_the_lease_as_a_lock() {
+    for during_activation in [true, false] {
+        let sink = RecordingSink::default();
+        let clock = FakeClock::default();
+        let backend = FakeBackend::with_parts(
+            scenario(&json!({
+                "session_timeline": [{"t_ms":5000,"screen_locked":true}],
+                "foreground": {"enter_delay_ms": [6000]}
+            })),
+            clock.clone(),
+            sink.clone(),
+        )
+        .with_stop_path(StopPathScript::Live);
+        let mut s = Session::new(Box::new(backend));
+        s.open(params(json!({ "reportMode": "object" })))
+            .expect("open");
+        s.stop_path_start(params(json!({})));
+        let calls = Recorded::default();
+        s.set_lease_hook(Box::new(calls.clone()));
+        s.control_grant(params(json!({ "reason": "r" })));
+        capture(&mut s, "2");
+        s.control_acquire().expect("lease");
+        if !during_activation {
+            clock.advance(6000);
+        }
+        let click = s.click(params(
+            json!({ "target": "2", "x": 1, "y": 1, "delivery": "foreground" }),
+        ));
+        assert_eq!(
+            reason(&click),
+            Some(("ScreenLocked", Some("screen_locked"))),
+            "during activation: {during_activation}"
+        );
+        assert!(!s.holds_lease());
+        assert_eq!(
+            std::mem::take(&mut *calls.0.lock().expect("lock")),
+            ["ended Lock"],
+            "during activation: {during_activation}"
         );
     }
 }
