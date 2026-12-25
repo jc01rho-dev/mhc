@@ -30625,6 +30625,45 @@ mod model_switch_marker {
         );
     }
 
+    /// senpi#6893: a stream error of the model the person just left says nothing about the pick, so the
+    /// pick is neither asked again without its forced choice nor remembered as refusing one.
+    #[tokio::test]
+    async fn a_model_picked_mid_stream_does_not_inherit_the_forced_choice_recovery() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"maxRetries": 2, "fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        let sent = force_tool_choice(&session, &core);
+        let picked = core.get_model(Some("faux-3")).expect("model");
+        let picking = session.clone();
+        let target = picked.clone();
+        core.set_responses(vec![
+            FauxResponseStep::Factory(Arc::new(move |_, _, _, _| {
+                let picking = picking.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    picking.set_model(target).await.expect("model switch");
+                    forced_stream_error("The provider failed to complete the request.")
+                })
+            })),
+            FauxResponseStep::from(answered("answered by the pick")),
+        ]);
+        prompt(&session, "write two sentences").await;
+        assert_eq!(
+            *lock(&sent),
+            vec![("faux-1".to_owned(), Some(json!("required")))]
+        );
+        assert!(!maho_ai::utils::tool_choice_fallback::has_refused_forced_tool_choice(&picked));
+
+        prompt(&session, "answer with the pick").await;
+        assert!(!session.state().manual_switch_awaiting_request);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("answered by the pick")
+        );
+    }
+
     /// Every request passes the payload hook, so outside a recovery it must not copy the request body.
     #[tokio::test]
     async fn the_forced_choice_payload_hook_replaces_only_a_recovering_request() {

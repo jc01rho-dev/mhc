@@ -1116,6 +1116,9 @@ struct AgentSessionState {
     same_model_attempt_time_ms: f64,
     same_model_attempt_selector: Option<String>,
     same_model_attempt_started_at: Option<f64>,
+    /// senpi `_manualSwitchAwaitingRequest`: the current model was picked outside the retry engine and
+    /// no request has gone to it yet, so a failure arriving now is the previous model's (senpi#6893).
+    manual_switch_awaiting_request: bool,
     /// senpi `_modelConfigErrors`: one `model_config_error` warning per model and session (senpi#4282).
     model_config_errors: crate::retry_fallback::model_config_error::ModelConfigErrorReporter,
     retry_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -6073,6 +6076,7 @@ impl AgentSession {
             same_model_attempt_time_ms: 0.0,
             same_model_attempt_selector: None,
             same_model_attempt_started_at: None,
+            manual_switch_awaiting_request: false,
             model_config_errors: Default::default(),
             retry_abort_controller: None,
             user_aborted: false,
@@ -13893,7 +13897,11 @@ impl AgentSession {
     fn note_model_request_started(&self, model: &Model, thinking_level: ModelThinkingLevel) {
         let selector = crate::retry_fallback::chains::format_selector(model, Some(thinking_level));
         let now = self.fallback_now();
+        let goes_to_the_current_model = models_are_equal(Some(model), Some(&self.model()));
         let mut state = self.state();
+        if goes_to_the_current_model {
+            state.manual_switch_awaiting_request = false;
+        }
         if state.retry_attempt == 0
             || state.same_model_attempt_selector.as_deref() != Some(selector.as_str())
         {
@@ -13991,7 +13999,12 @@ impl AgentSession {
         message: &maho_ai::types::AssistantMessage,
     ) -> crate::retry_fallback::forced_tool_choice::ForcedToolChoiceRecoveryDecision {
         let model = self.model();
-        lock(&self.forced_tool_choice_recovery).decide(message, Some(&model), false)
+        let manual_switch_awaiting_request = self.state().manual_switch_awaiting_request;
+        lock(&self.forced_tool_choice_recovery).decide(
+            message,
+            Some(&model),
+            manual_switch_awaiting_request,
+        )
     }
 
     pub fn fallback_validation_warnings(&self) -> &[String] {
@@ -17398,6 +17411,7 @@ impl AgentSession {
             )
         {
             self.drop_model_switch_markers();
+            self.state().manual_switch_awaiting_request = true;
         }
         // A model switch ends the refusal streak and lifts its hold (senpi#8003).
         self.clear_blocked_by_history();
