@@ -156,6 +156,19 @@ async fn a_breadcrumb_moves_nothing_unless_its_home_is_proven() {
     }
 }
 
+#[tokio::test]
+async fn a_breadcrumb_that_lists_nothing_leaves_network_paths_alone() {
+    let fixture = Fixture::moved();
+    breadcrumb(&fixture.old(), &fixture.new_root(), "home-a", &[]);
+    let mut guard = fixture.guard();
+    guard.windows = true;
+    guard.hosts = another_server;
+    let reason = fixture
+        .bash(&guard, "cat //localhost/share/x".to_owned())
+        .await;
+    assert_eq!(reason, None);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_breadcrumb_others_can_write_or_that_is_a_link_is_ignored() {

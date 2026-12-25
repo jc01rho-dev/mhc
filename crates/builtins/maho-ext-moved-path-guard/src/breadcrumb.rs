@@ -48,6 +48,10 @@ pub(crate) fn parse_breadcrumb(raw: &Value) -> Option<Breadcrumb> {
             (!invalid).then(|| segments.iter().collect())
         })
         .collect::<Option<Vec<PathBuf>>>()?;
+    // A breadcrumb that lists nothing moved nothing, so it must not switch the network path checks on.
+    if moved.is_empty() {
+        return None;
+    }
     Some(Breadcrumb {
         moved_to,
         home_id: home_id.to_owned(),
