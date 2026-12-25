@@ -7179,6 +7179,19 @@ impl HostCore {
         self: &std::sync::Arc<Self>,
         stopped: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        self.observe_with_trim(stopped, create_zero_session_trim)
+    }
+    /// `start_host_observers` around the trimmer `create` builds from the record sink and the session count.
+    fn observe_with_trim(
+        self: &std::sync::Arc<Self>,
+        stopped: tokio::sync::watch::Receiver<bool>,
+        create: impl FnOnce(
+            Box<dyn FnMut(serde_json::Value) + Send>,
+            Box<dyn FnMut() -> usize + Send>,
+        ) -> crate::host_zero_session_trim::ZeroSessionTrimmer
+        + Send
+        + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         let core = std::sync::Arc::clone(self);
         tokio::spawn(async move {
             let env: HashMap<String, String> = std::env::vars().collect();
@@ -7224,24 +7237,27 @@ impl HostCore {
             // The record leaves through a channel: `check` emits under the trimmer lock, which a registry size
             // change takes while it holds its own state, so the broadcast never runs under either.
             let (trimmed, mut trimmed_records) = tokio::sync::mpsc::unbounded_channel();
-            let trimmer = std::sync::Arc::new(std::sync::Mutex::new(create_zero_session_trim(
-                move |record| {
+            let trimmer = std::sync::Arc::new(std::sync::Mutex::new(create(
+                Box::new(move |record| {
                     let _ = trimmed.send(record);
-                },
+                }),
                 {
                     let count = std::sync::Arc::clone(&count);
-                    move || count.load(std::sync::atomic::Ordering::SeqCst)
+                    Box::new(move || count.load(std::sync::atomic::Ordering::SeqCst))
                 },
             )));
             // senpi `trim.setBeforeTrim` and `onPressure` both call `releaseSettledMemory`. Both callers are
-            // synchronous, so they ask here and the release runs on this task.
+            // synchronous, so they ask here and the release runs on this task; a trim's collection waits for it.
             let release = std::sync::Arc::new(tokio::sync::Notify::new());
             {
                 let release = std::sync::Arc::clone(&release);
                 let mut trimmer = trimmer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                trimmer.set_before_trim(Box::new(move || release.notify_one()));
+                trimmer.set_before_trim(Box::new(move || {
+                    release.notify_one();
+                    true
+                }));
                 trimmer.start();
             }
             let pressure_release = std::sync::Arc::clone(&release);
@@ -7308,6 +7324,7 @@ impl HostCore {
                     }
                 }
             };
+            let collected_wake = std::sync::Arc::clone(&trim_wake);
             let trim = crate::host_zero_session_trim::run_zero_session_trimmer(
                 std::sync::Arc::clone(&trimmer),
                 trim_wake,
@@ -7340,6 +7357,12 @@ impl HostCore {
                         }
                         () = release.notified() => {
                             core.release_settled_memory().await;
+                            trimmer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .collect_deferred();
+                            // The collection's record is owed a tick.
+                            collected_wake.notify_one();
                         }
                     }
                 }
@@ -10907,6 +10930,90 @@ mod handoff_tests {
         assert_eq!(core.release_settled_memory().await, 1);
 
         assert_eq!(resident(), 0);
+    }
+    // senpi#7966: a trim of the real host observers collects only after the settled sessions were released.
+    #[tokio::test]
+    async fn a_host_trim_releases_settled_sessions_before_it_collects() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let open = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "open_session",
+                "cwd": temp.path().to_string_lossy(),
+                "sessionPath": temp.path().join(format!("{id}.jsonl")).to_string_lossy()
+            })
+            .to_string()
+        };
+        // The blob count the settled session still holds at each collection.
+        let (collections, mut at_collect) = tokio::sync::mpsc::unbounded_channel();
+        let settled = std::sync::Arc::new(std::sync::OnceLock::<
+            maho_core::agent_session::AgentSession,
+        >::new());
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let held = std::sync::Arc::clone(&settled);
+        let observers = core.observe_with_trim(stopped, move |emit, sessions| {
+            let mut baseline = Some(1u64 << 40);
+            crate::host_zero_session_trim::ZeroSessionTrimmer::new(
+                crate::host_zero_session_trim::ZeroSessionTrimmerOptions {
+                    emit,
+                    sessions,
+                    now: Box::new(|| crate::connection_handler::now_ms() as u64),
+                    monotonic_now: Box::new(|| 0),
+                    // The first reading is the host's start; every later one is a growth step past it.
+                    read_footprint: Box::new(move || {
+                        crate::host_zero_session_trim::ProcessFootprint {
+                            bytes: baseline.take().unwrap_or(
+                                (1u64 << 40) + crate::host_zero_session_trim::TRIM_GROWTH_BYTES,
+                            ),
+                            measure: "test".to_owned(),
+                        }
+                    }),
+                    collect: Box::new(move || {
+                        if let Some(session) = held.get() {
+                            let _ = collections.send(session.with_session_manager(|manager| {
+                                manager.resident_store_stats().blob_count
+                            }));
+                        }
+                        true
+                    }),
+                },
+            )
+        });
+
+        core.handle(Some("c"), &open("kept")).await.unwrap();
+        assert_eq!(reply_to(&mut client, "kept").await["success"], true);
+        assert!(core.registry.lock().await.on_size_change.is_some());
+        let session = core.registry.lock().await.open_sessions().remove(0);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":"x".repeat(40 * 1024),"timestamp":1}),
+            );
+        });
+        assert_eq!(
+            session.with_session_manager(|manager| manager.resident_store_stats().blob_count),
+            1
+        );
+        assert!(settled.set(session).is_ok());
+
+        core.handle(Some("c"), &open("closed")).await.unwrap();
+        let opened = reply_to(&mut client, "closed").await;
+        let close = serde_json::json!({
+            "id": "close",
+            "type": "close_session",
+            "sessionId": opened["data"]["sessionId"]
+        });
+        core.handle(Some("c"), &close.to_string()).await.unwrap();
+        assert_eq!(reply_to(&mut client, "close").await["success"], true);
+
+        let blobs = tokio::time::timeout(std::time::Duration::from_secs(30), at_collect.recv())
+            .await
+            .expect("the trim collects")
+            .expect("the trimmer is alive");
+        assert_eq!(blobs, 0);
+        while next(&mut client).await["type"] != "host_trimmed" {}
+        observers.abort();
     }
     // senpi session-router-close.ts `tearDownUnloaded`: an idle session with a file unloads, its attached client
     // receives `session_parked { reason: "unloaded" }` naming the file, and the handle is gone.
