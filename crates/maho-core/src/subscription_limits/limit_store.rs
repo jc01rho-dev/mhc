@@ -1056,6 +1056,138 @@ mod tests {
         );
     }
 
+    fn overtaken_poll_store() -> (SubscriptionLimitStore, Arc<SubscriptionLimitStore>) {
+        let store = SubscriptionLimitStore::new();
+        let mirror = Arc::new(SubscriptionLimitStore::new());
+        let sink = Arc::clone(&mirror);
+        store.subscribe_mirror(Arc::new(move |reading| sink.adopt(reading.clone())));
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 30.0), window("claude:7d_haiku", 20.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(100),
+            },
+        );
+        store.record(
+            "p",
+            "a",
+            &[window("claude:7d_fable", 90.0)],
+            DateTime::from_timestamp_millis(at(250)).expect("now"),
+        );
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 80.0), window("claude:7d_haiku", 50.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(200),
+            },
+        );
+        (store, mirror)
+    }
+
+    /// The write of an overtaken poll keeps the turn's change time and counts the revision up, so a mirror that
+    /// already holds the turn's record takes it.
+    #[test]
+    fn an_overtaken_poll_keeps_the_change_time_and_reaches_a_mirror_that_holds_the_turn() {
+        let (store, mirror) = overtaken_poll_store();
+        let held = store.mirror_snapshot().remove(0);
+        assert_eq!(held.limits.reported_at, iso_ms(at(100)));
+        assert_eq!(held.updated_at, Some(iso_ms(at(250))));
+        assert_eq!(held.revision, Some(1));
+        assert_eq!(mirror.mirror_snapshot(), [held]);
+    }
+
+    #[test]
+    fn a_poll_older_than_the_turn_changes_nothing_after_an_overtaken_poll() {
+        let (store, mirror) = overtaken_poll_store();
+        let held = store.mirror_snapshot();
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![
+                    window("claude:5h", 1.0),
+                    window("claude:7d_haiku", 2.0),
+                    window("claude:7d_fable", 3.0),
+                ],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(150),
+            },
+        );
+        store.report(
+            "p",
+            "a",
+            PollReport::Error {
+                error: "rate limited".into(),
+                reported_at_ms: at(150),
+            },
+        );
+        assert_eq!(store.mirror_snapshot(), held);
+        assert_eq!(mirror.mirror_snapshot(), held);
+    }
+
+    /// senpi#9180: only a poll attests to plan capacity, so a turn's headers take it back until the next poll.
+    #[test]
+    fn a_turn_takes_back_the_plan_capacity_a_poll_attested() {
+        let store = SubscriptionLimitStore::new();
+        let poll = |seconds| PollReport::Windows {
+            windows: vec![window("codex:primary", 100.0)],
+            plan: Some("pro".into()),
+            codex_plan_allowed: true,
+            reported_at_ms: at(seconds),
+        };
+        store.report("chatgpt-subscription", "a", poll(100));
+        assert!(store.snapshot()[0].codex_plan_allowed);
+        store.record(
+            "chatgpt-subscription",
+            "a",
+            &[window("codex:primary", 100.0)],
+            DateTime::from_timestamp_millis(at(200)).expect("now"),
+        );
+        let turned = store.snapshot().remove(0);
+        assert!(!turned.codex_plan_allowed);
+        assert_eq!(turned.plan.as_deref(), Some("pro"));
+        store.report("chatgpt-subscription", "a", poll(300));
+        assert!(store.snapshot()[0].codex_plan_allowed);
+    }
+
+    /// senpi#9180: records combined at one stamp keep the plan verdict of the side whose windows are kept, and at
+    /// equal report times only a verdict both sides carry.
+    #[test]
+    fn concurrent_records_keep_only_the_plan_verdict_their_windows_came_with() {
+        let earlier = "2026-01-01T00:00:00.000Z";
+        let stamp = "2026-01-01T00:00:01.000Z";
+        let side = |reported_at: &str, used: f64, codex_plan_allowed: bool| {
+            let mut record = limits(reported_at, vec![window("codex:primary", used)], None);
+            record.limits.codex_plan_allowed = codex_plan_allowed;
+            record.updated_at = (reported_at != stamp).then(|| stamp.to_owned());
+            record
+        };
+        for (a, b, allowed) in [
+            (side(stamp, 1.0, true), side(stamp, 2.0, true), true),
+            (side(stamp, 1.0, true), side(stamp, 2.0, false), false),
+            (side(stamp, 1.0, true), side(earlier, 2.0, false), true),
+            (side(stamp, 1.0, false), side(earlier, 2.0, true), false),
+        ] {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let store = SubscriptionLimitStore::new();
+                store.adopt(first.clone());
+                store.adopt(second.clone());
+                assert_eq!(
+                    store.snapshot()[0].codex_plan_allowed,
+                    allowed,
+                    "{first:?} then {second:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_panicking_listener_is_contained() {
         let store = SubscriptionLimitStore::new();
