@@ -41,6 +41,10 @@ is_generated_file() {
     return 1
 }
 
+has_size_exception() {
+    head -n 10 "$1" 2>/dev/null | grep -qE 'SIZE_OK[[:space:]]*[-:][[:space:]]*[^[:space:]]'
+}
+
 for file in "$@"; do
     [ -f "$file" ] || continue
     case "$file" in
@@ -50,6 +54,46 @@ for file in "$@"; do
 
     if is_generated_file "$file"; then
         continue
+    fi
+
+    if ! has_size_exception "$file"; then
+        pure_loc=$(awk '
+            # Reads each line once from the left. `inside` is "*" in a block comment or the quote of the
+            # string being read, so a comment marker in a string is text; only a raw string and a block
+            # comment go on to the next line.
+            BEGIN { inside = ""; count = 0; quote = "\042"; rune = "\047"; raw = "\140" }
+            {
+                code = 0
+                size = length($0)
+                i = 1
+                while (i <= size) {
+                    c = substr($0, i, 1)
+                    two = substr($0, i, 2)
+                    if (inside == "*") {
+                        if (two == "*/") { inside = ""; i++ }
+                        i++
+                        continue
+                    }
+                    if (inside == "" && two == "//") break
+                    if (inside == "" && two == "/*") { inside = "*"; i += 2; continue }
+                    if (c !~ /[[:space:]]/) code = 1
+                    if (inside == "") {
+                        if (c == quote || c == rune || c == raw) inside = c
+                    } else if (c == "\\" && inside != raw) {
+                        i++
+                    } else if (c == inside) {
+                        inside = ""
+                    }
+                    i++
+                }
+                if (inside == quote || inside == rune) inside = ""
+                if (code) count++
+            }
+            END { print count }
+        ' "$file")
+        if [ "$pure_loc" -gt 250 ]; then
+            report "$file" 1 "oversized-file" "file has ${pure_loc} pure LOC; split it or add SIZE_OK with a reason in the first 10 lines"
+        fi
     fi
 
     in_test=0
@@ -63,7 +107,7 @@ for file in "$@"; do
         line="$raw_line"
 
         # Strip line comments before pattern checks
-        # (block comments are not handled — keep the rules robust to that limitation).
+        # (block comments are not handled - keep the rules robust to that limitation).
         code_only="${line%%//*}"
 
         # ── Exemption marker: // no-excuse-ok: <reason> ──────────────────
@@ -77,7 +121,7 @@ for file in "$@"; do
         if [[ "$code_only" =~ ^[[:space:]]*_[[:space:]]*=[[:space:]]*err[[:space:]]*$ ]] ||
            [[ "$code_only" =~ ^[[:space:]]*_[[:space:]]*=[[:space:]]*err[[:space:]]*[^a-zA-Z0-9_].*$ ]]; then
             if [ "$in_test" -eq 0 ]; then
-                report "$file" "$line_no" "silent-err" "discarding err with '_ = err' — handle the error"
+                report "$file" "$line_no" "silent-err" "discarding err with '_ = err' - handle the error"
             fi
         fi
 
@@ -88,7 +132,7 @@ for file in "$@"; do
                 # main package main.go is the one exception
                 pkg_line=$(head -n 5 "$file" 2>/dev/null | grep -m1 "^package ")
                 if [[ "$pkg_line" != "package main" ]]; then
-                    report "$file" "$line_no" "panic-in-lib" "panic outside main/test — return error instead"
+                    report "$file" "$line_no" "panic-in-lib" "panic outside main/test - return error instead"
                 fi
             fi
         fi
@@ -98,7 +142,7 @@ for file in "$@"; do
             if [ "$in_test" -eq 0 ]; then
                 pkg_line=$(head -n 5 "$file" 2>/dev/null | grep -m1 "^package ")
                 if [[ "$pkg_line" != "package main" ]]; then
-                    report "$file" "$line_no" "log-fatal-in-lib" "log.Fatal/Panic outside main — return error"
+                    report "$file" "$line_no" "log-fatal-in-lib" "log.Fatal/Panic outside main - return error"
                 fi
             fi
         fi
@@ -107,13 +151,13 @@ for file in "$@"; do
         # init() ruins testability and creates hidden global state.
         # Exception: //go:build constraint files and generated code.
         if [[ "$code_only" =~ ^func[[:space:]]+init\(\)[[:space:]]*\{ ]]; then
-            report "$file" "$line_no" "no-init-func" "init() ruins testability — use explicit constructor"
+            report "$file" "$line_no" "no-init-func" "init() ruins testability - use explicit constructor"
         fi
 
         # ── Rule: no `time.Sleep` in non-test code ──────────────────────
         if [[ "$code_only" =~ time\.Sleep\( ]]; then
             if [ "$in_test" -eq 0 ]; then
-                report "$file" "$line_no" "time-sleep" "time.Sleep in production code — use ticker/timer with ctx"
+                report "$file" "$line_no" "time-sleep" "time.Sleep in production code - use ticker/timer with ctx"
             fi
         fi
 
@@ -122,7 +166,7 @@ for file in "$@"; do
             if [ "$in_test" -eq 0 ]; then
                 pkg_line=$(head -n 5 "$file" 2>/dev/null | grep -m1 "^package ")
                 if [[ "$pkg_line" != "package main" ]]; then
-                    report "$file" "$line_no" "ctx-background-in-lib" "context.Background() outside main — propagate ctx as parameter"
+                    report "$file" "$line_no" "ctx-background-in-lib" "context.Background() outside main - propagate ctx as parameter"
                 fi
             fi
         fi
@@ -138,7 +182,7 @@ for file in "$@"; do
             if [ "$in_test" -eq 0 ]; then
                 pkg_line=$(head -n 5 "$file" 2>/dev/null | grep -m1 "^package ")
                 if [[ "$pkg_line" != "package main" ]]; then
-                    report "$file" "$line_no" "fmt-print-in-lib" "fmt.Print* in library — use slog for structured logs"
+                report "$file" "$line_no" "fmt-print-in-lib" "fmt.Print* in library - use slog for structured logs"
                 fi
             fi
         fi
@@ -151,7 +195,7 @@ for file in "$@"; do
         fi
 
         # ── Rule: no TODO / FIXME without an issue link or owner ─────────
-        # Check the full line — TODOs live in comments, which $code_only has stripped.
+        # Check the full line - TODOs live in comments, which $code_only has stripped.
         if echo "$line" | grep -qE '(TODO|FIXME|XXX)([[:space:]]|:)'; then
             if ! echo "$line" | grep -qE '(TODO|FIXME|XXX).*[(@[]'; then
                 report "$file" "$line_no" "todo-no-owner" "TODO/FIXME requires (#issue) or @owner attribution"
