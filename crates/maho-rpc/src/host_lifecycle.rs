@@ -122,9 +122,7 @@ pub async fn wait_for_idle_exit(
 ) -> Result<(), tokio::sync::watch::error::RecvError> {
     let mut decider = IdleExitDecider::new(idle_exit_ms);
     let started = tokio::time::Instant::now();
-    let period = std::time::Duration::from_secs_f64((idle_exit_ms / 4.).clamp(20., 1000.) / 1000.);
-    let mut ticker = tokio::time::interval(period);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticker = idle_ticker(idle_exit_ms);
     loop {
         let state = *activity.borrow_and_update();
         if decider.update(
@@ -141,31 +139,57 @@ pub async fn wait_for_idle_exit(
         }
     }
 }
-async fn wait_for_policy_idle_exit(
-    policy: &HostLifecyclePolicy,
-    activity: tokio::sync::watch::Receiver<HostActivity>,
-) -> Result<(), tokio::sync::watch::error::RecvError> {
-    wait_for_idle_exit(policy.effective_idle_exit_ms(), activity).await
+/// How often an idle window is looked at.
+fn idle_ticker(idle_exit_ms: f64) -> tokio::time::Interval {
+    let period = std::time::Duration::from_secs_f64((idle_exit_ms / 4.).clamp(20., 1000.) / 1000.);
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
 }
 
-/// The idle exit, held while a client has not sent its first line: it may be about to open a session.
+/// The idle exit, held while a client has not sent its first line: it may be about to open a session. The window
+/// keeps running meanwhile, so work that starts during that wait holds the host, and a client that attached or left
+/// unclassified starts the window over (senpi `startSupervisorTicker`, `SupervisorActivity.attached`).
 async fn wait_for_unattended_exit(
     policy: &HostLifecyclePolicy,
-    activity: tokio::sync::watch::Receiver<HostActivity>,
+    mut activity: tokio::sync::watch::Receiver<HostActivity>,
     mut clients: tokio::sync::watch::Receiver<crate::host_client_occupancy::ClientCounts>,
 ) {
+    let idle_exit_ms = policy.effective_idle_exit_ms();
+    let mut decider = IdleExitDecider::new(idle_exit_ms);
+    let started = tokio::time::Instant::now();
+    let mut ticker = idle_ticker(idle_exit_ms);
+    let mut arrivals = 0;
     loop {
-        if wait_for_policy_idle_exit(policy, activity.clone())
-            .await
-            .is_err()
+        let counts = *clients.borrow_and_update();
+        if counts.arrivals != arrivals {
+            arrivals = counts.arrivals;
+            decider.restart();
+        }
+        let state = *activity.borrow_and_update();
+        // The publisher may not have copied an attachment into `activity` yet.
+        let connections = state.connections.max(counts.attached as u64);
+        let now = started.elapsed().as_secs_f64() * 1000.;
+        if decider.update(connections, state.active_turns, now) == IdleExitDecision::Exit
+            && counts.unclassified == 0
         {
             return;
         }
-        match clients.wait_for(|counts| counts.unclassified == 0).await {
-            Ok(counts) if counts.attached > 0 => {}
-            _ => return,
+        tokio::select! {
+            ()=async{ticker.tick().await;}=>{},
+            changed=activity.changed()=>{if changed.is_err(){return;}},
+            changed=clients.changed()=>{if changed.is_err(){return;}},
         }
     }
+}
+
+/// Whether the clients just published reset the owner grace (senpi `onActivity` / `onAdmit`). An attached client does,
+/// as does one that attached or left unclassified since `arrivals` was last seen, even when it is already gone. One
+/// still unclassified does not: it may be an observing read, and the owner tick counts it for as long as it stays.
+fn client_activity(counts: crate::host_client_occupancy::ClientCounts, arrivals: &mut u64) -> bool {
+    let arrived = counts.arrivals != *arrivals;
+    *arrivals = counts.arrivals;
+    counts.attached > 0 || arrived
 }
 #[cfg(unix)]
 pub async fn proxy_connection(
@@ -932,10 +956,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 return;
             }
             let counts = *client_counts.borrow_and_update();
-            // senpi `refresh` -> `onActivity`: a client that attached, or left unclassified, resets the owner grace
-            // even when it is gone before the next tick; one that only observes does not.
-            if counts.attached + counts.unclassified > 0 || counts.arrivals != arrivals {
-                arrivals = counts.arrivals;
+            if client_activity(counts, &mut arrivals) {
                 publisher_held();
             }
             let connections = counts.attached as u64;
@@ -2180,7 +2201,8 @@ mod tests {
                 connections: 1,
                 active_turns: 0,
             });
-            let mut idle = std::pin::pin!(wait_for_policy_idle_exit(&policy, activity));
+            let (_clients, counts) = crate::host_client_occupancy::PublicClients::new(None);
+            let mut idle = std::pin::pin!(wait_for_unattended_exit(&policy, activity, counts));
             assert!(futures::poll!(&mut idle).is_pending());
             publisher.send_replace(HostActivity::default());
             assert!(futures::poll!(&mut idle).is_pending());
@@ -2211,6 +2233,72 @@ mod tests {
             "a client that only observes is still connected"
         );
         drop(client);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_starts_while_a_client_is_unclassified_holds_the_host() {
+        use tokio::io::AsyncReadExt as _;
+        let policy = HostLifecyclePolicy {
+            cold_start: "transient".into(),
+            idle_exit_ms: 100.,
+        };
+        let (publisher, activity) = tokio::sync::watch::channel(HostActivity::default());
+        let (clients, counts) = crate::host_client_occupancy::PublicClients::new(None);
+        let seat = clients.admit();
+        let mut idle = std::pin::pin!(wait_for_unattended_exit(&policy, activity, counts));
+        let window = std::time::Duration::from_secs(2);
+        assert!(tokio::time::timeout(window, &mut idle).await.is_err());
+        publisher.send_replace(HostActivity {
+            connections: 0,
+            active_turns: 1,
+        });
+        let mut client = seat.observe(&b"{\"type\":\"list_sessions\",\"observe\":true}\n"[..]);
+        client.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(
+            tokio::time::timeout(window, &mut idle).await.is_err(),
+            "a turn is running"
+        );
+        publisher.send_replace(HostActivity::default());
+        assert!(tokio::time::timeout(window, idle).await.is_ok());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_leaves_unclassified_starts_the_idle_window_over() {
+        let policy = HostLifecyclePolicy {
+            cold_start: "transient".into(),
+            idle_exit_ms: 100.,
+        };
+        let (_publisher, activity) = tokio::sync::watch::channel(HostActivity::default());
+        let (clients, counts) = crate::host_client_occupancy::PublicClients::new(None);
+        let seat = clients.admit();
+        let mut idle = std::pin::pin!(wait_for_unattended_exit(&policy, activity, counts));
+        let window = std::time::Duration::from_secs(2);
+        assert!(tokio::time::timeout(window, &mut idle).await.is_err());
+        let left = tokio::time::Instant::now();
+        drop(seat);
+        assert!(tokio::time::timeout(window, idle).await.is_ok());
+        assert!(left.elapsed() >= std::time::Duration::from_millis(100));
+    }
+    #[tokio::test]
+    async fn an_observing_client_never_resets_the_owner_grace() {
+        use tokio::io::AsyncReadExt as _;
+        let (clients, counts) = crate::host_client_occupancy::PublicClients::new(None);
+        let mut arrivals = 0;
+        let mut resets = || client_activity(*counts.borrow(), &mut arrivals);
+        let seat = clients.admit();
+        assert!(!resets(), "not yet classified");
+        let mut observer = seat.observe(&b"{\"type\":\"list_sessions\",\"observe\":true}\n"[..]);
+        observer.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(!resets(), "only observes");
+        drop(observer);
+        assert!(!resets(), "an observer left");
+        let mut opener = clients
+            .admit()
+            .observe(&b"{\"type\":\"open_session\"}\n"[..]);
+        opener.read_to_end(&mut Vec::new()).await.unwrap();
+        drop(opener);
+        assert!(resets(), "attached and gone before anyone looked");
+        assert!(!resets());
+        drop(clients.admit());
+        assert!(resets(), "left before its first line");
     }
     #[test]
     fn policy_precedence_and_invalid_fallback() {
