@@ -8,7 +8,7 @@ fn doc(path: &str, description: &str, body: &str) -> RecallDocument {
     RecallDocument {
         path: path.to_string(),
         description: description.to_string(),
-        body: body.to_string(),
+        body: body.into(),
     }
 }
 

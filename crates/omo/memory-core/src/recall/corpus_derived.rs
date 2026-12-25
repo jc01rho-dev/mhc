@@ -10,7 +10,8 @@ use super::provider::{RecallCorpus, RecallDocument};
 
 #[derive(Default)]
 pub(crate) struct CorpusDerived {
-    pub(crate) haystacks: OnceLock<Vec<String>>,
+    /// One per document; `None` for a note whose text is on disk, which is never memoized.
+    pub(crate) haystacks: OnceLock<Vec<Option<String>>>,
     /// Rebuilt when the dictionary generation moved past the cached index.
     pub(crate) bm25: Mutex<Option<Arc<RecallBm25Index>>>,
     /// Told after a build of this corpus' index tokenized at least one document.
@@ -77,7 +78,7 @@ mod tests {
         let document = |path: &str, body: &str| RecallDocument {
             path: path.to_string(),
             description: format!("about {path}"),
-            body: body.to_string(),
+            body: body.into(),
         };
         Arc::new(RecallCorpus {
             revision: Some("rev".to_string()),

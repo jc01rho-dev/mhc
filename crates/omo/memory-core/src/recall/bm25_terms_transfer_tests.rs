@@ -6,7 +6,7 @@ fn doc(body: &str) -> RecallDocument {
     RecallDocument {
         path: "n.md".to_string(),
         description: "transfer-unit".to_string(),
-        body: body.to_string(),
+        body: body.into(),
     }
 }
 
