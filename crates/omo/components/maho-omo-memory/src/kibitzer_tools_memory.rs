@@ -224,7 +224,11 @@ fn read(
         );
     };
     ok_text(bounded_text(
-        &format!("description: {}\n\n{}", document.description, document.body),
+        &format!(
+            "description: {}\n\n{}",
+            document.description,
+            document.body.read()
+        ),
         caps.memory_read_chars,
     ))
 }

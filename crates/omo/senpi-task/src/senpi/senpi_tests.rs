@@ -70,7 +70,7 @@ mod api_tripwire {
 
         let result = resolve_agent("explore", &agents, None, &options);
 
-        assert_eq!(BUILTIN_AGENT_DEFAULTS.len(), 4);
+        assert_eq!(BUILTIN_AGENT_DEFAULTS.len(), 3);
         assert!(
             matches!(result, AgentResolutionResult::Resolved(_)),
             "{result:?}"

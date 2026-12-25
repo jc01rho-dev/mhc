@@ -2,10 +2,15 @@
 
 use serde_json::{Map, Value};
 
-/// The retired category names and their replacement: the 2026-09 split of `deep` into `deep-low`
-/// and `deep-high` was folded back into one `deep` lane (#16620).
-pub const LEGACY_CATEGORIES: [&str; 2] = ["deep-low", "deep-high"];
-pub const CATEGORY_REPLACEMENT: &str = "deep";
+/// The retired category names, each with the category that replaced it.
+pub const LEGACY_CATEGORIES: [(&str, &str); 6] = [
+    ("artistry", "visual-engineering"),
+    ("deep-low", "deep"),
+    ("deep-high", "deep"),
+    ("git", "quick"),
+    ("ultrabrain", "deep"),
+    ("writing", "unspecified-low"),
+];
 /// The legacy harness block spelling and its replacement.
 pub const LEGACY_HARNESS: &str = "[senpi]";
 pub const NATIVE_HARNESS: &str = "[native]";
@@ -15,6 +20,8 @@ pub const NATIVE_HARNESS: &str = "[native]";
 pub struct Rename {
     /// Dotted path of the legacy key or field.
     pub path: String,
+    /// The name that replaces the legacy one.
+    pub to: String,
     /// `true` when renamed, `false` when dropped because the new name already existed.
     pub renamed: bool,
 }
@@ -25,6 +32,13 @@ fn join(prefix: &str, key: &str) -> String {
     } else {
         format!("{prefix}.{key}")
     }
+}
+
+fn category_replacement(name: &str) -> Option<&'static str> {
+    LEGACY_CATEGORIES
+        .iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map(|(_, replacement)| *replacement)
 }
 
 /// Renames the legacy categories everywhere in `value` (as `categories` keys at any depth and as
@@ -40,27 +54,21 @@ fn walk_categories(value: &mut Value, path: &str, out: &mut Vec<Rename>) {
     match value {
         Value::Object(map) => {
             if let Some(Value::Object(categories)) = map.get_mut("categories") {
-                let legacy: Vec<String> = categories
+                let legacy: Vec<(String, &str)> = categories
                     .keys()
-                    .filter(|key| LEGACY_CATEGORIES.contains(&key.as_str()))
-                    .cloned()
+                    .filter_map(|key| category_replacement(key).map(|to| (key.clone(), to)))
                     .collect();
-                for from in legacy {
-                    rename_key(
-                        categories,
-                        &from,
-                        CATEGORY_REPLACEMENT,
-                        &join(path, "categories"),
-                        out,
-                    );
+                for (from, to) in legacy {
+                    rename_key(categories, &from, to, &join(path, "categories"), out);
                 }
             }
             if let Some(Value::String(name)) = map.get_mut("category")
-                && LEGACY_CATEGORIES.contains(&name.as_str())
+                && let Some(to) = category_replacement(name)
             {
-                *name = CATEGORY_REPLACEMENT.into();
+                *name = to.into();
                 out.push(Rename {
                     path: join(path, "category"),
+                    to: to.into(),
                     renamed: true,
                 });
             }
@@ -101,6 +109,7 @@ pub fn rename_key(
     }
     out.push(Rename {
         path: join(path, from),
+        to: to.into(),
         renamed,
     });
 }

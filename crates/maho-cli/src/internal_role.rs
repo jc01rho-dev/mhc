@@ -48,7 +48,7 @@ pub fn decide_internal_role(
 /// Windows (`run_launch_shim_role` exits 70 elsewhere before it would call this), where the tool child hands the shim
 /// a pipe as CRT descriptor 3.
 ///
-/// maho-cli inherits `unsafe_code = "forbid"`, so the one CRT write lives in `maho-tool-child` (which allows `unsafe`
+/// maho-cli denies `unsafe_code` here, so the one CRT write lives in `maho-tool-child` (which allows `unsafe`
 /// for its Win32 calls): `launch_shim_role::write_pid_fd`.
 #[cfg(windows)]
 fn write_pid_fd(line: &str) -> std::io::Result<()> {

@@ -1111,6 +1111,8 @@ pub struct InteractiveMode {
     built_in_header: Option<HeaderSlot>,
     /// The built-in header when it is an `ExpandableText` (senpi's `isExpandable` probe).
     built_in_expandable: Option<Rc<RefCell<ExpandableText>>>,
+    /// senpi `setStartupTipVisible`: toggles the mounted startup tip and its leading blank line.
+    startup_tip_visible: Option<crate::tips::tip_line::TipVisibility>,
     /// senpi `customHeader`: the extension `setHeader` override.
     custom_header: Option<HeaderSlot>,
     /// senpi `options.migratedProviders` / `options.modelFallbackMessage`, consumed by `show_startup_warnings`.
@@ -1414,9 +1416,22 @@ pub struct InteractiveMode {
     always_mouse_lease: Option<u64>,
     /// senpi `InteractiveThemeController.terminalTheme`.
     terminal_theme: crate::theme::TerminalTheme,
+    /// senpi `terminalColors`: the last reported terminal colors, kept across timed-out queries.
+    terminal_colors: Option<maho_tui::terminal_colors::TerminalColors>,
+    /// senpi `terminalColorScheme`: the last reported terminal light/dark scheme.
+    terminal_color_scheme: Option<maho_tui::terminal_colors::TerminalColorScheme>,
+    terminal_color_queries: Vec<TerminalColorsQuery>,
+    terminal_colors_late: Rc<RefCell<Vec<maho_tui::terminal_colors::TerminalColors>>>,
+    color_scheme_notifications: bool,
+    /// senpi `activeThemeName === "<in-memory>"`: appearance updates leave an extension theme alone.
+    active_theme_is_instance: bool,
     terminal_color_scheme_reports: Rc<RefCell<Vec<maho_tui::terminal_colors::TerminalColorScheme>>>,
     terminal_color_scheme_listener: Option<u64>,
     theme_detection: Option<ThemeDetection>,
+    /// The DSR 996 ticket of the latest auto-theme detection, until its answer (or timeout) is seen.
+    detection_scheme_query: Option<
+        maho_tui::tui::TerminalQueryTicket<Option<maho_tui::terminal_colors::TerminalColorScheme>>,
+    >,
     /// A requested `applyFromSettings` (the theme setting to resolve) not yet started.
     pending_theme_setting: Option<Option<String>>,
     /// `set_theme_setting` already applied the pending setting by name.
@@ -1465,6 +1480,9 @@ impl<T: Component> Component for SharedDialog<T> {
     fn wants_key_release(&self) -> bool {
         self.0.borrow().wants_key_release()
     }
+    fn captures_viewport_input(&self) -> bool {
+        self.0.borrow().captures_viewport_input()
+    }
     fn is_animating(&self) -> bool {
         self.0.borrow().is_animating()
     }
@@ -1492,6 +1510,13 @@ struct ThemeDetection {
     background: maho_tui::tui::TerminalQueryTicket<maho_tui::terminal_colors::TerminalColors>,
 }
 
+/// One in-flight terminal-colors query. `redraw` stays true only for the first appearance answer,
+/// which forces a full redraw even when the reported colors did not change.
+struct TerminalColorsQuery {
+    ticket: maho_tui::tui::TerminalQueryTicket<maho_tui::terminal_colors::TerminalColors>,
+    redraw: bool,
+}
+
 /// senpi's detection timeout for both terminal theme queries.
 const THEME_DETECTION_TIMEOUT_MS: u64 = 100;
 const DEFAULT_RETRY_STATUS_REFRESH_INTERVAL_MS: u64 = 80;
@@ -1505,6 +1530,28 @@ fn terminal_theme_for_scheme(
     match scheme {
         maho_tui::terminal_colors::TerminalColorScheme::Dark => crate::theme::TerminalTheme::Dark,
         maho_tui::terminal_colors::TerminalColorScheme::Light => crate::theme::TerminalTheme::Light,
+    }
+}
+
+/// Merge a terminal-colors reply over the previous report: absent fields keep the previous value.
+fn merge_terminal_colors(
+    previous: Option<&maho_tui::terminal_colors::TerminalColors>,
+    reported: maho_tui::terminal_colors::TerminalColors,
+) -> maho_tui::terminal_colors::TerminalColors {
+    maho_tui::terminal_colors::TerminalColors {
+        foreground: reported
+            .foreground
+            .or_else(|| previous.and_then(|previous| previous.foreground)),
+        background: reported
+            .background
+            .or_else(|| previous.and_then(|previous| previous.background)),
+        palette: if reported.palette.is_empty() {
+            previous
+                .map(|previous| previous.palette.clone())
+                .unwrap_or_default()
+        } else {
+            reported.palette
+        },
     }
 }
 const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
@@ -1865,8 +1912,8 @@ impl InteractiveMode {
     }
 
     /// senpi `InteractiveThemeController.rebindTui` after a renderer swap: listen to the new
-    /// renderer and carry the auto-sync notification state over. A detection whose queries were
-    /// issued on the old renderer is started again on the new one.
+    /// renderer and carry the auto-sync notification state over. A detection or color query issued
+    /// on the old renderer is started again on the new one.
     pub fn rebind_terminal_theme(
         &mut self,
         ui: &mut crate::tui_renderer::InteractiveTui,
@@ -1876,10 +1923,25 @@ impl InteractiveMode {
         self.terminal_color_scheme_listener = Some(ui.base_mut().on_terminal_color_scheme_change(
             Box::new(move |scheme| reports.borrow_mut().push(scheme)),
         ));
+        // The new renderer starts with notifications off, so write through to it:
+        // `set_color_scheme_notifications` skips a value the mode already holds.
         ui.base_mut()
-            .set_terminal_color_scheme_notifications(self.theme_auto_sync.is_some(), terminal);
+            .set_terminal_color_scheme_notifications(self.color_scheme_notifications, terminal);
         if self.theme_detection.take().is_some() {
             self.pending_theme_setting = Some(self.current_theme_setting.clone());
+        }
+        self.detection_scheme_query = None;
+        // Unanswered tickets of the old renderer never settle: ask the new one instead, keeping a
+        // full repaint that is still owed.
+        let (settled, unanswered): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.terminal_color_queries)
+                .into_iter()
+                .partition(|query| query.ticket.result().is_some());
+        self.terminal_color_queries = settled;
+        if !unanswered.is_empty() {
+            let now_ms = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let redraw = unanswered.iter().any(|query| query.redraw);
+            self.query_appearance_colors(ui, terminal, now_ms, redraw);
         }
     }
 
@@ -1945,6 +2007,180 @@ impl InteractiveMode {
         };
         if let Ok(theme) = self.load_theme(&name) {
             self.install_theme(theme);
+        }
+    }
+
+    /// Toggle terminal color-scheme notifications (`CSI ? 2031 h/l`) without repeating the same
+    /// write each frame.
+    fn set_color_scheme_notifications(
+        &mut self,
+        ui: &mut crate::tui_renderer::InteractiveTui,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+        enabled: bool,
+    ) {
+        if self.color_scheme_notifications == enabled {
+            return;
+        }
+        self.color_scheme_notifications = enabled;
+        ui.base_mut()
+            .set_terminal_color_scheme_notifications(enabled, terminal);
+    }
+
+    /// senpi `redrawAll`: invalidate every component and force a repaint from a cleared screen.
+    fn redraw_all(&mut self, ui: &mut crate::tui_renderer::InteractiveTui, now_ms: u64) {
+        self.mark_frame_dirty();
+        self.editor_host.invalidate();
+        self.editor_host.request_full_redraw();
+        ui.base_mut().invalidate();
+        ui.base_mut().request_render(true, now_ms);
+    }
+
+    /// Theme commits come from UI requests without a renderer handle; ask the host loop to rebuild
+    /// and repaint from a cleared screen on its next frame.
+    fn request_theme_full_redraw(&mut self) {
+        self.mark_frame_dirty();
+        self.editor_host.invalidate();
+        self.editor_host.request_full_redraw();
+    }
+
+    /// senpi `getTerminalTheme` from the known terminal colors and scheme report.
+    fn detected_terminal_theme(&self) -> crate::theme::TerminalTheme {
+        let background = self
+            .terminal_colors
+            .as_ref()
+            .and_then(|colors| colors.background)
+            .map(|rgb| [rgb.r, rgb.g, rgb.b]);
+        let colorfgbg = std::env::var("COLORFGBG").ok();
+        crate::theme::detection::detect_terminal_theme_for_auto(
+            self.terminal_color_scheme.map(terminal_theme_for_scheme),
+            background,
+            colorfgbg.as_deref(),
+        )
+    }
+
+    /// senpi `reapplyForTerminal`: re-resolve the selected theme for the detected terminal
+    /// theme (an auto pair switches variants, and the system theme regenerates from the palette).
+    fn reapply_for_terminal(&mut self) {
+        if self.active_theme_is_instance {
+            return;
+        }
+        let selection = self.theme_selection();
+        let desired =
+            crate::theme::resolve_theme_setting(Some(selection.as_str()), self.terminal_theme)
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::theme::system_theme::SYSTEM_THEME_NAME.to_owned());
+        if desired == crate::theme::system_theme::SYSTEM_THEME_NAME || desired != self.theme.name {
+            self.apply_theme_name(&desired, false);
+        }
+    }
+
+    /// senpi `applyTerminalColors`: merge reported colors over the last report, refresh the
+    /// system theme, and force a repaint when the appearance changed or colors changed after the
+    /// first report.
+    fn apply_terminal_colors(
+        &mut self,
+        ui: &mut crate::tui_renderer::InteractiveTui,
+        reported: maho_tui::terminal_colors::TerminalColors,
+        appearance_changed: bool,
+        now_ms: u64,
+    ) {
+        let previous = self.terminal_colors.clone();
+        let next = merge_terminal_colors(previous.as_ref(), reported);
+        if previous.as_ref().is_some_and(|previous| previous == &next) {
+            if appearance_changed {
+                self.redraw_all(ui, now_ms);
+            }
+            return;
+        }
+        let had_previous = previous.is_some();
+        self.terminal_colors = Some(next.clone());
+        crate::theme::registry::set_terminal_colors(&next);
+        if next.background.is_some() {
+            self.terminal_theme = self.detected_terminal_theme();
+            let _ = crate::theme::terminal_theme_cache::write_terminal_theme_hint(
+                self.terminal_theme,
+                std::path::Path::new(&self.session.agent_dir()),
+            );
+        }
+        self.reapply_for_terminal();
+        ui.base_mut().invalidate();
+        let force = had_previous || appearance_changed;
+        if force {
+            self.mark_frame_dirty();
+            self.editor_host.invalidate();
+            self.editor_host.request_full_redraw();
+        }
+        ui.base_mut().request_render(force, now_ms);
+    }
+
+    /// Start an OSC 10/11/4 query whose answer may arrive after the detection timeout; a late
+    /// answer is applied when it lands instead of being dropped.
+    fn query_appearance_colors(
+        &mut self,
+        ui: &mut crate::tui_renderer::InteractiveTui,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+        now_ms: u64,
+        redraw: bool,
+    ) {
+        let late = self.terminal_colors_late.clone();
+        let ticket = ui.base_mut().query_terminal_colors_with_late_reply(
+            terminal,
+            THEME_DETECTION_TIMEOUT_MS,
+            now_ms,
+            Some(Box::new(move |colors| late.borrow_mut().push(colors))),
+        );
+        self.terminal_color_queries
+            .push(TerminalColorsQuery { ticket, redraw });
+    }
+
+    /// senpi `setTerminalColorScheme`: remember a live light/dark report, then query colors with
+    /// an appearance-changed repaint queued behind it. Unlike senpi the report is remembered for a
+    /// fixed theme too, so a later switch to a theme pair does not start from a stale appearance;
+    /// only a theme that follows the terminal is re-resolved here.
+    fn apply_terminal_color_scheme_change(
+        &mut self,
+        ui: &mut crate::tui_renderer::InteractiveTui,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+        scheme: maho_tui::terminal_colors::TerminalColorScheme,
+        now_ms: u64,
+    ) {
+        let previous = self.terminal_theme;
+        self.terminal_color_scheme = Some(scheme);
+        self.terminal_theme = self.detected_terminal_theme();
+        let _ = crate::theme::terminal_theme_cache::write_terminal_theme_hint(
+            self.terminal_theme,
+            std::path::Path::new(&self.session.agent_dir()),
+        );
+        if self.terminal_theme != previous
+            && (self.theme_auto_sync.is_some()
+                || self.theme.name == crate::theme::system_theme::SYSTEM_THEME_NAME)
+        {
+            self.reapply_for_terminal();
+        }
+        self.query_appearance_colors(ui, terminal, now_ms, true);
+    }
+
+    /// Apply settled and late appearance-driven terminal-color answers.
+    fn poll_appearance_colors(
+        &mut self,
+        ui: &mut crate::tui_renderer::InteractiveTui,
+        now_ms: u64,
+    ) {
+        let queries = std::mem::take(&mut self.terminal_color_queries);
+        let mut pending = Vec::new();
+        for mut query in queries {
+            if let Some(colors) = query.ticket.result() {
+                let redraw = query.redraw;
+                query.redraw = false;
+                self.apply_terminal_colors(ui, colors, redraw, now_ms);
+            } else {
+                pending.push(query);
+            }
+        }
+        self.terminal_color_queries = pending;
+        let late = std::mem::take(&mut *self.terminal_colors_late.borrow_mut());
+        for colors in late {
+            self.apply_terminal_colors(ui, colors, false, now_ms);
         }
     }
 
@@ -2035,8 +2271,7 @@ impl InteractiveMode {
             let auto = crate::theme::parse_auto_theme_setting(setting.as_deref())
                 .map(|(light, dark)| (light.to_owned(), dark.to_owned()));
             self.theme_auto_sync = auto.clone();
-            ui.base_mut()
-                .set_terminal_color_scheme_notifications(auto.is_some(), terminal);
+            self.set_color_scheme_notifications(ui, terminal, true);
             // senpi `applyFromSettings`: apply the remembered terminal theme (cache hint, else
             // COLORFGBG) at once, then refine it when the terminal answers.
             let immediate = match &auto {
@@ -2078,6 +2313,9 @@ impl InteractiveMode {
                     THEME_DETECTION_TIMEOUT_MS,
                     now_ms,
                 );
+                if color_scheme.is_some() {
+                    self.detection_scheme_query = color_scheme.clone();
+                }
                 self.theme_detection = Some(ThemeDetection {
                     auto,
                     color_scheme,
@@ -2096,12 +2334,43 @@ impl InteractiveMode {
         if let Some((scheme, colors)) = settled
             && let Some(detection) = self.theme_detection.take()
         {
-            crate::theme::registry::set_terminal_colors(&colors);
-            self.finish_terminal_theme_detection(detection, scheme, colors.background);
+            let previous = self.terminal_colors.clone();
+            let next = merge_terminal_colors(previous.as_ref(), colors);
+            let changed = previous.as_ref() != Some(&next);
+            self.terminal_colors = Some(next.clone());
+            crate::theme::registry::set_terminal_colors(&next);
+            if let Some(scheme) = scheme {
+                self.terminal_color_scheme = Some(scheme);
+            }
+            self.finish_terminal_theme_detection(detection, scheme, next.background);
+            if changed {
+                ui.base_mut().invalidate();
+                let force = previous.is_some();
+                if force {
+                    self.mark_frame_dirty();
+                    self.editor_host.invalidate();
+                    self.editor_host.request_full_redraw();
+                }
+                ui.base_mut().request_render(force, now_ms);
+            }
         }
-        let reports = std::mem::take(&mut *self.terminal_color_scheme_reports.borrow_mut());
+        self.poll_appearance_colors(ui, now_ms);
+        let mut reports = std::mem::take(&mut *self.terminal_color_scheme_reports.borrow_mut());
+        // The report that answers the detection's own DSR 996 also reaches the change listener. It
+        // is not an appearance change, so it starts no second color query and no repaint. After a
+        // timeout (`None`) every report is a live switch.
+        if let Some(reply) = self
+            .detection_scheme_query
+            .as_ref()
+            .and_then(maho_tui::tui::TerminalQueryTicket::result)
+        {
+            self.detection_scheme_query = None;
+            if reply.is_some() && !reports.is_empty() {
+                self.terminal_color_scheme = Some(reports.remove(0));
+            }
+        }
         for scheme in reports {
-            self.apply_terminal_theme(terminal_theme_for_scheme(scheme));
+            self.apply_terminal_color_scheme_change(ui, terminal, scheme, now_ms);
         }
         self.poll_theme_watcher(ui, now_ms);
     }
@@ -2202,22 +2471,6 @@ impl InteractiveMode {
         }
     }
 
-    /// senpi `applyTerminalTheme`: follow a live color-scheme report while the setting is auto.
-    fn apply_terminal_theme(&mut self, terminal_theme: crate::theme::TerminalTheme) {
-        let Some((light, dark)) = &self.theme_auto_sync else {
-            return;
-        };
-        let name = if terminal_theme == crate::theme::TerminalTheme::Light {
-            light.clone()
-        } else {
-            dark.clone()
-        };
-        self.terminal_theme = terminal_theme;
-        if name != self.theme.name {
-            self.apply_theme_name(&name, false);
-        }
-    }
-
     fn load_theme(&self, name: &str) -> Result<Theme, crate::theme::theme_json::ThemeError> {
         self.extension_ui
             .theme_registry(
@@ -2282,6 +2535,7 @@ impl InteractiveMode {
         match self.load_theme(name) {
             Ok(theme) => {
                 self.install_theme(theme);
+                self.active_theme_is_instance = false;
                 self.theme_registry_bound = true;
                 self.bind_theme_registry(name);
                 true
@@ -2290,6 +2544,7 @@ impl InteractiveMode {
                 // senpi `setTheme` catch: an unloadable theme falls back to the system theme.
                 if let Ok(theme) = self.load_theme(crate::theme::system_theme::SYSTEM_THEME_NAME) {
                     self.install_theme(theme);
+                    self.active_theme_is_instance = false;
                     self.theme_registry_bound = true;
                 }
                 if show_error {
@@ -2508,16 +2763,20 @@ impl InteractiveMode {
 
     /// senpi's `resolveTurnWorkingTip`: the turn's working tip, resolved once per turn.
     fn resolve_turn_working_tip(&mut self) -> Option<crate::tips::working_tip::WorkingTipLine> {
+        // Hiding tips mid-turn must neither expose a cached tip nor cache a disabled result.
+        let tips_enabled = self
+            .session
+            .with_settings_manager(|settings| settings.get_tips_enabled());
+        if !tips_enabled {
+            return None;
+        }
         if self.turn_working_tip.is_resolved() {
             return self.turn_working_tip.cached();
         }
         let now_ms = self.clock_ms();
-        let (tips_enabled, history) = self.session.with_settings_manager(|settings| {
-            (
-                settings.get_bool("tips").unwrap_or(true),
-                self.current_tips_history(settings),
-            )
-        });
+        let history = self
+            .session
+            .with_settings_manager(|settings| self.current_tips_history(settings));
         let shown = self.session_shown_tip_ids.clone();
         let keys = crate::components::keybinding_hints::key_text;
         // senpi `turnWorkingTip.resolve(compute, (tip) => this.recordShownTip(tip.tipId))`: the tip is
@@ -2580,7 +2839,7 @@ impl InteractiveMode {
     fn resolve_startup_tip(&self, now_ms: u64) -> Option<crate::tips::startup_tip::StartupTipLine> {
         let (tips_enabled, quiet, history) = self.session.with_settings_manager(|settings| {
             (
-                settings.get_bool("tips").unwrap_or(true),
+                settings.get_tips_enabled(),
                 settings.get_bool("quietStartup").unwrap_or(false),
                 self.current_tips_history(settings),
             )
@@ -2765,6 +3024,7 @@ impl InteractiveMode {
     /// senpi's header block: the chrome welcome card, the standard `ExpandableText` welcome content
     /// with its tip sibling, or the minimal quiet header.
     pub fn mount_startup_header_at(&mut self, now_ms: u64) {
+        self.startup_tip_visible = None;
         // The header names the command the user runs (`mhc`), not the engine brand.
         let app = maho_core::config::app_command();
         let version =
@@ -2884,7 +3144,7 @@ impl InteractiveMode {
             0,
         )));
         let header: HeaderSlot = expandable.clone();
-        crate::tips::startup_header::append_startup_header(
+        self.startup_tip_visible = crate::tips::startup_header::append_startup_header(
             &mut self.header_container,
             header.clone(),
             tip_line.as_deref(),
@@ -3429,9 +3689,16 @@ impl InteractiveMode {
             question_mouse_paused: true,
             question_mouse_lease: None,
             always_mouse_lease: None,
+            terminal_colors: None,
+            terminal_color_scheme: None,
+            terminal_color_queries: Vec::new(),
+            terminal_colors_late: Default::default(),
+            color_scheme_notifications: false,
+            active_theme_is_instance: false,
             terminal_color_scheme_reports: Default::default(),
             terminal_color_scheme_listener: None,
             theme_detection: None,
+            detection_scheme_query: None,
             pending_theme_setting: None,
             pending_theme_applied: false,
             theme_auto_sync: None,
@@ -3502,6 +3769,7 @@ impl InteractiveMode {
             header_container: Container::new(),
             built_in_header: None,
             built_in_expandable: None,
+            startup_tip_visible: None,
             custom_header: None,
             verbose: options.verbose,
             chrome: options.chrome,
@@ -5305,7 +5573,7 @@ impl InteractiveMode {
         self.session
             .with_session_manager(|manager| {
                 maho_core::cache_stats::collect_cache_misses_visiting(
-                    |visit| manager.visit_history_unmaterialized(visit),
+                    |visit| manager.visit_history_fields(Some(&["usage"]), visit),
                     &prices,
                 )
             })
@@ -5334,7 +5602,7 @@ impl InteractiveMode {
         let miss = self.session.with_session_manager(|manager| {
             maho_core::cache_stats::detect_cache_miss_visiting(
                 |visit| {
-                    manager.visit_history_unmaterialized(&mut |entry| {
+                    manager.visit_history_fields(Some(&["usage"]), &mut |entry| {
                         if !(entry["type"] == "message"
                             && entry["message"]["role"] == "assistant"
                             && entry["message"]["timestamp"] == value["timestamp"]
@@ -6242,6 +6510,9 @@ impl InteractiveMode {
         }
         if keys.matches(data, "app.suspend") {
             // senpi `handleCtrlZ`.
+            if self.shutdown_requested {
+                return;
+            }
             if cfg!(windows) {
                 self.show_status("Suspend to background is not supported on Windows".into());
             } else {
@@ -7649,7 +7920,7 @@ impl InteractiveMode {
             // message; we visit the history unmaterialized and stop counting at two.
             let message_count = self.session.with_session_manager(|manager| {
                 let mut count = 0_usize;
-                manager.visit_history_unmaterialized(&mut |entry| {
+                manager.visit_history_fields(Some(&[]), &mut |entry| {
                     if count < 2
                         && entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
                     {
@@ -10642,6 +10913,7 @@ impl InteractiveMode {
                 boolean!(collapse_changelog, "collapseChangelog");
                 boolean!(enable_install_telemetry, "enableInstallTelemetry");
                 config.show_hardware_cursor = settings.get_show_hardware_cursor();
+                config.tips_enabled = settings.get_tips_enabled();
                 config.quiet_startup = match settings.get_value("quietStartup") {
                     Some(serde_json::Value::Bool(true)) => {
                         crate::components::settings_selector::QuietStartup::All
@@ -10876,6 +11148,9 @@ impl InteractiveMode {
             persist!(on_double_escape_action_change, "doubleEscapeAction", String);
             persist!(on_tree_filter_mode_change, "treeFilterMode", String);
             persist!(on_show_hardware_cursor_change, "showHardwareCursor", bool);
+            persist_with!(on_tips_enabled_change, "tips", bool, |settings, value| {
+                settings.set_tips_enabled(value)
+            });
             persist!(on_editor_padding_x_change, "editorPaddingX", usize);
             persist!(on_output_pad_change, "outputPad", u8);
             persist!(
@@ -12728,7 +13003,16 @@ impl InteractiveMode {
         message: &maho_ai::types::AssistantMessage,
     ) -> maho_ai::types::AssistantMessage {
         let mut rendered = message.clone();
-        if message.stop_reason != maho_ai::types::StopReason::Aborted {
+        // The session's own stop is not a failure: its own text stands (senpi#4172).
+        if message.stop_reason != maho_ai::types::StopReason::Aborted
+            || matches!(
+                message.abort_source,
+                Some(
+                    maho_ai::types::AbortSource::Compaction
+                        | maho_ai::types::AbortSource::StreamRule
+                )
+            )
+        {
             return rendered;
         }
         let retry_attempt = self.remote_state_snapshot().map_or_else(
@@ -14461,6 +14745,14 @@ impl InteractiveMode {
                 "theme" => {
                     let setting = value.as_str().expect("theme setting").to_owned();
                     self.set_theme_setting(setting);
+                    self.request_theme_full_redraw();
+                }
+                "tips" => {
+                    let enabled = value.as_bool().expect("tips setting");
+                    if let Some(show_tip) = &self.startup_tip_visible {
+                        show_tip(enabled);
+                    }
+                    self.mark_frame_dirty();
                 }
                 "outputPad" => {
                     for component in &self.assistant_cards {
@@ -14664,7 +14956,9 @@ impl InteractiveMode {
                 ) {
                     Ok(theme) => {
                         self.theme_auto_sync = None;
+                        self.active_theme_is_instance = true;
                         self.install_theme(theme);
+                        self.request_theme_full_redraw();
                     }
                     Err(error) => self.show_status(error.to_string()),
                 }
@@ -14695,6 +14989,8 @@ impl InteractiveMode {
                         }
                     }
                 }
+                // senpi `setThemeName` calls `redrawAll()` even when the load fell back.
+                self.request_theme_full_redraw();
             }
             UiRequest::EditorText(text) => self.editor.editor.set_text(&text),
             UiRequest::Paste(text) => self.editor.editor.insert_text_at_cursor(&text),
@@ -15819,9 +16115,12 @@ impl InteractiveMode {
                     {
                         // A card that never ran says so instead of repeating the raw provider error
                         // (senpi#5064): an error stop shows its classified notice once elsewhere.
-                        let unrun = crate::aborted_error_label::unrun_tool_call_text(
-                            &serde_json::to_value(assistant).unwrap_or(serde_json::Value::Null),
-                        );
+                        // The session's own stop leaves its tool calls unrun, not failed (senpi#4172).
+                        let rendered =
+                            serde_json::to_value(assistant).unwrap_or(serde_json::Value::Null);
+                        let unrun = crate::aborted_error_label::unrun_tool_call_text(&rendered);
+                        let own_stop =
+                            crate::aborted_error_label::unrun_after_own_stop(&rendered).is_some();
                         for component in self.pending_tools.values() {
                             component.borrow_mut().update_result(
                                 ToolExecutionResult {
@@ -15829,7 +16128,7 @@ impl InteractiveMode {
                                         unrun.clone(),
                                     )],
                                     details: None,
-                                    is_error: true,
+                                    is_error: !own_stop,
                                 },
                                 false,
                             );
@@ -16906,6 +17205,26 @@ impl Component for InteractiveMode {
     }
     fn has_input_handler(&self) -> bool {
         true
+    }
+    /// senpi asks the focused component. Here the mode owns focus, so this answers for the component
+    /// `handle_filtered_input_at` would hand the next key to, in the same order.
+    fn captures_viewport_input(&self) -> bool {
+        if self.reload_box.is_some()
+            || (self.async_question_widget.is_none() && self.question.is_some())
+            || self.share.is_some()
+        {
+            return false;
+        }
+        if let Some(dialog) = &self.ui_dialog {
+            return dialog.captures_viewport_input();
+        }
+        if self.login_dialog.is_some() || self.rename_input.is_some() {
+            return false;
+        }
+        match &self.custom_editor {
+            Some(editor) => editor.captures_viewport_input(),
+            None => self.editor.captures_viewport_input(),
+        }
     }
     fn focusable_get(&self) -> Option<bool> {
         Some(maho_tui::tui::Focusable::focused(&self.editor))

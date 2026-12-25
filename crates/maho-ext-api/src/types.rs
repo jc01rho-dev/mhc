@@ -1632,7 +1632,8 @@ pub trait SessionManager: ToolSessionManager {
     /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
     /// an entry's resident form before materializing it, so rejected entries are never copied. In
     /// that form a large string may be a resident token (the session resident store replaces a
-    /// string of 32 KiB and more with a content-hash token): `keep` must read only short
+    /// string of 32 KiB and more with a content-hash token), and so may be an object or array field of
+    /// an entry before the latest compaction: `keep` must read only short
     /// identifying fields (`type`, `customType`, `message.role`), or also accept every entry that
     /// holds a token when it inspects content.
     fn for_each_entry_where(
@@ -1737,6 +1738,21 @@ pub trait SessionManager: ToolSessionManager {
     ) -> Vec<SessionEntry> {
         let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
         tail.into_iter().filter(|entry| keep(&entry.data)).collect()
+    }
+    /// Visits the entries of `get_branch()` that `keep` accepts, newest first, until `visit` breaks.
+    /// Hosts materialize each entry only for its own visit, so a reader that takes a few texts from
+    /// each message never holds a copy of the branch. `keep` runs on every entry up to the break, on
+    /// its resident form, and follows the rules of `for_each_entry_where`.
+    fn for_each_branch_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()>,
+    ) {
+        for entry in self.get_branch().into_iter().rev() {
+            if keep(&entry.data) && visit(entry).is_break() {
+                return;
+            }
+        }
     }
     /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
     /// materialize only that entry instead of copying the whole branch.
@@ -2162,6 +2178,10 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn abort(&self, source: Option<AbortSource>);
+    /// A stream rule stops the running turn: a system abort whose message names the rule as its owner.
+    fn interrupt_for_stream_rule(&self, _rule: &str) {
+        self.abort(Some(AbortSource::System));
+    }
     fn has_pending_messages(&self) -> bool;
     /// Person input releases holds; extension-originated messages do not.
     fn has_queued_person_input(&self) -> bool {
@@ -2623,6 +2643,10 @@ pub trait ExtensionTuiHost {
     }
     fn full_redraws(&self) -> u64 {
         0
+    }
+    fn invalidate(&self) {}
+    fn request_full_redraw(&self) {
+        self.request_render();
     }
 }
 pub trait ReadonlyFooterDataProvider {
@@ -3187,6 +3211,12 @@ impl ExtensionContext {
     }
     pub fn abort(&self, source: Option<AbortSource>) -> Result<(), ExtensionFailure> {
         self.actions()?.abort(source);
+        Ok(())
+    }
+    /// Stops the running turn on behalf of the stream rule `rule`; continue it with
+    /// [`ExtensionApi::continue_interrupted_turn`].
+    pub fn interrupt_for_stream_rule(&self, rule: &str) -> Result<(), ExtensionFailure> {
+        self.actions()?.interrupt_for_stream_rule(rule);
         Ok(())
     }
     pub fn has_queued_person_input(&self) -> Result<bool, ExtensionFailure> {
@@ -5220,6 +5250,17 @@ pub trait ExtensionActions: Send + Sync {
         message: CustomMessage,
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure>;
+    /// Starts the turn that carries on the one a stream rule interrupted. It is that turn's own
+    /// continuation, not an outside update, so a hold the turn already ran under does not keep it.
+    fn continue_interrupted_turn(&self, message: CustomMessage) -> Result<(), ExtensionFailure> {
+        self.send_message(
+            message,
+            SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+    }
     fn send_user_message(
         &self,
         content: UserMessageContent,
@@ -8079,6 +8120,13 @@ impl ExtensionApi {
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
         self.runtime.actions()?.send_message(message, options)
+    }
+    /// See [`ExtensionActions::continue_interrupted_turn`].
+    pub fn continue_interrupted_turn(
+        &self,
+        message: CustomMessage,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime.actions()?.continue_interrupted_turn(message)
     }
     pub fn send_message_with_receipt(
         &self,

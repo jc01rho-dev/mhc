@@ -79,6 +79,65 @@ async fn registry_reuses_process_for_delta_and_resumes_on_prompt_drift() {
 }
 
 #[tokio::test]
+async fn successful_tool_turn_records_the_host_denial_row_as_its_boundary_issue_6700() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'assistant','uuid':'call-'+f['uuid'],'parent_tool_use_id':None,'message':{'content':[{'type':'tool_use'}]}}),flush=True)\n  print(json.dumps({'type':'user','uuid':'denial-'+f['uuid'],'parent_tool_use_id':None,'message':{'content':[{'type':'tool_result'}]}}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let context = json!({"messages":[{"role":"user","content":"first prompt"}]});
+    let options = json!({"cwd":directory.path()});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
+                verify_initialization: false,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    let entry = &registry.entries["session"];
+    let boundary = entry
+        .assistant_uuid_by_index
+        .get(&1)
+        .expect("boundary")
+        .clone();
+    assert!(boundary.starts_with("denial-"), "{boundary}");
+    assert_eq!(
+        registry
+            .bindings
+            .get("session")
+            .expect("binding")
+            .last_assistant_uuid,
+        Some(boundary)
+    );
+    registry.close_all().await.expect("reaped");
+}
+
+#[tokio::test]
 async fn persisted_binding_reattaches_only_with_verified_transcript() {
     use maho_ext_anthropic_subscription::{session_continuity::Snapshot, session_sync};
     for transcript in ["verified", "missing", "orphan"] {

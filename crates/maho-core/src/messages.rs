@@ -35,7 +35,7 @@ pub(crate) fn is_context_excluded_agent_message(message: &AgentMessage) -> bool 
     )
 }
 
-pub fn filter_context_excluded_messages(messages: Vec<Value>) -> Vec<Value> {
+pub fn filter_context_excluded_messages<M>(messages: Vec<M>) -> Vec<M> {
     messages
 }
 

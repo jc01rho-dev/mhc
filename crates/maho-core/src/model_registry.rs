@@ -109,6 +109,31 @@ impl ModelRegistry {
     pub fn get_provider_auth_status(&self, id: &str) -> AuthStatus {
         self.model_runtime.get_provider_auth_status(id)
     }
+
+    /// senpi `ModelRegistry.apiKeyReferenceRefusal`: inspect the store this registry already loaded.
+    pub async fn api_key_reference_refusal(
+        &self,
+        provider: &str,
+    ) -> Option<crate::api_key_reference_refusal::KeyReferenceProblem> {
+        let storage = self.auth_storage.clone();
+        let id = provider.to_owned();
+        let read_stored: crate::api_key_reference_refusal::ReadStoredForStatus = Arc::new(
+            move |read_file: crate::config_reference_file::ConfigReferenceFileReader| {
+                let storage = storage.clone();
+                let id = id.clone();
+                Box::pin(async move { storage.read_for_status(&id, &read_file).await })
+            },
+        );
+        self.model_runtime
+            .api_key_reference_refusal(
+                provider,
+                crate::api_key_reference_refusal::ApiKeyReferenceOptions {
+                    read_stored: Some(read_stored),
+                    file_wait_ms: None,
+                },
+            )
+            .await
+    }
     pub fn get_provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
         self.model_runtime.get_provider(id)
     }

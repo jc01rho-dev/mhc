@@ -3461,12 +3461,7 @@ async fn open_h2(
     let _ = tcp.set_nodelay(true);
 
     if tls {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
+        let config = crate::utils::http_client::tls_config(&[b"h2"]);
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let server_name = rustls_pki_types::ServerName::try_from(host.clone())
             .map_err(|error| error.to_string())?;

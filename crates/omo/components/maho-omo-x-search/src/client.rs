@@ -216,7 +216,7 @@ pub type XSearchFetch = Arc<
 pub fn default_fetch() -> XSearchFetch {
     Arc::new(|url, headers, body| {
         Box::pin(async move {
-            let client = reqwest::Client::new();
+            let client = maho_ai::utils::http_client::client();
             let mut req = client.post(&url);
             for (k, v) in headers {
                 req = req.header(k, v);

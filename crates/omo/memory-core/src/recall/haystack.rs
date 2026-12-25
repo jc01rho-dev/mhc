@@ -8,7 +8,11 @@ use super::provider::RecallDocument;
 ///
 /// The pin's `WeakMap` memo is a pure performance optimization, so the port recomputes instead.
 pub fn normalized_haystack(document: &RecallDocument) -> String {
-    normalize_text(&format!("{}\n{}", document.description, document.body))
+    normalize_text(&format!(
+        "{}\n{}",
+        document.description,
+        document.body.read()
+    ))
 }
 
 #[cfg(test)]

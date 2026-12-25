@@ -18,7 +18,18 @@ pub fn projected_reduction_tokens(
     unreduced: &[Message],
     overhead: u64,
 ) -> u64 {
-    let estimate = estimate_total_tokens(&json_messages(messages)).saturating_add(overhead);
+    let messages = estimate_total_tokens(&json_messages(messages));
+    projected_from_estimate(messages, state, unreduced, overhead)
+}
+
+/// [`projected_reduction_tokens`] of messages whose own estimate is already known.
+fn projected_from_estimate(
+    messages: u64,
+    state: &ContextReductionState,
+    unreduced: &[Message],
+    overhead: u64,
+) -> u64 {
+    let estimate = messages.saturating_add(overhead);
     if state
         .anchor_count
         .is_none_or(|count| count > unreduced.len())
@@ -138,12 +149,18 @@ pub fn reduce_context_with_frontier(
     } else {
         messages.to_vec()
     };
-    let projected = projected_reduction_tokens(&reduced, state, unreduced, overhead);
+    let unreduced_tokens = estimate_total_tokens(&json_messages(unreduced));
+    // Not engaged, and the messages are the baseline itself: one estimate serves both.
+    let projected = if !state.engaged && std::ptr::eq(messages, unreduced) {
+        projected_from_estimate(unreduced_tokens, state, unreduced, overhead)
+    } else {
+        projected_reduction_tokens(&reduced, state, unreduced, overhead)
+    };
     let pressure = ((ceiling as f64 * 0.95).max(0.0).floor()) as u64;
     let ceiling_pressure = projected >= pressure;
     let was_engaged = state.engaged;
     let should_reduce = should_apply_context_reduction(
-        Some(estimate_total_tokens(&json_messages(unreduced)).saturating_add(overhead) as f64),
+        Some(unreduced_tokens.saturating_add(overhead) as f64),
         window as f64,
         None,
         false,
@@ -222,6 +239,51 @@ pub fn reduce_context_with_frontier(
 mod tests {
     use super::*;
     use crate::context_reduction_state::{read_context_reduction_state, snapshot_reduction_state};
+    /// Passing the baseline itself takes one estimate for both views; the result must not depend on that.
+    #[test]
+    fn the_baseline_itself_reduces_like_an_equal_copy_of_it() {
+        let messages = (0..40)
+            .map(|turn| {
+                serde_json::from_value(serde_json::json!({
+                    "role": "user",
+                    "content": format!("{turn} {}", "word ".repeat(400)),
+                    "timestamp": turn,
+                }))
+                .expect("user message")
+            })
+            .collect::<Vec<Message>>();
+        let copy = messages.clone();
+        let mut engaged = Vec::new();
+        for (window, ceiling, force) in [
+            (1_000_000, 900_000, false),
+            (1_000_000, 900_000, true),
+            (1_000_000, 10_000, false),
+            (20_000, 18_000, false),
+        ] {
+            let budget = || ReductionBudget {
+                window,
+                ceiling,
+                overhead: 500,
+                block_ratio: None,
+                force,
+            };
+            let (mut shared, mut separate) = (
+                create_context_reduction_state(),
+                create_context_reduction_state(),
+            );
+            for _ in 0..2 {
+                let from_shared =
+                    reduce_context_with_frontier(&messages, &messages, &mut shared, budget());
+                let from_copy =
+                    reduce_context_with_frontier(&copy, &messages, &mut separate, budget());
+                assert_eq!(json_messages(&from_shared), json_messages(&from_copy));
+                assert_eq!(shared, separate);
+            }
+            engaged.push(shared.engaged || shared.compaction_required);
+        }
+        assert!(!engaged[0], "a small context is left alone");
+    }
+
     #[test]
     fn checkpoints_copy_old_and_current_prefix_and_round_trip_state() {
         let assistant = || {

@@ -23,6 +23,7 @@ const MEMORY_TOOL_DISCOVERY_NOTE: &str = "The memory tools are discoverable thro
 pub struct MemoryPromptSession<'a> {
     pub id: &'a str,
     pub prior_message_count: usize,
+    /// The branch entries the projection pin reads (`projection_pin::read_pin_branch`).
     pub branch: &'a [maho_ext_api::SessionEntry],
 }
 pub struct MemoryPromptInput<'a> {
@@ -215,10 +216,8 @@ pub fn register_memory_prompt_handler_with_cache(
         std::sync::Arc::new(move |_, context| {
             let prebuild = prebuild.clone();
             let options = prebuild_options.clone();
-            let identity = context
-                .session_manager
-                .get_branch()
-                .is_empty()
+            let branch_len = context.session_manager.get_branch_tail(0, &mut |_| true).0;
+            let identity = (branch_len == 0)
                 .then(|| (options.resolve_context)(context.session_manager.session_id()))
                 .flatten();
             Box::pin(async move {
@@ -265,7 +264,10 @@ pub fn register_memory_prompt_handler_with_cache(
                     (
                         event.system_prompt.clone(),
                         id.to_owned(),
-                        context.session_manager.get_branch(),
+                        crate::projection_pin::read_pin_branch(
+                            context.session_manager.as_ref(),
+                            id,
+                        ),
                         identity,
                         event.preview,
                     )
@@ -317,8 +319,8 @@ pub fn register_memory_prompt_handler_with_cache(
                         system_prompt: &system_prompt,
                         session: MemoryPromptSession {
                             id: &session_id,
-                            prior_message_count: branch.len(),
-                            branch: &branch,
+                            prior_message_count: branch.len,
+                            branch: &branch.entries,
                         },
                         repo: &repo,
                         identity: &identity.identity,

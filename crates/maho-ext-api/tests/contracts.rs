@@ -1515,6 +1515,29 @@ fn for_each_entry_where_visits_the_kept_entries_of_for_each_entry_in_order() {
     );
 }
 
+/// The default branch walk hands out the kept entries of `get_branch()` newest first and stops where
+/// the visitor breaks.
+#[test]
+fn the_reversed_branch_walk_visits_kept_entries_newest_first_until_it_breaks() {
+    let session = HistorySession(
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| typed_entry(id, serde_json::json!({"type": "message", "id": id})))
+            .collect(),
+    );
+    let keep = |data: &JsonValue| data["id"] != "c";
+    let mut ids = Vec::new();
+    session.for_each_branch_entry_rev_where(&keep, &mut |entry| {
+        ids.push(entry.id);
+        if ids.len() == 2 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    assert_eq!(ids, ["d", "b"]);
+}
+
 /// A host override receives the predicate and materializes only what it keeps, which is the point of
 /// the method: the whole history is never copied.
 #[test]

@@ -17,6 +17,7 @@
 //! filesystem, so [`decide_with_path_facts`] keeps the walks of one decision: a path walked again within that
 //! decision is answered from its first walk, and the next decision walks afresh.
 
+use crate::path_identity::CanonicalPath;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -25,8 +26,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// A filesystem identity: `dev:ino` on unix. On other targets no stable pair exists, so an identity probe
-/// answers `ErrorKind::Unsupported` exactly as the inline probes did.
+/// A filesystem identity: `dev:ino` on unix, the volume serial number and the file index on Windows. Where no
+/// stable pair exists an identity probe answers `ErrorKind::Unsupported`.
 pub type Identity = (u64, u64);
 
 /// Bound on one path probe before the caller fails closed and isolates the wedged worker thread.
@@ -111,6 +112,8 @@ pub enum TargetKind {
 enum Ask {
     /// `canonicalize` plus case-folding check for the resolved path.
     Facts(PathBuf),
+    /// The canonical form of the path a call opens, a missing tail included.
+    Canonical(PathBuf),
     /// `stat` identity (follows a final link).
     Stat(String),
     /// `lstat` identity (does not follow a final link).
@@ -133,6 +136,7 @@ enum Ask {
 #[derive(Debug)]
 enum Answer {
     Facts(PathFacts),
+    Canonical(Result<CanonicalPath, ProbeError>),
     Identity(Result<Identity, ProbeError>),
     Entries(Result<Vec<String>, ProbeError>),
     /// The yes/no answers: `Err` is a probe that could not answer.
@@ -162,6 +166,8 @@ pub trait PathProbe: Send + Sync {
     fn is_symlink(&self, path: &Path) -> std::io::Result<bool>;
     /// What sits at the path (`lstat`, not its target).
     fn kind(&self, path: &Path) -> std::io::Result<TargetKind>;
+    /// The path with every link followed, a dangling one too, and a missing tail kept as written.
+    fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf>;
 }
 
 /// The real probe: `std::fs` only.
@@ -172,34 +178,10 @@ impl PathProbe for SystemProbe {
         std::fs::canonicalize(path)
     }
     fn stat(&self, path: &Path) -> std::io::Result<Identity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::metadata(path)?;
-            Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "no file identity on this platform",
-            ))
-        }
+        maho_core::session_file_identity::path_identity(path, true)
     }
     fn lstat(&self, path: &Path) -> std::io::Result<Identity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::symlink_metadata(path)?;
-            Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "no file identity on this platform",
-            ))
-        }
+        maho_core::session_file_identity::path_identity(path, false)
     }
     fn entries(&self, path: &Path) -> std::io::Result<Vec<String>> {
         std::fs::read_dir(path)?
@@ -226,11 +208,14 @@ impl PathProbe for SystemProbe {
             }
         })
     }
+    fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+        maho_tools::path_utils::realpath_without_open_strict(path)
+    }
 }
 
 /// Whether the volume holding `path` opens a name under another case: the deepest component whose
 /// case can change is looked up under the swapped case and compared by filesystem identity.
-fn volume_folds_case_with(probe: &dyn PathProbe, path: &Path) -> bool {
+pub(crate) fn volume_folds_case_with(probe: &dyn PathProbe, path: &Path) -> bool {
     if cfg!(windows) {
         return true;
     }
@@ -290,6 +275,9 @@ pub fn facts_with(probe: &dyn PathProbe, path: &Path) -> PathFacts {
 fn answer(probe: &dyn PathProbe, ask: &Ask) -> Answer {
     match ask {
         Ask::Facts(path) => Answer::Facts(facts_with(probe, path)),
+        Ask::Canonical(path) => Answer::Canonical(
+            crate::path_identity::canonical_path_with(probe, path).map_err(ProbeError::from_io),
+        ),
         Ask::Stat(path) => {
             Answer::Identity(probe.stat(Path::new(path)).map_err(ProbeError::from_io))
         }
@@ -457,6 +445,16 @@ pub fn path_facts(path: &Path) -> Option<PathFacts> {
     }
 }
 
+/// The canonical form of the absolute path a call opens, walked on the worker thread in one round-trip. Every
+/// error, a worker that did not answer included, leaves the opened file unknown and the caller fails closed.
+pub fn canonical_path(opened: &Path) -> std::io::Result<CanonicalPath> {
+    match global_worker().ask(Ask::Canonical(opened.to_path_buf())) {
+        Ok(Answer::Canonical(result)) => result.map_err(ProbeError::into_io),
+        Ok(_) => Err(worker_unavailable(ErrorKind::Other)),
+        Err(kind) => Err(worker_unavailable(kind)),
+    }
+}
+
 /// `stat` identity (follows a final link), probed on the worker thread. A worker failure returns a
 /// typed worker-unavailable error (checkable via [`is_worker_unavailable`], distinct from platform
 /// `ErrorKind::Unsupported`) so callers fail closed.
@@ -565,6 +563,33 @@ pub fn decide_with_path_facts<T>(decide: impl FnOnce() -> T) -> T {
     decide()
 }
 
+thread_local! {
+    /// The working directory of the session whose call is being decided. One process hosts sessions on several drives.
+    static SESSION_CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Restores the enclosing decision's working directory, also when a decision unwinds.
+struct SessionCwdEnd(Option<PathBuf>);
+
+impl Drop for SessionCwdEnd {
+    fn drop(&mut self) {
+        SESSION_CWD.set(self.0.take());
+    }
+}
+
+/// Runs `decide` for a session working in `cwd`, so a Windows path without a drive is read on that session's drive.
+pub(crate) fn decide_in<T>(cwd: Option<&Path>, decide: impl FnOnce() -> T) -> T {
+    let _end = SessionCwdEnd(SESSION_CWD.replace(cwd.map(Path::to_path_buf)));
+    decide()
+}
+
+/// The deciding session's working directory, else the process's own.
+pub(crate) fn session_cwd() -> std::io::Result<PathBuf> {
+    SESSION_CWD
+        .with_borrow(Clone::clone)
+        .map_or_else(std::env::current_dir, Ok)
+}
+
 /// The walk of `absolute_path`, answered from the walk of an earlier call within the same decision when
 /// there was one, and remembered for the decision's later calls (senpi dcb20941b3).
 pub(crate) fn remember_walk(absolute_path: &Path, walk: impl FnOnce() -> PathBuf) -> PathBuf {
@@ -594,6 +619,8 @@ mod tests {
     struct Scripted {
         canonical: BTreeMap<PathBuf, Result<PathBuf, ErrorKind>>,
         names: BTreeMap<PathBuf, Vec<String>>,
+        /// Where a path leads once its links are followed; any other path leads to itself.
+        links: BTreeMap<PathBuf, PathBuf>,
         stat_unsupported: bool,
     }
 
@@ -605,6 +632,7 @@ mod tests {
             Self {
                 canonical,
                 names,
+                links: BTreeMap::new(),
                 stat_unsupported: false,
             }
         }
@@ -667,6 +695,13 @@ mod tests {
             } else {
                 TargetKind::Missing
             })
+        }
+        fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+            Ok(self
+                .links
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf()))
         }
     }
 
@@ -738,6 +773,29 @@ mod tests {
         ));
     }
 
+    /// The canonical form is read over the probe alone: no link of these names exists outside the script.
+    #[test]
+    fn a_canonical_form_follows_the_links_its_probe_reports() {
+        let real = PathBuf::from("/vol/real");
+        let mut probe = Scripted::new(
+            BTreeMap::from([
+                (PathBuf::from("/mnt/real"), Ok(real.clone())),
+                (real.clone(), Ok(real)),
+            ]),
+            BTreeMap::new(),
+        );
+        probe.links = BTreeMap::from([(
+            PathBuf::from("/mnt/link/new.txt"),
+            PathBuf::from("/mnt/real/new.txt"),
+        )]);
+        let form = |path: &str| match answer(&probe, &Ask::Canonical(PathBuf::from(path))) {
+            Answer::Canonical(Ok(form)) => form,
+            other => panic!("{path}: {other:?}"),
+        };
+        assert_eq!(form("/mnt/link/new.txt"), form("/vol/real/new.txt"));
+        assert_ne!(form("/mnt/link/new.txt"), form("/vol/real/other.txt"));
+    }
+
     /// Worker-unavailable errors carry a dedicated marker distinct from platform `Unsupported`, and
     /// real probe errors preserve their `raw_os_error`.
     #[test]
@@ -799,6 +857,9 @@ mod tests {
             }
             fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
                 Ok(TargetKind::File)
+            }
+            fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+                Ok(path.to_path_buf())
             }
         }
         struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -866,6 +927,9 @@ mod tests {
             }
             fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
                 Ok(TargetKind::File)
+            }
+            fn follow_links(&self, path: &Path) -> std::io::Result<PathBuf> {
+                Ok(path.to_path_buf())
             }
         }
 

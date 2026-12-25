@@ -177,6 +177,7 @@ fn select_unblocked(
     prefer_headroom(
         &usable,
         &HeadroomPreference {
+            model: options.model.map(str::to_owned),
             provider: PROVIDER.to_owned(),
             limits: state.limits.snapshot(),
             now: now as i64,

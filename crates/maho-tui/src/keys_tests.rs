@@ -929,3 +929,25 @@ fn should_treat_only_kitty_release_reads_as_contentless() {
         assert!(!is_release_only(content), "{content:?} carries content");
     }
 }
+
+#[test]
+fn encoded_printable_input_rejects_control_codepoints_and_functional_pua() {
+    for code in [0u32, 8, 9, 10, 13, 27, 31, 127, 128, 133, 159] {
+        let kitty = format!("\x1b[{code}u");
+        assert_eq!(decode_printable_key(&kitty), None, "kitty {code}");
+        let modify = format!("\x1b[27;2;{code}~");
+        assert_eq!(decode_printable_key(&modify), None, "modifyOther {code}");
+    }
+    assert_eq!(decode_printable_key("\x1b[32u").as_deref(), Some(" "));
+    assert_eq!(decode_printable_key("\x1b[160u").as_deref(), Some("\u{a0}"));
+
+    // Unmapped Kitty functional-key PUA (F13-F35, media keys, ...) must not leak through as text.
+    // Keypad PUA values normalized elsewhere (e.g. 57399 -> "0") stay printable.
+    for code in [57344u32, 57345, 57364, 57427, 63743] {
+        let kitty = format!("\x1b[{code}u");
+        assert_eq!(decode_printable_key(&kitty), None, "kitty PUA {code}");
+    }
+    assert_eq!(decode_printable_key("\x1b[57399u").as_deref(), Some("0"));
+    // 0x7fffffff is beyond Unicode scalar values and is not printable.
+    assert_eq!(decode_printable_key("\x1b[2147483647u"), None);
+}

@@ -362,7 +362,7 @@ mod tests {
         let notes = vec![RecallDocument {
             path: "reference/deploy.md".to_string(),
             description: "how the child deploys".to_string(),
-            body: "body".to_string(),
+            body: "body".into(),
         }];
         let nudge = format_project_memory_nudge("/workspace/child", "/memory/child/repo", &notes);
         assert!(nudge.contains("[Project memory: /workspace/child]"));
@@ -375,12 +375,12 @@ mod tests {
         let own = vec![RecallDocument {
             path: "own.md".to_string(),
             description: "own".to_string(),
-            body: "own".to_string(),
+            body: "own".into(),
         }];
         let proj = vec![RecallDocument {
             path: "@project/child/proj.md".to_string(),
             description: "proj".to_string(),
-            body: "proj".to_string(),
+            body: "proj".into(),
         }];
         let merged = with_project_documents(&own, &proj);
         assert_eq!(merged.len(), 2);

@@ -5,7 +5,7 @@ use serde_json::Value;
 pub const FIRST_TURN_CUSTOM_TYPE: &str = "senpi.todo-first-turn";
 /// One reminder for every wire: planning never reads as a gate on the other offered tools
 /// (oh-my-openagent#14017, senpi#8729/#8779).
-pub const FIRST_TURN_REMINDER: &str = "<system-reminder>\nThis is the first request of the session. Use the available tools to do the requested work. For planning, call the todo tool with op \"init\" and a phased list covering the whole request end to end, with only the phases this request needs - a question is one task, and its reply is the answer itself, with no handoff block. Give every task a unique 5-10 word label; phase names are short noun phrases. Use other available tools alongside init or immediately afterward in this same turn. Planning does not restrict tool access. If blocked, describe the specific blocker based on the tools actually offered.\n</system-reminder>";
+pub const FIRST_TURN_REMINDER: &str = "<system-reminder>\nThis is the first request of the session. Use the available tools to do the requested work. For work that changes or runs something, call the todo tool with op \"init\" and a phased list covering the whole request end to end, with only the phases this request needs; a question answered without changing anything gets no todo. Batch init with other available tools or run them immediately afterward in this same turn. Planning does not restrict tool access. If blocked, describe the specific blocker based on the tools actually offered.\n</system-reminder>";
 const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
 
 pub struct FirstTurnInput<'a> {

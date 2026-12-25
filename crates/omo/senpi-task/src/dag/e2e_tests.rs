@@ -516,14 +516,14 @@ fn scripted_mixed_routes_preserve_models_membership_and_outputs() {
     let mut budget = node("budget", &["intake"]);
     budget.target = DagNodeTarget::Category("deep".into());
     let mut docs = node("docs", &["evidence", "budget"]);
-    docs.target = DagNodeTarget::Category("writing".into());
+    docs.target = DagNodeTarget::Category("unspecified-low".into());
     let input = definition(
         "mixed-eight",
         vec![
             node("intake", &[]),
             agent_node("research", &[], "explore"),
             design,
-            agent_node("evidence", &["research"], "librarian"),
+            agent_node("evidence", &["research"], "scribe"),
             budget,
             agent_node("build", &["design", "evidence"], "hephaestus"),
             docs,
@@ -561,10 +561,10 @@ fn scripted_mixed_routes_preserve_models_membership_and_outputs() {
         "quick",
         "explore",
         "visual-engineering",
-        "librarian",
+        "scribe",
         "deep",
         "hephaestus",
-        "writing",
+        "unspecified-low",
         "plan-reviewer",
     ]
     .into_iter()

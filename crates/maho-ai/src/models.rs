@@ -17,6 +17,9 @@ use crate::utils::abort::{
     AbortController, AbortReason, AbortSignal, operation_signal, race_with_abort_signal,
 };
 use crate::utils::abort_signals::{CombinedAbortSignal, combine_abort_signals};
+use crate::utils::config_reference_error::{
+    ConfigReferenceReason, config_reference_reason_of_anyhow,
+};
 use crate::utils::diagnostics::now_ms;
 use crate::utils::lazy::error_stream;
 use indexmap::IndexMap;
@@ -149,6 +152,8 @@ impl ModelsErrorCode {
 pub struct ModelsError {
     pub code: ModelsErrorCode,
     pub message: String,
+    /// The refused config reference, when that is why the request setup failed (senpi#9465).
+    pub config_reference_reason: Option<ConfigReferenceReason>,
 }
 
 impl ModelsError {
@@ -156,7 +161,13 @@ impl ModelsError {
         Self {
             code,
             message: message.into(),
+            config_reference_reason: None,
         }
+    }
+
+    pub fn with_config_reference_reason(mut self, reason: Option<ConfigReferenceReason>) -> Self {
+        self.config_reference_reason = reason;
+        self
     }
 
     /// `new ModelsError(code, message, { cause })`: appends the cause detail unless already present.
@@ -408,6 +419,7 @@ impl ProviderModelsAuth {
                     format!("Credential store read failed for {provider_id}"),
                     &error.to_string(),
                 )
+                .with_config_reference_reason(config_reference_reason_of_anyhow(&error))
             })
     }
 }
@@ -419,6 +431,7 @@ fn auth_models_error(error: crate::auth::resolve::ModelsError) -> ModelsError {
         ModelsErrorCode::Auth
     };
     ModelsError::new(code, error.message)
+        .with_config_reference_reason(error.config_reference_reason)
 }
 
 impl ModelsAuth for ProviderModelsAuth {
@@ -767,6 +780,7 @@ impl ModelsAuth for ProviderModelsAuth {
                     format!("{kind} auth check failed for provider {id}"),
                     &error.to_string(),
                 )
+                .with_config_reference_reason(config_reference_reason_of_anyhow(&error))
             };
             if let Some(crate::auth::types::Credential::OAuth(credential)) = &credential {
                 let Some(oauth) = &provider_auth.oauth else {
@@ -2323,13 +2337,15 @@ impl Models {
             model,
             async move {
                 setup.await.map_err(|error| {
-                    if error.code == ModelsErrorCode::OAuth {
+                    let reason = error.config_reference_reason;
+                    let stream = if error.code == ModelsErrorCode::OAuth {
                         crate::utils::event_stream::StreamError::oauth_refresh_unavailable(
                             error.message,
                         )
                     } else {
                         crate::utils::event_stream::StreamError::new(error.message)
-                    }
+                    };
+                    stream.with_config_reference_reason(reason)
                 })
             },
             linked,

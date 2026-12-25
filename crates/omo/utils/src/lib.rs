@@ -71,9 +71,9 @@ pub use path_containment::*;
 pub use port_utils::*;
 pub use process_stream_reader::*;
 pub use process_tree::{
-    ProcessTreeRunOptions, ProcessTreeRunResult, ProcessTreeSignalAttempt,
+    ProcessTreeCancel, ProcessTreeRunOptions, ProcessTreeRunResult, ProcessTreeSignalAttempt,
     ProcessTreeSignalOutcome, ProcessTreeSignalTarget, ProcessTreeTerminationReport, TreeSignal,
-    run_process_with_tree_timeout,
+    run_cancellable_process_with_tree_timeout, run_process_with_tree_timeout,
 };
 pub use prompt_async_gate::*;
 pub use prompt_failure_classifier::*;

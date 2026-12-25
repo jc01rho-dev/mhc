@@ -3,7 +3,7 @@
 //! pid per listing, and `truncated` instead of a hard cap: a window past the cut is still
 //! reachable by its id.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use omo_computer_core::backend::{BackendResult, Refusal, WindowFilter, WindowList};
 use omo_computer_core::listing::{WindowIdentity, WindowInfo};
@@ -29,9 +29,9 @@ pub struct Listed {
 ///
 /// # Errors
 /// The window server answered no list.
-pub fn listing(os: &mut dyn CaptureOs, own_pid: u32) -> BackendResult<Vec<Listed>> {
+pub fn listing(os: &mut dyn CaptureOs, own_pids: &BTreeSet<u32>) -> BackendResult<Vec<Listed>> {
     let mut windows = os.window_list()?;
-    windows.retain(|w| eligible(w, own_pid));
+    windows.retain(|w| eligible(w, own_pids));
     let spaces = placement::read(os, windows.iter().map(|w| w.number));
     let scene = Scene {
         displays: os.displays()?,
@@ -68,10 +68,10 @@ pub fn listing(os: &mut dyn CaptureOs, own_pid: u32) -> BackendResult<Vec<Listed
 /// The window server answered no list.
 pub fn list(
     os: &mut dyn CaptureOs,
-    own_pid: u32,
+    own_pids: &BTreeSet<u32>,
     filter: &WindowFilter,
 ) -> BackendResult<WindowList> {
-    let matching: Vec<WindowInfo> = listing(os, own_pid)?
+    let matching: Vec<WindowInfo> = listing(os, own_pids)?
         .into_iter()
         .map(|l| l.info)
         .filter(|w| matches(filter, w))
@@ -87,10 +87,10 @@ pub fn list(
 ///
 /// # Errors
 /// `WindowNotFound` for an id that is no listed window.
-pub fn find(os: &mut dyn CaptureOs, own_pid: u32, id: &str) -> BackendResult<Listed> {
+pub fn find(os: &mut dyn CaptureOs, own_pids: &BTreeSet<u32>, id: &str) -> BackendResult<Listed> {
     let not_found = Refusal::bare(omo_computer_core::error::EngineCode::WindowNotFound);
     let number: u32 = id.parse().map_err(|_| not_found.clone())?;
-    listing(os, own_pid)?
+    listing(os, own_pids)?
         .into_iter()
         .find(|l| l.info.identity.window_number == Some(u64::from(number)))
         .ok_or(not_found)
@@ -100,11 +100,11 @@ pub fn find(os: &mut dyn CaptureOs, own_pid: u32, id: &str) -> BackendResult<Lis
 ///
 /// # Errors
 /// The window server answered no list.
-pub fn own_on_screen(os: &mut dyn CaptureOs, own_pid: u32) -> BackendResult<Vec<u32>> {
+pub fn own_on_screen(os: &mut dyn CaptureOs, own_pids: &BTreeSet<u32>) -> BackendResult<Vec<u32>> {
     Ok(os
         .window_list()?
         .into_iter()
-        .filter(|w| w.pid == own_pid && w.on_screen)
+        .filter(|w| own_pids.contains(&w.pid) && w.on_screen)
         .map(|w| w.number)
         .collect())
 }
@@ -115,9 +115,9 @@ struct Scene {
     frontmost: Option<u32>,
 }
 
-fn eligible(window: &CgWindow, own_pid: u32) -> bool {
+fn eligible(window: &CgWindow, own_pids: &BTreeSet<u32>) -> bool {
     window.layer == 0
-        && window.pid != own_pid
+        && !own_pids.contains(&window.pid)
         && window.bounds.width > 0.0
         && window.bounds.height > 0.0
 }

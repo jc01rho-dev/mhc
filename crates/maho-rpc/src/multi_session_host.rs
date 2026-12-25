@@ -7160,12 +7160,37 @@ impl HostCore {
             }
         }
     }
+    /// senpi `router.releaseSettledMemory()` (senpi#7966): each open in-process session that is settled sheds
+    /// its cached and resident history; a busy one is left alone. A session worker is its own process, and
+    /// as upstream (whose worker registry has no such call) it releases when its runs settle. Returns how
+    /// many sessions were asked.
+    pub async fn release_settled_memory(&self) -> usize {
+        let sessions = self.registry.lock().await.open_sessions();
+        for session in &sessions {
+            session.release_settled_session_memory().await;
+        }
+        sessions.len()
+    }
     /// Arms the host's self-observation (senpi `startHostObservers`): loop-stall records blame the
-    /// attributed session, RSS pressure halves idle parking, and above the refuse watermark the
-    /// registry declines NEW worker sessions until a later sample clears it.
+    /// attributed session, RSS pressure halves idle parking and releases settled session memory, as does
+    /// each trim, and above the refuse watermark the registry declines NEW worker sessions until a later
+    /// sample clears it.
     pub fn start_host_observers(
         self: &std::sync::Arc<Self>,
         stopped: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        self.observe_with_trim(stopped, create_zero_session_trim)
+    }
+    /// `start_host_observers` around the trimmer `create` builds from the record sink and the session count.
+    fn observe_with_trim(
+        self: &std::sync::Arc<Self>,
+        stopped: tokio::sync::watch::Receiver<bool>,
+        create: impl FnOnce(
+            Box<dyn FnMut(serde_json::Value) + Send>,
+            Box<dyn FnMut() -> usize + Send>,
+        ) -> crate::host_zero_session_trim::ZeroSessionTrimmer
+        + Send
+        + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let core = std::sync::Arc::clone(self);
         tokio::spawn(async move {
@@ -7212,19 +7237,30 @@ impl HostCore {
             // The record leaves through a channel: `check` emits under the trimmer lock, which a registry size
             // change takes while it holds its own state, so the broadcast never runs under either.
             let (trimmed, mut trimmed_records) = tokio::sync::mpsc::unbounded_channel();
-            let trimmer = std::sync::Arc::new(std::sync::Mutex::new(create_zero_session_trim(
-                move |record| {
+            let trimmer = std::sync::Arc::new(std::sync::Mutex::new(create(
+                Box::new(move |record| {
                     let _ = trimmed.send(record);
-                },
+                }),
                 {
                     let count = std::sync::Arc::clone(&count);
-                    move || count.load(std::sync::atomic::Ordering::SeqCst)
+                    Box::new(move || count.load(std::sync::atomic::Ordering::SeqCst))
                 },
             )));
-            trimmer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .start();
+            // senpi `trim.setBeforeTrim` and `onPressure` both call `releaseSettledMemory`. Both callers are
+            // synchronous, so they ask here and the release runs on this task; a trim's collection waits for it.
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            {
+                let release = std::sync::Arc::clone(&release);
+                let mut trimmer = trimmer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                trimmer.set_before_trim(Box::new(move || {
+                    release.notify_one();
+                    true
+                }));
+                trimmer.start();
+            }
+            let pressure_release = std::sync::Arc::clone(&release);
             let trim_wake = std::sync::Arc::new(tokio::sync::Notify::new());
             let hook: crate::session_registry::SizeChangeHook = {
                 let (count, trimmer, wake) = (
@@ -7271,6 +7307,9 @@ impl HostCore {
                         publisher
                             .memory_pressure
                             .store(pressure, std::sync::atomic::Ordering::SeqCst);
+                        if pressure {
+                            pressure_release.notify_one();
+                        }
                     }
                     if let Some(rss_mb) = sample.idle_pressure {
                         eprintln!(
@@ -7285,6 +7324,7 @@ impl HostCore {
                     }
                 }
             };
+            let collected_wake = std::sync::Arc::clone(&trim_wake);
             let trim = crate::host_zero_session_trim::run_zero_session_trimmer(
                 std::sync::Arc::clone(&trimmer),
                 trim_wake,
@@ -7306,6 +7346,27 @@ impl HostCore {
                     }
                 }
             };
+            let mut release_stopped = stopped.clone();
+            let releaser = async {
+                while !*release_stopped.borrow() {
+                    tokio::select! {
+                        changed = release_stopped.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        () = release.notified() => {
+                            core.release_settled_memory().await;
+                            trimmer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .collect_deferred();
+                            // The collection's record is owed a tick.
+                            collected_wake.notify_one();
+                        }
+                    }
+                }
+            };
             let monitors = run_host_monitors(
                 &env,
                 &core.activity,
@@ -7315,7 +7376,7 @@ impl HostCore {
                 publish,
                 stopped,
             );
-            tokio::join!(monitors, trim, broadcast);
+            tokio::join!(monitors, trim, broadcast, releaser);
             trimmer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10837,6 +10898,123 @@ mod handoff_tests {
                 .any(|capability| capability == "unload_session")
         );
     }
+    // senpi#7966: a host under memory pressure sheds what its settled in-process sessions hold.
+    #[tokio::test]
+    async fn releasing_settled_memory_reaches_an_open_in_process_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        core.handle(
+            Some("c"),
+            &serde_json::json!({
+                "id": "o",
+                "type": "open_session",
+                "cwd": temp.path().to_string_lossy(),
+                "sessionPath": temp.path().join("shed.jsonl").to_string_lossy()
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_to(&mut client, "o").await["success"], true);
+        let session = core.registry.lock().await.open_sessions().remove(0);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":"x".repeat(40 * 1024),"timestamp":1}),
+            );
+        });
+        let resident =
+            || session.with_session_manager(|manager| manager.resident_store_stats().blob_count);
+        assert_eq!(resident(), 1);
+
+        assert_eq!(core.release_settled_memory().await, 1);
+
+        assert_eq!(resident(), 0);
+    }
+    // senpi#7966: a trim of the real host observers collects only after the settled sessions were released.
+    #[tokio::test]
+    async fn a_host_trim_releases_settled_sessions_before_it_collects() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let open = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "open_session",
+                "cwd": temp.path().to_string_lossy(),
+                "sessionPath": temp.path().join(format!("{id}.jsonl")).to_string_lossy()
+            })
+            .to_string()
+        };
+        // The blob count the settled session still holds at each collection.
+        let (collections, mut at_collect) = tokio::sync::mpsc::unbounded_channel();
+        let settled = std::sync::Arc::new(std::sync::OnceLock::<
+            maho_core::agent_session::AgentSession,
+        >::new());
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let held = std::sync::Arc::clone(&settled);
+        let observers = core.observe_with_trim(stopped, move |emit, sessions| {
+            let mut baseline = Some(1u64 << 40);
+            crate::host_zero_session_trim::ZeroSessionTrimmer::new(
+                crate::host_zero_session_trim::ZeroSessionTrimmerOptions {
+                    emit,
+                    sessions,
+                    now: Box::new(|| crate::connection_handler::now_ms() as u64),
+                    monotonic_now: Box::new(|| 0),
+                    // The first reading is the host's start; every later one is a growth step past it.
+                    read_footprint: Box::new(move || {
+                        crate::host_zero_session_trim::ProcessFootprint {
+                            bytes: baseline.take().unwrap_or(
+                                (1u64 << 40) + crate::host_zero_session_trim::TRIM_GROWTH_BYTES,
+                            ),
+                            measure: "test".to_owned(),
+                        }
+                    }),
+                    collect: Box::new(move || {
+                        if let Some(session) = held.get() {
+                            let _ = collections.send(session.with_session_manager(|manager| {
+                                manager.resident_store_stats().blob_count
+                            }));
+                        }
+                        true
+                    }),
+                },
+            )
+        });
+
+        core.handle(Some("c"), &open("kept")).await.unwrap();
+        assert_eq!(reply_to(&mut client, "kept").await["success"], true);
+        assert!(core.registry.lock().await.on_size_change.is_some());
+        let session = core.registry.lock().await.open_sessions().remove(0);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":"x".repeat(40 * 1024),"timestamp":1}),
+            );
+        });
+        assert_eq!(
+            session.with_session_manager(|manager| manager.resident_store_stats().blob_count),
+            1
+        );
+        assert!(settled.set(session).is_ok());
+
+        core.handle(Some("c"), &open("closed")).await.unwrap();
+        let opened = reply_to(&mut client, "closed").await;
+        let close = serde_json::json!({
+            "id": "close",
+            "type": "close_session",
+            "sessionId": opened["data"]["sessionId"]
+        });
+        core.handle(Some("c"), &close.to_string()).await.unwrap();
+        assert_eq!(reply_to(&mut client, "close").await["success"], true);
+
+        let blobs = tokio::time::timeout(std::time::Duration::from_secs(30), at_collect.recv())
+            .await
+            .expect("the trim collects")
+            .expect("the trimmer is alive");
+        assert_eq!(blobs, 0);
+        while next(&mut client).await["type"] != "host_trimmed" {}
+        observers.abort();
+    }
     // senpi session-router-close.ts `tearDownUnloaded`: an idle session with a file unloads, its attached client
     // receives `session_parked { reason: "unloaded" }` naming the file, and the handle is gone.
     #[tokio::test]
@@ -12470,6 +12648,26 @@ done"#
         assert_eq!(drain_park.live, Some(true));
     }
     #[tokio::test]
+    async fn an_empty_stdio_host_stays_until_its_peer_leaves() {
+        let env = HashMap::from([(RPC_HOST_EMPTY_EXIT_MS_ENV.to_owned(), "100".to_owned())]);
+        let (peer, input) = tokio::io::duplex(64);
+        let mut host = tokio::spawn(async move { run_stdio_host(idle_core(), input, &env).await });
+        // A host that may exit when empty, with twice the window, tells when the first one's is over.
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let policy = HostIdlePolicy {
+            idle_eviction_ms: f64::INFINITY,
+            empty_exit_ms: 200.,
+        };
+        assert!(idle_core().run_idle_policy(policy, || true, stopped).await);
+        assert!(!host.is_finished(), "the host left its connected peer");
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut host)
+            .await
+            .expect("EOF ends the host")
+            .expect("joined")
+            .expect("clean end");
+    }
+    #[tokio::test]
     async fn the_idle_policy_reports_an_empty_host_once_its_window_elapses() {
         let core = idle_core();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -12653,7 +12851,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core).await
+                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
             }
             Some(_) => Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
@@ -12671,7 +12869,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core).await
+                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
             }
             Some(path) => run_socket_host(core, path.to_owned(), signals, ready).await,
         }
@@ -12680,24 +12878,25 @@ async fn run_multi_session_host_inner(
 /// The stdio host on every platform: each inbound line becomes its own in-flight command, polled
 /// alongside stdin, so one session's streaming turn never holds back another session's commands,
 /// an abort, or `get_protocol_info`. Only the socket listener is platform-gated.
-async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
+async fn run_stdio_host(
+    core: std::sync::Arc<HostCore>,
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    env: &HashMap<String, String>,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut input = tokio::io::stdin();
     let mut reader = crate::jsonl::JsonlLineReader::new(crate::jsonl::MAX_RPC_LINE_CHARACTERS)
         .map_err(std::io::Error::other)?;
     let mut chunk = [0u8; 8192];
     let mut commands = Vec::new();
-    // An empty host (no session ever opened, or all closed) must not stay resident forever: the
-    // idle policy evicts idle sessions and ends the host once the empty window elapses (senpi
-    // `runStdioHost`'s `onEmptyExit` + `startHostObservers`).
-    let env: HashMap<String, String> = std::env::vars().collect();
+    // The idle policy only evicts idle sessions here. senpi `runStdioHost` also ends an empty host
+    // (`onEmptyExit`), but its one peer is still connected and may open the next session; the peer
+    // leaving is EOF, which ends the host at once (docs/divergences.md UX-12).
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let observers = core.start_host_observers(stopped.clone());
     let idle_core = core.clone();
-    let policy = resolve_host_idle_policy(&env, None, None);
-    let mut empty_exit =
-        tokio::spawn(async move { idle_core.run_idle_policy(policy, || true, stopped).await });
-    let mut empty_exit_done = false;
+    let policy = resolve_host_idle_policy(env, None, None);
+    let eviction =
+        tokio::spawn(async move { idle_core.run_idle_policy(policy, || false, stopped).await });
     let _ = crate::host_boot_extensions::warm_at_boot_for_private_fds(
         core.warm.as_ref(),
         crate::host_warm::HostWarmProfile {
@@ -12710,7 +12909,6 @@ async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
     let result = loop {
         let count = tokio::select! {
             result=poll_host_commands(&mut commands),if !commands.is_empty()=>{if let Err(error)=result{break Err(std::io::Error::other(error));}continue;},
-            exit=&mut empty_exit,if !empty_exit_done=>{empty_exit_done=true;if matches!(exit,Ok(true)){break core.default_writer.flush().await.map_err(std::io::Error::other);}continue;},
             count=input.read(&mut chunk)=>count,
         };
         // A failed read loses the peer exactly as EOF does: its sessions end before the error returns.
@@ -12744,7 +12942,7 @@ async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
     };
     let _ = stop.send(true);
     observers.abort();
-    empty_exit.abort();
+    eviction.abort();
     result
 }
 /// Stdin reached EOF (or failed), so the peer is gone: every OPEN session is ended (each worker's

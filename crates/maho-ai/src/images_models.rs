@@ -97,6 +97,7 @@ fn models_error(error: resolve::ModelsError) -> ModelsError {
         ModelsErrorCode::Auth
     };
     ModelsError::new(code, error.message)
+        .with_config_reference_reason(error.config_reference_reason)
 }
 
 fn auth_resolution(result: AuthResult) -> AuthResolution {

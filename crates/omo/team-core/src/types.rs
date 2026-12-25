@@ -1295,7 +1295,7 @@ const fn rejected(message: &'static str) -> AgentEligibility {
     }
 }
 
-pub const AGENT_ELIGIBILITY_REGISTRY: [(&str, AgentEligibility); 11] = [
+pub const AGENT_ELIGIBILITY_REGISTRY: [(&str, AgentEligibility); 10] = [
     ("sisyphus", eligible()),
     (
         "hephaestus",
@@ -1313,15 +1313,9 @@ pub const AGENT_ELIGIBILITY_REGISTRY: [(&str, AgentEligibility); 11] = [
         ),
     ),
     (
-        "librarian",
-        rejected(
-            "Agent 'librarian' is read-only (write/edit denied). Cannot write to mailbox as team member. Use delegate-task for research queries instead.",
-        ),
-    ),
-    (
         "explore",
         rejected(
-            "Agent 'explore' is read-only (write/edit denied). Cannot write to mailbox as team member. Use delegate-task for codebase exploration instead.",
+            "Agent 'explore' is read-only (write/edit denied). Cannot write to mailbox as team member. Use delegate-task for codebase and external research instead.",
         ),
     ),
     (

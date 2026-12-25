@@ -688,7 +688,7 @@ async fn drive(
     let connect = tokio::select! {
         biased;
         () = shared.shutdown.cancelled() => return,
-        connect = tokio_tungstenite::connect_async(request) => connect,
+        connect = crate::utils::http_client::connect_websocket(request) => connect,
     };
     let Ok((socket, _response)) = connect else {
         shared.finish(1006, Some(SOCKET_ERROR_MESSAGE.into()));

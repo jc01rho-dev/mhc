@@ -12,14 +12,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::limit_windows::LimitWindow;
 use super::usage_cache::{
-    CachedReading, UsageCacheFile, claimed_by, is_due, read_usage_cache, usage_key, with_claims,
-    with_results, write_usage_cache,
+    CachedReading, UsageCacheFile, claimed_by, is_claimed, is_due, read_usage_cache, usage_key,
+    with_claims, with_results, write_usage_cache,
 };
 use super::usage_endpoints::{UsageError, UsageFetch, UsageProvider, fetch_usage_json, read_usage};
 
@@ -32,6 +31,10 @@ pub const fn poll_interval_ms(provider: UsageProvider) -> i64 {
 }
 const TICK: Duration = Duration::from_secs(30);
 const MAX_BACKOFF_MS: i64 = 60 * 60_000;
+/// A person's account list looks again at an account it has nothing current to show for at most this often.
+const FILL_MIN_AGE_MS: i64 = 10_000;
+/// How long an account list waits for that look.
+const FILL_WAIT: Duration = Duration::from_secs(3);
 /// Intervals to wait before asking again about a login only `/login` can fix.
 const SIGNED_OUT_INTERVALS: i64 = 5;
 /// Shown when a login only `/login` can fix is the reason a poll could not ask (usage-accounts.ts).
@@ -40,8 +43,18 @@ pub const SIGN_IN_NEEDED: &str = "auth stale - run /login";
 /// Flips to `true` on shutdown.
 pub type AbortSignal = tokio::sync::watch::Receiver<bool>;
 
-/// `None`: nothing usable to ask with right now. `Err`: the sign-in message to show.
-pub type AccessResult = Option<Result<String, String>>;
+/// What an account's credential read gave: a token, the sign-in message to show, an unreadable macOS Keychain
+/// item, or a claude CLI token past its expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessOutcome {
+    Access(String),
+    Error(String),
+    KeychainUnreadable,
+    TokenExpired,
+}
+
+/// `None`: nothing usable to ask with right now.
+pub type AccessResult = Option<AccessOutcome>;
 pub type AccessFuture = Pin<Box<dyn Future<Output = AccessResult> + Send>>;
 
 #[derive(Clone)]
@@ -57,6 +70,7 @@ pub enum PollReport {
     Windows {
         windows: Vec<LimitWindow>,
         plan: Option<String>,
+        codex_plan_allowed: bool,
         reported_at_ms: i64,
     },
     Error {
@@ -78,18 +92,19 @@ pub struct UsagePollerDeps {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
-pub struct UsagePoller {
-    deps: UsagePollerDeps,
-    /// The cached reading each account last handed the store, so an unchanged reading is not re-announced.
-    adopted: Mutex<HashMap<String, i64>>,
-    running: AtomicBool,
+/// The times of the cached reading and of the expired-token look an account last handed the store.
+#[derive(Default)]
+struct Adopted {
+    updated_at: Option<i64>,
+    token_expired_at: Option<i64>,
 }
 
-struct RunningGuard<'a>(&'a AtomicBool);
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
+pub struct UsagePoller {
+    deps: UsagePollerDeps,
+    /// What each account last handed the store, so an unchanged reading or token expiry is not re-announced.
+    adopted: Mutex<HashMap<String, Adopted>>,
+    /// One pass at a time; `fill` waits for the pass in flight before looking itself.
+    pass: tokio::sync::Mutex<()>,
 }
 
 fn key_of(account: &PollAccount) -> String {
@@ -101,16 +116,34 @@ impl UsagePoller {
         Self {
             deps,
             adopted: Mutex::new(HashMap::new()),
-            running: AtomicBool::new(false),
+            pass: tokio::sync::Mutex::new(()),
         }
     }
 
     /// One pass: adopt what siblings already read, fetch what is due and claimed by this process, publish.
     pub async fn poll_once(&self, signal: AbortSignal) {
-        if self.running.swap(true, Ordering::SeqCst) {
+        let Ok(_guard) = self.pass.try_lock() else {
             return;
-        }
-        let _guard = RunningGuard(&self.running);
+        };
+        self.poll_pass(signal, None).await;
+    }
+
+    /// Looks now, for a person's account list, at the provider's accounts that have nothing current to show: a token
+    /// renewed after the last look is used at once instead of at the next scheduled one. Joins a pass under way.
+    /// Answers false while a sibling process is still asking.
+    pub async fn fill(&self, provider: UsageProvider, signal: AbortSignal) -> bool {
+        let _guard = self.pass.lock().await;
+        self.poll_pass(signal, Some((provider, true))).await;
+        let cache = read_usage_cache(&self.deps.cache_path);
+        let now = (self.deps.now)();
+        let prefix = usage_key(provider.as_str(), "");
+        !cache
+            .fetching
+            .keys()
+            .any(|key| key.starts_with(prefix.as_str()) && is_claimed(&cache, key, now))
+    }
+
+    async fn poll_pass(&self, signal: AbortSignal, refresh: Option<(UsageProvider, bool)>) {
         let accounts: BTreeMap<String, PollAccount> = (self.deps.list_accounts)()
             .await
             .into_iter()
@@ -121,9 +154,16 @@ impl UsagePoller {
         self.adopt(&before, &accounts);
         let now = (self.deps.now)();
         let due: Vec<String> = accounts
-            .keys()
-            .filter(|key| is_due(&before, key, now))
-            .cloned()
+            .iter()
+            .filter(|(key, account)| {
+                is_due(&before, key, now)
+                    || refresh.is_some_and(|(provider, blank_only)| {
+                        account.provider == provider
+                            && blank_only
+                            && is_blank_due(&before, key, now, account.provider)
+                    })
+            })
+            .map(|(key, _)| key.clone())
             .collect();
         if due.is_empty() {
             return;
@@ -154,24 +194,38 @@ impl UsagePoller {
             let Some(reading) = cache.accounts.get(key) else {
                 continue;
             };
+            let last = adopted.entry(key.clone()).or_default();
             // A placeholder says only that the next look is scheduled: handing it to the store would blank the windows
             // a turn's rate-limit event recorded before the first poll (senpi#5627).
-            if reading.pending || adopted.get(key) == Some(&reading.updated_at) {
-                continue;
+            if !reading.pending && last.updated_at != Some(reading.updated_at) {
+                last.updated_at = Some(reading.updated_at);
+                let report = match &reading.error {
+                    Some(error) => PollReport::Error {
+                        error: error.clone(),
+                        reported_at_ms: reading.updated_at,
+                    },
+                    None => PollReport::Windows {
+                        windows: reading.windows.clone(),
+                        plan: reading.plan.clone(),
+                        codex_plan_allowed: reading.codex_plan_allowed,
+                        reported_at_ms: reading.updated_at,
+                    },
+                };
+                (self.deps.report)(account.provider.as_str(), &account.account, report);
             }
-            adopted.insert(key.clone(), reading.updated_at);
-            let report = match &reading.error {
-                Some(error) => PollReport::Error {
-                    error: error.clone(),
-                    reported_at_ms: reading.updated_at,
-                },
-                None => PollReport::Windows {
-                    windows: reading.windows.clone(),
-                    plan: reading.plan.clone(),
-                    reported_at_ms: reading.updated_at,
-                },
-            };
-            (self.deps.report)(account.provider.as_str(), &account.account, report);
+            if last.token_expired_at != reading.token_expired_at {
+                last.token_expired_at = reading.token_expired_at;
+                if let Some(token_expired_at) = reading.token_expired_at {
+                    (self.deps.report)(
+                        account.provider.as_str(),
+                        &account.account,
+                        PollReport::Error {
+                            error: super::limit_store::TOKEN_EXPIRED.to_owned(),
+                            reported_at_ms: token_expired_at,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -183,57 +237,106 @@ impl UsagePoller {
     ) -> CachedReading {
         let interval = poll_interval_ms(account.provider);
         let now = (self.deps.now)();
-        let Some(credential) = (account.access)(signal).await else {
-            // Nothing to ask with yet: keep what is known and look again next interval. With nothing known, the
-            // placeholder is marked pending so no store adopts it as an empty reading.
+        let credential = (account.access)(signal).await;
+        if credential.is_none()
+            || matches!(&credential, Some(AccessOutcome::KeychainUnreadable))
+            || matches!(&credential, Some(AccessOutcome::TokenExpired))
+        {
+            // Nothing to ask with yet: keep what is known and look again next interval, or, so that polls do not keep
+            // raising a macOS Keychain prompt, after the longest backoff. An expired token is recorded beside the last
+            // windows so the account list can say it renews on the next turn.
+            let keychain_unreadable =
+                matches!(&credential, Some(AccessOutcome::KeychainUnreadable));
+            let token_expired_at =
+                matches!(&credential, Some(AccessOutcome::TokenExpired)).then_some(now);
             let kept = previous.unwrap_or(CachedReading {
                 windows: vec![],
                 plan: None,
+                codex_plan_allowed: false,
                 error: None,
                 updated_at: now,
                 next_at: now,
                 pending: true,
+                keychain_unreadable: false,
+                token_expired_at: None,
             });
             return CachedReading {
-                next_at: now + interval,
+                keychain_unreadable,
+                token_expired_at,
+                next_at: now
+                    + if keychain_unreadable {
+                        MAX_BACKOFF_MS
+                    } else {
+                        interval
+                    },
                 ..kept
             };
-        };
+        }
         let access = match credential {
-            Ok(access) => access,
-            Err(error) => {
+            Some(AccessOutcome::Access(access)) => access,
+            Some(AccessOutcome::Error(error)) => {
                 return CachedReading {
                     windows: vec![],
                     plan: None,
+                    codex_plan_allowed: false,
                     error: Some(error),
                     updated_at: now,
                     next_at: now + SIGNED_OUT_INTERVALS * interval,
                     pending: false,
+                    keychain_unreadable: false,
+                    token_expired_at: None,
                 };
+            }
+            Some(AccessOutcome::KeychainUnreadable) | Some(AccessOutcome::TokenExpired) | None => {
+                unreachable!("handled above")
             }
         };
         match read_usage(account.provider, &access, &self.deps.fetch).await {
             Ok(reading) => CachedReading {
                 windows: reading.windows,
                 plan: reading.plan,
+                codex_plan_allowed: reading.codex_plan_allowed,
                 error: None,
                 updated_at: now,
                 next_at: now + interval,
                 pending: false,
+                keychain_unreadable: false,
+                token_expired_at: None,
             },
             Err(error) => {
                 let failure = describe_failure(&error, interval);
                 CachedReading {
                     windows: vec![],
                     plan: None,
+                    codex_plan_allowed: false,
                     error: Some(failure.error),
                     updated_at: now,
                     next_at: now + failure.wait_ms.min(MAX_BACKOFF_MS),
                     pending: false,
+                    keychain_unreadable: false,
+                    token_expired_at: None,
                 }
             }
         }
     }
+}
+
+/// An account without current windows, last looked at long enough ago, and not one that would raise a Keychain
+/// prompt. An empty reading, or one older than an interval, whose next look is still ahead was postponed without
+/// asking, for example by a running older version that cannot read the Keychain. A refused account keeps its backoff.
+fn is_blank_due(cache: &UsageCacheFile, key: &str, now: i64, provider: UsageProvider) -> bool {
+    let Some(reading) = cache.accounts.get(key) else {
+        return false;
+    };
+    if reading.keychain_unreadable || is_claimed(cache, key, now) {
+        return false;
+    }
+    let interval = poll_interval_ms(provider);
+    let postponed = reading.windows.is_empty() || now - reading.updated_at >= interval;
+    if reading.token_expired_at.is_none() && (reading.error.is_some() || !postponed) {
+        return false;
+    }
+    now >= reading.next_at - interval + FILL_MIN_AGE_MS
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -289,9 +392,29 @@ pub struct UsagePollingOptions {
 #[derive(Clone)]
 pub struct UsagePollingHandle {
     stop: tokio::sync::watch::Sender<bool>,
+    poller: Arc<UsagePoller>,
+    report: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl UsagePollingHandle {
+    /// Only the caller's wait ends at `FILL_WAIT`: the look runs in its own task, so a slower one still lands in the
+    /// cache and releases its claim.
+    async fn fill(&self, provider: UsageProvider) -> bool {
+        let poller = Arc::clone(&self.poller);
+        let signal = self.stop.subscribe();
+        let look = tokio::spawn(async move { poller.fill(provider, signal).await });
+        match tokio::time::timeout(FILL_WAIT, look).await {
+            Ok(Ok(done)) => done,
+            Ok(Err(error)) => {
+                (self.report)(format!(
+                    "maho subscription limits: usage refresh failed: {error}"
+                ));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn stop(&self) {
         let _ = self.stop.send(true);
         if let Some(slot) = RUNNING.get() {
@@ -322,15 +445,16 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
         now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
     }));
     let (stop, signal) = tokio::sync::watch::channel(false);
-    let report = options.report;
+    let report = Arc::clone(&options.report);
     let mut stopped = signal.clone();
+    let polled = Arc::clone(&poller);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
                 _ = stopped.changed() => break,
                 _ = ticker.tick() => {
-                    let poller = Arc::clone(&poller);
+                    let poller = Arc::clone(&polled);
                     let signal = signal.clone();
                     let report = Arc::clone(&report);
                     // A panicking pass is contained in its own task and surfaced like a failed one.
@@ -343,9 +467,27 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
             }
         }
     });
-    let handle = UsagePollingHandle { stop };
+    let handle = UsagePollingHandle {
+        stop,
+        poller: Arc::clone(&poller),
+        report: options.report,
+    };
     *running = Some(handle.clone());
     handle
+}
+
+/// Has this process's poller look now at `provider`'s accounts with nothing current to show, for a person's account
+/// list. Answers whether every look is over; false once the wait is done or while a sibling process is asking.
+pub async fn fill_subscription_usage(provider: UsageProvider) -> bool {
+    let handle = RUNNING.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    match handle {
+        Some(handle) => handle.fill(provider).await,
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +495,7 @@ mod tests {
     use super::*;
     use crate::subscription_limits::usage_endpoints::UsageHttpError;
     use serde_json::json;
+    use std::sync::atomic::Ordering;
 
     const INTERVAL: i64 = 1000;
 
@@ -412,7 +555,9 @@ mod tests {
         let account = PollAccount {
             provider: UsageProvider::AnthropicSubscription,
             account: "default".into(),
-            access: Arc::new(|_| Box::pin(async { Some(Ok("token".to_owned())) })),
+            access: Arc::new(|_| {
+                Box::pin(async { Some(AccessOutcome::Access("token".to_owned())) })
+            }),
         };
         let poller = UsagePoller::new(UsagePollerDeps {
             report: Arc::new(move |_, _, report| sink.lock().expect("lock").push(report)),
@@ -551,7 +696,7 @@ mod tests {
                 let gated = Arc::clone(&gated);
                 Box::pin(async move {
                     if gated.load(Ordering::SeqCst) {
-                        Some(Ok("token".to_owned()))
+                        Some(AccessOutcome::Access("token".to_owned()))
                     } else {
                         None
                     }
@@ -610,5 +755,351 @@ mod tests {
             }
             PollReport::Error { .. } => panic!("a real reading must report windows, not an error"),
         }
+    }
+
+    fn fill_poller(
+        directory: &std::path::Path,
+        state: Arc<Mutex<FillState>>,
+        reports: Arc<Mutex<Vec<PollReport>>>,
+    ) -> UsagePoller {
+        let list_state = Arc::clone(&state);
+        let fetch_state = Arc::clone(&state);
+        let now = Arc::clone(&state);
+        UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(move |_, _, report| reports.lock().expect("lock").push(report)),
+            cache_path: directory.join("subscription-usage.json"),
+            list_accounts: Arc::new(move || {
+                let list_state = Arc::clone(&list_state);
+                Box::pin(async move {
+                    let state = Arc::clone(&list_state);
+                    vec![PollAccount {
+                        provider: UsageProvider::AnthropicSubscription,
+                        account: "my".into(),
+                        access: Arc::new(move |_| {
+                            let state = Arc::clone(&state);
+                            Box::pin(async move {
+                                let mut guard = state.lock().expect("lock");
+                                guard.looks += 1;
+                                Some(guard.access.clone())
+                            })
+                        }),
+                    }]
+                })
+            }),
+            fetch: Arc::new(move |_url, _headers| {
+                let state = Arc::clone(&fetch_state);
+                Box::pin(async move {
+                    let (gate, fail) = {
+                        let mut guard = state.lock().expect("lock");
+                        guard.requests += 1;
+                        (guard.answer.take(), guard.fail)
+                    };
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    if fail {
+                        return Err(UsageError::Http(
+                            crate::subscription_limits::usage_endpoints::UsageHttpError {
+                                status: 429,
+                                retry_after_ms: Some(60_000),
+                            },
+                        ));
+                    }
+                    Ok(json!({"limits": [{"kind": "session", "percent": 41}]}))
+                })
+            }),
+            now: Arc::new(move || now.lock().expect("lock").now),
+        })
+    }
+
+    struct FillState {
+        now: i64,
+        access: AccessOutcome,
+        looks: usize,
+        requests: usize,
+        answer: Option<tokio::sync::oneshot::Receiver<()>>,
+        fail: bool,
+    }
+
+    fn fill_state(access: AccessOutcome) -> Arc<Mutex<FillState>> {
+        Arc::new(Mutex::new(FillState {
+            now: 1_800_000_000_000,
+            access,
+            looks: 0,
+            requests: 0,
+            answer: None,
+            fail: false,
+        }))
+    }
+
+    fn fill_signal() -> AbortSignal {
+        tokio::sync::watch::channel(false).1
+    }
+
+    #[tokio::test]
+    async fn fill_asks_at_once_for_an_account_whose_token_was_renewed_after_the_last_look() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), reports);
+        poller.poll_once(fill_signal()).await;
+        state.lock().expect("lock").access = AccessOutcome::Access("dummy-access".into());
+        state.lock().expect("lock").now += 20_000;
+        assert!(
+            poller
+                .fill(UsageProvider::AnthropicSubscription, fill_signal())
+                .await
+        );
+        let cache = read_usage_cache(&directory.path().join("subscription-usage.json"));
+        let reading = cache.accounts["anthropic-subscription/my"].clone();
+        assert_eq!(reading.windows[0].used_percent, 41.0);
+        assert!(reading.error.is_none());
+        assert!(reading.token_expired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn fill_looks_at_a_blank_account_at_most_every_ten_seconds_and_skips_a_fresh_reading() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), reports);
+        poller.poll_once(fill_signal()).await;
+        state.lock().expect("lock").now += 9_999;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        assert_eq!(state.lock().expect("lock").looks, 1);
+        state.lock().expect("lock").access = AccessOutcome::Access("dummy-access".into());
+        state.lock().expect("lock").now += 1;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        state.lock().expect("lock").now += 100_000;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        let state = state.lock().expect("lock");
+        assert_eq!(state.looks, 2);
+        assert_eq!(state.requests, 1);
+    }
+
+    #[tokio::test]
+    async fn fill_asks_about_a_blank_postponed_by_an_older_version_and_leaves_a_refused_account_alone()
+     {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache_path = directory.path().join("subscription-usage.json");
+        let now = 1_800_000_000_000i64;
+        write_usage_cache(
+            &cache_path,
+            &UsageCacheFile {
+                accounts: BTreeMap::from([(
+                    "anthropic-subscription/my".to_owned(),
+                    CachedReading {
+                        windows: vec![],
+                        plan: None,
+                        codex_plan_allowed: false,
+                        error: None,
+                        updated_at: now - 900_000,
+                        next_at: now + 200_000,
+                        pending: true,
+                        keychain_unreadable: false,
+                        token_expired_at: None,
+                    },
+                )]),
+                fetching: BTreeMap::new(),
+            },
+        );
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        state.lock().expect("lock").now = now;
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), Arc::clone(&reports));
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        assert_eq!(state.lock().expect("lock").requests, 1);
+        // A refused account keeps its backoff.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache_path = directory.path().join("subscription-usage.json");
+        write_usage_cache(
+            &cache_path,
+            &UsageCacheFile {
+                accounts: BTreeMap::from([(
+                    "anthropic-subscription/my".to_owned(),
+                    CachedReading {
+                        windows: vec![],
+                        plan: None,
+                        codex_plan_allowed: false,
+                        error: Some("rate limited".into()),
+                        updated_at: now - 900_000,
+                        next_at: now + 200_000,
+                        pending: false,
+                        keychain_unreadable: false,
+                        token_expired_at: None,
+                    },
+                )]),
+                fetching: BTreeMap::new(),
+            },
+        );
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        state.lock().expect("lock").now = now;
+        let poller = fill_poller(directory.path(), Arc::clone(&state), reports);
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        assert_eq!(state.lock().expect("lock").requests, 0);
+    }
+
+    #[tokio::test]
+    async fn fill_does_not_reread_an_unreadable_keychain_item_and_joins_a_running_pass() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::KeychainUnreadable);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = Arc::new(fill_poller(directory.path(), Arc::clone(&state), reports));
+        poller.poll_once(fill_signal()).await;
+        state.lock().expect("lock").now += 60_000;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        assert_eq!(state.lock().expect("lock").looks, 1);
+
+        // A fill waits for a pass already under way, then looks once.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        state.lock().expect("lock").answer = Some(receiver);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = Arc::new(fill_poller(directory.path(), Arc::clone(&state), reports));
+        let running = Arc::clone(&poller);
+        let first = tokio::spawn(async move { running.poll_once(fill_signal()).await });
+        // Wait until the first pass has claimed and entered fetch.
+        while state.lock().expect("lock").requests == 0 {
+            tokio::task::yield_now().await;
+        }
+        let filling = Arc::clone(&poller);
+        let fill = tokio::spawn(async move {
+            filling
+                .fill(UsageProvider::AnthropicSubscription, fill_signal())
+                .await
+        });
+        let _ = sender.send(());
+        assert!(fill.await.expect("fill"));
+        first.await.expect("first pass");
+        assert_eq!(state.lock().expect("lock").requests, 1);
+    }
+
+    /// The wait is the caller's alone: a look slower than `FILL_WAIT` still lands and releases its claim, so the next
+    /// one is not turned away by it.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_past_the_callers_wait_still_lands_and_releases_its_claim() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache_path = directory.path().join("subscription-usage.json");
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        let (answer, gate) = tokio::sync::oneshot::channel();
+        state.lock().expect("lock").answer = Some(gate);
+        let (landed, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let handle = UsagePollingHandle {
+            stop: tokio::sync::watch::channel(false).0,
+            poller: Arc::new(UsagePoller::new(UsagePollerDeps {
+                report: Arc::new(move |_, _, report| {
+                    landed.send(report).expect("the test is listening");
+                }),
+                ..fill_poller(directory.path(), Arc::clone(&state), Arc::default()).deps
+            })),
+            report: Arc::new(|failure| panic!("{failure}")),
+        };
+        assert!(!handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert!(
+            read_usage_cache(&cache_path)
+                .fetching
+                .contains_key("anthropic-subscription/my")
+        );
+
+        answer
+            .send(())
+            .expect("the look is still waiting for its answer");
+        let report = tokio::time::timeout(Duration::from_secs(5), reported.recv())
+            .await
+            .expect("bounded wait")
+            .expect("report");
+        assert!(matches!(report, PollReport::Windows { .. }));
+        let cache = read_usage_cache(&cache_path);
+        assert!(cache.fetching.is_empty());
+        assert_eq!(
+            cache.accounts["anthropic-subscription/my"].windows[0].used_percent,
+            41.0
+        );
+        assert!(handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert_eq!(state.lock().expect("lock").requests, 1);
+    }
+
+    #[tokio::test]
+    async fn a_look_that_fails_as_a_whole_is_reported_and_ends_the_wait() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let failures: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&failures);
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let handle = UsagePollingHandle {
+            stop: tokio::sync::watch::channel(false).0,
+            poller: Arc::new(UsagePoller::new(UsagePollerDeps {
+                list_accounts: Arc::new(|| panic!("no account listing")),
+                ..fill_poller(directory.path(), state, Arc::default()).deps
+            })),
+            report: Arc::new(move |failure| sink.lock().expect("lock").push(failure)),
+        };
+        assert!(handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert_eq!(failures.lock().expect("lock").len(), 1);
+    }
+
+    /// An expired token is announced once for each look that found it, not on every pass that reads it back.
+    #[tokio::test]
+    async fn an_expired_token_is_reported_once_for_each_look_that_found_it() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), Arc::clone(&reports));
+        let first = state.lock().expect("lock").now;
+        let second = first + poll_interval_ms(UsageProvider::AnthropicSubscription);
+        for now in [first, first + 30_000, second, second + 30_000] {
+            state.lock().expect("lock").now = now;
+            poller.poll_once(fill_signal()).await;
+        }
+        assert_eq!(state.lock().expect("lock").looks, 2);
+        assert_eq!(
+            *reports.lock().expect("lock"),
+            [first, second].map(|reported_at_ms| PollReport::Error {
+                error: crate::subscription_limits::limit_store::TOKEN_EXPIRED.to_owned(),
+                reported_at_ms,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_reports_not_done_while_a_sibling_process_still_holds_the_claim() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache_path = directory.path().join("subscription-usage.json");
+        let now = 1_800_000_000_000i64;
+        write_usage_cache(
+            &cache_path,
+            &UsageCacheFile {
+                accounts: BTreeMap::new(),
+                fetching: BTreeMap::from([(
+                    "anthropic-subscription/my".to_owned(),
+                    crate::subscription_limits::usage_cache::FetchClaim {
+                        claimed_at: now,
+                        token: "sibling".into(),
+                    },
+                )]),
+            },
+        );
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        state.lock().expect("lock").now = now;
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), reports);
+        assert!(
+            !poller
+                .fill(UsageProvider::AnthropicSubscription, fill_signal())
+                .await
+        );
+        assert_eq!(state.lock().expect("lock").requests, 0);
     }
 }

@@ -26,10 +26,10 @@ use maho_ai::utils::validation::validate_tool_arguments;
 use tokio::sync::oneshot;
 
 use crate::assistant_terminal_state::{
-    AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, TerminalAssistantMessageEvent,
-    create_terminal_failure_assistant_message, is_stream_idle_timeout_error,
-    normalize_terminal_assistant_message, now_ms, settle_stop_reason, should_finalize_idle_as_stop,
-    should_terminate_assistant_turn,
+    AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, StreamRuleAbortError,
+    TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
+    is_stream_idle_timeout_error, normalize_terminal_assistant_message, now_ms, settle_stop_reason,
+    should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
 use crate::empty_assistant_recovery::with_empty_assistant_recovery;
 use crate::internal_events::{CapturedEventSink, InternalLoopConfig};
@@ -1728,8 +1728,8 @@ fn stream_error(error: StreamError) -> AgentStreamError {
 }
 
 /// `AbortError`: the reason the signal carries, else the DOM default. A
-/// `ProviderRetryWatchdogAbortError` reason keeps its class so the terminal message gets
-/// `abortSource: "provider"`.
+/// `ProviderRetryWatchdogAbortError`, `CompactionAbortError` or `StreamRuleAbortError` reason keeps its class so the
+/// terminal message gets its `abortSource`.
 fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
     match signal.and_then(AbortSignal::reason) {
         Some(reason)
@@ -1741,6 +1741,12 @@ fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
                 .payload::<crate::transport_silence::StreamTransportSilentError>()
                 .map_or(0, |error| error.timeout_ms);
             AgentStreamError::TransportSilent { timeout_ms }
+        }
+        Some(reason) if reason.payload::<StreamRuleAbortError>().is_some() => {
+            let rule = reason
+                .payload::<StreamRuleAbortError>()
+                .map_or_else(String::new, |error| error.rule.clone());
+            AgentStreamError::StreamRuleAbort { rule }
         }
         Some(reason)
             if reason.name == crate::assistant_terminal_state::COMPACTION_ABORT_ERROR_NAME =>

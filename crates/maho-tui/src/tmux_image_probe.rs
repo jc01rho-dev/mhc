@@ -32,6 +32,7 @@ pub struct TmuxBaseState {
     pub client_termname: String,
     pub nested: bool,
     pub hyperlinks: bool,
+    pub rgb: bool,
     pub cell_dimensions: Option<CellDimensions>,
 }
 
@@ -48,6 +49,7 @@ impl Default for TmuxBaseState {
             client_termname: String::new(),
             nested: false,
             hyperlinks: false,
+            rgb: false,
             cell_dimensions: None,
         }
     }
@@ -201,6 +203,7 @@ pub fn parse_tmux_image_state(output: &str) -> TmuxImageState {
         }),
         _ => None,
     };
+    let features: Vec<&str> = raw_termfeatures.split(',').map(str::trim).collect();
 
     TmuxImageState::Detected {
         base: TmuxBaseState {
@@ -213,10 +216,8 @@ pub fn parse_tmux_image_state(output: &str) -> TmuxImageState {
             client_count,
             client_termname,
             nested: is_nested_client(raw_client_termname),
-            hyperlinks: raw_termfeatures
-                .split(',')
-                .map(str::trim)
-                .any(|feature| feature == "hyperlinks"),
+            rgb: features.contains(&"RGB"),
+            hyperlinks: features.contains(&"hyperlinks"),
             cell_dimensions,
         },
         version: version.trim().to_string(),

@@ -28,7 +28,7 @@ pub struct CheckpointLookup<'a> {
 }
 
 /// The newest mapped boundary strictly before `binding.sent_count` that lies inside the hash-proven
-/// prefix AND exists in the SDK transcript of the same session as a top-level assistant. The
+/// prefix AND exists in the SDK transcript of the same session as a top-level row. The
 /// config-dir lane and an unreadable or foreign transcript fail closed (senpi#1973).
 pub async fn earlier_verified_checkpoint<F, Fut>(
     input: CheckpointLookup<'_>,
@@ -76,10 +76,9 @@ where
     let available: Vec<&str> = messages
         .iter()
         .filter(|message| {
-            message["type"] == "assistant"
-                && message
-                    .get("parent_tool_use_id")
-                    .is_some_and(Value::is_null)
+            message
+                .get("parent_tool_use_id")
+                .is_some_and(Value::is_null)
         })
         .filter_map(|message| message["uuid"].as_str())
         .collect();
@@ -224,6 +223,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[tokio::test]
+    async fn accepts_a_top_level_host_denial_user_row_as_a_checkpoint_issue_6700() {
+        let binding = binding();
+        let denial = json!({
+            "type": "user",
+            "uuid": "a2",
+            "session_id": "sdk",
+            "parent_tool_use_id": null,
+            "message": {"content": [{"type": "tool_result"}]}
+        });
+        let earlier = lookup(
+            &binding,
+            &hashes(4),
+            "oauth-slots",
+            vec![assistant("a1", Value::Null), denial],
+        )
+        .await
+        .unwrap();
+        assert_eq!(earlier.sent_count, 2);
+        assert_eq!(earlier.last_assistant_uuid.as_deref(), Some("a2"));
     }
 
     #[tokio::test]

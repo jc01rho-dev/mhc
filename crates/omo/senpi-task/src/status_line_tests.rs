@@ -219,9 +219,9 @@ fn sol(reasoning_effort: Option<&str>, variant: Option<&str>) -> ResolvedModelRe
     }
 }
 
-fn ultrabrain_target(model: &ResolvedModelRecord) -> Option<String> {
+fn unspecified_low_target(model: &ResolvedModelRecord) -> Option<String> {
     target(StatusTargetInput {
-        category: Some("ultrabrain"),
+        category: Some("unspecified-low"),
         resolved_model: Some(model),
         effective_model: None,
         ..StatusTargetInput::default()
@@ -231,32 +231,32 @@ fn ultrabrain_target(model: &ResolvedModelRecord) -> Option<String> {
 #[test]
 fn reasoning_effort_wins_over_variant() {
     assert_eq!(
-        ultrabrain_target(&sol(Some("xhigh"), Some("sol"))),
-        Some("category:ultrabrain(openai/gpt-5.6-sol:xhigh)".to_string())
+        unspecified_low_target(&sol(Some("xhigh"), Some("sol"))),
+        Some("category:unspecified-low(openai/gpt-5.6-sol:xhigh)".to_string())
     );
 }
 
 #[test]
 fn variant_only_is_rendered() {
     assert_eq!(
-        ultrabrain_target(&sol(None, Some("sol"))),
-        Some("category:ultrabrain(openai/gpt-5.6-sol:sol)".to_string())
+        unspecified_low_target(&sol(None, Some("sol"))),
+        Some("category:unspecified-low(openai/gpt-5.6-sol:sol)".to_string())
     );
 }
 
 #[test]
 fn reasoning_effort_only_is_rendered() {
     assert_eq!(
-        ultrabrain_target(&sol(Some("xhigh"), None)),
-        Some("category:ultrabrain(openai/gpt-5.6-sol:xhigh)".to_string())
+        unspecified_low_target(&sol(Some("xhigh"), None)),
+        Some("category:unspecified-low(openai/gpt-5.6-sol:xhigh)".to_string())
     );
 }
 
 #[test]
 fn no_effort_or_variant_renders_bare_model() {
     assert_eq!(
-        ultrabrain_target(&sol(None, None)),
-        Some("category:ultrabrain(openai/gpt-5.6-sol)".to_string())
+        unspecified_low_target(&sol(None, None)),
+        Some("category:unspecified-low(openai/gpt-5.6-sol)".to_string())
     );
 }
 

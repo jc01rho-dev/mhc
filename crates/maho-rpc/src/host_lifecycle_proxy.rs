@@ -5,6 +5,8 @@
 #[cfg(unix)]
 use crate::host_admission::{HopFailure, HostAdmission};
 #[cfg(unix)]
+use crate::host_client_occupancy::{ClientSeat, PublicClients};
+#[cfg(unix)]
 use crate::internal_channel::{InternalChannelError, connect_internal_connection};
 #[cfg(unix)]
 use crate::rpc_public_key::RpcPublicEndpoint;
@@ -87,6 +89,7 @@ async fn open_sealed_hop(options: &PublicProxyOptions) -> std::io::Result<BoxedH
 #[cfg(unix)]
 pub async fn proxy_public_client_with_spare(
     client: tokio::net::UnixStream,
+    seat: ClientSeat,
     options: PublicProxyOptions,
     spare: Option<Arc<crate::host_spare_hop::SpareHop>>,
 ) -> std::io::Result<()> {
@@ -119,8 +122,9 @@ pub async fn proxy_public_client_with_spare(
                     "connections to the host succeed again after {refused} failed"
                 ));
             }
+            // Classified by the released frames, never by bytes the public filter refused.
             crate::host_admission_proxy::proxy_with_admission(
-                client,
+                seat.observe(client),
                 hop,
                 options.admission.clone(),
             )
@@ -130,6 +134,8 @@ pub async fn proxy_public_client_with_spare(
         // instead of a bare reset (senpi#7388). A host that answered `host_busy` is alive: its clients are told to
         // retry, not that it is gone (senpi#7168).
         Err(failure) => {
+            // Such a client can never reach the host, so nothing it sends is occupancy (senpi#7425).
+            drop(seat);
             let answer = if failure.retry_after_ms.is_some() {
                 "host_busy"
             } else {
@@ -171,7 +177,7 @@ pub async fn run_public_proxy(
     listener: tokio::net::UnixListener,
     options: PublicProxyOptions,
     mut draining: tokio::sync::watch::Receiver<bool>,
-    connections: tokio::sync::watch::Sender<usize>,
+    public_clients: Arc<PublicClients>,
 ) -> std::io::Result<()> {
     // The supervisor keeps one spare authenticated engine hop for the next public client (senpi#7055).
     let spare = (options.spare_hop && options.internal_key.is_some()).then(|| {
@@ -196,7 +202,7 @@ pub async fn run_public_proxy(
         tokio::select! {
             biased;
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
-            result = clients.join_next(), if !clients.is_empty() => { let _ = result; connections.send_replace(clients.len()); },
+            result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
             accepted = listener.accept() => {
                 // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
                 let (client, _) = accepted.inspect_err(|error| {
@@ -205,10 +211,10 @@ pub async fn run_public_proxy(
                 if *draining.borrow() { break; }
                 clients.spawn(proxy_public_client_with_spare(
                     client,
+                    public_clients.admit(),
                     options.clone(),
                     spare.clone(),
                 ));
-                connections.send_replace(clients.len());
             }
         }
     }
@@ -216,9 +222,7 @@ pub async fn run_public_proxy(
         spare.dispose();
     }
     drop(listener);
-    while clients.join_next().await.is_some() {
-        connections.send_replace(clients.len());
-    }
+    while clients.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -638,6 +642,7 @@ mod tests {
         let (mut client, accepted) = tokio::net::UnixStream::pair().expect("pair");
         let proxy = tokio::spawn(proxy_public_client_with_spare(
             accepted,
+            PublicClients::new(None).0.admit(),
             options.clone(),
             None,
         ));
@@ -785,7 +790,7 @@ mod tests {
             let internal = host_listens
                 .then(|| tokio::net::UnixListener::bind(&internal_path).expect("internal"));
             let (_drain_tx, draining) = tokio::sync::watch::channel(false);
-            let (connections_tx, mut connections) = tokio::sync::watch::channel(0usize);
+            let (public_clients, mut counts) = PublicClients::new(None);
             let proxy = tokio::spawn(run_public_proxy(
                 listen(&public_path.to_string_lossy()).expect("public"),
                 PublicProxyOptions {
@@ -797,7 +802,7 @@ mod tests {
                     spare_hop: false,
                 },
                 draining,
-                connections_tx,
+                public_clients,
             ));
             let mut client = tokio::net::UnixStream::connect(&public_path)
                 .await
@@ -813,21 +818,25 @@ mod tests {
                     .await
                     .expect("hop opened")
                     .expect("accept");
-                tokio::time::timeout(bound, connections.wait_for(|count| *count == 1))
+                tokio::time::timeout(bound, counts.wait_for(|counts| counts.attached == 1))
                     .await
                     .expect("counted")
                     .expect("proxy alive");
             } else {
-                // The proxy ends the refused client; it leaves the count while this side still holds its socket.
+                // Its seat goes with the failed hop, before anything it sent could attach it.
+                let refused =
+                    *tokio::time::timeout(bound, counts.wait_for(|counts| counts.arrivals == 1))
+                        .await
+                        .expect("released")
+                        .expect("proxy alive");
+                assert_eq!((refused.attached, refused.unclassified), (0, 0));
+                // The proxy ends the refused client; it stays uncounted while this side still holds its socket.
                 let mut rest = Vec::new();
                 tokio::time::timeout(bound, client.read_to_end(&mut rest))
                     .await
                     .expect("refused client ended")
                     .expect("read");
-                tokio::time::timeout(bound, connections.wait_for(|count| *count == 0))
-                    .await
-                    .expect("not counted")
-                    .expect("proxy alive");
+                assert_eq!(*counts.borrow(), refused);
             }
             proxy.abort();
         }

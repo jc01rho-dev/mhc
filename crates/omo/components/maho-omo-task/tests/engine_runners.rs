@@ -231,7 +231,7 @@ fn builtin_agents_exist_without_overrides() {
     let agents = maho_omo_task::engine_runners::resolve_task_agents(&serde_json::json!({}));
     assert_eq!(
         agents.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["explore", "librarian", "plan-consultant", "plan-reviewer"]
+        ["explore", "plan-consultant", "plan-reviewer"]
     );
     assert_eq!(
         agents["explore"].execution_mode.as_deref(),
@@ -279,7 +279,7 @@ fn prompt_append_file_reference_reaches_the_engine_agent_persona() -> std::io::R
     std::fs::write(cwd.join("append.md"), "Read the diff first.")?;
     let config = serde_json::json!({"agents":{
         "explore":{"prompt_append":"file://./append.md"},
-        "librarian":{"prompt_append":"file://./missing.md"}
+        "plan-consultant":{"prompt_append":"file://./missing.md"}
     }});
     let baseline = maho_omo_task::engine_runners::resolve_task_agents(&serde_json::json!({}));
     // When
@@ -291,8 +291,12 @@ fn prompt_append_file_reference_reaches_the_engine_agent_persona() -> std::io::R
         Some("Read the diff first.")
     );
     assert_eq!(agents["explore"].prompt, baseline["explore"].prompt);
-    assert_eq!(agents["librarian"].prompt_append, None);
-    assert_eq!(agents["librarian"].prompt, baseline["librarian"].prompt);
+    assert_eq!(agents["plan-consultant"].prompt_append, None);
+    assert_eq!(
+        agents["plan-consultant"].prompt,
+        baseline["plan-consultant"].prompt
+    );
+    assert!(!agents.contains_key("librarian"));
     assert_eq!(
         maho_omo_task::engine_runners::resolve_task_agents(&config)["explore"].prompt_append,
         None
@@ -327,13 +331,7 @@ fn user_agent_is_appended_and_disabled_builtin_retains_disable_flag() {
     );
     assert_eq!(
         agents.keys().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "explore",
-            "librarian",
-            "plan-consultant",
-            "plan-reviewer",
-            "scout"
-        ]
+        ["explore", "plan-consultant", "plan-reviewer", "scout"]
     );
     assert_eq!(agents["plan-reviewer"].disable, Some(true));
     assert_eq!(

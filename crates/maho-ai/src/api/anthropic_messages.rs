@@ -68,6 +68,7 @@ use crate::utils::json_parse::{
 };
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::prompt_cache_ttl::{allows_anthropic_long_cache_retention, get_anthropic_compat};
+use crate::utils::provider_diagnostic_carrier::network_diagnostic;
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
     ProviderErrorStatus, ProviderRequestError, ProviderRetryError, ProviderRetryOptions,
@@ -85,7 +86,8 @@ use crate::utils::server_fallback_receipt::{
 };
 use crate::utils::tool_call_id::normalize_tool_call_id;
 use crate::utils::tool_choice_fallback::{
-    ForcedToolChoiceFailure, HttpFailure, send_with_forced_tool_choice_fallback_classified,
+    ForcedToolChoiceFailure, ForcedToolChoiceStreamTracking, HttpFailure,
+    record_forced_tool_choice_stream_error, send_with_forced_tool_choice_fallback_classified,
 };
 use crate::utils::tool_schema_compat::resolve_root_object_schema;
 use anthropic_web_search_expiry::{
@@ -933,7 +935,12 @@ fn should_use_fine_grained_tool_streaming_beta(model: &Model, context: &Context)
         && !get_anthropic_compat(model).supports_eager_tool_input_streaming
 }
 
-fn get_beta_features(model: &Model, context: &Context, options: &StreamOptions) -> Vec<String> {
+fn get_beta_features(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    thinking_binding: bool,
+) -> Vec<String> {
     let mut configured: Option<Option<String>> = None;
     if let Some(headers) = &model.headers {
         for (name, value) in headers {
@@ -993,6 +1000,8 @@ fn get_beta_features(model: &Model, context: &Context, options: &StreamOptions) 
         == Some(true)
     {
         push(MID_CONVERSATION_OUTPUT_CONFIG_BETA);
+    }
+    if thinking_binding {
         push(THINKING_BINDING_CONTROLS_BETA);
     }
     features
@@ -1908,11 +1917,18 @@ fn sanitize_adaptive_thinking_payload(
     let _ = changed;
 }
 
+#[derive(Clone, Copy, Default)]
+struct BuildReplay {
+    bind_replayed_thinking: bool,
+    replayed_thinking_removed: bool,
+}
+
 fn build_params(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
     unsigned_thinking_replay: &str,
+    replay: BuildReplay,
     disable_preferred_strict_tools: bool,
 ) -> Result<Map<String, Value>, String> {
     let transcript = crate::types::transcript::normalize_context(context);
@@ -2014,7 +2030,24 @@ fn build_params(
         .map(|tool| tool.name.clone())
         .collect();
     let active_effort = effort_option(options).unwrap_or_else(|| "high".to_owned());
-    let mut beta_features = get_beta_features(model, context, options);
+    let managed_effort = native_compat.supports_mid_convo_effort == Some(true);
+    // senpi#5587 / #9299: a request replaying signed thinking asks the API to drop a block bound elsewhere;
+    // managed effort asks for the same binding while thinking is on.
+    let binds_managed_thinking =
+        managed_effort && thinking_enabled(options) != Some(false) && replay.bind_replayed_thinking;
+    let binds_replayed_thinking = !managed_effort
+        && !betas_suppressed
+        && replay.bind_replayed_thinking
+        && thinking_enabled(options) == Some(true)
+        && model.reasoning
+        && crate::api::anthropic_thinking_binding::accepts_thinking_binding(model)
+        && crate::api::anthropic_thinking_binding::replays_signed_thinking(&context.messages);
+    let mut beta_features = get_beta_features(
+        model,
+        context,
+        options,
+        binds_managed_thinking || binds_replayed_thinking,
+    );
     if native_tool_changes {
         beta_features.push("mid-conversation-tool-changes-2026-07-01".into());
     }
@@ -2130,18 +2163,12 @@ fn build_params(
         params.insert("tools".into(), Value::Array(tools));
     }
 
-    let managed_effort = model
-        .compat
-        .as_ref()
-        .and_then(|compat| compat.anthropic_messages().supports_mid_convo_effort)
-        == Some(true);
     if managed_effort && thinking_enabled(options) != Some(false) {
         params.insert(
             "thinking".into(),
             json!({
                 "type": "adaptive",
                 "display": thinking_display(options).unwrap_or_else(|| "summarized".to_owned()),
-                "block_binding": { "prefix_mismatch_behavior": "drop_block" },
             }),
         );
         params.insert("output_config".into(), json!({ "effort": "high" }));
@@ -2175,7 +2202,7 @@ fn build_params(
         .and_then(|thinking| thinking.get("type"))
         .and_then(Value::as_str)
         == Some("enabled")
-        && final_assistant_turn_is_foreign(&context.messages)
+        && (final_assistant_turn_is_foreign(&context.messages) || replay.replayed_thinking_removed)
         && final_assistant_turn_starts_with_tool_use(
             &params
                 .get("messages")
@@ -2185,6 +2212,9 @@ fn build_params(
         )
     {
         disable_thinking_for_request(&mut params, model, compat.supports_disabled_thinking);
+    }
+    if binds_managed_thinking || binds_replayed_thinking {
+        crate::api::anthropic_thinking_binding::bind_replayed_thinking(&mut params);
     }
 
     if let Some(user_id) = options
@@ -2633,6 +2663,7 @@ async fn build_prepared_request(
     context: &Context,
     options: &StreamOptions,
     unsigned_thinking_replay: &str,
+    replay: BuildReplay,
     disable_preferred_strict_tools: bool,
 ) -> Result<PreparedRequest, AnthropicStreamError> {
     let payload = Value::Object(
@@ -2641,6 +2672,7 @@ async fn build_prepared_request(
             context,
             options,
             unsigned_thinking_replay,
+            replay,
             disable_preferred_strict_tools,
         )
         .map_err(AnthropicStreamError::Message)?,
@@ -3578,21 +3610,15 @@ async fn attempt_request(
             &stripped_context,
             options,
             replay_mode(unsigned_thinking_replay),
+            BuildReplay {
+                bind_replayed_thinking: thinking_recovery.binding_allowed(),
+                replayed_thinking_removed,
+            },
             disable_preferred_strict_tools,
         )
         .await?;
         sent_preferred_strict_tools =
             has_preferred_strict_tools(&stripped_context, &prepared.params);
-        if thinking_recovery.binding_allowed()
-            && thinking_enabled(options) == Some(true)
-            && model.reasoning
-            && crate::api::anthropic_thinking_binding::accepts_thinking_binding(model)
-            && crate::api::anthropic_thinking_binding::replays_signed_thinking(
-                &stripped_context.messages,
-            )
-        {
-            crate::api::anthropic_thinking_binding::bind_replayed_thinking(&mut prepared.params);
-        }
         if replayed_thinking_removed
             && prepared
                 .params
@@ -3621,6 +3647,10 @@ async fn attempt_request(
             prepared.params = demoted;
         }
         demote_expired_web_search_replay(&mut prepared.params, &expired);
+        let binds_thinking = prepared
+            .params
+            .get("thinking")
+            .is_some_and(|thinking| thinking.get("block_binding").is_some());
         let choice = prepared.params.get("tool_choice").cloned();
         if let Some(Value::Array(tools)) = prepared.params.get_mut("tools") {
             let omitted = crate::utils::github_copilot_tool_limit::limit_github_copilot_tools(
@@ -3730,6 +3760,49 @@ async fn attempt_request(
             }
         }
 
+        let message = response.to_string();
+        // Each pass must consume a new repair or at least one previously unseen expired search ID.
+        if crate::api::anthropic_thinking_binding::is_thinking_binding_mismatch_error(
+            response.status(),
+            &message,
+        ) {
+            let removed = thinking_recovery.reject_replayed_thinking(&context.messages);
+            if removed > 0 {
+                anthropic_request_shape_log::log_anthropic_recovery(
+                    &model.provider,
+                    &model.id,
+                    "thinking_binding_mismatch",
+                    &[("removedThinkingBlocks", removed)],
+                    options.request.env.as_ref(),
+                    None,
+                );
+                continue;
+            }
+            return Err(match response {
+                AnthropicStreamError::Http {
+                    status,
+                    message,
+                    headers,
+                    parsed_body,
+                } => AnthropicStreamError::Http {
+                    status,
+                    message: crate::api::anthropic_thinking_binding::thinking_binding_unrecoverable_message(&message),
+                    headers,
+                    parsed_body,
+                },
+                other => other,
+            });
+        }
+        if binds_thinking
+            && thinking_recovery.binding_allowed()
+            && crate::api::anthropic_thinking_binding::is_thinking_binding_control_refused_error(
+                response.status(),
+                &message,
+            )
+        {
+            thinking_recovery.refuse_binding();
+            continue;
+        }
         if replay_mode(unsigned_thinking_replay) != "text"
             && is_invalid_unsigned_thinking_signature_error(&response)
         {
@@ -3744,7 +3817,6 @@ async fn attempt_request(
             }
             continue;
         }
-        let message = response.to_string();
         if !demote_references
             && replays_references
             && response.status() == Some(400)
@@ -3781,50 +3853,6 @@ async fn attempt_request(
                 continue;
             }
         }
-        if crate::api::anthropic_thinking_binding::is_thinking_binding_control_refused_error(
-            response.status(),
-            &message,
-        ) && thinking_recovery.binding_allowed()
-            && model
-                .compat
-                .as_ref()
-                .and_then(|c| c.anthropic_messages().supports_mid_convo_effort)
-                != Some(true)
-        {
-            thinking_recovery.refuse_binding();
-            continue;
-        }
-        if crate::api::anthropic_thinking_binding::is_thinking_binding_mismatch_error(
-            response.status(),
-            &message,
-        ) {
-            let removed = thinking_recovery.reject_replayed_thinking(&context.messages);
-            if removed > 0 {
-                anthropic_request_shape_log::log_anthropic_recovery(
-                    &model.provider,
-                    &model.id,
-                    "thinking_binding_mismatch",
-                    &[("removedThinkingBlocks", removed)],
-                    options.request.env.as_ref(),
-                    None,
-                );
-                continue;
-            }
-            return Err(match response {
-                AnthropicStreamError::Http {
-                    status,
-                    message,
-                    headers,
-                    parsed_body,
-                } => AnthropicStreamError::Http {
-                    status,
-                    message: crate::api::anthropic_thinking_binding::thinking_binding_unrecoverable_message(&message),
-                    headers,
-                    parsed_body,
-                },
-                other => other,
-            });
-        }
         return Err(response);
     }
 }
@@ -3835,6 +3863,7 @@ async fn drive(
     options: &StreamOptions,
     state: &mut StreamState,
     sink: &AssistantMessageEventStream,
+    tracking: &mut ForcedToolChoiceStreamTracking,
 ) -> Result<(), AnthropicStreamError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
         context,
@@ -3989,6 +4018,8 @@ async fn drive(
         }
     };
     sent_model.clone_from(&prepared.sent_model);
+    tracking.sent_forced_tool_choice =
+        is_forced_anthropic_tool_choice(prepared.params.get("tool_choice"));
     state.sent_preferred_strict_tools = prepared.sent_preferred_strict_tools;
 
     options
@@ -4027,27 +4058,12 @@ async fn drive(
         // keeps the agent's idle bound from cancelling a stream the provider is still answering.
         sink.note_provider_chunk();
         for sse in decoder.push_bytes(&chunk) {
-            if let Some(event) = decode_anthropic_event(&sse)? {
-                options
-                    .observe_provider_stream_event(&event, model)
-                    .await
-                    .map_err(AnthropicStreamError::Message)?;
-                if is_anthropic_message_start(&event) {
-                    saw_message_start = true;
-                } else if is_anthropic_message_stop(&event) {
-                    saw_message_end = true;
-                }
-                handle_event(state, model, &event, &sent_model, sink)?;
-                if state.server_fallback_receipt.is_some()
-                    && state.abort_controller.signal().aborted()
-                {
-                    return finish_stream(state, options, sink, None);
-                }
-            }
-        }
-    }
-    for sse in decoder.finish() {
-        if let Some(event) = decode_anthropic_event(&sse)? {
+            let Some(event) = decode_anthropic_event(&sse).inspect_err(|_| {
+                tracking.provider_stream_error = true;
+            })?
+            else {
+                continue;
+            };
             options
                 .observe_provider_stream_event(&event, model)
                 .await
@@ -4058,7 +4074,29 @@ async fn drive(
                 saw_message_end = true;
             }
             handle_event(state, model, &event, &sent_model, sink)?;
+            if state.server_fallback_receipt.is_some() && state.abort_controller.signal().aborted()
+            {
+                return finish_stream(state, options, sink, None);
+            }
         }
+    }
+    for sse in decoder.finish() {
+        let Some(event) = decode_anthropic_event(&sse).inspect_err(|_| {
+            tracking.provider_stream_error = true;
+        })?
+        else {
+            continue;
+        };
+        options
+            .observe_provider_stream_event(&event, model)
+            .await
+            .map_err(AnthropicStreamError::Message)?;
+        if is_anthropic_message_start(&event) {
+            saw_message_start = true;
+        } else if is_anthropic_message_stop(&event) {
+            saw_message_end = true;
+        }
+        handle_event(state, model, &event, &sent_model, sink)?;
     }
 
     if options
@@ -4181,7 +4219,8 @@ async fn run_stream(
         sent_preferred_strict_tools: false,
     };
 
-    let outcome = drive(&model, &context, &options, &mut state, &sink).await;
+    let mut tracking = ForcedToolChoiceStreamTracking::default();
+    let outcome = drive(&model, &context, &options, &mut state, &sink, &mut tracking).await;
     combined.cleanup();
     if state.sent_preferred_strict_tools
         && state.output.raw_stop_reason.as_deref() == Some(SCHEMA_ENFORCEMENT_FAILED)
@@ -4210,13 +4249,21 @@ async fn run_stream(
             StopReason::Error
         };
         let mut error_message = error.to_string();
-        if error.status() == Some(429)
+        // When a 429 or 503 carries response headers, extract the server's retry-after hint and
+        // append the canonical marker so the orchestration layer can recover the full delay. A
+        // 503 names its wait only in the headers; its text is not rate-limit prose (senpi#9495).
+        let status = error.status();
+        if matches!(status, Some(429) | Some(503))
             && let Some(headers) = error.headers()
             && let Some(hint_ms) = extract_429_retry_after_ms(
                 &RetryHintInput {
                     status: Some(429),
                     headers: Some(headers),
-                    body_text: &error_message,
+                    body_text: if status == Some(429) {
+                        error_message.as_str()
+                    } else {
+                        ""
+                    },
                 },
                 None,
             )
@@ -4240,16 +4287,40 @@ async fn run_stream(
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
         };
-        state.output.provider_diagnostic =
-            crate::utils::provider_diagnostic_sources::anthropic_provider_diagnostic_from_error(
-                error.status(),
-                match &error {
-                    AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref(),
-                    _ => None,
-                },
-                error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
-                now_ms(),
+        state.output.provider_diagnostic = match &error {
+            // The class names the TS SDK throws for a connection that failed.
+            AnthropicStreamError::Network { timeout: true, .. } => {
+                network_diagnostic("APIConnectionTimeoutError")
+            }
+            AnthropicStreamError::Network { timeout: false, .. } => {
+                network_diagnostic("APIConnectionError")
+            }
+            _ => {
+                crate::utils::provider_diagnostic_sources::anthropic_provider_diagnostic_from_error(
+                    error.status(),
+                    match &error {
+                        AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref(),
+                        _ => None,
+                    },
+                    error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
+                    now_ms(),
+                )
+            }
+        };
+        if tracking.provider_stream_error {
+            let error_value = match &error {
+                AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref().cloned(),
+                AnthropicStreamError::Message(message) => {
+                    serde_json::from_str::<Value>(message).ok()
+                }
+                AnthropicStreamError::Network { .. } | AnthropicStreamError::Aborted => None,
+            };
+            record_forced_tool_choice_stream_error(
+                &mut state.output,
+                tracking.sent_forced_tool_choice,
+                error_value.as_ref(),
             );
+        }
         let error_message =
             crate::utils::github_copilot_tool_limit::format_github_copilot_tool_limit_error(
                 &state.output,
@@ -4393,12 +4464,21 @@ pub fn build_anthropic_warm_prompt_cache_params(
     overridden.max_tokens = Some(0);
     overridden.extra.remove("thinkingEnabled");
     overridden.extra.remove("toolChoice");
+    let session_id = options.and_then(|options| options.session_id.as_deref());
+    // The betas follow the session's next turn: the binding control stays on until its gateway refuses it.
+    let thinking_recovery = crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
+        unsigned_thinking_fallback_key(model, session_id),
+    );
     let params = build_params(
         model,
         context,
         &overridden,
         unsigned_thinking_replay_value(Some(&get_anthropic_compat(model).unsigned_thinking_replay)),
-        have_strict_tools_been_rejected(options.and_then(|options| options.session_id.as_deref())),
+        BuildReplay {
+            bind_replayed_thinking: thinking_recovery.binding_allowed(),
+            replayed_thinking_removed: false,
+        },
+        have_strict_tools_been_rejected(session_id),
     )
     .unwrap_or_default();
     let mut non_streaming = params;

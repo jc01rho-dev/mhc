@@ -1,6 +1,8 @@
 // Copyright (c) 2025 Mario Zechner; Copyright (c) 2025-2026 Can Bölük.
 // Adapted from oh-my-pi's MIT-licensed todo tool via senpi.
-use crate::todo_types::{TodoOpEntry, TodoOperation};
+use crate::todo_call_read::{TodoReadField, read_todo_call, texts_of_field};
+use crate::todo_call_resolve::{TodoResolved, resolve_todo_call};
+use crate::todo_types::TodoOperation;
 pub trait TodoAccessors: Send + Sync {
     fn get_current_phases(&self) -> Vec<crate::todo_types::TodoPhase>;
     fn get_current_ask(&self) -> Option<crate::todo_types::TodoAsk> {
@@ -43,6 +45,11 @@ pub fn register_todo_tool(
     actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,
     accessors: std::sync::Arc<dyn TodoAccessors>,
 ) {
+    // Registered so schema validation never rejects a todo call before the resolver sees it
+    // (the eval/MCP path); every repair and inference happens in the resolver at execution.
+    let pass_through: maho_ai::utils::tool_argument_validator::ToolArgumentValidator =
+        std::sync::Arc::new(|_: &serde_json::Value| Ok(()));
+    maho_ai::utils::validation::register_tool_argument_validator(&parameters(), pass_through);
     if let Err(error) =
         api.register_tool_with_renderers(create_todo_tool(actions, accessors), renderers())
     {
@@ -58,7 +65,7 @@ pub fn renderers() -> maho_ext_api::ToolRenderers<(), serde_json::Value> {
             let theme = crate::todo_widget_component::theme(source);
             // Streaming partial args (e.g. a phase whose `items` has not arrived) do not parse yet;
             // senpi's label never throws, so show the generic label until they do.
-            let label = render_raw_call_label(args).unwrap_or_else(|_| "todo".into());
+            let label = render_raw_call_label(args);
             Box::new(Text::with_padding(
                 theme.fg(ThemeColor::ToolTitle, &theme.bold(&label)),
                 0,
@@ -199,9 +206,13 @@ pub fn create_todo_tool(
                 };
                 let previous = accessors.get_current_phases();
                 let current_ask = accessors.get_current_ask();
-                let op = call.params.get("op").and_then(serde_json::Value::as_str);
-                let creates = op == Some("init")
-                    || op == Some("append") && previous.iter().all(|phase| phase.tasks.is_empty());
+                let resolved_op = match resolve_todo_call(&call.params, &previous) {
+                    TodoResolved::Ran { op, .. } => Some(op),
+                    TodoResolved::Refused { .. } => None,
+                };
+                let creates = resolved_op == Some(TodoOperation::Init)
+                    || (resolved_op == Some(TodoOperation::Append)
+                        && previous.iter().all(|phase| phase.tasks.is_empty()));
                 let next_ask = if creates {
                     crate::todo_storage::capture_list_ask(
                         &accessors.list_ask_entries(),
@@ -252,19 +263,16 @@ pub fn create_todo_tool(
     tool.workspace_effect = Some(maho_tools::definition::ToolWorkspaceEffect::Read);
     tool.label = "Todo".into();
     tool.execution_mode = Some(ToolExecutionMode::Sequential);
-    tool.prompt_snippet = Some(
-        "Track phased tasks with one op-based todo tool; reference tasks by their exact content."
-            .into(),
-    );
-    tool.prompt_guidelines=Some(vec!["Use one todo operation at a time, batched with the real work; never end a turn with a todo call as its only tool call.".into(),"Reference tasks and phases by their exact content/name; use view when the text is uncertain.".into(),"Mark work done immediately and use drop for tasks that are no longer needed.".into()]);
+    tool.prompt_snippet = Some("Plan and track phased work with one todo tool.".into());
     tool
 }
 pub fn parameters() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{
-        "op":{"anyOf":[{"const":"init","type":"string"},{"const":"start","type":"string"},{"const":"done","type":"string"},{"const":"rm","type":"string"},{"const":"drop","type":"string"},{"const":"append","type":"string"},{"const":"view","type":"string"}],"description":"Operation to perform. Required — always pass it explicitly."},
-        "list":{"type":"array","description":"Phased task list for init","items":{"type":"object","properties":{"phase":{"type":"string","description":"Phase name, in the language the user writes in"},"items":{"type":"array","items":{"type":"string","description":"Task content, in the language the user writes in"},"description":"Tasks for this phase","minItems":1}},"required":["phase","items"]}},
-        "task":{"type":"string","description":"Exact task text copied from the previous todo result"},"phase":{"type":"string","description":"Exact phase name copied from the previous todo result"},
-        "items":{"type":"array","items":{"type":"string","description":"Task content, in the language the user writes in"},"description":"Task texts to append"}
+        "op":{"type":"string","enum":["init","append","start","done","drop","rm","view"]},
+        "list":{"type":"array","description":"init: phases in order","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}}}},
+        "items":{"type":"array","description":"init or append: task texts","items":{"type":"string"}},
+        "task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"task text(s); omit for the current task"},
+        "phase":{"type":"string"}
     }})
 }
 pub fn phase_roman_numeral(mut index: usize) -> String {
@@ -291,14 +299,6 @@ pub fn phase_roman_numeral(mut index: usize) -> String {
     }
     output
 }
-pub fn count_init_items(params: &TodoOpEntry) -> (usize, usize) {
-    if let Some(list) = &params.list {
-        return (list.len(), list.iter().map(|phase| phase.items.len()).sum());
-    }
-    params.items.as_ref().map_or((0, 0), |items| {
-        (usize::from(!items.is_empty()), items.len())
-    })
-}
 fn count_label(count: usize, singular: &str) -> String {
     format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
 }
@@ -321,14 +321,33 @@ pub fn compute_touched_phases(
         touched.extend(phases.iter().map(|phase| phase.name.clone()));
     } else {
         if let Some(name) = args.get("phase").and_then(serde_json::Value::as_str)
+            && !name.is_empty()
             && let Some(phase) = phases.iter().find(|phase| phase.name == name)
         {
             touched.insert(phase.name.clone());
         }
-        if let Some(content) = args.get("task").and_then(serde_json::Value::as_str)
-            && let Some((phase, _)) = crate::todo_query::find_task_by_content(phases, content)
-        {
-            touched.insert(phases[phase].name.clone());
+        if let Some(task_value) = args.get("task") {
+            match task_value {
+                serde_json::Value::String(content) if !content.is_empty() => {
+                    if let Some((phase, _)) =
+                        crate::todo_query::find_task_by_content(phases, content)
+                    {
+                        touched.insert(phases[phase].name.clone());
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if let Some(content) = item.as_str()
+                            && !content.is_empty()
+                            && let Some((phase, _)) =
+                                crate::todo_query::find_task_by_content(phases, content)
+                        {
+                            touched.insert(phases[phase].name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     (!touched.is_empty()).then_some(touched)
@@ -347,7 +366,14 @@ fn summary_with_header(
     read_only: bool,
     ask: Option<&crate::todo_types::TodoAsk>,
 ) -> String {
-    crate::todo_format::format_todo_summaries(phases, errors, read_only, ask).full
+    crate::todo_format::format_todo_summaries(
+        phases,
+        errors,
+        read_only,
+        ask,
+        crate::todo_format::TodoSummaryOptions::default(),
+    )
+    .full
 }
 pub fn plan_execution_with_ask(
     raw: &serde_json::Value,
@@ -377,46 +403,35 @@ pub fn plan_execution_with_ask_and_kind(
     handoff_cue_kind: maho_ext_prompt_preset::contract::HandoffCueKind,
     storage: crate::todo_types::TodoStorage,
 ) -> Result<(String, crate::todo_types::TodoToolDetails), String> {
-    let normalized = crate::normalize::normalize_todo_params(raw, previous);
-    let entry = match (normalized.error, normalized.entry) {
-        (Some(error), _) => {
-            return Err(format!(
-                "{error}\n\n{}",
-                summary_with_header(previous, &[], true, previous_ask)
-            ));
+    let (op, applied_phases, corrections) = match resolve_todo_call(raw, previous) {
+        TodoResolved::Refused { reason, .. } => {
+            return Err(summary_with_header(previous, &[reason], true, previous_ask));
         }
-        (_, Some(entry)) => entry,
-        _ => {
-            return Err(format!(
-                "Missing \"op\". Example: {{\"op\":\"init\",\"list\":[{{\"phase\":\"Setup\",\"items\":[\"...\"]}}]}}\n\n{}",
-                summary_with_header(previous, &[], true, previous_ask)
-            ));
-        }
+        TodoResolved::Ran {
+            op, phases, notes, ..
+        } => (op, phases, notes),
     };
-    let mut corrections = normalized.corrections;
-    let read_only = entry.op == TodoOperation::View;
-    let creates_list = entry.op == TodoOperation::Init
-        || entry.op == TodoOperation::Append && previous.iter().all(|phase| phase.tasks.is_empty());
-    let applied =
-        crate::todo_operations::apply_params(previous.to_vec(), &entry, Some(&mut corrections));
-    if !applied.errors.is_empty() {
-        return Err(summary_with_header(
-            previous,
-            &applied.errors,
-            read_only,
-            previous_ask,
-        ));
-    }
+    let read_only = op == TodoOperation::View;
+    let creates_list = op == TodoOperation::Init
+        || (op == TodoOperation::Append && previous.iter().all(|phase| phase.tasks.is_empty()));
     let completed = if read_only {
         vec![]
     } else {
-        crate::todo_query::get_completion_transitions(previous, &applied.phases)
+        crate::todo_query::get_completion_transitions(previous, &applied_phases)
     };
     // A chat surface posts replies to a conversation, which has no handoff block to cue (senpi#2398).
     let moment = (!read_only && handoff_cue)
-        .then(|| crate::todo_format::handoff_moment_of(previous, &applied.phases, creates_list))
+        .then(|| crate::todo_format::handoff_moment_of(previous, &applied_phases, creates_list))
         .flatten();
-    let summaries = crate::todo_format::format_todo_summaries(&applied.phases, &[], read_only, ask);
+    let summaries = crate::todo_format::format_todo_summaries(
+        &applied_phases,
+        &[],
+        read_only,
+        ask,
+        crate::todo_format::TodoSummaryOptions {
+            include_ask: moment.is_some(),
+        },
+    );
     let cue = crate::todo_format::format_handoff_cue_with_kind(moment, handoff_cue_kind);
     let prefix = if corrections.is_empty() {
         String::new()
@@ -435,8 +450,8 @@ pub fn plan_execution_with_ask_and_kind(
     Ok((
         text,
         crate::todo_types::TodoToolDetails {
-            op: Some(entry.op),
-            phases: applied.phases,
+            op: Some(op),
+            phases: applied_phases,
             ask: next_ask,
             storage,
             corrections: if corrections.is_empty() {
@@ -453,70 +468,85 @@ pub fn plan_execution_with_ask_and_kind(
         },
     ))
 }
-pub fn render_raw_call_label(params: &serde_json::Value) -> Result<String, serde_json::Error> {
-    if params.get("op").is_none() {
-        return Ok("todo".into());
-    }
-    let entry = serde_json::from_value::<TodoOpEntry>(params.clone())?;
-    Ok(render_call_label(&entry))
-}
-pub fn render_call_label(params: &TodoOpEntry) -> String {
-    let clean = |value: &str| crate::todo_format::sanitize_todo_text(value);
-    match params.op {
-        TodoOperation::Init => {
-            let (phases, tasks) = count_init_items(params);
-            format!(
-                "todo init ({}, {})",
-                count_label(phases, "phase"),
-                count_label(tasks, "task")
-            )
+pub fn render_raw_call_label(params: &serde_json::Value) -> String {
+    let read = read_todo_call(params);
+    let Some(op) = read.op else {
+        return "todo".into();
+    };
+    let phased = if let TodoReadField::Phases { phases, .. } = &read.list {
+        Some(phases)
+    } else if let TodoReadField::Phases { phases, .. } = &read.items {
+        Some(phases)
+    } else {
+        read.alias.as_ref().and_then(|alias| match &alias.value {
+            TodoReadField::Phases { phases, .. } => Some(phases),
+            _ => None,
+        })
+    };
+    let texts: Vec<String> = if let Some(phases) = phased {
+        phases
+            .iter()
+            .flat_map(|entry| entry.items.iter().cloned())
+            .collect()
+    } else {
+        let mut all = texts_of_field(&read.task);
+        all.extend(texts_of_field(&read.items));
+        all.extend(texts_of_field(&read.list));
+        if let Some(alias) = &read.alias {
+            all.extend(texts_of_field(&alias.value));
         }
+        all
+    };
+    match op {
+        TodoOperation::Init => format!(
+            "todo init ({}, {})",
+            count_label(
+                phased.map_or_else(|| usize::from(!texts.is_empty()), |phases| phases.len()),
+                "phase"
+            ),
+            count_label(texts.len(), "task")
+        ),
         TodoOperation::Append => {
-            let phase = clean(params.phase.as_deref().unwrap_or(""));
+            let phase = crate::todo_format::sanitize_todo_text(read.phase.as_deref().unwrap_or(""));
             format!(
                 "todo append: {} ({})",
                 if phase.is_empty() {
-                    "(missing phase)"
+                    "(missing phase)".to_owned()
                 } else {
-                    &phase
+                    phase
                 },
-                count_label(params.items.as_ref().map_or(0, Vec::len), "item")
+                count_label(texts.len(), "item")
             )
         }
         TodoOperation::Start | TodoOperation::Done | TodoOperation::Drop => {
-            let target = clean(
-                params
-                    .task
-                    .as_deref()
-                    .or(params.phase.as_deref())
-                    .unwrap_or(""),
-            );
-            let op = match params.op {
-                TodoOperation::Start => "start",
-                TodoOperation::Done => "done",
-                TodoOperation::Drop => "drop",
-                _ => unreachable!(),
-            };
-            format!(
-                "todo {op}: {}",
-                if target.is_empty() {
-                    "(missing target)"
-                } else {
-                    &target
-                }
-            )
+            let target = texts
+                .first()
+                .cloned()
+                .or_else(|| read.phase.clone())
+                .unwrap_or_default();
+            let clean = crate::todo_format::sanitize_todo_text(&target);
+            let name = crate::todo_call_decode::operation_name(op);
+            match (clean.is_empty(), op) {
+                (false, _) => format!("todo {name}: {clean}"),
+                (true, TodoOperation::Start) => format!("todo {name}: (missing target)"),
+                // Without a target these act on the current task.
+                (true, _) => format!("todo {name}"),
+            }
         }
         TodoOperation::Rm => {
-            let target = clean(
-                params
-                    .task
-                    .as_deref()
-                    .or(params.phase.as_deref())
-                    .unwrap_or("all"),
-            );
+            let target = texts
+                .first()
+                .cloned()
+                .or_else(|| read.phase.clone())
+                .unwrap_or_else(|| "all".to_owned());
+            let clean = crate::todo_format::sanitize_todo_text(&target);
             format!(
                 "todo rm: {}",
-                if target.is_empty() { "all" } else { &target }
+                if clean.is_empty() {
+                    "all".to_owned()
+                } else {
+                    clean
+                }
             )
         }
         TodoOperation::View => "todo view".into(),
@@ -1338,9 +1368,23 @@ mod tests {
         let schema = parameters();
         assert!(schema.get("required").is_none());
         assert!(schema["properties"]["items"].get("minItems").is_none());
+        assert!(
+            schema["properties"]["list"]["items"]["properties"]["items"]
+                .get("minItems")
+                .is_none()
+        );
         assert_eq!(
-            schema["properties"]["list"]["items"]["properties"]["items"]["minItems"],
-            1
+            schema["properties"]["op"]["enum"],
+            serde_json::json!(["init", "append", "start", "done", "drop", "rm", "view"])
+        );
+        assert_eq!(
+            schema["properties"]["task"]["anyOf"],
+            serde_json::json!([{"type":"string"},{"type":"array","items":{"type":"string"}}])
+        );
+        assert!(
+            schema["properties"]["list"]["items"]
+                .get("required")
+                .is_none()
         );
     }
     #[test]
@@ -1373,10 +1417,14 @@ mod tests {
                 .iter()
                 .filter(|message| message["role"] == "toolResult" && message["toolName"] == "todo")
                 .map(|message| {
-                    message["content"][0]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned()
+                    // getMessageText: every text block of the message, joined by line breaks.
+                    message["content"]
+                        .as_array()
+                        .expect("content blocks")
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 })
                 .collect()
         }
@@ -1449,6 +1497,34 @@ mod tests {
             todo_texts(&maho_core::messages::convert_to_llm(vec![edited])),
             ["replacement"]
         );
+        let mut with_reminder = last.clone();
+        with_reminder["content"] = serde_json::json!([{
+            "type": "text",
+            "text": format!("{}\n<system-reminder>\nkeep\n</system-reminder>", history[13]),
+        }]);
+        assert_eq!(
+            todo_texts(&maho_core::messages::convert_to_llm(vec![with_reminder])),
+            [format!(
+                "{}\n<system-reminder>\nkeep\n</system-reminder>",
+                request[13]
+            )]
+        );
+        let mut with_appended_block = last.clone();
+        if let Some(blocks) = with_appended_block["content"].as_array_mut() {
+            blocks.push(serde_json::json!({
+                "type": "text",
+                "text": "<system-reminder>\nkeep block\n</system-reminder>",
+            }));
+        }
+        assert_eq!(
+            todo_texts(&maho_core::messages::convert_to_llm(vec![
+                with_appended_block
+            ])),
+            [format!(
+                "{}\n<system-reminder>\nkeep block\n</system-reminder>",
+                request[13]
+            )]
+        );
         let mut failed = last;
         failed["isError"] = serde_json::json!(true);
         assert_eq!(
@@ -1456,8 +1532,54 @@ mod tests {
             [history[13].clone()]
         );
         assert!(request[..14].iter().all(|text| !text.contains(&items[63])));
-        assert!(request[13].contains(&format!("Now: {}", items[13])));
-        assert!(request[13].contains("Overall: 13/64 done"));
+        // senpi#9355: Ask appears on handoff-moment receipts (init = list-created) and view, not
+        // routine mid-phase mutations.
+        assert!(request[0].contains("Ask: "));
+        assert!(request[0].contains(&format!("NOW: {}", items[0])));
+        assert!(request[0].contains("0/64 DONE · PHASE 1/1 \"Tasks\" 0/64"));
+        assert!(!request[13].contains("Ask: "));
+        assert!(request[13].contains(&format!("NOW: {}", items[13])));
+        assert!(request[13].contains(&format!("NEXT: {}", items[14])));
+        assert!(request[13].contains("13/64 DONE · PHASE 1/1 \"Tasks\" 13/64"));
+    }
+    #[test]
+    fn receipts_keep_ask_only_on_handoff_moments() {
+        let init = serde_json::json!({"op":"init","list":[
+            {"phase":"Build","items":["Step one","Step two"]},
+            {"phase":"Check","items":["Step three"]}
+        ]});
+        let memory = crate::todo_types::TodoStorage::Memory;
+        let mut phases = Vec::new();
+        let mut receipts = Vec::new();
+        for call in [
+            init,
+            serde_json::json!({"op":"done"}),
+            serde_json::json!({"op":"done"}),
+            serde_json::json!({"op":"done"}),
+        ] {
+            let (_, details) = plan_execution(&call, &phases, memory).unwrap();
+            phases = details.phases;
+            receipts.push(details.todo_receipt.expect("mutation receipt"));
+        }
+        assert!(receipts[0].text.contains("Ask: "));
+        assert!(!receipts[1].text.contains("Ask: "));
+        assert!(
+            receipts[1]
+                .text
+                .contains("1/3 DONE · PHASE 1/2 \"Build\" 1/2")
+        );
+        assert!(receipts[2].text.contains("Ask: "));
+        assert!(
+            receipts[2]
+                .text
+                .contains("2/3 DONE · PHASE 2/2 \"Check\" 0/1")
+        );
+        assert!(receipts[3].text.contains("Ask: "));
+        assert!(
+            receipts[3]
+                .text
+                .contains("3/3 DONE · PHASE 2/2 \"Check\" 1/1")
+        );
     }
     #[test]
     fn planned_view_keeps_current_state() {
@@ -1530,7 +1652,7 @@ mod tests {
     #[test]
     fn omitted_operation_renders_before_execute_inference() {
         let raw = serde_json::json!({"items":["Work"]});
-        assert_eq!(render_raw_call_label(&raw).unwrap(), "todo");
+        assert_eq!(render_raw_call_label(&raw), "todo");
         let (_, details) =
             plan_execution(&raw, &[], crate::todo_types::TodoStorage::Memory).unwrap();
         assert_eq!(details.op, Some(TodoOperation::Init));
@@ -1538,16 +1660,30 @@ mod tests {
     #[test]
     fn raw_call_keeps_empty_target_and_list_precedence() {
         assert_eq!(
-            render_raw_call_label(&serde_json::json!({"op":"done","task":"","phase":"Setup"}))
-                .unwrap(),
-            "todo done: (missing target)"
+            render_raw_call_label(&serde_json::json!({"op":"done","task":"","phase":"Setup"})),
+            "todo done: Setup"
+        );
+        for (raw, label) in [
+            (serde_json::json!({"op":"done"}), "todo done"),
+            (
+                serde_json::json!({"op":"start"}),
+                "todo start: (missing target)",
+            ),
+            (
+                serde_json::json!({"op":"init","init":["Plan"]}),
+                "todo init (1 phase, 1 task)",
+            ),
+        ] {
+            assert_eq!(render_raw_call_label(&raw), label, "{raw}");
+        }
+        assert_eq!(
+            render_raw_call_label(&serde_json::json!({"op":"init","list":[],"items":["Work"]})),
+            "todo init (1 phase, 1 task)"
         );
         assert_eq!(
-            render_raw_call_label(&serde_json::json!({"op":"init","list":[],"items":["Work"]}))
-                .unwrap(),
-            "todo init (0 phases, 0 tasks)"
+            render_raw_call_label(&serde_json::json!({"op":"unknown"})),
+            "todo"
         );
-        assert!(render_raw_call_label(&serde_json::json!({"op":"unknown"})).is_err());
     }
     #[test]
     fn roman_numerals_cover_subtractive_pairs() {
@@ -1557,18 +1693,12 @@ mod tests {
     }
     #[test]
     fn phased_init_counts_each_task() {
-        let params = TodoOpEntry {
-            op: TodoOperation::Init,
-            list: Some(vec![crate::todo_types::TodoPhaseInput {
-                phase: "One".into(),
-                items: vec!["a".into(), "b".into()],
-            }]),
-            task: None,
-            phase: None,
-            items: Some(vec!["ignored".into()]),
-        };
-        assert_eq!(count_init_items(&params), (1, 2));
-        assert_eq!(render_call_label(&params), "todo init (1 phase, 2 tasks)");
+        let raw = serde_json::json!({
+            "op": "init",
+            "list": [{"phase": "One", "items": ["a", "b"]}],
+            "items": ["ignored"]
+        });
+        assert_eq!(render_raw_call_label(&raw), "todo init (1 phase, 2 tasks)");
     }
 }
 

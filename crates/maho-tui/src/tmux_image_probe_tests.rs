@@ -63,6 +63,17 @@ fn normalizes_historical_option_values_by_support_tier() {
 }
 
 #[test]
+fn client_termfeatures_rgb_is_reported_apart_from_hyperlinks() {
+    let rgb_only = parse_tmux_image_state("3.7b|on|on|1|1|1|xterm-kitty|9|18|RGB");
+    assert!(detected(&rgb_only).rgb);
+    assert!(!detected(&rgb_only).hyperlinks);
+
+    let hyperlinks_only = parse_tmux_image_state("3.7b|on|on|1|1|1|xterm-kitty|9|18|hyperlinks");
+    assert!(!detected(&hyperlinks_only).rgb);
+    assert!(detected(&hyperlinks_only).hyperlinks);
+}
+
+#[test]
 fn uses_exec_file_compatible_argv_without_shell_quoting() {
     let calls: RecordedFileCalls = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&calls);

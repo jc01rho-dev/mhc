@@ -1,7 +1,11 @@
 use crate::{
-    evaluate::{evaluate_external_spelling, evaluate_last_match, evaluate_patterns},
+    evaluate::{
+        evaluate_external_spelling, evaluate_last_match, evaluate_opened, evaluate_patterns,
+    },
     events::{PermissionEventEmitter, PermissionRepliedEvent},
     external_spellings::{Decision, decide_external_paths},
+    path_facts::canonical_path,
+    path_identity::{CanonicalPath, ExecutedPaths, RuleIdentities},
     types::{
         Action, ActivePermissionPreset, PermissionDecision, PermissionError, PermissionPresetLayer,
         PermissionPresetName, Reply, ReplyInput, Request, Rule, Ruleset,
@@ -25,6 +29,8 @@ pub struct DecisionOptions {
     pub rule_aliases: Option<Vec<String>>,
     /// Raw inputs, for display only (senpi#4311); never widen a decision.
     pub original_paths: Option<Vec<String>>,
+    /// The files the call opens, matched by identity against the path rules (senpi#4391).
+    pub executed: Option<ExecutedPaths>,
     /// The tool asked for its `ask` to be approved (a tool-owned request's `autoApproveAsk`). Only an ask the user's
     /// own settings or CLI rules did not produce is approved; a user's explicit ask still prompts (senpi#6918).
     pub auto_approve_ask: bool,
@@ -39,6 +45,7 @@ pub struct AskOptions {
     /// Only a deny decides; an ask is approved without prompting (unparsed-bash deny-only check).
     pub auto_approve_ask: bool,
     pub rule_aliases: Option<Vec<String>>,
+    pub executed: Option<ExecutedPaths>,
     /// The `auto` preset is active: the same restrictiveness-combined decision a dispatch gets, so a request is
     /// not decided one way when dispatched and another when asked.
     pub preset_bound: bool,
@@ -84,6 +91,18 @@ pub struct PermissionService {
     /// `Deny`, while `Allow` and `Deny` stay unchanged so a refusing session can still run allowed tools.
     refuse_approvals: bool,
 }
+fn protected_store_deny(permission: &str) -> Decision {
+    Decision {
+        action: Action::Deny,
+        rules: vec![Rule {
+            preset: false,
+            narrow_only: false,
+            permission: permission.into(),
+            pattern: "*".into(),
+            action: Action::Deny,
+        }],
+    }
+}
 /// The last matching rule of `rules`, where `rules` may hold an untrusted project's narrow-only rules (senpi#8333).
 /// A narrow-only rule counts only where it is at least as strict as `floor`, what the layers this slice does not hold
 /// already decided for the target: it can never relax an earlier deny nor widen the fail-closed default. A rule the
@@ -93,9 +112,10 @@ fn narrowed_last_match(
     targets: &[&str],
     rules: &[Rule],
     floor: Option<Action>,
+    covers: Option<&dyn Fn(&Rule) -> bool>,
 ) -> Option<Rule> {
     crate::config::last_match_narrowed(rules, |rules| {
-        evaluate_last_match(permission, targets, &[rules], None)
+        evaluate_last_match(permission, targets, &[rules], None, covers)
             .and_then(|decided| rules.iter().rposition(|rule| *rule == decided))
     })
     .map(|index| rules[index].clone())
@@ -189,6 +209,17 @@ impl PermissionService {
     }
     fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
+        // A request that names no opened file (a tool's own parser) is still read in the folder of the session.
+        let session_cwd = options
+            .executed
+            .as_ref()
+            .map(|executed| executed.cwd.as_path())
+            .or(self.project_dir.as_deref());
+        crate::path_facts::decide_in(session_cwd, || {
+            self.decide_rules(permission, pattern, options)
+        })
+    }
+    fn decide_rules(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
             let approved = self.approved.borrow().clone();
@@ -213,7 +244,119 @@ impl PermissionService {
         } else {
             aliases.iter().map(String::as_str).collect()
         };
-        self.decide_target(permission, &targets, pattern, None, options)
+        options
+            .executed
+            .as_ref()
+            .and_then(|executed| {
+                self.decide_opened(permission, &targets, pattern, executed, options)
+            })
+            .unwrap_or_else(|| self.decide_target(permission, &targets, pattern, None, options))
+    }
+    /// The strictest decision over the files `pattern` opens, each matched by its spelling and by its identity
+    /// (senpi#4391). `None` when no rule but `*` can apply or nothing is opened.
+    fn decide_opened(
+        &self,
+        permission: &str,
+        targets: &[&str],
+        pattern: &str,
+        executed: &ExecutedPaths,
+        options: &DecisionOptions,
+    ) -> Option<Decision> {
+        let opened: Vec<&Path> = executed
+            .opened
+            .iter()
+            .filter(|(written, _)| written == pattern)
+            .map(|(_, opened)| opened.as_path())
+            .collect();
+        if opened.is_empty() {
+            return None;
+        }
+        if self.protected_store_path.as_deref().is_some_and(|store| {
+            opened
+                .iter()
+                .any(|opened| target_is_protected_store(&opened.to_string_lossy(), store))
+        }) {
+            return Some(protected_store_deny(permission));
+        }
+        let (mut path_rules, mut denies) = (false, false);
+        for rule in self
+            .static_ruleset
+            .iter()
+            .chain(self.approved.borrow().iter())
+            .filter(|rule| wildcard::matches(permission, &rule.permission))
+        {
+            path_rules |= rule.pattern != "*";
+            denies |= rule.action == Action::Deny;
+        }
+        if !path_rules {
+            return None;
+        }
+        let identities = RuleIdentities::new(&executed.cwd, &executed.home);
+        opened
+            .into_iter()
+            .map(|opened| {
+                canonical_path(opened)
+                    .ok()
+                    .map(|target| {
+                        self.decide_covered(
+                            permission,
+                            targets,
+                            pattern,
+                            None,
+                            options,
+                            Some(&|rule: &Rule| identities.covers(rule, &target)),
+                        )
+                    })
+                    .filter(|_| !identities.unavailable())
+                    .unwrap_or_else(|| {
+                        self.decide_unresolved(permission, targets, pattern, denies, options)
+                    })
+            })
+            .reduce(|strictest, next| {
+                if crate::config::restrictiveness(next.action)
+                    > crate::config::restrictiveness(strictest.action)
+                {
+                    next
+                } else {
+                    strictest
+                }
+            })
+    }
+    /// A path whose opened file is unknown is refused while a deny rule exists for the permission, since nothing shows
+    /// that the rule does not mean it, and is never allowed without asking.
+    /// SAFETY-DIVERGENCE(permission-system/identity-decision.ts): upstream lets an allow stand when no rule denies.
+    fn decide_unresolved(
+        &self,
+        permission: &str,
+        targets: &[&str],
+        pattern: &str,
+        denies: bool,
+        options: &DecisionOptions,
+    ) -> Decision {
+        if denies {
+            return Decision {
+                action: Action::Deny,
+                rules: vec![Rule {
+                    preset: false,
+                    narrow_only: false,
+                    permission: permission.into(),
+                    pattern: "(path could not be resolved)".into(),
+                    action: Action::Deny,
+                }],
+            };
+        }
+        let mut decision = self.decide_covered(
+            permission,
+            targets,
+            pattern,
+            None,
+            options,
+            Some(&|_: &Rule| false),
+        );
+        if decision.action == Action::Allow {
+            decision.action = Action::Ask;
+        }
+        decision
     }
     /// Last match wins over the static rules; a configured deny is final, otherwise a matching
     /// approval (allow or deny) decides. A spelling that differs from its resolved target keeps its lexical
@@ -226,27 +369,41 @@ impl PermissionService {
         ancestry: Option<&dyn Fn(&str) -> String>,
         options: &DecisionOptions,
     ) -> Decision {
+        self.decide_covered(
+            permission,
+            targets,
+            approved_target,
+            ancestry,
+            options,
+            None,
+        )
+    }
+    /// [`Self::decide_target`] for a call whose opened file is known: `covers` tells whether a rule governs that file.
+    fn decide_covered(
+        &self,
+        permission: &str,
+        targets: &[&str],
+        approved_target: &str,
+        ancestry: Option<&dyn Fn(&str) -> String>,
+        options: &DecisionOptions,
+        covers: Option<&dyn Fn(&Rule) -> bool>,
+    ) -> Decision {
         if self.protected_store_path.as_deref().is_some_and(|store| {
             targets
                 .iter()
                 .any(|target| target_is_protected_store(target, store))
         }) {
-            return Decision {
-                action: Action::Deny,
-                rules: vec![Rule {
-                    preset: false,
-                    narrow_only: false,
-                    permission: permission.into(),
-                    pattern: "*".into(),
-                    action: Action::Deny,
-                }],
-            };
+            return protected_store_deny(permission);
         }
+        let evaluate_target = |targets: &[&str], rules: &[Rule]| match covers {
+            Some(covers) => evaluate_opened(permission, targets, rules, covers),
+            None => evaluate_patterns(permission, targets, &[rules]),
+        };
         let configured = match ancestry {
             Some(canonical_case) => {
                 evaluate_external_spelling(targets, &self.static_ruleset, Some(canonical_case))
             }
-            None => evaluate_patterns(permission, targets, &[&self.static_ruleset]),
+            None => evaluate_target(targets, &self.static_ruleset),
         };
         // A configured deny on this spelling is final: an approval for the resolved target must not
         // override it (senpi#4351, HIGH 2), and a stricter later deny outranks a user's ask below.
@@ -264,7 +421,7 @@ impl PermissionService {
             };
         let remembered = {
             let approved = self.approved.borrow();
-            let remembered = evaluate_patterns(permission, &approved_targets, &[&approved]);
+            let remembered = evaluate_target(&approved_targets, &approved);
             approved.contains(&remembered).then_some(remembered)
         };
         if let Some(remembered) = remembered {
@@ -310,11 +467,12 @@ impl PermissionService {
                 decided
             }
         } else if options.preset_bound {
-            let preset_rule = evaluate_last_match(permission, targets, &[&preset_rules], None);
+            let preset_rule =
+                evaluate_last_match(permission, targets, &[&preset_rules], None, covers);
             // The slice is the person's layer alone, so the preset layer is its floor: a narrow-only project rule
             // may tighten what the preset decided, never loosen it.
             let floor = preset_rule.as_ref().map(|rule| rule.action);
-            let user_rule = narrowed_last_match(permission, targets, &user_rules, floor);
+            let user_rule = narrowed_last_match(permission, targets, &user_rules, floor, covers);
             let blanket = matches!(
                 (
                     &preset_rule,
@@ -367,7 +525,7 @@ impl PermissionService {
         } else {
             // Every static rule, the preset layer and the project's own narrowing included, already reached this
             // `configured` decision (and a configured `Deny` returned above), so the slice needs no floor of its own.
-            let user_rule = narrowed_last_match(permission, targets, &user_rules, None);
+            let user_rule = narrowed_last_match(permission, targets, &user_rules, None, covers);
             let user_ask = matches!(&user_rule, Some(rule) if rule.action == Action::Ask);
             let decided_action = if user_ask {
                 Action::Ask
@@ -433,14 +591,16 @@ impl PermissionService {
     }
     /// The decision a direct call on a walked entry gets (TS `dispatchDecision` with
     /// `identity.canonical`, senpi#7687): every spelling in `spellings` (the first is the entry as
-    /// walked) and the canonical identity are rule aliases of one target. On a case-folding volume a
-    /// configured rule spelled in another case than the entry on disk also decides, since the volume
-    /// opens the same entry under either case.
+    /// walked) and the canonical identity are rule aliases of one target, and `opened`, the walk's rules
+    /// and the file the entry leads to, lets a rule decide that file in any spelling. On a case-folding
+    /// volume a configured rule spelled in another case than the entry on disk also decides, since the
+    /// volume opens the same entry under either case.
     pub fn decide_walked(
         &self,
         permission: &str,
         spellings: &[String],
         canonical: Option<&CanonicalIdentity>,
+        opened: Option<(&RuleIdentities, &CanonicalPath)>,
     ) -> Action {
         let Some(walked) = spellings.first() else {
             return Action::Ask;
@@ -456,8 +616,28 @@ impl PermissionService {
             original_paths: None,
             ..Default::default()
         };
-        let action = self.decide(permission, walked, &options).action;
-        // `decide` already applied the refuse conversion (Ask -> Deny); a walked Ask in a refuse
+        let action = match opened {
+            Some((rules, target)) => {
+                self.refresh_approved();
+                let targets: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                let decided = self.decide_covered(
+                    permission,
+                    &targets,
+                    walked,
+                    None,
+                    &options,
+                    Some(&|rule: &Rule| rules.covers(rule, target)),
+                );
+                // A rule the worker did not answer for may be the deny.
+                if rules.unavailable() || (self.refuse_approvals && decided.action == Action::Ask) {
+                    Action::Deny
+                } else {
+                    decided.action
+                }
+            }
+            None => self.decide(permission, walked, &options).action,
+        };
+        // The refuse conversion (Ask -> Deny) is already applied; a walked Ask in a refuse
         // session therefore arrives here as Deny and is excluded, exactly like a direct call.
         // Only `Action::Deny` returns early so an `Allow` rule still reaches the case-folded deny
         // check below even when `refuse_approvals` is set.
@@ -506,6 +686,7 @@ impl PermissionService {
         let options = DecisionOptions {
             rule_aliases: ask.rule_aliases,
             original_paths: info.original_paths.clone(),
+            executed: ask.executed,
             auto_approve_ask: ask.auto_approve_ask,
             preset_bound: ask.preset_bound,
             approve_blanket_ask: ask.approve_blanket_ask,

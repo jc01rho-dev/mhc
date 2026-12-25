@@ -29,18 +29,29 @@ pub fn diagnostic_from_transport(error: &(dyn Error + 'static)) -> Option<Provid
             None
         };
         if let Some(code) = code {
-            return crate::types::sanitize_provider_diagnostic(&ProviderDiagnostic {
-                category: crate::types::ProviderDiagnosticCategory::Network,
-                http_status: None,
-                code: Some(code.to_owned()),
-                evidence: crate::types::ProviderDiagnosticEvidence::StructuredTransport,
-                resets_at: None,
-                account_pool: None,
-            });
+            return network_diagnostic(code);
         }
         current = source.source();
     }
     None
+}
+
+/// A connection that failed without an answer from the provider, named by an allowlisted transport code.
+pub fn network_diagnostic(code: &str) -> Option<ProviderDiagnostic> {
+    crate::types::sanitize_provider_diagnostic(&ProviderDiagnostic {
+        category: crate::types::ProviderDiagnosticCategory::Network,
+        http_status: None,
+        code: Some(code.to_owned()),
+        evidence: crate::types::ProviderDiagnosticEvidence::StructuredTransport,
+        resets_at: None,
+        account_pool: None,
+    })
+}
+
+/// A response body that stopped being readable is a connection failure even when no cause carries a
+/// typed code (an early end of the body, an HTTP/2 reset).
+pub fn diagnostic_from_body_read(error: &reqwest::Error) -> Option<ProviderDiagnostic> {
+    diagnostic_from_transport(error).or_else(|| network_diagnostic("APIConnectionError"))
 }
 
 #[derive(Debug)]

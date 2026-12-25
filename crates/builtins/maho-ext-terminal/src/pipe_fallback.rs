@@ -96,6 +96,9 @@ impl PipeFallbackSession {
             )));
         }
         let mut command = Command::new(&options.command);
+        if options.exact_env {
+            command.env_clear();
+        }
         command
             .args(&options.args)
             .envs(options.env.iter().cloned())
@@ -328,6 +331,28 @@ mod tests {
         assert!(output.contains("got:hi"));
         assert!(output.contains("err"));
         assert!(session.write(b"late").is_err());
+        Ok(())
+    }
+    #[test]
+    fn an_exact_env_holds_nothing_from_this_process() -> PtyResult<()> {
+        assert!(std::env::var_os("HOME").is_some());
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut session = PipeFallbackSession::start(
+            &PtySessionOptions::new("/bin/sh")
+                .arg("-c")
+                .arg("printf '%s|%s' \"$KEPT\" \"${HOME-unset}\"")
+                .env("KEPT", "yes")
+                .exact_env(),
+            move |chunk| {
+                let _ = sender.send(chunk.to_vec());
+            },
+        )?;
+        session
+            .wait_in_background()?
+            .join()
+            .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
+        let output: Vec<u8> = receiver.try_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&output), "yes|unset");
         Ok(())
     }
 }

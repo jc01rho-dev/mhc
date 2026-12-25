@@ -72,6 +72,30 @@ pub fn successful_turn(turn: &crate::session_registry_pump::TurnResult) -> bool 
         })
 }
 
+fn carries_tool_result(message: &Value) -> bool {
+    message["message"]["content"]
+        .as_array()
+        .is_some_and(|content| content.iter().any(|block| block["type"] == "tool_result"))
+}
+
+/// The boundary is the answer's last row. For a tool call that is the host's denial, the user row after the
+/// assistant row: a fork at the assistant row drops it, and Claude Code then reports the tool result as
+/// missing (senpi#6700).
+fn answer_boundary_uuid(message: &Value) -> Option<&str> {
+    if message["type"] != "assistant"
+        && !(message["type"] == "user" && carries_tool_result(message))
+    {
+        return None;
+    }
+    if !message
+        .get("parent_tool_use_id")
+        .is_some_and(Value::is_null)
+    {
+        return None;
+    }
+    message["uuid"].as_str().filter(|uuid| !uuid.is_empty())
+}
+
 pub async fn run(
     entry: &mut SessionEntry,
     uuid: String,
@@ -83,21 +107,16 @@ pub async fn run(
 ) -> anyhow::Result<crate::session_registry_pump::TurnResult> {
     let (now, signal) = timing;
     let count = hashes.len();
-    let mut assistant_ids = Vec::new();
+    let mut boundary_ids = Vec::new();
     let result = entry
         .turn(uuid, message, now, signal, |message| {
-            if message["type"] == "assistant"
-                && message
-                    .get("parent_tool_use_id")
-                    .is_some_and(Value::is_null)
-                && let Some(uuid) = message["uuid"].as_str()
-            {
-                assistant_ids.push(uuid.to_owned());
+            if let Some(uuid) = answer_boundary_uuid(&message) {
+                boundary_ids.push(uuid.to_owned());
             }
             deliver(message);
         })
         .await;
-    for uuid in assistant_ids {
+    for uuid in boundary_ids {
         entry.assistant_uuid_by_index.insert(count, uuid);
     }
     match &result {
@@ -151,6 +170,36 @@ mod tests {
             unanswered_attempt_binding(snapshot("other"), None).account_name,
             "other"
         );
+    }
+    #[test]
+    fn answer_boundary_includes_the_host_denial_row_after_a_tool_call() {
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "uuid": "call-t1",
+            "parent_tool_use_id": null,
+            "message": {"content": [{"type": "tool_use"}]}
+        });
+        let denial = serde_json::json!({
+            "type": "user",
+            "uuid": "denial-t1",
+            "parent_tool_use_id": null,
+            "message": {"content": [{"type": "tool_result"}]}
+        });
+        let prompt = serde_json::json!({
+            "type": "user",
+            "uuid": "prompt",
+            "parent_tool_use_id": null,
+            "message": {"content": "hello"}
+        });
+        let mut nested_denial = denial.clone();
+        nested_denial["parent_tool_use_id"] = serde_json::json!("tool");
+        let mut nested_assistant = assistant.clone();
+        nested_assistant["parent_tool_use_id"] = serde_json::json!("tool");
+        assert_eq!(answer_boundary_uuid(&assistant), Some("call-t1"));
+        assert_eq!(answer_boundary_uuid(&denial), Some("denial-t1"));
+        assert_eq!(answer_boundary_uuid(&prompt), None);
+        assert_eq!(answer_boundary_uuid(&nested_denial), None);
+        assert_eq!(answer_boundary_uuid(&nested_assistant), None);
     }
     #[test]
     fn missing_message_uuid_is_dropped_from_the_lineage() {

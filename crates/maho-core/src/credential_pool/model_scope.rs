@@ -64,6 +64,11 @@ fn applies(key: &str, model_id: &str) -> bool {
     key == model_id || (FAMILY_KEY.is_match(key) && in_family(model_id, key))
 }
 
+/// Whether a model-scoped block key binds `model_id` (senpi `modelBlockApplies`).
+pub fn model_block_applies(key: &str, model_id: &str) -> bool {
+    applies(key, model_id)
+}
+
 /// The latest live expiry among the blocks that bind `model_id`, or `None` when it is free.
 pub fn active_model_block_until(
     blocks: Option<&ModelBlocks>,

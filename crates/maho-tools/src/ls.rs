@@ -1,3 +1,4 @@
+use crate::grep::roots::IdentityGuard;
 use crate::{definition::*, filesystem_policy::*, model_only_text::model_only_text, truncate::*};
 use serde::Deserialize;
 use serde_json::json;
@@ -172,6 +173,21 @@ pub fn create_ls_tool_definition(cwd: PathBuf, options: LsToolOptions) -> ToolDe
                     "ls",
                 )
                 .await?;
+                maho_machine_ops::identity_walk(&path)
+                    .await
+                    .map_err(|error| ToolError::Message(error.message))?;
+                maho_machine_ops::check_identity_access(&path)
+                    .await
+                    .map_err(|error| ToolError::Message(error.message))?;
+                let identity = IdentityGuard::load()
+                    .await
+                    .map_err(|error| ToolError::Message(error.to_string()))?;
+                if let Some(refused) = identity.refused_path(&path).await? {
+                    return Err(ToolError::Message(format!(
+                        "IDENTITY_FILE_REFUSED {}",
+                        refused.display()
+                    )));
+                }
                 if !ops.exists(&path).await? {
                     return Err(ToolError::Message(format!(
                         "Path not found: {}",
@@ -197,6 +213,16 @@ pub fn create_ls_tool_definition(cwd: PathBuf, options: LsToolOptions) -> ToolDe
                 {
                     entries.retain(|(entry, _)| !walk.excludes(&path.join(entry)));
                 }
+                // SAFETY-DIVERGENCE(packages/tools/src/tools/ls.ts): identity files, links and protected
+                // directories below the listed root are left out instead of refusing the listing.
+                let mut visible = Vec::with_capacity(entries.len());
+                for (entry, directory) in entries {
+                    if identity.refused_path(&path.join(&entry)).await?.is_some() {
+                        continue;
+                    }
+                    visible.push((entry, directory));
+                }
+                let entries = visible;
                 // Keyed once per entry: (collation elements, lowercase) orders exactly like `locale_compare`.
                 let mut keyed: Vec<(_, String, Option<bool>)> = entries
                     .into_iter()

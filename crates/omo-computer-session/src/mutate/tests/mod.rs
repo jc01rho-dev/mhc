@@ -2,6 +2,8 @@
 
 mod addressed;
 mod batch;
+mod cell;
+mod cell_recovery;
 mod cursor_presence;
 mod landing;
 mod lockless;
@@ -9,14 +11,16 @@ mod logged;
 mod marker;
 mod poison;
 mod recovery;
+mod routing_gates;
 mod secure;
 mod standalone;
 mod swallowed;
+mod untracked;
 
 use omo_computer_core::error::Reason;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use omo_computer_backend_fake::{
@@ -24,9 +28,11 @@ use omo_computer_backend_fake::{
 };
 use omo_computer_core::backend::{
     Backend, BackendClock, BackendResult, CaptureOptions, Delivered, EpochSource, FrameBytes,
-    PermissionProbe, Presence, Route, StopListener, TaggedInput, Target, WindowFilter, WindowList,
+    PermissionProbe, Presence, Refusal, Route, StopListener, TaggedInput, Target, WindowFilter,
+    WindowList,
 };
 use omo_computer_core::capabilities::Capabilities;
+use omo_computer_core::error::EngineCode;
 use omo_computer_core::paths::Roots;
 use omo_computer_core::results::DisplayInfo;
 use serde_json::{json, Value};
@@ -158,6 +164,9 @@ pub(super) struct Probe {
     clock: Option<Box<dyn BackendClock + Send>>,
     on_input: OnInput,
     pub(super) captures: Arc<AtomicU32>,
+    input_permission: Option<PermissionProbe>,
+    /// Set by a test to fail the next window listing, once.
+    pub(super) fail_listing: Arc<AtomicBool>,
 }
 
 impl Probe {
@@ -167,7 +176,15 @@ impl Probe {
             clock: None,
             on_input,
             captures: Arc::default(),
+            input_permission: None,
+            fail_listing: Arc::default(),
         }
+    }
+
+    /// The OS input permission the backend reports.
+    pub(super) fn input_permission(mut self, probe: PermissionProbe) -> Self {
+        self.input_permission = Some(probe);
+        self
     }
 }
 
@@ -207,6 +224,12 @@ impl Backend for Probe {
     }
 
     fn windows(&mut self, filter: &WindowFilter) -> BackendResult<WindowList> {
+        if self.fail_listing.swap(false, Ordering::SeqCst) {
+            return Err(Refusal::new(
+                EngineCode::Internal,
+                Reason::WindowsUnsupported,
+            ));
+        }
         self.inner.windows(filter)
     }
 
@@ -228,7 +251,8 @@ impl Backend for Probe {
     }
 
     fn probe_permissions(&self) -> PermissionProbe {
-        self.inner.probe_permissions()
+        self.input_permission
+            .unwrap_or_else(|| self.inner.probe_permissions())
     }
 
     fn epoch_source(&mut self) -> Box<dyn EpochSource> {
