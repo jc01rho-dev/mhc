@@ -94,7 +94,13 @@ fn mhc_trusting(fx: &Fixture, ca_file: &Path) -> tokio::process::Command {
         .env("SSL_CERT_FILE", ca_file)
         .env_remove("SSL_CERT_DIR")
         // A telemetry upload is an HTTPS connection of its own and would read the store.
-        .env("DO_NOT_TRACK", "1");
+        .env("DO_NOT_TRACK", "1")
+        // In the omo build a start opens more of them, even with `--offline`: the builtin MCP servers, the
+        // ast-grep and comment-checker downloads, and the MCP servers again in the task host it warms,
+        // which is a second process and reads the store for itself. A proxy that refuses every connection
+        // ends them before the TLS handshake; the test's own server is reached directly.
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1");
     command
 }
 
@@ -233,7 +239,7 @@ fn assert_answered(output: &Output, served: std::io::Result<()>) {
     );
 }
 
-/// Counts how often a file is opened, which is once per read of the certificate store.
+/// Counts how often any process opens a file, which is once per read of the certificate store.
 #[cfg(target_os = "linux")]
 struct OpenCounter(nix::sys::inotify::Inotify);
 
@@ -248,7 +254,7 @@ impl OpenCounter {
         Self(inotify)
     }
 
-    /// Call it after the child exited: every event is queued by then.
+    /// Call it after the child exited: every event of that process is queued by then.
     fn opens(&self) -> usize {
         use nix::sys::inotify::AddWatchFlags;
         let mut opens = 0;
