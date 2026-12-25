@@ -780,10 +780,7 @@ mod tests {
                     Ok(json!({"limits": [{"kind": "session", "percent": 41}]}))
                 })
             }),
-            now: Arc::new(move || {
-                let now = now.lock().expect("lock").now;
-                now
-            }),
+            now: Arc::new(move || now.lock().expect("lock").now),
         })
     }
 
