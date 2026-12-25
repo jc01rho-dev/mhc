@@ -82,6 +82,85 @@ async fn queued_registry_handler_rechecks_retirement_after_lock_acquisition() {
         .expect("scenario");
 }
 
+/// senpi#9269: an ended session leaves no continuity state behind; a reload keeps it.
+#[tokio::test]
+async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_kept() {
+    struct ShutdownAssertion(Arc<std::sync::atomic::AtomicBool>);
+    impl maho_ext_api::Extension for ShutdownAssertion {
+        fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+            let registry = Arc::new(tokio::sync::Mutex::new(
+                maho_ext_anthropic_subscription::session_stream::SessionRegistry::default(),
+            ));
+            maho_ext_anthropic_subscription::session_registry_wiring::register(
+                api,
+                registry.clone(),
+            );
+            let handler =
+                api.registered.handlers[&maho_ext_api::EventKind::SessionShutdown][0].clone();
+            let checked = self.0.clone();
+            api.register_command(
+                "assert-shutdown-release",
+                None,
+                None,
+                Arc::new(move |_, ctx| {
+                    let registry = registry.clone();
+                    let handler = handler.clone();
+                    let checked = checked.clone();
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id().to_owned();
+                        let binding =
+                            maho_ext_anthropic_subscription::session_continuity::Snapshot::default(
+                            );
+                        {
+                            let mut held = registry.lock().await;
+                            for id in [session.as_str(), "other"] {
+                                held.bindings.remember(id, &binding);
+                                held.bindings.remember_invalidation(id, Some("compaction"));
+                            }
+                        }
+                        for (reason, kept) in [
+                            (maho_ext_api::SessionReason::Reload, true),
+                            (maho_ext_api::SessionReason::Quit, false),
+                        ] {
+                            let mut event = maho_ext_api::ExtensionEvent::SessionShutdown(
+                                maho_ext_api::SessionShutdownEvent {
+                                    reason,
+                                    target_session_file: None,
+                                    signal: None,
+                                    closed: false,
+                                },
+                            );
+                            handler(&mut event, ctx).await.expect("shutdown");
+                            let held = registry.lock().await;
+                            assert_eq!(held.bindings.get(&session).is_some(), kept);
+                            assert_eq!(held.bindings.invalidation_reason(&session).is_some(), kept);
+                            assert!(held.bindings.get("other").is_some());
+                        }
+                        checked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            );
+        }
+    }
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = FauxSession::new(FauxScript {
+        name: "shutdown-release".into(),
+        prompt: "/assert-shutdown-release".into(),
+        responses: Vec::new(),
+    })
+    .with_native_extension(NativeExtensionFactory {
+        path: "<shutdown-assertion>".into(),
+        source_info: Default::default(),
+        extension: Box::new(ShutdownAssertion(checked.clone())),
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.run_native())
+        .await
+        .expect("bounded scenario")
+        .expect("scenario");
+    assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn retired_account_mutations_cannot_write_after_waiting_for_store_lock() {
     for action in ["pin work", "unpin", "remove work"] {
