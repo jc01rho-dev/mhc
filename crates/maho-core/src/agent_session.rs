@@ -1683,25 +1683,37 @@ struct IdleRelease {
     fingerprint_after: String,
 }
 
+/// Runtime messages with their resident tokens hydrated.
+struct HydratedMessages {
+    messages: Vec<AgentMessage>,
+    /// Ids whose string is neither in memory nor in a blob: their tokens stay in `messages` (senpi#1631).
+    missing: HashSet<String>,
+    /// Whether any message differs from the one it was read from.
+    changed: bool,
+}
+
 /// One message of `materialize_resident_messages`: its resident tokens hydrated through a JSON
-/// round trip, or the message unchanged when that round trip fails.
-fn materialize_resident_message_tracked(
+/// round trip, or `None` when that changes nothing or fails. Ids whose string is gone join `missing`.
+fn hydrated_resident_message(
     store: &crate::session_resident_store::ResidentStringStore,
-    message: AgentMessage,
-) -> (AgentMessage, HashSet<String>) {
-    let Ok(mut value) = session_message_to_value(&message) else {
-        return (message, HashSet::new());
-    };
-    let missing = store.materialize_in_place_missing(&mut value);
-    let hydrated = session_message_from_value(value).unwrap_or(message);
-    (hydrated, missing)
+    message: &AgentMessage,
+    missing: &mut HashSet<String>,
+) -> Option<AgentMessage> {
+    let mut value = session_message_to_value(message).ok()?;
+    if !crate::session_resident_store::contains_resident_token(&value) {
+        return None;
+    }
+    missing.extend(store.materialize_in_place_missing(&mut value));
+    session_message_from_value(value)
+        .ok()
+        .filter(|hydrated| hydrated != message)
 }
 
 fn materialize_resident_message(
     store: &crate::session_resident_store::ResidentStringStore,
     message: AgentMessage,
 ) -> AgentMessage {
-    materialize_resident_message_tracked(store, message).0
+    hydrated_resident_message(store, &message, &mut HashSet::new()).unwrap_or(message)
 }
 
 /// One message of the idle release: every string of 1 KiB or more moved into `store` as a resident
@@ -12703,6 +12715,9 @@ impl AgentSession {
         } else {
             self.note_stopped_run_ended();
         }
+        if cut {
+            self.cut_by_host_shutdown();
+        }
     }
 
     /// Cancels a prompt's preparation phase only (senpi#8061): a draining RPC host abandons a preflight that outlived
@@ -17869,6 +17884,8 @@ impl AgentSession {
         self.clear_queue(false);
         *lock(&self.work_obligations) = Some(self.restored_work_obligations());
         *lock(&self.transcript_write_failures) = Default::default();
+        // They were looked for in the replaced session's file.
+        lock(&self.unrestorable_strings).clear();
         self.state().pending_model_switch = None;
         self.state().retry_attempt = 0;
         self.reset_hint_tier_state();
@@ -21209,12 +21226,40 @@ impl AgentSession {
     }
 
     fn hydrate_runtime_messages_for_run(&self) {
-        if self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
             self.rehydrate_parked_transcript();
         }
+    }
+
+    /// A hydrated copy of the live transcript and the revision it was read at, for
+    /// `install_hydrated_transcript`.
+    fn read_hydrated_transcript(&self) -> (u64, HydratedMessages) {
+        let (revision, messages) = self
+            .agent
+            .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
+        (
+            revision,
+            self.materialize_resident_messages_tracked(messages),
+        )
+    }
+
+    /// Puts a hydrated copy in place of the transcript it was read from; `false` when that changed meanwhile, so
+    /// what was added is kept and the caller reads again.
+    ///
+    /// The tokenized flag flips under the agent state lock with the transcript it describes, and not before the
+    /// tokens are gone: a reader that comes in meanwhile, or after a prompt that was cancelled while it hydrated,
+    /// must not take a token for text. What could not be read stays marked (senpi#1631).
+    fn install_hydrated_transcript(&self, revision: u64, hydrated: HydratedMessages) -> bool {
+        let tokenized = !hydrated.missing.is_empty();
+        if tokenized && !hydrated.changed {
+            return true;
+        }
+        self.agent
+            .set_messages_if_unchanged(revision, hydrated.messages, |_| {
+                self.runtime_messages_tokenized
+                    .store(tokenized, Ordering::SeqCst);
+                true
+            })
     }
 
     /// Re-inline every spilled tool result into the parked transcript.
@@ -21225,41 +21270,33 @@ impl AgentSession {
     /// post-Enter freeze, which is why prompt paths await `hydrate_runtime_messages_for_run_offloaded`
     /// instead of calling this inline.
     fn rehydrate_parked_transcript(&self) {
-        let (messages, missing) = self.materialize_resident_messages_tracked(
-            self.agent.with_messages(<[AgentMessage]>::to_vec),
-        );
-        self.runtime_messages_tokenized
-            .store(!missing.is_empty(), Ordering::SeqCst);
-        self.agent.set_messages(messages);
+        loop {
+            let (revision, hydrated) = self.read_hydrated_transcript();
+            if self.install_hydrated_transcript(revision, hydrated) {
+                return;
+            }
+        }
     }
 
     /// `hydrate_runtime_messages_for_run` on the blocking pool, awaited before the provider request.
     ///
-    /// `swap(false)` happens on the caller's thread so a concurrent reader cannot start a second
-    /// pass. The snapshot is taken inside the blocking task as well: `Agent::state` deep-clones the
-    /// message list, and leaving that on the interactive thread kept most of the freeze.
+    /// The snapshot is taken inside the blocking task as well: `Agent::state` deep-clones the
+    /// message list, and leaving that on the interactive thread kept most of the freeze. The copy is
+    /// installed on the caller's side, so a prompt cancelled meanwhile leaves the transcript parked.
     async fn hydrate_runtime_messages_for_run_offloaded(&self) {
-        if !self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
-            return;
-        }
-        let session = self.clone();
-        let rehydrated = tokio::task::spawn_blocking(move || {
-            let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
-            session.materialize_resident_messages_tracked(messages)
-        })
-        .await;
-        match rehydrated {
-            Ok((messages, missing)) => {
-                self.runtime_messages_tokenized
-                    .store(!missing.is_empty(), Ordering::SeqCst);
-                self.agent.set_messages(messages);
+        while self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            let session = self.clone();
+            let Ok((revision, hydrated)) =
+                tokio::task::spawn_blocking(move || session.read_hydrated_transcript()).await
+            else {
+                // A panicked or cancelled blocking task must not silently drop the transcript: fall back
+                // to the inline path, whose failure mode is the one callers already handle.
+                self.rehydrate_parked_transcript();
+                return;
+            };
+            if self.install_hydrated_transcript(revision, hydrated) {
+                return;
             }
-            // A panicked or cancelled blocking task must not silently drop the transcript: fall back
-            // to the inline path, whose failure mode is the one callers already handle.
-            Err(_) => self.rehydrate_parked_transcript(),
         }
     }
 
@@ -21270,20 +21307,13 @@ impl AgentSession {
         if !self.agent_run_active.load(Ordering::SeqCst) {
             return self.runtime_messages_read_only();
         }
-        if self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
-            let (messages, missing) = self.materialize_resident_messages_tracked(
-                self.agent.with_messages(<[AgentMessage]>::to_vec),
-            );
-            // What could not be read stays marked: the next provider request restores it (senpi#1631).
-            self.runtime_messages_tokenized
-                .store(!missing.is_empty(), Ordering::SeqCst);
-            self.agent.set_messages(messages.clone());
-            return messages;
+        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            return self.agent.with_messages(<[AgentMessage]>::to_vec);
         }
-        self.agent.with_messages(<[AgentMessage]>::to_vec)
+        let (revision, hydrated) = self.read_hydrated_transcript();
+        let messages = hydrated.messages.clone();
+        self.install_hydrated_transcript(revision, hydrated);
+        messages
     }
 
     /// Hydrates a snapshot without replacing the live transcript or changing its tokenized flag.
@@ -21394,7 +21424,7 @@ impl AgentSession {
     fn materialize_resident_messages_tracked(
         &self,
         messages: Vec<AgentMessage>,
-    ) -> (Vec<AgentMessage>, HashSet<String>) {
+    ) -> HydratedMessages {
         if messages.is_empty() {
             let values = self.with_session_manager(|manager| {
                 let context = manager.current_context();
@@ -21402,43 +21432,80 @@ impl AgentSession {
                 context.messages
             });
             if !values.is_empty() {
-                return (
-                    values
+                return HydratedMessages {
+                    messages: values
                         .into_iter()
                         .filter_map(project_assistant_replay_message)
                         .filter_map(|value| session_message_from_value(value).ok())
                         .collect(),
-                    HashSet::new(),
-                );
+                    missing: HashSet::new(),
+                    changed: true,
+                };
             }
         }
         let store = self.with_session_manager(|manager| manager.resident_store().clone());
         let mut missing = HashSet::new();
-        let hydrated = messages
+        let mut changed = false;
+        let messages = messages
             .into_iter()
-            .map(|message| {
-                let (message, message_missing) =
-                    materialize_resident_message_tracked(&store, message);
-                missing.extend(message_missing);
-                message
-            })
+            .map(
+                |message| match hydrated_resident_message(&store, &message, &mut missing) {
+                    Some(hydrated) => {
+                        changed = true;
+                        hydrated
+                    }
+                    None => message,
+                },
+            )
             .collect();
-        (hydrated, missing)
+        HydratedMessages {
+            messages,
+            missing,
+            changed,
+        }
     }
 
     fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-        self.materialize_resident_messages_tracked(messages).0
+        self.materialize_resident_messages_tracked(messages)
+            .messages
+    }
+
+    /// senpi `transformContext`: `messages` as a provider may read them.
+    ///
+    /// A request holds copies of its own: the run took them when it started and sends them again on every turn, and a
+    /// summary carries part of the history. So they are checked themselves, since `runtime_messages_tokenized` speaks
+    /// for the live transcript only, and they never replace it.
+    async fn readable_request_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+        // A parked child's transcript is empty: `runtime_messages()` rebuilds it from the session context.
+        let messages =
+            if messages.is_empty() && self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+                self.runtime_messages()
+            } else {
+                messages
+            };
+        if !messages
+            .iter()
+            .any(crate::session_resident_tokens::holds_resident_token)
+        {
+            return messages;
+        }
+        let hydrated = self.materialize_resident_messages_tracked(messages);
+        if hydrated.missing.is_empty() {
+            return hydrated.messages;
+        }
+        self.restore_messages_for_request(hydrated.messages, hydrated.missing)
+            .await
     }
 
     /// `messages` as a provider may see them when the blobs of `missing` are gone: the strings are read from the
     /// session file again, and one that is not there either is replaced by a note, because a token in its place
-    /// fails this request and every later one (senpi#1631). Returns the messages and whether any string is still
-    /// lost (the transcript keeps its tokens).
+    /// fails this request and every later one (senpi#1631). The strings that came back are in the resident store
+    /// again, where the next reader of the live transcript finds them.
     async fn restore_messages_for_request(
         &self,
         mut messages: Vec<AgentMessage>,
         missing: HashSet<String>,
-    ) -> (Vec<AgentMessage>, bool) {
+    ) -> Vec<AgentMessage> {
         let store = self.with_session_manager(|manager| manager.resident_store().clone());
         let wanted: HashSet<String> = {
             let unrestorable = lock(&self.unrestorable_strings);
@@ -21462,7 +21529,8 @@ impl AgentSession {
             })
             .await;
             match restored {
-                Ok(unrestorable) => lock(&self.unrestorable_strings).extend(unrestorable),
+                Ok(Ok(unrestorable)) => lock(&self.unrestorable_strings).extend(unrestorable),
+                Ok(Err(read_error)) => error = Some(read_error.to_string()),
                 Err(join_error) => error = Some(join_error.to_string()),
             }
         }
@@ -21476,9 +21544,6 @@ impl AgentSession {
                 *message = hydrated;
             }
         }
-        // The provider request's messages share their strings with the transcript, so restored ones reach
-        // the session too; a token the file did not hold stays in the transcript and only leaves the request.
-        self.agent.set_messages(messages.clone());
         let mut data = Map::new();
         data.insert("missing".to_owned(), json!(missing.len()));
         data.insert("lost".to_owned(), json!(lost.len()));
@@ -21488,12 +21553,9 @@ impl AgentSession {
         self.session_logger
             .warn("resident_strings_restored", Some(&data));
         if lost.is_empty() {
-            (messages, false)
+            messages
         } else {
-            (
-                crate::session_resident_tokens::without_resident_tokens(messages, &store),
-                true,
-            )
+            crate::session_resident_tokens::without_resident_tokens(messages, &store)
         }
     }
 
@@ -24678,37 +24740,9 @@ impl AgentSession {
                             extension_signal.abort();
                         }))
                     });
-                    // The idle path tokenizes the runtime messages in place; a provider request that
-                    // starts before any reader re-hydrates them materializes here so tokens never reach a model.
-                    let (messages, missing) = if session
-                        .runtime_messages_tokenized
-                        .swap(false, Ordering::SeqCst)
-                    {
-                        let state_messages =
-                            session.agent.with_state(|state| state.messages().to_vec());
-                        let (state_messages, mut missing) =
-                            session.materialize_resident_messages_tracked(state_messages);
-                        session.agent.set_messages(state_messages);
-                        let (messages, message_missing) =
-                            session.materialize_resident_messages_tracked(messages);
-                        missing.extend(message_missing);
-                        (messages, missing)
-                    } else {
-                        (messages, HashSet::new())
-                    };
-                    let (messages, lost) = if missing.is_empty() {
-                        (messages, false)
-                    } else {
-                        session
-                            .restore_messages_for_request(messages, missing)
-                            .await
-                    };
-                    if lost {
-                        // What could not be read stays marked: the next provider request restores it again.
-                        session
-                            .runtime_messages_tokenized
-                            .store(true, Ordering::SeqCst);
-                    }
+                    // The idle path tokenizes the runtime messages in place; every provider request
+                    // re-hydrates here so tokens never reach a model.
+                    let messages = session.readable_request_messages(messages).await;
                     // Every provider request passes here, so a filled value is masked once more right before
                     // the model sees it, whatever route the message took to the transcript (senpi#7945). This
                     // runs after resident materialization, which can replace the messages from the store.
@@ -29493,8 +29527,7 @@ impl AgentSession {
     /// `runtime_messages()` does. Resident tokens are content hashes, so equal tool-call ids stay
     /// equal whether or not they are tokenized. Media bytes are the image payloads of the typed
     /// blocks; on a tokenized transcript only the messages with an image are copied and hydrated.
-    /// `None` for the two shapes of `runtime_messages()` that rebuild or re-inline the transcript
-    /// (a tokenized run, a parked child).
+    /// `None` for a parked child, whose transcript `runtime_messages()` rebuilds.
     // PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream walks the live message array;
     // the port used to copy, hydrate and serialize the whole transcript on every cache miss, i.e.
     // after every message on the footer path. It now serializes only the trailing messages.
@@ -29502,9 +29535,7 @@ impl AgentSession {
         // The flag is read under the lock it changes under, so it describes the messages read.
         let tail = self.agent.with_messages(|messages| {
             let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
-            let rebuilt =
-                tokenized && (messages.is_empty() || self.agent_run_active.load(Ordering::SeqCst));
-            if rebuilt {
+            if tokenized && messages.is_empty() {
                 return None;
             }
             let tail = context_token_tail(messages);

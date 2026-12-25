@@ -871,7 +871,8 @@ pub(crate) fn load_entries_from_file_prepared(
 /// (senpi#3968), so a whole-history read of a trimmed mirror never holds every parsed entry of a long session.
 /// `visit` returns `Break` to stop reading.
 fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> ControlFlow<()>) {
-    crate::session_entry_file::visit_session_entry_pages(
+    // A history read keeps what it read before a failure.
+    let _ = crate::session_entry_file::visit_session_entry_pages(
         session_file,
         crate::session_entry_file::SESSION_ENTRY_PAGE_BYTES,
         &mut |page| {
@@ -887,28 +888,33 @@ fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> C
 
 /// Brings strings whose blob is gone back into `store`, from the session file: it is the authority for every string
 /// the store ever spilled (senpi#1631). Reads the file once, however many strings are missing, and resolves the ids
-/// it does not hold.
+/// it does not hold. A file that cannot be read is an error: it says nothing about the ids it holds.
 pub(crate) fn restore_resident_strings_from_file(
     session_file: Option<&str>,
     store: &crate::session_resident_store::ResidentStringStore,
     ids: &HashSet<String>,
-) -> HashSet<String> {
+) -> std::io::Result<HashSet<String>> {
     let mut wanted = ids.clone();
     let Some(session_file) = session_file else {
-        return wanted;
+        return Ok(wanted);
     };
     if wanted.is_empty() {
-        return wanted;
+        return Ok(wanted);
     }
-    visit_persisted_entries(session_file, &mut |entry| {
-        store.restore(&entry, &mut wanted);
-        if wanted.is_empty() {
-            ControlFlow::Break(())
-        } else {
+    crate::session_entry_file::visit_session_entry_pages(
+        session_file,
+        crate::session_entry_file::SESSION_ENTRY_PAGE_BYTES,
+        &mut |page| {
+            for entry in &page {
+                store.restore(entry, &mut wanted);
+                if wanted.is_empty() {
+                    return ControlFlow::Break(());
+                }
+            }
             ControlFlow::Continue(())
-        }
-    });
-    wanted
+        },
+    )?;
+    Ok(wanted)
 }
 
 /// The first entry of `session_file` that `matches` accepts; the read stops at its page.
@@ -3758,7 +3764,10 @@ impl SessionManager {
     /// Brings strings whose blob is gone back into the resident store, from the session file: it is the authority
     /// for every string the store ever spilled (senpi#1631). Reads the file once, however many strings are missing,
     /// and resolves the ids it does not hold.
-    pub fn restore_resident_strings(&self, ids: &HashSet<String>) -> HashSet<String> {
+    pub fn restore_resident_strings(
+        &self,
+        ids: &HashSet<String>,
+    ) -> std::io::Result<HashSet<String>> {
         restore_resident_strings_from_file(self.session_file.as_deref(), &self.resident_store, ids)
     }
 
@@ -10599,7 +10608,8 @@ mod policy_refusal_exchange_tests {
             Some(session_file.to_str().expect("path")),
             &store,
             &wanted,
-        );
+        )
+        .expect("readable session file");
         assert_eq!(
             left,
             HashSet::from(["never-seen".to_owned()]),
@@ -10609,9 +10619,19 @@ mod policy_refusal_exchange_tests {
         assert!(store.hydrate_from_memory(&mut hydrated).is_empty());
         assert_eq!(hydrated["text"].as_str(), Some(text.as_str()));
         assert_eq!(
-            restore_resident_strings_from_file(None, &store, &wanted),
+            restore_resident_strings_from_file(None, &store, &wanted)
+                .expect("nothing to read without a file"),
             wanted,
             "no session file restores nothing"
+        );
+        assert!(
+            restore_resident_strings_from_file(
+                Some(tmp.path().to_str().expect("path")),
+                &store,
+                &wanted,
+            )
+            .is_err(),
+            "a file that cannot be read does not answer that it lacks the string"
         );
     }
 }
