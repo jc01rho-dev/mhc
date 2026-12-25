@@ -112,20 +112,36 @@ fn backfill_settings(source: &Path, target: &Path) -> io::Result<Option<Vec<Stri
     if missing.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let mut backup = target.as_os_str().to_owned();
-    backup.push(format!(
-        ".bak-{}",
-        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
-    ));
-    fs::copy(target, backup)?;
     let mut keys = Vec::with_capacity(missing.len());
     for (key, value) in missing {
         keys.push(key.clone());
         current.insert(key, value);
     }
     let text = serde_json::to_string_pretty(&Value::Object(current))?;
-    fs::write(target, format!("{text}\n"))?;
+    let mut backup = target.as_os_str().to_owned();
+    backup.push(format!(
+        ".bak-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
+    ));
+    fs::copy(target, backup)?;
+    replace_settings(target, &format!("{text}\n"))?;
     Ok(Some(keys))
+}
+
+/// Replaces the settings file in one rename, so an interrupted write leaves the old one. A symlinked
+/// file is replaced where it points and keeps its permissions.
+fn replace_settings(target: &Path, text: &str) -> io::Result<()> {
+    let real = fs::canonicalize(target)?;
+    let permissions = fs::metadata(&real)?.permissions();
+    let temp = maho_support::unique_temp_path(&real);
+    let replaced = maho_support::write_exclusive(&temp, text.as_bytes())
+        .and_then(|()| fs::set_permissions(&temp, permissions))
+        .and_then(|()| fs::rename(&temp, &real));
+    if replaced.is_err() {
+        // The write or rename error is the one to report; a temp file that stays is only litter.
+        let _ = fs::remove_file(&temp);
+    }
+    replaced
 }
 
 /// Creates a missing agent dir owner-only, so a group-writable umask cannot leave it open (#13958). An
@@ -239,6 +255,39 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("settings.json.bak-")
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backfill_renames_over_the_settings_file_and_keeps_its_link_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("temp");
+        let flat = home.path().join(".omo");
+        let agent = flat.join("agent");
+        write(&flat.join("settings.json"), FLAT_SETTINGS);
+        let real = home.path().join("dotfiles/settings.json");
+        write(&real, "{}");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).expect("mode");
+        let before = home.path().join("before.json");
+        fs::hard_link(&real, &before).expect("hard link");
+        fs::create_dir_all(&agent).expect("agent");
+        let link = agent.join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+
+        adopt_legacy_flat_state(&HashMap::new(), home.path(), &agent).expect("adopt");
+
+        // The old content survives under its other name: it was replaced, not rewritten in place.
+        assert_eq!(fs::read_to_string(&before).expect("before"), "{}");
+        assert!(fs::symlink_metadata(&link).expect("metadata").is_symlink());
+        assert_eq!(
+            json(&real),
+            serde_json::from_str::<Value>(FLAT_SETTINGS).expect("flat")
+        );
+        let mode = fs::metadata(&real).expect("real").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dotfiles = fs::read_dir(home.path().join("dotfiles")).expect("list");
+        assert_eq!(dotfiles.count(), 1, "no temp file is left");
     }
 
     #[test]
