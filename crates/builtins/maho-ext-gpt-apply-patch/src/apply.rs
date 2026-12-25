@@ -205,6 +205,9 @@ async fn rename_same_file(source: &Path, destination: &Path) -> Result<(), Mutat
     .await
     .map_err(std::io::Error::other)?
 }
+/// Replaces `path` with a new file that holds `content`.
+///
+/// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream leaves the temporary file behind when the rename fails.
 pub async fn write_file_atomic_with_operations(
     path: &Path,
     content: &[u8],
@@ -574,7 +577,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
     #[tokio::test]
-    async fn a_failed_rename_removes_the_read_only_temporary() {
+    async fn a_failed_rename_removes_the_temporary_of_a_read_only_file() {
         struct FailingRename(FileOperations);
         impl crate::types::AtomicWriteOperations for FailingRename {
             fn write_file<'a>(
@@ -612,6 +615,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
         assert_eq!(names(directory.path()), ["source"]);
+    }
+    #[tokio::test]
+    async fn a_new_file_takes_over_the_read_only_attribute() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, b"old\n").unwrap();
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        let operations = FileOperations {
+            permissions: Some(permissions),
+        };
+        let moved = directory.path().join("moved");
+        write_file_atomic_with_operations(&moved, b"new\n", &operations)
+            .await
+            .unwrap();
+        assert!(std::fs::metadata(&moved).unwrap().permissions().readonly());
+        assert_eq!(names(directory.path()), ["moved", "source"]);
     }
     /// `/dev/shm` is its own filesystem, so the link there cannot take the file from the temporary directory.
     #[cfg(target_os = "linux")]
