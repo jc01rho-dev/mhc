@@ -711,6 +711,17 @@ pub fn delete_kitty_image(image_id: u32) -> String {
     }
 }
 
+/// Delete visible Kitty placements for an image ID while retaining uploaded image data in the
+/// terminal (senpi#9404).
+pub fn delete_kitty_image_placement(image_id: u32) -> String {
+    let sequence = format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\");
+    if get_capabilities().tmux_passthrough {
+        wrap_tmux_passthrough(&sequence)
+    } else {
+        sequence
+    }
+}
+
 pub fn delete_all_kitty_images() -> String {
     let sequence = "\x1b_Ga=d,d=A,q=2\x1b\\";
     if get_capabilities().tmux_passthrough {

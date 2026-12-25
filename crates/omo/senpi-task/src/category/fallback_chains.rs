@@ -49,6 +49,7 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                 vec![
                     rung(CLAUDE, "claude-fable-5-2", Some("max")),
                     rung(CLAUDE, "claude-fable-5-1", Some("max")),
+                    rung(CLAUDE, "claude-opus-5-6", Some("max")),
                     rung(CLAUDE, "claude-opus-5-5", Some("max")),
                     rung(KIMI, "kimi-k3.1-pro", Some("max")),
                 ],
@@ -158,6 +159,7 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
             (
                 "unspecified-high",
                 vec![
+                    rung(CLAUDE, "claude-opus-5-6", Some("medium")),
                     rung(CLAUDE, "claude-opus-5-5", Some("medium")),
                     rung(
                         &["zai", "zai-coding-cn", "opencode-go"],

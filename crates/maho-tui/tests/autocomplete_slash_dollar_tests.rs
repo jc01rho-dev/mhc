@@ -1189,3 +1189,329 @@ fn does_not_interpret_email_addresses_or_at_after_ascii_or_cjk_letters_as_attach
         }
     }
 }
+
+// ---------- autocomplete.test.ts: recursive @ walk cost (senpi#9536) ----------
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, script).expect("write fake fd");
+    let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).expect("chmod fake fd");
+}
+
+#[cfg(unix)]
+fn fake_fd(
+    root: &std::path::Path,
+    call_log: &std::path::Path,
+    walk_script: &str,
+    shallow_script: &str,
+) -> String {
+    let path = root.join("fd");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" --max-depth 1 \"*) exit 0;; *\" --max-depth 4 \"*) {shallow_script}\nexit 0;; esac\necho walk >> '{log}'\n{walk_script}\n",
+        log = call_log.display()
+    );
+    write_executable(&path, &script);
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+fn walk_count(call_log: &std::path::Path) -> usize {
+    std::fs::read_to_string(call_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .count()
+}
+
+#[cfg(unix)]
+fn pid_is_gone(pid: u32) -> bool {
+    !std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_skips_full_walk_when_shallow_walk_uses_the_time_limit() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    let pid_file = root.path().join("pid");
+    std::fs::write(&call_log, "").expect("log");
+    let shallow = format!(
+        "printf 'near/alpha.ts\\nnear/alp'\necho $$ > '{pid}'\nexec sleep 30",
+        pid = pid_file.display()
+    );
+    let fd = fake_fd(root.path(), &call_log, "", &shallow);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+        let result = provider.get_suggestions(&["@alp".to_string()], 0, 4, false);
+        let _ = sender.send(
+            result
+                .map(|suggestions| {
+                    suggestions
+                        .items
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
+    });
+    let values = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("shallow walk ends at its time limit");
+
+    assert_eq!(values, vec!["@near/alpha.ts"]);
+    assert_eq!(
+        walk_count(&call_log),
+        0,
+        "no full-depth walk after the time limit"
+    );
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("pid number");
+    assert!(pid > 0);
+    assert!(pid_is_gone(pid), "the shallow walk child was killed");
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_stops_a_deep_walk_at_its_time_limit_and_offers_what_it_found() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    let pid_file = root.path().join("pid");
+    std::fs::write(&call_log, "").expect("log");
+    let walk = format!(
+        "printf 'deep/alpha.ts\\ndeep/alp'\necho $$ > '{pid}'\nexec sleep 30",
+        pid = pid_file.display()
+    );
+    let fd = fake_fd(root.path(), &call_log, &walk, "printf 'near/alpha.ts\\n'");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+        let mut values = provider
+            .get_suggestions(&["@alp".to_string()], 0, 4, false)
+            .map(|suggestions| {
+                suggestions
+                    .items
+                    .into_iter()
+                    .map(|item| item.value)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        values.sort();
+        let _ = sender.send(values);
+    });
+    let values = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("deep walk ends at its time limit");
+
+    assert_eq!(values, vec!["@deep/alpha.ts", "@near/alpha.ts"]);
+    assert_eq!(walk_count(&call_log), 1);
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("pid number");
+    assert!(pid > 0);
+    assert!(pid_is_gone(pid), "the deep walk child was killed");
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_leaves_no_fd_behind_when_the_request_is_aborted() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    let started = root.path().join("started");
+    std::fs::write(&call_log, "").expect("log");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&started)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let walk = format!(
+        "printf 'deep/alpha.ts\\ndeep/alp'\necho $$ > '{fifo}'\nexec sleep 30",
+        fifo = started.display()
+    );
+    let fd = fake_fd(root.path(), &call_log, &walk, "printf 'near/alpha.ts\\n'");
+    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+
+    let fifo_path = started.clone();
+    let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let pid = std::fs::read_to_string(&fifo_path).expect("read started fifo");
+        let _ = pid_sender.send(pid.trim().parse::<u32>().expect("pid number"));
+    });
+
+    let signal = AutocompleteSignal::new();
+    let SuggestionRequest::Pending(receiver) =
+        provider.request_suggestions(&["@alp".to_string()], 0, 4, false, &signal)
+    else {
+        panic!("the @ file search must run on a worker thread");
+    };
+    let pid = pid_receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the walk started");
+    signal.abort();
+    let answer = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the aborted walk answers");
+    assert!(answer.is_none(), "an aborted walk yields no suggestions");
+    assert!(pid > 0);
+    assert!(pid_is_gone(pid), "the aborted walk child was killed");
+}
+
+/// A process that inherited fd's stdout keeps the walk's output open after fd itself is killed. An
+/// aborted request lists nothing, so its worker answers without waiting for that output to end,
+/// also when the abort arrives after the walk's own time limit has stopped fd.
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_answers_an_abort_while_another_process_holds_its_output_open() {
+    for abort_after_time_limit in [false, true] {
+        let root = temp_dir();
+        let base = root.path().join("cwd");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let call_log = root.path().join("calls");
+        let events = root.path().join("events");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&events)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        // The FIFO carries the pid of the process that holds the output, and ends when fd is killed.
+        let walk = format!(
+            "exec 3> '{fifo}'\nsleep 30 3>&- &\necho $! >&3\nexec sleep 30",
+            fifo = events.display()
+        );
+        let fd = fake_fd(root.path(), &call_log, &walk, "");
+        let mut provider =
+            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+
+        let (holder_sender, holder_receiver) = std::sync::mpsc::channel();
+        let (killed_sender, killed_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Read};
+            let fifo = std::fs::File::open(&events).expect("open the event fifo");
+            let mut fifo = std::io::BufReader::new(fifo);
+            let mut holder = String::new();
+            fifo.read_line(&mut holder).expect("read the holder pid");
+            let _ = holder_sender.send(holder.trim().parse::<u32>().expect("pid number"));
+            let mut rest = Vec::new();
+            fifo.read_to_end(&mut rest)
+                .expect("read the event fifo to its end");
+            let _ = killed_sender.send(());
+        });
+
+        let signal = AutocompleteSignal::new();
+        let SuggestionRequest::Pending(receiver) =
+            provider.request_suggestions(&["@alp".to_string()], 0, 4, false, &signal)
+        else {
+            panic!("the @ file search must run on a worker thread");
+        };
+        let holder = holder_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk started");
+        if abort_after_time_limit {
+            killed_receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the time limit stopped fd");
+        }
+        signal.abort();
+        // Shorter than the five seconds a walk cut by its time limit may wait for that output.
+        let answer = receiver.recv_timeout(std::time::Duration::from_secs(4));
+        let held_open = !pid_is_gone(holder);
+        let _ = std::process::Command::new("kill")
+            .arg(holder.to_string())
+            .status();
+
+        let answer = answer.expect("the aborted walk answers at once");
+        assert!(answer.is_none(), "an aborted walk yields no suggestions");
+        assert!(
+            held_open,
+            "the output was still open when the walk answered"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_narrows_a_complete_walk_in_memory_while_the_query_grows() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    std::fs::write(&call_log, "").expect("log");
+    let fd = fake_fd(
+        root.path(),
+        &call_log,
+        "printf 'deep/alpha-one.ts\\ndeep/Alpha-two.ts\\n'",
+        "",
+    );
+    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+
+    let first = values(&mut provider, "@alpha");
+    assert!(
+        first.contains(&"@deep/alpha-one.ts".to_string())
+            && first.contains(&"@deep/Alpha-two.ts".to_string()),
+        "{first:?}"
+    );
+    assert_eq!(walk_count(&call_log), 1);
+
+    let narrowed = values(&mut provider, "@alpha-t");
+    assert_eq!(narrowed, vec!["@deep/Alpha-two.ts"]);
+    assert_eq!(walk_count(&call_log), 1);
+
+    let _ = values(&mut provider, "@alpha-tx");
+    assert_eq!(walk_count(&call_log), 1, "a longer query reuses the walk");
+
+    let _ = values(&mut provider, "@alp");
+    assert_eq!(
+        walk_count(&call_log),
+        2,
+        "a shorter query can match more than the last walk listed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_walks_again_when_the_last_walk_stopped_at_its_result_limit() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    std::fs::write(&call_log, "").expect("log");
+    let fd = fake_fd(
+        root.path(),
+        &call_log,
+        "i=0; while [ $i -lt 100 ]; do echo \"deep/alpha-$i.ts\"; i=$((i+1)); done",
+        "",
+    );
+    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+
+    let _ = values(&mut provider, "@alpha");
+    let _ = values(&mut provider, "@alpha-1");
+    assert_eq!(walk_count(&call_log), 2);
+}

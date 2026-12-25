@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Scaffold a new Go project with the canonical strict layout: go.mod (go 1.23),
+ * Scaffold a new Go project with the canonical strict layout: go.mod (go 1.26),
  * .golangci.yml (v2 strict bundle), Taskfile.yml, cmd/server/main.go,
  * internal/{cmd,config,api,domain,obs} skeletons, and .github/workflows/ci.yml.
  *
@@ -45,7 +45,7 @@ const LAYOUT = [
 ] as const
 
 const FILES = [
-  { template: ".golangci.yml", output: ".golangci.yml", substitute: false },
+  { template: ".golangci.yml", output: ".golangci.yml", substitute: true },
   { template: "Taskfile.yml", output: "Taskfile.yml", substitute: false },
   { template: ".editorconfig", output: ".editorconfig", substitute: false },
   { template: "gitignore", output: ".gitignore", substitute: false },
@@ -130,7 +130,7 @@ function initGoModule(projectDir: string, module: string): void {
     case "failed": {
       const detail = init.kind === "unavailable" ? init.reason : `exit ${init.status}: ${init.stderr.trim()}`
       console.error(`  warn go mod init failed (${detail}); writing fallback go.mod`)
-      writeFileSync(join(projectDir, "go.mod"), `module ${module}\n\ngo 1.23\n`)
+      writeFileSync(join(projectDir, "go.mod"), `module ${module}\n\ngo 1.26\n`)
       return
     }
     default:

@@ -53,6 +53,21 @@ pub fn parse_claude_cli_login(parsed: Option<&serde_json::Value>, now: u64) -> C
     ClaudeCliLoginRead::Token(access.to_owned())
 }
 
+/// When the refresh grant of a login record runs out (`refreshTokenExpiresAt`, epoch milliseconds): after that only
+/// a new sign-in renews the login (senpi#5350). Only a usable login (live or stale) reports one.
+pub fn claude_cli_sign_in_end(parsed: Option<&serde_json::Value>, now: u64) -> Option<u64> {
+    if !matches!(
+        parse_claude_cli_login(parsed, now),
+        ClaudeCliLoginRead::Token(_) | ClaudeCliLoginRead::Stale
+    ) {
+        return None;
+    }
+    parsed?
+        .pointer("/claudeAiOauth/refreshTokenExpiresAt")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|ends_at| *ends_at > 0)
+}
+
 #[cfg(unix)]
 fn same_file_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -92,40 +107,56 @@ fn read_unlinked(file: &Path, checked: &std::fs::Metadata) -> Option<String> {
 /// reads as `Missing` here. Like `removeAccountDir`, it follows no link: a linked account dir or credential file
 /// (say, to the user's own `~/.claude`) is `Unreadable`, including one swapped in after the check.
 pub fn read_claude_cli_login(account_dir: impl AsRef<Path>, now: u64) -> ClaudeCliLoginRead {
-    let account_dir = account_dir.as_ref();
+    read_claude_cli_login_with_sign_in_end(account_dir, now).0
+}
+
+/// [`read_claude_cli_login`] plus the sign-in end of the very record it read, so a caller never reads the store
+/// a second time for it. The end is `None` when the store says nothing.
+pub fn read_claude_cli_login_with_sign_in_end(
+    account_dir: impl AsRef<Path>,
+    now: u64,
+) -> (ClaudeCliLoginRead, Option<u64>) {
+    match read_login_record(account_dir.as_ref()) {
+        Ok(parsed) => (
+            parse_claude_cli_login(Some(&parsed), now),
+            claude_cli_sign_in_end(Some(&parsed), now),
+        ),
+        Err(read) => (read, None),
+    }
+}
+
+/// The parsed credential file, or the login read that says why there is none.
+fn read_login_record(account_dir: &Path) -> Result<serde_json::Value, ClaudeCliLoginRead> {
     let file = account_dir.join(".credentials.json");
     let dir_before = match std::fs::symlink_metadata(account_dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ClaudeCliLoginRead::Missing;
+            return Err(ClaudeCliLoginRead::Missing);
         }
-        Err(_) => return ClaudeCliLoginRead::Unreadable,
+        Err(_) => return Err(ClaudeCliLoginRead::Unreadable),
     };
     let file_before = match std::fs::symlink_metadata(&file) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ClaudeCliLoginRead::Missing;
+            return Err(ClaudeCliLoginRead::Missing);
         }
-        Err(_) => return ClaudeCliLoginRead::Unreadable,
+        Err(_) => return Err(ClaudeCliLoginRead::Unreadable),
     };
     if !dir_before.is_dir() || !file_before.is_file() {
-        return ClaudeCliLoginRead::Unreadable;
+        return Err(ClaudeCliLoginRead::Unreadable);
     }
     let Some(contents) = read_unlinked(&file, &file_before) else {
-        return ClaudeCliLoginRead::Unreadable;
+        return Err(ClaudeCliLoginRead::Unreadable);
     };
     // The dir is not opened, so a dir swapped for a link during the read shows up as a changed dir afterwards.
     let dir_after = match std::fs::symlink_metadata(account_dir) {
         Ok(metadata) => metadata,
-        Err(_) => return ClaudeCliLoginRead::Unreadable,
+        Err(_) => return Err(ClaudeCliLoginRead::Unreadable),
     };
     if !dir_after.is_dir() || !same_file_metadata(&dir_before, &dir_after) {
-        return ClaudeCliLoginRead::Unreadable;
+        return Err(ClaudeCliLoginRead::Unreadable);
     }
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return ClaudeCliLoginRead::Unreadable;
-    };
-    parse_claude_cli_login(Some(&parsed), now)
+    serde_json::from_str::<serde_json::Value>(&contents).map_err(|_| ClaudeCliLoginRead::Unreadable)
 }
 
 /// The file store's current access token (senpi `readClaudeCliAccessToken`); `None` unless it holds a live one
@@ -263,5 +294,26 @@ mod tests {
         );
         let temp = tempfile::tempdir().expect("temp");
         assert!(is_account_dir(temp.path()));
+    }
+
+    #[test]
+    fn the_sign_in_end_is_read_from_a_live_and_a_stale_login_only() {
+        let record = |expires_at: u64, end: Option<u64>| {
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "t", "expiresAt": expires_at, "refreshTokenExpiresAt": end,
+            }})
+        };
+        assert_eq!(
+            claude_cli_sign_in_end(Some(&record(20, Some(90))), 10),
+            Some(90)
+        );
+        assert_eq!(
+            claude_cli_sign_in_end(Some(&record(5, Some(90))), 10),
+            Some(90)
+        );
+        assert_eq!(claude_cli_sign_in_end(Some(&record(20, None)), 10), None);
+        assert_eq!(claude_cli_sign_in_end(Some(&record(20, Some(0))), 10), None);
+        let tokenless = serde_json::json!({"claudeAiOauth": {"refreshTokenExpiresAt": 90}});
+        assert_eq!(claude_cli_sign_in_end(Some(&tokenless), 10), None);
     }
 }

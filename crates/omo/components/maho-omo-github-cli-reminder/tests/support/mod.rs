@@ -94,14 +94,18 @@ impl ExtensionUi for TestUi {
 /// One skill as the session's listing carries it (upstream `getCommands()`'s `skill:<name>`
 /// entry): name, SKILL.md path and the directory its relative paths resolve against.
 pub fn listed_skill(name: &str) -> Skill {
+    let file_path = format!("/tmp/skills/{name}/SKILL.md");
     Skill {
         provenance: None,
         allowed_set: None,
         name: name.to_owned(),
         description: format!("{name} skill"),
-        file_path: format!("/skills/{name}/SKILL.md"),
-        base_dir: format!("/skills/{name}"),
-        source_info: SourceInfo::default(),
+        file_path,
+        base_dir: format!("/tmp/skills/{name}"),
+        source_info: SourceInfo {
+            path: format!("/tmp/skills/{name}/SKILL.md"),
+            ..Default::default()
+        },
         disable_model_invocation: false,
     }
 }
