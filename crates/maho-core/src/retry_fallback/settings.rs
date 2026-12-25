@@ -144,7 +144,7 @@ mod tests {
         // Without the session policy the same value layers over the defaults.
         let layered = resolve_retry_fallback_settings_with_policy(Some(&settings), false);
         assert!(!layered.session_policy);
-        assert_eq!(layered.chains.len(), 7);
+        assert_eq!(layered.chains.len(), default_fallback_chains().len() + 1);
     }
     #[test]
     fn malformed_chains_restore_all_defaults() {
@@ -158,7 +158,7 @@ mod tests {
     fn unrelated_chain_preserves_defaults() {
         let settings = json!({"fallbackChains":{"a/b":["c/d"]}});
         let resolved = resolve_retry_fallback_settings(Some(&settings));
-        assert_eq!(resolved.chains.len(), 7);
+        assert_eq!(resolved.chains.len(), default_fallback_chains().len() + 1);
         assert_eq!(resolved.chains["a/b"], ["c/d"]);
     }
     /// senpi#8758: a spent OpenAI account ended every GPT Astra turn, because no shipped chain governed the model.
