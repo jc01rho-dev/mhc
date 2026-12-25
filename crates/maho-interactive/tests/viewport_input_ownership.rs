@@ -51,12 +51,14 @@ impl AutocompleteProvider for Completions {
         _cursor_col: usize,
         _force: bool,
     ) -> Option<AutocompleteSuggestions> {
+        // Tab applies a lone suggestion at once, so a menu needs two.
+        let items = ["first", "second"].map(|value| AutocompleteItem {
+            value: value.to_string(),
+            label: value.to_string(),
+            description: None,
+        });
         Some(AutocompleteSuggestions {
-            items: vec![AutocompleteItem {
-                value: "first".to_string(),
-                label: "first".to_string(),
-                description: None,
-            }],
+            items: items.into(),
             prefix: String::new(),
         })
     }
