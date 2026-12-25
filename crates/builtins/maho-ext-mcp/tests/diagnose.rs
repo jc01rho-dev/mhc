@@ -77,8 +77,9 @@ async fn diagnose_wrapped_server(connected: &str) -> String {
         McpLogger::new("wrapped", root.path(), None).unwrap(),
     ));
     let cause = McpError::new(McpErrorKind::Connect, "failed");
+    let reruns = Default::default();
     let diagnosis = maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
-        "wrapped", &config, None, &cause, logger,
+        "wrapped", &config, None, &cause, logger, &reruns,
     );
     // Accepted while the run is going: Windows and BSD may drop or fail a queued connection whose
     // peer was killed.
