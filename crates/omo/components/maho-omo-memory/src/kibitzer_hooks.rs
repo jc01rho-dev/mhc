@@ -70,8 +70,8 @@ pub struct KibitzerToolResultEvent<'a> {
 }
 
 /// What a tool hook captured from the branch: the TRUE branch length (the events cursor), the
-/// newest [`RECALL_PATH_ENTRY_WINDOW`] raw entries (`entries`, the mention-exclusion window) and the
-/// decisive `summary` entries in branch order. `summary` holds every entry `newest_assistant_text`,
+/// newest [`RECALL_PATH_ENTRY_WINDOW`] raw entries (`entries`, the mention-exclusion window; empty for
+/// `tool_result`, which collects no candidates) and the decisive `summary` entries in branch order. `summary` holds every entry `newest_assistant_text`,
 /// `user_texts` and `judge_transcript` can return on the full branch, so each yields exactly its
 /// full-branch result over `summary`.
 pub struct BranchTail<'a> {
@@ -166,7 +166,7 @@ struct CachedBranch {
 }
 
 /// Per-session tool-hook branch bookkeeping, extended incrementally: a hook re-reads only the
-/// newest [`RECALL_PATH_ENTRY_WINDOW`] entries (further back only to reach the cached leaf) and folds
+/// newest entries its caller asks for (further back only to reach the cached leaf) and folds
 /// the entries appended since that leaf into the summary. Any other branch change (leaf moved off
 /// the cached chain, trimmed history) falls back to a scan back to the decisive entries.
 #[derive(Default)]
@@ -175,11 +175,14 @@ pub struct ToolBranchTailCache {
 }
 
 impl ToolBranchTailCache {
+    /// The branch as one tool hook reads it, with the newest `window` raw entries.
     pub fn tail(
         &self,
         session_id: &str,
         session_manager: &dyn maho_ext_api::SessionManager,
+        window: usize,
     ) -> ToolBranchView {
+        let wanted = window;
         // Cloned, not removed: an overlapping hook for the same session still finds the entry
         // and extends it instead of falling back to the full scan.
         let cached = self
@@ -188,12 +191,15 @@ impl ToolBranchTailCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .cloned();
-        let (next, window) = cached
-            .and_then(|cached| Self::extend(cached, session_manager))
-            .unwrap_or_else(|| Self::full(session_manager));
+        // The newest entry is always read: it is folded into the summary anew by every hook.
+        let (next, mut window) = cached
+            .and_then(|cached| Self::extend(cached, session_manager, wanted.max(1)))
+            .unwrap_or_else(|| Self::full(session_manager, wanted.max(1)));
+        let summary = next.summary.view(next.len.saturating_sub(1), window.last());
+        window.drain(..window.len().saturating_sub(wanted));
         let view = ToolBranchView {
             len: next.len,
-            summary: next.summary.view(next.len.saturating_sub(1), window.last()),
+            summary,
             window,
         };
         if !next.leaf_id.is_empty() {
@@ -212,7 +218,10 @@ impl ToolBranchTailCache {
             .remove(session_id);
     }
 
-    fn full(session_manager: &dyn maho_ext_api::SessionManager) -> (CachedBranch, Vec<Value>) {
+    fn full(
+        session_manager: &dyn maho_ext_api::SessionManager,
+        min_entries: usize,
+    ) -> (CachedBranch, Vec<Value>) {
         let (mut users, mut turns, mut assistant) = (0usize, 0usize, false);
         let mut satisfied = |entry: &Value| {
             let one = std::slice::from_ref(entry);
@@ -221,8 +230,8 @@ impl ToolBranchTailCache {
             turns += judge_transcript(one).len();
             assistant && users >= RECALL_TEXT_WINDOW && turns >= RECALL_TEXT_WINDOW
         };
-        let (len, tail) = session_manager.get_branch_tail(RECALL_PATH_ENTRY_WINDOW, &mut satisfied);
-        let mut window: Vec<Value> = tail.into_iter().map(|entry| entry.data).collect();
+        let (len, tail) = session_manager.get_branch_tail(min_entries, &mut satisfied);
+        let window: Vec<Value> = tail.into_iter().map(|entry| entry.data).collect();
         let mut summary = BranchSummary::default();
         summary.extend(
             len - window.len(),
@@ -233,7 +242,6 @@ impl ToolBranchTailCache {
             .and_then(entry_id)
             .unwrap_or_default()
             .to_owned();
-        window.drain(..window.len().saturating_sub(RECALL_PATH_ENTRY_WINDOW));
         (
             CachedBranch {
                 leaf_id,
@@ -247,12 +255,13 @@ impl ToolBranchTailCache {
     fn extend(
         mut cached: CachedBranch,
         session_manager: &dyn maho_ext_api::SessionManager,
+        min_entries: usize,
     ) -> Option<(CachedBranch, Vec<Value>)> {
         let leaf = std::mem::take(&mut cached.leaf_id);
-        let (len, tail) = session_manager.get_branch_tail(RECALL_PATH_ENTRY_WINDOW, &mut |entry| {
+        let (len, tail) = session_manager.get_branch_tail(min_entries, &mut |entry| {
             entry_id(entry) == Some(leaf.as_str())
         });
-        let mut window: Vec<Value> = tail.into_iter().map(|entry| entry.data).collect();
+        let window: Vec<Value> = tail.into_iter().map(|entry| entry.data).collect();
         let at = window
             .iter()
             .rposition(|entry| entry_id(entry) == Some(leaf.as_str()))?;
@@ -265,7 +274,6 @@ impl ToolBranchTailCache {
             .extend(cached.len - 1, &window[at..window.len() - 1]);
         cached.leaf_id = window.last().and_then(entry_id)?.to_owned();
         cached.len = len;
-        window.drain(..window.len().saturating_sub(RECALL_PATH_ENTRY_WINDOW));
         Some((cached, window))
     }
 }
@@ -275,7 +283,7 @@ impl ToolBranchTailCache {
 /// `entries` is the REAL branch snapshot (`context.session_manager.get_branch()`'s `data`), captured
 /// while the ctx is still alive. The consumer derives the events cursor from its LENGTH (the branch
 /// length), never from a synthetic monotonic counter. The tool hooks receive a [`BranchTail`]: the
-/// newest mention window and the decisive summary entries of that snapshot plus its true length. `prompt` is the `before_agent_start` event's
+/// newest mention window (`tool_call` only) and the decisive summary entries of that snapshot plus its true length. `prompt` is the `before_agent_start` event's
 /// OWN prompt, passed so it is never inferred from a stale transcript.
 pub trait KibitzerHookSink: Send + Sync {
     /// The `before_agent_start` capture: `entries` is only as long as the readers need (never the
@@ -366,7 +374,13 @@ pub fn register_kibitzer_hooks(
                     || kind == maho_ext_api::EventKind::ToolResult)
                     && sink.wants_branch(kind, session_id)
                 {
-                    tails.tail(session_id, context.session_manager.as_ref())
+                    // Only `tool_call` collects candidates, so only it reads the mention window.
+                    let window = if kind == maho_ext_api::EventKind::ToolCall {
+                        RECALL_PATH_ENTRY_WINDOW
+                    } else {
+                        0
+                    };
+                    tails.tail(session_id, context.session_manager.as_ref(), window)
                 } else {
                     if matches!(
                         kind,
@@ -609,13 +623,25 @@ mod tests {
                 branch.push(entry(next));
                 next += 1;
             }
-            assert_matches_full_branch(&cache.tail("session", &branch), &branch, step);
+            assert_matches_full_branch(
+                &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+                &branch,
+                step,
+            );
         }
         // Re-reading the same branch with nothing appended still yields the identical inputs.
-        assert_matches_full_branch(&cache.tail("session", &branch), &branch, 120);
+        assert_matches_full_branch(
+            &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+            &branch,
+            120,
+        );
         // A leaf whose content changed after a hook read it is re-read, never served stale.
         branch.push(json!({"id": "live", "type": "message", "message": {"role": "user", "content": "partial"}}));
-        assert_matches_full_branch(&cache.tail("session", &branch), &branch, 120);
+        assert_matches_full_branch(
+            &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+            &branch,
+            120,
+        );
         if let Some(leaf) = branch
             .0
             .lock()
@@ -624,14 +650,22 @@ mod tests {
         {
             leaf["message"]["content"] = json!(" ");
         }
-        assert_matches_full_branch(&cache.tail("session", &branch), &branch, 120);
+        assert_matches_full_branch(
+            &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+            &branch,
+            120,
+        );
         // A branch that no longer extends the cached leaf falls back to the full scan.
         branch
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .truncate(10);
-        assert_matches_full_branch(&cache.tail("session", &branch), &branch, 121);
+        assert_matches_full_branch(
+            &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+            &branch,
+            121,
+        );
     }
 
     #[test]
@@ -663,7 +697,7 @@ mod tests {
                 next += 1;
             }
             branch.take_reads();
-            let view = cache.tail("session", &branch);
+            let view = cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW);
             assert_matches_full_branch(&view, &branch, step);
             // After the first hook, each hook materializes only the mention window (or the appended run).
             if step > 0 {
@@ -675,6 +709,38 @@ mod tests {
             }
         }
         assert!(user_texts(&branch.data()).len() < RECALL_TEXT_WINDOW);
+    }
+
+    /// `tool_result` collects no candidates: it reads what was appended since the last hook, not the window.
+    #[test]
+    fn a_hook_without_a_mention_window_reads_only_the_appended_entries() {
+        let branch = Branch::new();
+        let cache = ToolBranchTailCache::default();
+        for next in 0..500 {
+            branch.push(entry(next));
+        }
+        cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW);
+        branch.take_reads();
+        for next in 500..520 {
+            branch.push(entry(next));
+            let view = cache.tail("session", &branch, 0);
+            assert_eq!(branch.take_reads(), vec![2], "entry {next}");
+            assert!(view.window.is_empty());
+            let full = branch.data();
+            assert_eq!(view.len, full.len());
+            assert_eq!(user_texts(&view.summary), user_texts(&full));
+            assert_eq!(judge_transcript(&view.summary), judge_transcript(&full));
+            assert_eq!(
+                newest_assistant_text(&view.summary),
+                newest_assistant_text(&full)
+            );
+        }
+        // The next `tool_call` still gets its whole window.
+        assert_matches_full_branch(
+            &cache.tail("session", &branch, RECALL_PATH_ENTRY_WINDOW),
+            &branch,
+            520,
+        );
     }
 
     /// A branch whose next `get_branch_tail` first runs a nested `tail()` for the same session,
@@ -706,7 +772,7 @@ mod tests {
             satisfied: &mut dyn FnMut(&Value) -> bool,
         ) -> (usize, Vec<maho_ext_api::SessionEntry>) {
             if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                let view = self.cache.tail("session", self);
+                let view = self.cache.tail("session", self, RECALL_PATH_ENTRY_WINDOW);
                 *self
                     .nested
                     .lock()
@@ -734,13 +800,21 @@ mod tests {
         for next in 0..200 {
             session.branch.push(json!({"id": format!("t{next}"), "type": "message", "message": {"role": "toolResult", "content": format!("out {next}")}}));
         }
-        assert_matches_full_branch(&session.cache.tail("session", &session), &session.branch, 0);
+        assert_matches_full_branch(
+            &session
+                .cache
+                .tail("session", &session, RECALL_PATH_ENTRY_WINDOW),
+            &session.branch,
+            0,
+        );
         session.branch.push(json!({"id": "a1", "type": "message", "message": {"role": "assistant", "content": "note"}}));
         session.branch.take_reads();
         session
             .armed
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let outer = session.cache.tail("session", &session);
+        let outer = session
+            .cache
+            .tail("session", &session, RECALL_PATH_ENTRY_WINDOW);
         let nested = session
             .nested
             .lock()
