@@ -4269,7 +4269,6 @@ dependencies = [
 name = "maho-ext-gpt-apply-patch"
 version = "0.0.0"
 dependencies = [
- "icu_collator",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
@@ -5150,6 +5149,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-lsp",
+ "maho-tools",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6997,6 +6997,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "dunce",
+ "encoding_rs",
  "image 0.25.10",
  "maho-agent",
  "maho-ai",

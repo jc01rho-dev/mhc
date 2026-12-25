@@ -10,7 +10,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -538,6 +538,21 @@ async fn file_identity_of_open(
     Ok(None)
 }
 
+/// Whether `path` and `other` name one existing file: other spellings of one name, or links to it.
+pub async fn is_same_file(path: &Path, other: &Path) -> Result<bool, MachineOpError> {
+    let signal: Option<&CancellationToken> = None;
+    let Some(identity) = file_identity_of_path(path, signal, FILESYSTEM_ANSWER_DEADLINE_MS).await?
+    else {
+        return Ok(false);
+    };
+    match file_identity_of_path(other, signal, FILESYSTEM_ANSWER_DEADLINE_MS).await {
+        Ok(Some(other_identity)) => Ok(identity == other_identity),
+        Ok(None) => Ok(false),
+        Err(error) if error.code == OpErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn refused(name: &Path) -> MachineOpError {
     MachineOpError::policy_denied(format!("{IDENTITY_FILE_REFUSED} {}", name.display()))
 }
@@ -930,7 +945,8 @@ pub(crate) async fn open_tool_file_with_snapshot(
 
 /// Replace the file's contents with `bytes`, like `fs::write`. The open does not truncate: the descriptor
 /// is authorized first, so a write whose open the filesystem answers only after the call gave up cannot
-/// empty the file (senpi `writeWhole`).
+/// empty the file (senpi `writeWhole`). The file is rewritten in place; a write that fails puts the old content
+/// back, as far as the file could be read.
 pub async fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), MachineOpError> {
     write_whole_with_signal(path, bytes, None, FILESYSTEM_ANSWER_DEADLINE_MS).await
 }
@@ -945,18 +961,317 @@ pub async fn write_whole_with_signal(
     signal: Option<&CancellationToken>,
     deadline_ms: u64,
 ) -> Result<(), MachineOpError> {
-    let mut file =
-        open_tool_file_with_signal(path, ToolFileOpen::write(), signal, deadline_ms).await?;
+    // One handle reads the bytes about to be overwritten and writes them, so both are the same file.
+    let opened =
+        open_tool_file_with_signal(path, ToolFileOpen::read_write(), signal, deadline_ms).await;
+    let (mut file, readable) = match opened {
+        Ok(file) => (file, true),
+        // A file the user may write but not read has no copy of the old content.
+        Err(error) if error.io_kind == Some(io::ErrorKind::PermissionDenied) => {
+            let options = ToolFileOpen::write();
+            let file = open_tool_file_with_signal(path, options, signal, deadline_ms).await?;
+            (file, false)
+        }
+        Err(error) => return Err(error),
+    };
     abort_if_cancelled(signal)?;
-    file.set_len(0).await?;
-    file.write_all(bytes).await?;
-    file.flush().await?;
+    let info = file.metadata().await?;
+    if !info.is_file() {
+        file.set_len(0).await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        return Ok(());
+    }
+    let mut file = file.into_std().await;
+    let (old_len, bytes, signal) = (info.len(), bytes.to_vec(), signal.cloned());
+    // One blocking task: a dropped call cannot stop between the overwrite and the rollback.
+    tokio::task::spawn_blocking(move || {
+        rewrite_file(&mut file, old_len, &bytes, readable, signal.as_ref())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// [`replace_contents`] on a regular file of `old_len` bytes, keeping what it overwrites when `file` can be read.
+fn rewrite_file(
+    file: &mut std::fs::File,
+    old_len: u64,
+    bytes: &[u8],
+    readable: bool,
+    signal: Option<&CancellationToken>,
+) -> Result<(), MachineOpError> {
+    let previous = if readable {
+        let mut previous = Vec::new();
+        (&*file)
+            .take(overwritten_len(old_len, bytes.len()) as u64)
+            .read_to_end(&mut previous)?;
+        Some(previous)
+    } else {
+        None
+    };
+    abort_if_cancelled(signal)?;
+    replace_contents(file, old_len, bytes, previous.as_deref())?;
     Ok(())
+}
+
+/// How many of the old bytes a rewrite overwrites.
+fn overwritten_len(old_len: u64, new_len: usize) -> usize {
+    usize::try_from(old_len).map_or(new_len, |old_len| old_len.min(new_len))
+}
+
+/// The file operations of an in-place rewrite, so that a test can make one of them fail.
+trait RewritableFile {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    fn resize(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl RewritableFile for std::fs::File {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.seek(io::SeekFrom::Start(offset))?;
+        self.write_all(bytes)
+    }
+
+    fn resize(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// Makes `bytes` the content of a file of `old_len` bytes without emptying it first. The part that makes the file longer
+/// is written before anything is overwritten, so a full disk or quota leaves the old content as it was. A later failure
+/// writes `previous`, the old bytes that were overwritten, back and restores the old length.
+fn replace_contents(
+    file: &mut impl RewritableFile,
+    old_len: u64,
+    bytes: &[u8],
+    previous: Option<&[u8]>,
+) -> io::Result<()> {
+    let (head, tail) = bytes.split_at(overwritten_len(old_len, bytes.len()));
+    if !tail.is_empty()
+        && let Err(error) = file.write_at(old_len, tail)
+    {
+        return Err(match file.resize(old_len) {
+            Ok(()) => error,
+            Err(restore) => unrestored(&error, &restore),
+        });
+    }
+    let written = file
+        .write_at(0, head)
+        .and_then(|()| file.resize(bytes.len() as u64));
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let restored = previous
+        .map_or(Ok(()), |previous| file.write_at(0, previous))
+        .and_then(|()| file.resize(old_len));
+    Err(match (restored, previous) {
+        (Ok(()), Some(_)) => error,
+        (Ok(()), None) => unrestored(&error, &io::Error::other("the file cannot be read")),
+        (Err(restore), _) => unrestored(&error, &restore),
+    })
+}
+
+fn unrestored(error: &io::Error, restore: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{error}; the old content could not be put back: {restore}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file on a disk with room for `capacity` bytes. The writes and resizes named by their number fail; a failing
+    /// write stops half way.
+    struct FlakyFile {
+        content: Vec<u8>,
+        capacity: usize,
+        writes: usize,
+        failing_writes: &'static [usize],
+        resizes: usize,
+        failing_resizes: &'static [usize],
+    }
+
+    impl FlakyFile {
+        fn new(content: &[u8]) -> Self {
+            Self {
+                content: content.to_vec(),
+                capacity: usize::MAX,
+                writes: 0,
+                failing_writes: &[],
+                resizes: 0,
+                failing_resizes: &[],
+            }
+        }
+
+        /// Rewrites the file as `rewrite_file` does, with the copy of only the bytes that get overwritten.
+        fn rewrite(&mut self, new: &[u8], readable: bool) -> io::Result<()> {
+            let old = self.content.clone();
+            let previous = readable.then(|| &old[..overwritten_len(old.len() as u64, new.len())]);
+            replace_contents(self, old.len() as u64, new, previous)
+        }
+    }
+
+    impl RewritableFile for FlakyFile {
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            self.writes += 1;
+            let start = usize::try_from(offset).expect("offset");
+            let fails = self.failing_writes.contains(&self.writes);
+            let wanted = if fails { bytes.len() / 2 } else { bytes.len() };
+            let room = wanted.min(self.capacity.saturating_sub(start));
+            if self.content.len() < start + room {
+                self.content.resize(start + room, 0);
+            }
+            self.content[start..start + room].copy_from_slice(&bytes[..room]);
+            if fails || room < bytes.len() {
+                return Err(io::Error::other("write failed"));
+            }
+            Ok(())
+        }
+
+        fn resize(&mut self, len: u64) -> io::Result<()> {
+            self.resizes += 1;
+            if self.failing_resizes.contains(&self.resizes) {
+                return Err(io::Error::other("resize failed"));
+            }
+            self.content
+                .resize(usize::try_from(len).expect("length"), 0);
+            Ok(())
+        }
+    }
+
+    const OLD: &[u8] = b"old content\r\n";
+    const LONGER: &[u8] = b"a much longer new content\r\n";
+    const SHORTER: &[u8] = b"new\n";
+
+    #[test]
+    fn a_failed_rewrite_leaves_the_old_content() {
+        let flaky = |capacity, failing_writes, failing_resizes| FlakyFile {
+            capacity,
+            failing_writes,
+            failing_resizes,
+            ..FlakyFile::new(OLD)
+        };
+        for (case, new, mut file) in [
+            ("disk full", LONGER, flaky(OLD.len() + 2, &[], &[])),
+            ("tail write", LONGER, flaky(usize::MAX, &[1], &[])),
+            (
+                "head write after growth",
+                LONGER,
+                flaky(usize::MAX, &[2], &[]),
+            ),
+            (
+                "head write of a shorter file",
+                SHORTER,
+                flaky(usize::MAX, &[1], &[]),
+            ),
+            ("resize after growth", LONGER, flaky(usize::MAX, &[], &[1])),
+            (
+                "resize of a shorter file",
+                SHORTER,
+                flaky(usize::MAX, &[], &[1]),
+            ),
+        ] {
+            let error = file.rewrite(new, true).expect_err("the rewrite fails");
+            assert_eq!(file.content, OLD, "{case}");
+            assert!(!error.to_string().contains("put back"), "{case}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_rewrite_that_cannot_be_undone_says_so() {
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static [usize],
+            &'static [usize],
+            bool,
+        );
+        let cases: [Case; 4] = [
+            ("tail cannot be cut off", LONGER, &[1], &[1], true),
+            ("old bytes cannot be written", LONGER, &[2, 3], &[], true),
+            ("old length cannot be restored", SHORTER, &[], &[1, 2], true),
+            ("unreadable file", SHORTER, &[1], &[], false),
+        ];
+        for (case, new, failing_writes, failing_resizes, readable) in cases {
+            let mut file = FlakyFile {
+                failing_writes,
+                failing_resizes,
+                ..FlakyFile::new(OLD)
+            };
+            let error = file.rewrite(new, readable).expect_err("the rewrite fails");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the old content could not be put back"),
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_gets_its_old_length_back() {
+        let mut file = FlakyFile {
+            failing_writes: &[2],
+            ..FlakyFile::new(OLD)
+        };
+        file.rewrite(LONGER, false).expect_err("the rewrite fails");
+        assert_eq!(file.content.len(), OLD.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_whole_replaces_a_write_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("write-only");
+        std::fs::write(&path, OLD).expect("write");
+        let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+        mode(0o200).expect("write only");
+        for bytes in [LONGER, SHORTER] {
+            write_whole(&path, bytes).await.expect("write whole");
+            mode(0o600).expect("readable");
+            assert_eq!(std::fs::read(&path).expect("read"), bytes);
+            mode(0o200).expect("write only");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_whole_replaces_longer_and_shorter_content_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        let linked = dir.path().join("linked");
+        std::fs::write(&path, b"old\n").expect("write");
+        std::fs::hard_link(&path, &linked).expect("link");
+        for bytes in [&b"a longer content\r\n"[..], b"x", b""] {
+            write_whole(&path, bytes).await.expect("write whole");
+            assert_eq!(std::fs::read(&linked).expect("read"), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn is_same_file_answers_alike_in_both_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("file");
+        let linked = dir.path().join("linked");
+        let other = dir.path().join("other");
+        std::fs::write(&file, b"same").expect("write");
+        std::fs::write(&other, b"same").expect("write");
+        std::fs::hard_link(&file, &linked).expect("link");
+        for (second, same) in [
+            (&linked, true),
+            (&other, false),
+            (&dir.path().join("missing"), false),
+        ] {
+            for (path, other) in [(&file, second), (second, &file)] {
+                assert_eq!(
+                    is_same_file(path, other).await.expect("answered"),
+                    same,
+                    "{path:?} {other:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn home_directory_falls_back_to_os_home_and_never_dot() {

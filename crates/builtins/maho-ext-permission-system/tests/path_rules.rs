@@ -177,6 +177,45 @@ fn a_path_is_judged_where_its_tool_opens_it() {
     }
 }
 
+/// `apply_patch` expands `~` and, on Windows, a Unix shell's drive spelling: the rules judge the file it writes.
+#[test]
+fn a_patch_path_in_a_shell_spelling_is_judged_where_it_is_written() {
+    let project = Path::new(if cfg!(windows) {
+        r"Q:\mhc-absent\project"
+    } else {
+        "/mhc-absent/project"
+    });
+    for raw in [
+        "~/.ssh/config",
+        "~/../elsewhere/x",
+        "/c/work/x",
+        "/mnt/d/work/x",
+        "/tmp/x",
+    ] {
+        let written = resolve_patch_path(project, Path::new(raw));
+        assert!(
+            !written.starts_with(project),
+            "{raw} leaves the project: {written:?}"
+        );
+        let judged: Vec<PathBuf> = create_builtin_parser_registry()
+            .parse(
+                "apply_patch",
+                &input_with("apply_patch", raw),
+                (project, Path::new("/home/u")),
+            )
+            .into_iter()
+            .filter_map(|request| request.executed)
+            .flat_map(|executed| executed.opened)
+            .map(|(_, path)| path)
+            .collect();
+        // The edit and the folder outside the project are asked about apart, both for the written file.
+        assert!(
+            !judged.is_empty() && judged.iter().all(|path| *path == written),
+            "{raw} writes {written:?}, judged {judged:?}"
+        );
+    }
+}
+
 /// `path` without its drive: `\x` for `C:\x`.
 #[cfg(windows)]
 fn without_drive(path: &Path) -> String {
@@ -753,10 +792,10 @@ fn a_remembered_home_path_grants_the_home_directory_and_nothing_in_the_project()
     assert_eq!(write("~/*", "secret/key"), Action::Ask);
 }
 
-/// A patch opens `~/x` below the working directory, so its answers and those of the other tools stay apart.
+/// A patch opens `~/x` in the home directory like the other tools, so an answer for one holds for the other.
 #[cfg(unix)]
 #[test]
-fn a_patch_and_a_write_of_a_home_path_do_not_share_an_approval() {
+fn a_patch_and_a_write_of_a_home_path_share_an_approval() {
     let (_root, project) = project();
     let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
     let rules = [
@@ -781,6 +820,11 @@ fn a_patch_and_a_write_of_a_home_path_do_not_share_an_approval() {
     let (patched, written) = (remember("apply_patch", &patch), remember("write", &write));
     assert_eq!(decide(&patched, "apply_patch", &patch), Action::Allow);
     assert_eq!(decide(&written, "write", &write), Action::Allow);
-    assert_eq!(decide(&patched, "write", &write), Action::Ask);
-    assert_eq!(decide(&written, "apply_patch", &patch), Action::Ask);
+    assert_eq!(decide(&patched, "write", &write), Action::Allow);
+    assert_eq!(decide(&written, "apply_patch", &patch), Action::Allow);
+    let elsewhere = json!({ "input": "*** Begin Patch
+*** Add File: mhc-absent/key
++x
+*** End Patch" });
+    assert_eq!(decide(&patched, "apply_patch", &elsewhere), Action::Ask);
 }

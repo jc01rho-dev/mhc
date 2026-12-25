@@ -149,6 +149,9 @@ fn at05_paths_are_normalized_lexically() {
     let cwd = Path::new("/work/proj");
     assert_eq!(resolve(cwd, "docs/../docs/r.md"), cwd.join("docs/r.md"));
     assert_eq!(resolve(cwd, "./pkg/./m.go"), cwd.join("pkg/m.go"));
+    // Without a home directory `~` stays a name under the cwd.
+    let home = maho_tools::path_utils::home_variable().unwrap_or_else(|| "~".into());
+    assert_eq!(resolve(cwd, "~/docs/../r.md"), cwd.join(home).join("r.md"));
     #[cfg(unix)]
     assert_eq!(resolve(cwd, "/abs/./x/../y.rs"), PathBuf::from("/abs/y.rs"));
 }

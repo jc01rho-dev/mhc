@@ -644,9 +644,18 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                         is_error: None,
                     });
                 }
+                let decoded = crate::text_encoding::decode_text(&buffer);
+                let (text_content, encoding) = match decoded {
+                    Ok(decoded) => (decoded.text, decoded.encoding),
+                    Err(_) => (
+                        std::borrow::Cow::Owned(String::from_utf8_lossy(&buffer).into_owned()),
+                        crate::text_encoding::TextEncoding::Utf8,
+                    ),
+                };
+                let text_bytes = text_content.as_bytes();
                 let start = input.offset.unwrap_or(1).saturating_sub(1);
                 let range = (start > 0 || input.limit.is_some())
-                    .then(|| select_lines(&buffer, start, input.limit));
+                    .then(|| select_lines(text_bytes, start, input.limit));
                 if let Some(range) = &range
                     && start >= range.total_lines
                 {
@@ -656,7 +665,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                         range.total_lines
                     )));
                 }
-                let selected = range.as_ref().map_or(&buffer[..], |range| range.selected);
+                let selected = range.as_ref().map_or(text_bytes, |range| range.selected);
                 let HeadResult {
                     truncation,
                     oversized_line_bytes,
@@ -670,12 +679,10 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     start.saturating_add(limit).min(total_file_lines)
                 });
                 let summary = if let Some(folder) = &options.folder {
-                    let full_text;
                     let folder_text = if folder.accepts_truncated_selection() {
                         truncation.content.as_str()
                     } else {
-                        full_text = String::from_utf8_lossy(&buffer);
-                        full_text.as_ref()
+                        text_content.as_ref()
                     };
                     folder
                         .summarize(ReadSummaryInput {
@@ -739,6 +746,12 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                 }
                 if let Some(notice) = notice {
                     content.push(model_only_text(notice));
+                }
+                if encoding != crate::text_encoding::TextEncoding::Utf8 {
+                    content.push(model_only_text(format!(
+                        "[decoded as {}]",
+                        encoding.detected_name()
+                    )));
                 }
                 Ok(ToolResult {
                     content,
