@@ -13942,8 +13942,8 @@ impl AgentSession {
     /// Whether the next failure leaves this model although its retry count has room: its failed
     /// attempts spent `retry.maxSameModelWaitMs` and a fallback candidate is available
     /// (senpi#9420).
-    async fn wait_budget_calls_for_fallback(&self) -> bool {
-        self.same_model_retry_budget_exhausted() && self.can_try_fallback().await
+    async fn wait_budget_calls_for_fallback(&self, error_message: Option<&str>) -> bool {
+        self.same_model_retry_budget_exhausted() && self.can_try_fallback(error_message).await
     }
 
     /// Route each provider request through the wait-budget clock (senpi#9420), keeping any
@@ -14102,7 +14102,9 @@ impl AgentSession {
             &probe,
             self.model().context_window,
         ) {
-            return self.can_try_fallback().await;
+            return self
+                .can_try_fallback(message.error_message.as_deref())
+                .await;
         }
         if self.is_subscription_same_model_remint_error(message) {
             return true;
@@ -14119,16 +14121,18 @@ impl AgentSession {
             // never retried - the turn ends and the next message is judged fresh.
             return false;
         }
-        if retry_attempt.saturating_add(1) > turn_max_retries
-            || self.wait_budget_calls_for_fallback().await
-        {
-            return self.can_try_fallback().await;
-        }
         let error_message = message
             .error_message
             .as_deref()
             .filter(|error| !error.is_empty())
             .unwrap_or("Unknown error");
+        if retry_attempt.saturating_add(1) > turn_max_retries
+            || self
+                .wait_budget_calls_for_fallback(Some(error_message))
+                .await
+        {
+            return self.can_try_fallback(Some(error_message)).await;
+        }
         let Some(provider_delay_ms) = self.get_provider_retry_delay_ms(error_message) else {
             return true;
         };
@@ -14140,7 +14144,7 @@ impl AgentSession {
         {
             return true;
         }
-        self.can_try_fallback().await
+        self.can_try_fallback(Some(error_message)).await
     }
 
     /// `retryCanAdmitProvider` in the agent_end handler: whether the retry handler runs at all.
@@ -14179,12 +14183,16 @@ impl AgentSession {
             || self.is_hard_error_fallback_eligible(message).await
     }
 
-    async fn can_try_fallback(&self) -> bool {
+    /// Whether the walk after this failure has a candidate. The session's `retryReasons` decide here as
+    /// they do in the walk: a predicted switch the walk then refuses strands a client that waits for it.
+    async fn can_try_fallback(&self, error_message: Option<&str>) -> bool {
         self.retry_fallback
             .lock()
             .await
             .as_mut()
-            .is_some_and(|controller| controller.can_try_fallback())
+            .is_some_and(|controller| {
+                controller.permits_fallback(error_message) && controller.can_try_fallback()
+            })
     }
 
     /// `_isLocalFailure`: a failure the agent marked local (the session's journal or file, senpi#3866). The
@@ -14334,7 +14342,9 @@ impl AgentSession {
                 .content
                 .iter()
                 .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
-            && self.can_try_fallback_refused(refused_provider).await
+            && self
+                .can_try_fallback_refused(refused_provider, message.error_message.as_deref())
+                .await
             // A model configuration error hops only when `retry.modelConfigFallback` allows it (omo#10832).
             && (!crate::retry_fallback::model_config_error::is_model_config_failure(message)
                 || self.can_hop_model_config_failure(refused_provider).await)
@@ -14351,12 +14361,19 @@ impl AgentSession {
     }
 
     /// senpi `canTryFallback(refusedProvider)` (senpi#2491).
-    async fn can_try_fallback_refused(&self, refused_provider: Option<&str>) -> bool {
+    async fn can_try_fallback_refused(
+        &self,
+        refused_provider: Option<&str>,
+        error_message: Option<&str>,
+    ) -> bool {
         self.retry_fallback
             .lock()
             .await
             .as_mut()
-            .is_some_and(|controller| controller.can_try_fallback_refused(refused_provider))
+            .is_some_and(|controller| {
+                controller.permits_fallback(error_message)
+                    && controller.can_try_fallback_refused(refused_provider)
+            })
     }
 
     /// `_takeNativeToolSearchInjectionFailure`: consumes the tool-search service's pending flag.
@@ -16018,7 +16035,7 @@ impl AgentSession {
             }
             let wait_budget_calls_for_fallback = !same_model_immediate
                 && !same_model_remint
-                && self.wait_budget_calls_for_fallback().await;
+                && self.wait_budget_calls_for_fallback(Some(&error)).await;
             let needs_fallback = !same_model_immediate
                 && !same_model_remint
                 && (refusal
@@ -28698,7 +28715,7 @@ impl AgentSession {
         // turn instead of refusing it. DIVERGENCE: senpi switches to that candidate before dispatch; here the
         // queued turn is dispatched on the current model and the existing retry/fallback path handles the
         // held account's refusal, so the switch lands one request later.
-        if self.can_try_fallback().await {
+        if self.can_try_fallback(Some(&raw)).await {
             return None;
         }
         let resets_at = spent.account_reset_at(&model.provider, now);

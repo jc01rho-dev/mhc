@@ -944,6 +944,13 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             ],
         );
     }
+    /// senpi `permitsFallback(errorMessage)`: whether the session's own list of reasons, if it has one, lets a
+    /// request that failed this way change models (senpi#9073).
+    pub fn permits_fallback(&self, error_message: Option<&str>) -> bool {
+        self.deps.settings().retry_reasons.is_none_or(|reasons| {
+            super::session_reasons::permits_session_fallback(&reasons, error_message)
+        })
+    }
     pub fn can_try_fallback(&mut self) -> bool {
         self.next_candidate(false, None, None).is_some()
     }
@@ -957,7 +964,8 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// model at another thinking level would fail the same way, so this scans with the exclusion the
     /// `try_fallback_model_config` walk applies to all of it (omo#10832).
     pub fn can_hop_model_config_failure(&mut self, refused_provider: Option<&str>) -> bool {
-        if !self.deps.settings().model_config_fallback {
+        let settings = self.deps.settings();
+        if !settings.model_config_fallback || settings.retry_reasons.is_some() {
             return false;
         }
         let Some((current, _)) = self.deps.current() else {
@@ -1020,13 +1028,9 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     ) -> Result<bool, String> {
         // senpi controller.ts `tryFallback` (senpi#9073): a session's fallback reasons narrow which failures
         // may change models. Billing and model configuration hops are never admitted by a reasons list.
-        if let Some(reasons) = self.deps.settings().retry_reasons
-            && (reason == FallbackReason::Billing
-                || model_config
-                || !super::session_reasons::permits_session_fallback(
-                    &reasons,
-                    failure.error_message,
-                ))
+        let never_admitted = reason == FallbackReason::Billing || model_config;
+        if (never_admitted && self.deps.settings().retry_reasons.is_some())
+            || !self.permits_fallback(failure.error_message)
         {
             return Ok(false);
         }

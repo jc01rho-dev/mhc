@@ -29419,6 +29419,42 @@ mod model_switch_marker {
         }
     }
 
+    /// senpi#9073: the predictor refuses the switches `retryReasons` refuses, so a client is never told to
+    /// wait for a retry that does not start.
+    #[tokio::test]
+    async fn will_retry_does_not_promise_a_switch_the_retry_reasons_refuse() {
+        let failed = |error: &str| {
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(error.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (session, _calls, _core) = fallback_session(
+            retry_settings(json!({"maxRetries": 1, "retryReasons": ["rate_limit"]})),
+            None,
+            BTreeMap::new(),
+        );
+        // A hard error, whose only way on is another model.
+        let hard = failed("The provider failed to complete the request.");
+        assert!(!session.will_retry(Some(&hard)).await);
+        // The wait budget is spent and the provider names a wait over the fixed limit.
+        session.state().same_model_attempt_time_ms = 300_000.0;
+        let long_wait = failed("overloaded_error (retry-after-ms: 1800001)");
+        assert!(!session.will_retry(Some(&long_wait)).await);
+        // The retry count is spent.
+        session.state().retry_attempt = 1;
+        assert!(!session.will_retry(Some(&failed("overloaded_error"))).await);
+        assert!(
+            session
+                .will_retry(Some(&failed("429 rate_limit_error")))
+                .await
+        );
+    }
+
     /// senpi#8758: a usage limit on a model no chain governs is reported once as an event carrying the
     /// reset the provider named, instead of staying a controller debug line.
     #[tokio::test]
