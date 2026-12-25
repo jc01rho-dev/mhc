@@ -20,7 +20,6 @@ fn agent(name: &str, description: &str) -> AgentDefinition {
 fn agent_set() -> BTreeMap<String, AgentDefinition> {
     [
         ("explore", "Codebase search"),
-        ("librarian", "Docs research"),
         ("plan-consultant", "Pre-planning consultant"),
         ("plan-reviewer", "Plan reviewer"),
     ]
@@ -58,8 +57,8 @@ fn given_gated_and_plain_agents_when_built_then_available_agents_line_excludes_g
         .split('\n')
         .find(|line| line.contains("Available agents:"))
         .unwrap_or_default();
-    assert!(available_line.contains("explore"));
-    assert!(available_line.contains("librarian"));
+    assert!(available_line.contains("explore (code, library docs, GitHub)"));
+    assert!(!description.contains("librarian"));
     assert!(!available_line.contains("plan-consultant"));
     assert!(!available_line.contains("plan-reviewer"));
 }

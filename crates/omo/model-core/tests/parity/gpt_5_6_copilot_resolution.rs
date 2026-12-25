@@ -57,24 +57,20 @@ fn unspecified_high_never_borrows_copilot_astra() {
 }
 
 #[test]
-fn deep_lanes_take_no_copilot_gpt_rung() {
+fn deep_ignores_copilot_gpt_models_outside_its_astra_rung() {
     let available_models = ["github-copilot/gpt-6-astra", "github-copilot/gpt-5.6-sol"];
-
-    for category in ["ultrabrain", "deep"] {
-        let resolved = resolve(
-            &CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain,
-            &available_models,
-        );
-        assert_eq!(
-            resolved,
-            Some(ModelResolutionResult {
-                model: "system/default".to_string(),
-                source: ModelResolutionProvenance::SystemDefault,
-                variant: None,
-            }),
-            "{category}"
-        );
-    }
+    let resolved = resolve(
+        &CATEGORY_MODEL_REQUIREMENTS["deep"].fallback_chain,
+        &available_models,
+    );
+    assert_eq!(
+        resolved,
+        Some(ModelResolutionResult {
+            model: "system/default".to_string(),
+            source: ModelResolutionProvenance::SystemDefault,
+            variant: None,
+        })
+    );
 }
 
 #[test]

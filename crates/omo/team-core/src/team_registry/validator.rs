@@ -4,13 +4,9 @@ use crate::error::{Result, TeamCoreError};
 use crate::types::{EligibilityVerdict, Member, MemberKind, TeamSpec, agent_eligibility};
 
 const MAX_TEAM_MEMBERS: usize = 8;
-const ADVERSARIAL_PLAN_REQUIRED_CATEGORIES: [&str; 4] = [
-    "unspecified-low",
-    "unspecified-high",
-    "ultrabrain",
-    "artistry",
-];
-const UNKNOWN_SUBAGENT_MESSAGE: &str = "Unknown subagent_type '<name>'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, librarian, explore, metis, momus, multimodal-looker.";
+const ADVERSARIAL_PLAN_REQUIRED_CATEGORIES: [&str; 3] =
+    ["unspecified-low", "unspecified-high", "visual-engineering"];
+const UNKNOWN_SUBAGENT_MESSAGE: &str = "Unknown subagent_type '<name>'. Available ELIGIBLE agents: sisyphus, atlas, sisyphus-junior, hephaestus (hephaestus only when its teammate permission is allowed). Use delegate-task for read-only agents like oracle, explore, metis, momus, multimodal-looker.";
 
 /// `validateSpec`.
 pub fn validate_spec(spec: &TeamSpec) -> Result<()> {

@@ -2,7 +2,7 @@ use serde_json::{Map, Value};
 
 use super::ObjectMigration;
 
-pub const AGENT_NAME_MAP: [(&str, &str); 31] = [
+pub const AGENT_NAME_MAP: [(&str, &str); 30] = [
     ("omo", "sisyphus"),
     ("OmO", "sisyphus"),
     ("Sisyphus", "sisyphus"),
@@ -31,15 +31,13 @@ pub const AGENT_NAME_MAP: [(&str, &str); 31] = [
     ("sisyphus-junior", "sisyphus-junior"),
     ("build", "build"),
     ("oracle", "oracle"),
-    ("librarian", "librarian"),
     ("explore", "explore"),
     ("multimodal-looker", "multimodal-looker"),
 ];
 
-pub const BUILTIN_AGENT_NAMES: [&str; 10] = [
+pub const BUILTIN_AGENT_NAMES: [&str; 9] = [
     "sisyphus",
     "oracle",
-    "librarian",
     "explore",
     "multimodal-looker",
     "metis",

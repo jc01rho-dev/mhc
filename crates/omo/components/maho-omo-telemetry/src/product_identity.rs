@@ -660,12 +660,22 @@ mod identity_tests {
         );
         assert_eq!(
             delegation["category"]["values"],
-            serde_json::json!(
-                crate::event_schemas::telemetry_category_names()
-                    .into_iter()
-                    .chain(["custom", "none"])
-                    .collect::<Vec<_>>()
-            )
+            serde_json::json!([
+                "visual-engineering",
+                "deep",
+                "quick",
+                "unspecified-low",
+                "unspecified-high",
+                "architect",
+                "artistry",
+                "deep-low",
+                "deep-high",
+                "git",
+                "ultrabrain",
+                "writing",
+                "custom",
+                "none"
+            ])
         );
         assert_eq!(
             delegation["agent_type"]["values"],

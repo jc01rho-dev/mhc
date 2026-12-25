@@ -510,7 +510,7 @@ fn typed_harness_blocks_and_profiles_recurse_while_opencode_rewrites_only_known_
 
 fn since_pin_ids() -> [&'static str; 3] {
     [
-        config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID,
+        config_migration::CATEGORY_RETIREMENT_MIGRATION_ID,
         config_migration::HARNESS_NATIVE_RENAME_MIGRATION_ID,
         config_migration::SUBSCRIPTION_PROVIDER_RENAME_MIGRATION_ID,
     ]
@@ -595,7 +595,7 @@ fn category_deep_merge_plan_rewrites_an_existing_target_through_the_engine() {
     let plans = plans_for(&home_dir, &home_dir, None, "2026-10-06T00-00-00-000Z");
     let plan = plans
         .iter()
-        .find(|plan| plan.id == config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID)
+        .find(|plan| plan.id == config_migration::CATEGORY_RETIREMENT_MIGRATION_ID)
         .expect("category plan");
     let result = execute(plan, &home_dir, false);
     assert_eq!(result.status, MigrationStatus::Migrated);
@@ -606,7 +606,7 @@ fn category_deep_merge_plan_rewrites_an_existing_target_through_the_engine() {
     );
     assert_eq!(
         document["_migrations"],
-        json!([config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID])
+        json!([config_migration::CATEGORY_RETIREMENT_MIGRATION_ID])
     );
 }
 
@@ -623,7 +623,7 @@ fn category_deep_merge_plan_reruns_on_a_config_that_already_ran_the_split() {
     let plans = plans_for(&home_dir, &home_dir, None, "2026-12-06T00-00-00-000Z");
     let plan = plans
         .iter()
-        .find(|plan| plan.id == config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID)
+        .find(|plan| plan.id == config_migration::CATEGORY_RETIREMENT_MIGRATION_ID)
         .expect("category plan");
     let result = execute(plan, &home_dir, false);
     assert_eq!(result.status, MigrationStatus::Migrated);
@@ -636,7 +636,49 @@ fn category_deep_merge_plan_reruns_on_a_config_that_already_ran_the_split() {
         document["_migrations"],
         json!([
             "2026-09-category-deep-split",
-            config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID
+            config_migration::CATEGORY_RETIREMENT_MIGRATION_ID
+        ])
+    );
+}
+
+#[test]
+fn category_retirement_plan_reruns_on_a_config_that_already_ran_the_deep_merge() {
+    let fixture_root = tempfile::tempdir().expect("tempdir");
+    let home = fixture_root.path().join("home");
+    let target = home.join(".omo/omo.jsonc");
+    write(
+        &target,
+        r#"{"categories":{"writing":{"model":"prose/model"},"ultrabrain":{"model":"brain/model"}},"teams":{"r":{"leadAgentId":"one","members":[{"name":"one","kind":"category","category":"artistry","prompt":"go"},{"name":"two","kind":"category","category":"git","prompt":"go"}]}},"_migrations":["2026-12-category-deep-merge"]}"#,
+    );
+    let home_dir = text(&home);
+    let plans = plans_for(&home_dir, &home_dir, None, "2026-12-25T00-00-00-000Z");
+    let plan = plans
+        .iter()
+        .find(|plan| plan.id == config_migration::CATEGORY_RETIREMENT_MIGRATION_ID)
+        .expect("category plan");
+    let result = execute(plan, &home_dir, false);
+    assert_eq!(result.status, MigrationStatus::Migrated);
+    let document = parse_jsonc(&target);
+    assert_eq!(
+        document["categories"],
+        json!({
+            "unspecified-low": { "model": "prose/model" },
+            "deep": { "model": "brain/model" },
+        })
+    );
+    assert_eq!(
+        document["teams"]["r"]["members"][0]["category"],
+        json!("visual-engineering")
+    );
+    assert_eq!(
+        document["teams"]["r"]["members"][1]["category"],
+        json!("quick")
+    );
+    assert_eq!(
+        document["_migrations"],
+        json!([
+            "2026-12-category-deep-merge",
+            config_migration::CATEGORY_RETIREMENT_MIGRATION_ID
         ])
     );
 }
