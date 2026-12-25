@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -183,6 +184,46 @@ async fn a_lookup_that_does_not_answer_refuses_the_call() {
     );
     assert_eq!(fixture.bash(&guard, "cat ~/other".to_owned()).await, None);
     drop(release);
+}
+
+#[tokio::test]
+async fn a_finished_lookup_does_not_forget_a_hanging_one_of_the_same_path() {
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let (entered, mut first_entered) = tokio::sync::mpsc::unbounded_channel();
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&started);
+    let mut guard = Fixture::new().guard();
+    guard.lookups.deadline = Duration::from_secs(1);
+    guard.lookups.before = Some(Arc::new(move |_: &Path| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            entered.send(()).ok();
+            // Held until the test drops the sender.
+            let _released = held.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        }
+    }));
+    let path = Path::new("wedged");
+    let (hanging, quick) = tokio::join!(guard.lookups.ask(path, |_| Ok(())), async {
+        first_entered.recv().await;
+        guard.lookups.ask(path, |_| Ok(())).await
+    });
+    assert!(hanging.is_err());
+    assert!(quick.is_ok());
+    assert!(guard.lookups.ask(path, |_| Ok(())).await.is_err());
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+    drop(release);
+}
+
+#[tokio::test]
+async fn a_lookup_that_panics_is_not_left_in_flight() {
+    let guard = Fixture::new().guard();
+    let path = Path::new("broken");
+    let answer = guard
+        .lookups
+        .ask(path, |_| -> io::Result<()> { panic!("broken lookup") })
+        .await;
+    assert!(answer.is_err());
+    assert!(!guard.lookups.is_waiting_for(path));
 }
 
 #[tokio::test]

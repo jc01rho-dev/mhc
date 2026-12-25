@@ -54,8 +54,14 @@ impl Walk<'_> {
 
     /// The real location of `path`, links followed, under the lookup deadline.
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf, MachineOpError> {
-        #[cfg(test)]
-        self.lookups.ask(path, |_| Ok(())).await?;
+        // The resolver's deadline abandons a traversal that hangs, so the path is touched first by a lookup
+        // that is counted until it ends: a wedged mount then costs one thread, not one for each call.
+        self.lookups
+            .ask(path, |path| {
+                drop(std::fs::canonicalize(path));
+                Ok(())
+            })
+            .await?;
         tokio::time::timeout(self.lookups.deadline, canonicalize_filesystem_path(path))
             .await
             .unwrap_or_else(|_| Err(self.lookups.timed_out(path)))

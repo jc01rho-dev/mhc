@@ -5,9 +5,10 @@
 //! holds runtime shutdown. senpi's helper process and one-lookup gate guard Node's four file threads and have
 //! no Rust counterpart.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,9 +31,35 @@ pub(crate) struct TrustedJson {
 #[cfg(test)]
 pub(crate) type BeforeLookup = Arc<dyn Fn(&Path) + Send + Sync>;
 
+/// The unfinished lookups of each path, the oldest first: ids rise as lookups start.
+type InFlight = Arc<Mutex<HashMap<PathBuf, BTreeMap<u64, Instant>>>>;
+
+/// One unfinished lookup. Dropping it, also while its thread unwinds, forgets that lookup and no other one.
+struct Waiting {
+    in_flight: InFlight,
+    path: PathBuf,
+    id: u64,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lookups) = in_flight.get_mut(&self.path) {
+            lookups.remove(&self.id);
+            if lookups.is_empty() {
+                in_flight.remove(&self.path);
+            }
+        }
+    }
+}
+
 pub(crate) struct Lookups {
     pub(crate) deadline: Duration,
-    in_flight: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    in_flight: InFlight,
+    next_id: AtomicU64,
     #[cfg(test)]
     pub(crate) before: Option<BeforeLookup>,
 }
@@ -42,6 +69,7 @@ impl Default for Lookups {
         Self {
             deadline: LOOKUP_DEADLINE,
             in_flight: Arc::default(),
+            next_id: AtomicU64::new(0),
             #[cfg(test)]
             before: None,
         }
@@ -49,6 +77,14 @@ impl Default for Lookups {
 }
 
 impl Lookups {
+    #[cfg(test)]
+    pub(crate) fn is_waiting_for(&self, path: &Path) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(path)
+    }
+
     pub(crate) fn timed_out(&self, path: &Path) -> MachineOpError {
         MachineOpError::policy_denied(format!(
             "the lookup of {} did not finish within {} seconds, and the same call can be sent again",
@@ -57,27 +93,37 @@ impl Lookups {
         ))
     }
 
+    /// Records a lookup of `path`. A path whose earlier lookup is still hanging is refused without losing
+    /// another thread to it.
+    fn start(&self, path: &Path) -> Result<Waiting, MachineOpError> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let lookups = in_flight.entry(path.to_path_buf()).or_default();
+        if lookups
+            .values()
+            .next()
+            .is_some_and(|since| since.elapsed() >= self.deadline)
+        {
+            return Err(self.timed_out(path));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lookups.insert(id, Instant::now());
+        Ok(Waiting {
+            in_flight: Arc::clone(&self.in_flight),
+            path: path.to_path_buf(),
+            id,
+        })
+    }
+
     pub(crate) async fn ask<T: Send + 'static>(
         &self,
         path: &Path,
         lookup: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> Result<T, MachineOpError> {
-        {
-            // A path whose earlier lookup is still hanging is refused without losing another thread to it.
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let since = in_flight
-                .entry(path.to_path_buf())
-                .or_insert_with(Instant::now);
-            if since.elapsed() >= self.deadline {
-                return Err(self.timed_out(path));
-            }
-        }
+        let waiting = self.start(path)?;
         let (send, receive) = tokio::sync::oneshot::channel();
-        let owned = path.to_path_buf();
-        let in_flight = Arc::clone(&self.in_flight);
         #[cfg(test)]
         let before = self.before.clone();
         let spawned = std::thread::Builder::new()
@@ -85,21 +131,16 @@ impl Lookups {
             .spawn(move || {
                 #[cfg(test)]
                 if let Some(before) = before {
-                    before(&owned);
+                    before(&waiting.path);
                 }
-                let answer = lookup(&owned);
-                in_flight
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&owned);
+                let answer = lookup(&waiting.path);
+                // Over before the caller sees the answer and asks again.
+                drop(waiting);
                 // The receiver is gone when the call already gave up on this lookup.
                 drop(send.send(answer));
             });
+        // A thread that did not start dropped its closure, and with it the record.
         if let Err(error) = spawned {
-            self.in_flight
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(path);
             return Err(error.into());
         }
         match tokio::time::timeout(self.deadline, receive).await {
