@@ -671,6 +671,14 @@ pub enum QueuedInputDisposition {
     Queued,
     Started,
 }
+/// An older host omits the disposition, which reads as `Handled`.
+fn queued_input_disposition(data: &Value) -> QueuedInputDisposition {
+    match data.get("disposition").and_then(Value::as_str) {
+        Some("started") => QueuedInputDisposition::Started,
+        Some("queued") => QueuedInputDisposition::Queued,
+        _ => QueuedInputDisposition::Handled,
+    }
+}
 impl QueuedInputDisposition {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1706,11 +1714,18 @@ impl RpcClient {
             payload["whenIdle"] = when_idle.into();
         }
         let data = self.request_value(payload, true).await?;
-        Ok(match data.get("disposition").and_then(Value::as_str) {
-            Some("started") => QueuedInputDisposition::Started,
-            Some("queued") => QueuedInputDisposition::Queued,
-            _ => QueuedInputDisposition::Handled,
-        })
+        Ok(queued_input_disposition(&data))
+    }
+    /// senpi `followUp`: `steer_with_disposition` for a follow-up, so a refusal reaches the caller.
+    pub async fn follow_up_with_disposition(
+        &self,
+        message: &str,
+        images: Option<Value>,
+        enqueue_order: Option<f64>,
+    ) -> RpcClientResult<QueuedInputDisposition> {
+        let payload = serde_json::json!({"type": "follow_up", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        let data = self.request_value(payload, true).await?;
+        Ok(queued_input_disposition(&data))
     }
     pub async fn follow_up(
         &self,
