@@ -452,11 +452,14 @@ impl SharedMcpConnection {
     }
     /// senpi#9235: a released session's UI answers no form and the pooled connection no longer keeps it. The
     /// newest remaining lease's UI takes over, never a private presenter: those stay with their own identity.
+    /// The options stay locked through the swap: a concurrent release cannot remove the chosen lease and
+    /// withdraw its UI before that UI is installed.
     fn withdraw_elicitation_ui(&self, released: &Arc<dyn maho_ext_api::ExtensionUi>) {
-        let next = self
+        let options = self
             .lease_options
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = options
             .iter()
             .rev()
             .filter(|(_, options)| !options.enforced())
