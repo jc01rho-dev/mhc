@@ -125,7 +125,7 @@ const OBSESSIVE_CAUTION: &str = "NOT RECOMMENDED FOR WRITING OR EVERYDAY WORK.";
 const DAILY_NORMAL_MODELS: &[BuiltinRung] = &[
     BuiltinRung {
         providers: CLAUDE_PROVIDERS,
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         variant: Some("medium"),
     },
     BuiltinRung {
@@ -139,7 +139,13 @@ const DAILY_NORMAL_MODELS: &[BuiltinRung] = &[
         variant: Some("max"),
     },
 ];
+// Owner's order (omo#17622): Opus 5.6 leads, with the Fable rungs behind it.
 const DAILY_HEAVY_MODELS: &[BuiltinRung] = &[
+    BuiltinRung {
+        providers: CLAUDE_PROVIDERS,
+        model: "claude-opus-5-6",
+        variant: Some("xhigh"),
+    },
     BuiltinRung {
         providers: CLAUDE_PROVIDERS,
         model: "claude-fable-5-2",
@@ -286,11 +292,19 @@ mod tests {
     }
 
     #[test]
-    fn daily_heavy_runs_fable_5_2_high_then_fable_5_1_xhigh() {
-        let heavy = &builtin_model_profiles()["daily-heavy"];
-        assert_eq!(heavy.models[0].model, "claude-fable-5-2");
-        assert_eq!(heavy.models[0].variant, Some("high"));
-        assert_eq!(heavy.models[1].model, "claude-fable-5-1");
-        assert_eq!(heavy.models[1].variant, Some("xhigh"));
+    fn daily_heavy_runs_opus_5_6_xhigh_then_fable_5_2_high_then_fable_5_1_xhigh() {
+        let heavy: Vec<_> = builtin_model_profiles()["daily-heavy"]
+            .models
+            .iter()
+            .map(|rung| (rung.model, rung.variant))
+            .collect();
+        assert_eq!(
+            heavy,
+            [
+                ("claude-opus-5-6", Some("xhigh")),
+                ("claude-fable-5-2", Some("high")),
+                ("claude-fable-5-1", Some("xhigh")),
+            ]
+        );
     }
 }

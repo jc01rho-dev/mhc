@@ -3,7 +3,8 @@
 //! 30 minute rule, over a real store and an engine host that answers with the close probe's measured replies.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use maho_omo_gateway::thread::constants::WAKE_LEASE_MS;
 use maho_omo_gateway::thread::intake_admission::IntakeAdmission;
@@ -12,10 +13,11 @@ use maho_omo_gateway::thread::session_wait_types::{
 };
 use maho_omo_gateway::thread::store::SqliteGatewayStore;
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
-use maho_omo_gateway::thread::types::RefusalReason;
+use maho_omo_gateway::thread::types::{ClaimOutcome, ClaimRequest, EffectiveLane, RefusalReason};
 use maho_omo_gateway::thread::wake::carrier::{
     AdmitIntake, Carrier, CarrierEvaluation, CarrierEvent, CarrierEventListener, CarrierOptions,
-    CarrierWakeOutcome, CwdSwitch, MemoryFloor, MemoryProbe, Schedule, Switch, create_carrier,
+    CarrierWakeOutcome, CwdSwitch, MemoryFloor, MemoryProbe, RegistrationPending, Schedule, Switch,
+    WaitForRegistration, create_carrier,
 };
 use maho_omo_gateway::thread::wake::session_target::WakeSessionKind;
 use maho_omo_gateway::thread::woken_types::{WakeTakeOverOutcome, WokenSessionState};
@@ -27,6 +29,9 @@ use crate::wake_support::{
     stalled, stopped, streaming, write_session_file,
 };
 
+/// The longest a test waits for another thread's signal before it fails instead of hanging.
+const SIGNAL_LIMIT: Duration = Duration::from_secs(10);
+
 #[derive(Default, Clone)]
 struct Knobs {
     engine: FakeEngineOptions,
@@ -36,6 +41,8 @@ struct Knobs {
     admit_intake: Option<AdmitIntake>,
     memory_headroom: Option<MemoryProbe>,
     memory_floor: Option<MemoryFloor>,
+    registration_pending: Option<RegistrationPending>,
+    wait_for_registration: Option<WaitForRegistration>,
 }
 
 struct Setup {
@@ -109,6 +116,8 @@ fn carrier_over(
         admit_intake: knobs.admit_intake.clone(),
         memory_headroom: knobs.memory_headroom.clone(),
         memory_floor: knobs.memory_floor.clone(),
+        registration_pending: knobs.registration_pending.clone(),
+        wait_for_registration: knobs.wait_for_registration.clone(),
         schedule,
         on_event,
         on_error: None,
@@ -1130,4 +1139,143 @@ fn given_stop_racing_arm_while_schedule_runs_when_arm_finishes_then_returned_can
     let carrier = slot.get().expect("carrier");
     assert!(is_open(&wake(carrier, "s1")));
     assert!(cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn given_registration_is_still_pending_after_waiting_when_woken_then_the_wake_reports_registration_pending()
+ {
+    let s = setup(Knobs {
+        registration_pending: Some(Arc::new(|_durable_id: &str| true)),
+        wait_for_registration: Some(Arc::new(|_durable_id: &str| {})),
+        ..Knobs::default()
+    });
+    s.h.path("s1");
+    assert_eq!(
+        wake(&s.carrier, "s1"),
+        CarrierWakeOutcome::Busy {
+            code: "registration_pending".into()
+        }
+    );
+    assert!(s.fake.frames("open_session").is_empty());
+}
+
+#[test]
+fn given_the_foreground_session_is_registering_when_foreground_and_neighbor_wakes_race_then_the_neighbor_opens_first_and_foreground_opens_after_registration()
+ {
+    let registering = Arc::new(AtomicBool::new(true));
+    let pending_flag = registering.clone();
+    let (started_lock, started_cv) = (Mutex::new(false), Condvar::new());
+    let (release_lock, release_cv) = (Mutex::new(false), Condvar::new());
+    let started = Arc::new((started_lock, started_cv));
+    let release = Arc::new((release_lock, release_cv));
+    let started_wait = started.clone();
+    let release_wait = release.clone();
+    let s = setup(Knobs {
+        registration_pending: Some(Arc::new(move |durable_id: &str| {
+            durable_id == "foreground" && pending_flag.load(Ordering::SeqCst)
+        })),
+        wait_for_registration: Some(Arc::new(move |durable_id: &str| {
+            if durable_id != "foreground" {
+                return;
+            }
+            let (lock, cv) = &*started_wait;
+            *lock.lock().expect("started") = true;
+            cv.notify_all();
+            let (lock, cv) = &*release_wait;
+            let (_released, waited) = cv
+                .wait_timeout_while(lock.lock().expect("released"), SIGNAL_LIMIT, |released| {
+                    !*released
+                })
+                .expect("released wait");
+            assert!(!waited.timed_out(), "the registration was never released");
+        })),
+        ..Knobs::default()
+    });
+    s.h.path("foreground");
+    s.h.path("neighbor");
+    let carrier = s.carrier.clone();
+    let foreground = std::thread::spawn(move || wake(&carrier, "foreground"));
+    {
+        let (lock, cv) = &*started;
+        let (_began, waited) = cv
+            .wait_timeout_while(lock.lock().expect("started"), SIGNAL_LIMIT, |began| !*began)
+            .expect("started wait");
+        assert!(
+            !waited.timed_out(),
+            "the foreground wake never waited for its registration"
+        );
+    }
+    assert!(is_open(&wake(&s.carrier, "neighbor")));
+    assert_eq!(s.fake.frames("open_session").len(), 1);
+    assert!(
+        s.fake.frames("open_session")[0]["sessionPath"]
+            .as_str()
+            .is_some_and(|path| path.contains("neighbor"))
+    );
+    registering.store(false, Ordering::SeqCst);
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().expect("released") = true;
+        cv.notify_all();
+    }
+    assert!(is_open(&foreground.join().expect("foreground wake")));
+    let opened: Vec<String> = s
+        .fake
+        .frames("open_session")
+        .iter()
+        .filter_map(|frame| frame["sessionPath"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(opened.len(), 2);
+    assert!(opened[0].contains("neighbor"));
+    assert!(opened[1].contains("foreground"));
+}
+
+/// The registration's own order (`register_control_endpoint_with_turn`): it records the incarnation, then its first
+/// drain pass claims the queued row, and only then does the pending registration end. The carrier does not read the
+/// endpoint; the claimed row is what leaves it nothing to open for.
+#[test]
+fn given_the_foreground_registration_takes_its_queued_row_when_the_wait_ends_then_no_second_attachment_is_opened()
+ {
+    let registering = Arc::new(AtomicBool::new(true));
+    let pending_flag = registering.clone();
+    let registered_store: Arc<std::sync::OnceLock<Arc<SqliteGatewayStore>>> = Arc::default();
+    let store_slot = registered_store.clone();
+    let s = setup(Knobs {
+        registration_pending: Some(Arc::new(move |_durable_id: &str| {
+            pending_flag.load(Ordering::SeqCst)
+        })),
+        wait_for_registration: Some(Arc::new(move |durable_id: &str| {
+            let store = store_slot.get().expect("store");
+            store
+                .register_incarnation(
+                    durable_id,
+                    "foreground-incarnation",
+                    Some("foreground.sock"),
+                    Some("rpc_host"),
+                )
+                .expect("incarnation");
+            let claimed = store
+                .claim(&ClaimRequest {
+                    now: store.now(),
+                    delivery_id: format!("to-{durable_id}"),
+                    incarnation: Some("foreground-incarnation".into()),
+                    self_identity: store.identity().expect("identity"),
+                    lane: EffectiveLane::FollowUp,
+                })
+                .expect("claim");
+            assert!(
+                matches!(claimed, ClaimOutcome::Claimed { .. }),
+                "{claimed:?}"
+            );
+            registering.store(false, Ordering::SeqCst);
+        })),
+        ..Knobs::default()
+    });
+    assert!(registered_store.set(s.h.store.clone()).is_ok());
+    s.h.path("foreground");
+    assert_eq!(
+        wake(&s.carrier, "foreground"),
+        CarrierWakeOutcome::NothingQueued
+    );
+    assert!(s.fake.frames("open_session").is_empty());
 }

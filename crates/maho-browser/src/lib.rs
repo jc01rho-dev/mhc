@@ -9,12 +9,14 @@
 //! - [`computer`]: coordinate-level screen control ([`computer::ComputerBackend`]) over a browser
 //!   viewport or a desktop/sandbox daemon.
 //! - [`extension`]: the `browser` and `computer` agent tools.
+//! - [`host_desktop`]: the user's `/computer` switch for the host desktop.
 //!
 //! Ported from MIT sources (omowright, pi-cua-integration, oh-my-pi); see `PROVENANCE.md`.
 pub mod browser;
 pub mod cdp;
 pub mod computer;
 pub mod extension;
+pub mod host_desktop;
 pub mod keys;
 pub mod launch;
 pub mod page;

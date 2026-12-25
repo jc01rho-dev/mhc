@@ -1570,17 +1570,27 @@ mod tui_render_and_overlays {
 
     // ---------- tui-render.test.ts: TUI resize handling ----------
 
+    /// How often a resize redrew the frame: in full, or on native Windows by repainting the viewport
+    /// (senpi#9402).
+    fn resize_redraws(tui: &mut Harness) -> u64 {
+        if cfg!(windows) {
+            tui.base().mux_viewport_repaints()
+        } else {
+            tui.full_redraws()
+        }
+    }
+
     #[test]
     fn triggers_full_re_render_when_terminal_height_changes() {
         with_overrides(&[("TERMUX_VERSION", None)], || {
             let (mut tui, _lines) = with_lines(40, 10, &["Line 0", "Line 1", "Line 2"]);
             tui.start();
-            let initial = tui.full_redraws();
+            let initial = resize_redraws(&mut tui);
 
             tui.resize(40, 15);
 
             assert!(
-                tui.full_redraws() > initial,
+                resize_redraws(&mut tui) > initial,
                 "height change should trigger a full redraw"
             );
             assert!(tui.viewport()[0].contains("Line 0"));
@@ -1625,15 +1635,141 @@ mod tui_render_and_overlays {
     fn triggers_full_re_render_when_terminal_width_changes() {
         let (mut tui, _lines) = with_lines(40, 10, &["Line 0", "Line 1", "Line 2"]);
         tui.start();
-        let initial = tui.full_redraws();
+        let initial = resize_redraws(&mut tui);
 
         tui.resize(60, 10);
 
         assert!(
-            tui.full_redraws() > initial,
+            resize_redraws(&mut tui) > initial,
             "width change should trigger a full redraw"
         );
         tui.stop();
+    }
+
+    // ---------- mux-scrollback.test.ts: resizes that keep the scrollback ----------
+
+    const HOME: &str = "\x1b[H";
+    const ROW_CLEAR: &str = "\x1b[2K";
+    const SCREEN_CLEAR: &str = "\x1b[2J";
+    const SCROLLBACK_CLEAR: &str = "\x1b[3J";
+
+    /// A started TUI inside a multiplexer pane. Its first frame is in `terminal.writes`.
+    fn in_multiplexer(columns: u16, rows: u16, content: Vec<String>) -> Harness {
+        let (mut tui, lines) = with_lines(columns, rows, &[]);
+        *lines.borrow_mut() = content;
+        tui.base().set_mux_detector(Box::new(|| true));
+        tui.start();
+        tui
+    }
+
+    fn trimmed_viewport(tui: &Harness) -> Vec<String> {
+        tui.viewport()
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn homes_and_repaints_the_viewport_when_the_width_changes_inside_a_multiplexer() {
+        let content = ["alpha", "beta", "gamma"].map(str::to_string).to_vec();
+        let mut tui = in_multiplexer(40, 6, content);
+        tui.terminal.writes.clear();
+
+        // A real pane re-wraps its own rows on a width change, which can push the cursor below the
+        // row the last frame left it on. vt100 does not re-wrap, so the move is made here.
+        tui.terminal.vt.write("\x1b[5;1H");
+        tui.resize(30, 6);
+
+        let writes = &tui.terminal.writes;
+        assert!(writes.contains(HOME), "{writes:?}");
+        assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
+        assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+        assert_eq!(
+            trimmed_viewport(&tui),
+            ["alpha", "beta", "gamma", "", "", ""]
+        );
+        tui.stop();
+    }
+
+    /// The first frame (no previous width) emits the whole transcript; a width change after it must
+    /// not scroll a second copy into the pane's history (senpi#1704).
+    #[test]
+    fn repaints_only_the_viewport_when_the_width_changes_inside_a_multiplexer() {
+        let mut tui = in_multiplexer(40, 6, numbered("transcript row", 60));
+        assert!(tui.terminal.writes.contains("transcript row 0"));
+        assert_eq!(tui.full_redraws(), 1);
+        assert_eq!(tui.base().mux_viewport_repaints(), 0);
+        tui.terminal.writes.clear();
+
+        tui.resize(36, 6);
+
+        assert_eq!(tui.full_redraws(), 1);
+        assert_eq!(tui.base().mux_viewport_repaints(), 1);
+        let writes = &tui.terminal.writes;
+        assert_eq!(writes.matches(ROW_CLEAR).count(), 6, "{writes:?}");
+        assert!(!writes.contains("transcript row 0"), "{writes:?}");
+        assert_eq!(trimmed_viewport(&tui), numbered("transcript row", 60)[54..]);
+        tui.stop();
+    }
+
+    #[test]
+    fn repaints_only_the_viewport_when_the_height_changes_inside_a_multiplexer() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let mut tui = in_multiplexer(40, 10, numbered("Line", 20));
+            tui.terminal.writes.clear();
+
+            tui.resize(40, 7);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert_eq!(writes.matches(ROW_CLEAR).count(), 7, "{writes:?}");
+            assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
+            assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+            tui.stop();
+        });
+    }
+
+    /// A forced render drops every cached frame. That is not a width change to re-wrap.
+    #[test]
+    fn keeps_a_forced_render_inside_a_multiplexer_a_full_render() {
+        let mut tui = in_multiplexer(40, 6, numbered("transcript row", 20));
+        tui.terminal.writes.clear();
+
+        tui.render_and_flush();
+
+        assert_eq!(tui.full_redraws(), 2);
+        assert_eq!(tui.base().mux_viewport_repaints(), 0);
+        let writes = &tui.terminal.writes;
+        assert!(writes.contains("transcript row 0"), "{writes:?}");
+        assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+        tui.stop();
+    }
+
+    /// Native Windows keeps its scrollback on a resize as a multiplexer does (senpi#9402); every
+    /// other terminal gets the screen and the scrollback rewritten once.
+    #[test]
+    fn a_resize_outside_a_multiplexer_rewrites_the_scrollback_except_on_windows() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let clears = usize::from(!cfg!(windows));
+            for (columns, rows) in [(50, 6), (40, 8)] {
+                let (mut tui, _lines) = with_lines(40, 6, &["alpha", "beta", "gamma"]);
+                tui.start();
+                tui.terminal.writes.clear();
+
+                tui.resize(columns, rows);
+
+                let writes = &tui.terminal.writes;
+                assert_eq!(writes.matches(SCREEN_CLEAR).count(), clears, "{writes:?}");
+                assert_eq!(
+                    writes.matches(SCROLLBACK_CLEAR).count(),
+                    clears,
+                    "{writes:?}"
+                );
+                assert_eq!(trimmed_viewport(&tui)[..3], ["alpha", "beta", "gamma"]);
+                tui.stop();
+            }
+        });
     }
 
     // ---------- tui-render.test.ts: TUI content shrinkage ----------

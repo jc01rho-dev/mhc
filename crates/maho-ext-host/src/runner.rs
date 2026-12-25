@@ -726,6 +726,10 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch()
     }
+    fn get_full_branch(&self) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_full_branch()
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         self.active();
         self.session.get_latest_branch_entry_of_kind(kind)
@@ -4801,6 +4805,7 @@ mod stop_session_tests {
             ImageSettings {
                 auto_resize: false,
                 block_images: false,
+                max_historical_images: None,
             }
         }
         fn session_settings(&self) -> &dyn ExtensionSessionSettings {

@@ -559,6 +559,14 @@ fn client_input_identity(value: &serde_json::Value) -> Option<serde_json::Value>
     }
     (!fields.is_empty()).then_some(serde_json::Value::Object(fields))
 }
+/// senpi `RpcAccountSignInEndingEvent` (senpi#5350): `ends_at` is epoch milliseconds, ISO 8601 on the wire.
+fn sign_in_ending_record(provider: &str, account: &str, ends_at: u64) -> serde_json::Value {
+    let ends_at = i64::try_from(ends_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    serde_json::json!({"type":"account_sign_in_ending","provider":provider,"account":account,"ends_at":ends_at})
+}
 /// senpi `CredentialAccountSummary` on the wire: optional fields only when present.
 fn credential_account_json(
     account: maho_core::credential_accounts::CredentialAccountSummary,
@@ -3489,6 +3497,11 @@ impl RpcConnectionHandler {
                         }
                         record
                     }
+                    maho_core::ProviderAccountEvent::SignInEnding {
+                        provider,
+                        account,
+                        ends_at,
+                    } => sign_in_ending_record(&provider, &account, ends_at),
                 });
             }),
         );
@@ -6961,6 +6974,11 @@ mod connection_events_tests {
             "rate_limit",
             false,
         );
+        maho_core::emit_provider_account_sign_in_ending(
+            "rpc-account-fixture",
+            "first",
+            1_797_638_400_000,
+        );
         let mine = records
             .lock()
             .expect("records")
@@ -6973,6 +6991,7 @@ mod connection_events_tests {
             vec![
                 serde_json::json!({"type":"auth_accounts_changed","provider":"rpc-account-fixture"}),
                 serde_json::json!({"type":"account_failover","provider":"rpc-account-fixture","from":"first","to":"second","reason":"rate_limit"}),
+                serde_json::json!({"type":"account_sign_in_ending","provider":"rpc-account-fixture","account":"first","ends_at":"2026-12-19T00:00:00.000Z"}),
             ]
         );
         handler.release().await;
@@ -6984,7 +7003,7 @@ mod connection_events_tests {
                 .iter()
                 .filter(|record| record["provider"] == "rpc-account-fixture")
                 .count(),
-            2
+            3
         );
     }
 

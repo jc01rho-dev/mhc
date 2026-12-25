@@ -1,6 +1,9 @@
 use crate::{
     family::tool_name,
-    format::{format_result_details, format_result_text, format_user_message, required_gated},
+    format::{
+        ask_user_answer_details, format_result_details, format_result_text, format_user_message,
+        required_gated,
+    },
     notify::*,
     pending::PendingTimer,
     registry::*,
@@ -140,9 +143,7 @@ fn publish(
             expand_prompt_templates: false,
             ahead: true,
             // The origin marks the frame as an engine answer, unlike identical text a user typed (senpi#3888).
-            details: Some(
-                json!({"origin": "ask-user-answer", "requestId": request.request_id.clone()}),
-            ),
+            details: Some(ask_user_answer_details(&request.request_id)),
         };
         // Release held wakes once, before delivery, so the answer is admitted as attended input.
         if matches!(

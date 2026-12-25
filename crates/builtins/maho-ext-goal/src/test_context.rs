@@ -322,6 +322,7 @@ pub struct Ui {
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
     pub notices: std::sync::Mutex<Vec<String>>,
+    pub notice_types: std::sync::Mutex<Vec<NotificationType>>,
     /// Signalled on every `notify` (a stored permit, so a notice before the wait is not lost).
     pub noticed: tokio::sync::Notify,
 }
@@ -353,7 +354,8 @@ impl ExtensionUi for Ui {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, message: &str, _: NotificationType) {
+    fn notify(&self, message: &str, kind: NotificationType) {
+        self.notice_types.lock().unwrap().push(kind);
         self.notices.lock().unwrap().push(message.to_owned());
         self.noticed.notify_one();
     }

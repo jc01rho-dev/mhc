@@ -265,18 +265,110 @@ fn parse_ready(value: &Value) -> Option<DaemonReady> {
     })
 }
 
-/// Writes the vendored daemon to `dir` (content-addressed, so concurrent sessions share it).
+const SCRIPT_PREFIX: &str = "maho-desktop-daemon-";
+
+/// Creates `dir` for this user only (mode 0700 on Unix), or closes an existing one to others. One
+/// that is a link or belongs to someone else is refused: its owner could swap the daemon script, or
+/// plant a module Python would import from beside it.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let refused = |reason: String| {
+        format!(
+            "cannot use {} as the private computer use folder: {reason}",
+            dir.display()
+        )
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(found) if found.is_symlink() => return Err(refused("it is a link".into())),
+        #[cfg(unix)]
+        Ok(found) => close_to_others(dir, &found).map_err(refused)?,
+        #[cfg(not(unix))]
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| refused(error.to_string()))?;
+            }
+        }
+        Err(error) => return Err(refused(error.to_string())),
+    }
+    maho_ext_api::private_dir::create_private_dir(dir)
+        .ok_or_else(|| refused("it is not a folder owned by this user".into()))
+}
+
+/// Sets mode 0700 on a folder of this user and refuses it when it holds anything but the scripts,
+/// since Python would import that from beside them. The contents are judged on every call, so a
+/// refused folder stays refused. Where others could write to it (an earlier version created it with
+/// the default mode), its scripts are removed to be written again.
+#[cfg(unix)]
+fn close_to_others(dir: &Path, found: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // What is not this user's own folder is left as it is, for the caller to refuse.
+    if !found.is_dir() || !maho_ext_api::private_dir::is_owned_by_this_user(found) {
+        return Ok(());
+    }
+    let failed = |error: std::io::Error| error.to_string();
+    if found.mode() & 0o077 != 0 {
+        // Through a handle: a link put in its place meanwhile is not followed.
+        let folder = std::fs::File::open(dir).map_err(failed)?;
+        let opened = folder.metadata().map_err(failed)?;
+        if (opened.dev(), opened.ino()) != (found.dev(), found.ino()) {
+            return Err("it was replaced while it was checked".into());
+        }
+        folder
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(failed)?;
+    }
+    let mut foreign = None;
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(SCRIPT_PREFIX) {
+            if found.mode() & 0o022 != 0 {
+                // All of them go, also past a refusal: a retry no longer sees the folder as open.
+                std::fs::remove_file(entry.path()).map_err(failed)?;
+            }
+        } else if name.to_str() != Some(".DS_Store") {
+            // Finder leaves that one behind, and Python cannot import it.
+            foreign = Some(name);
+        }
+    }
+    match foreign {
+        Some(name) => Err(format!(
+            "it holds {}, which computer use did not put there; remove the folder and try again",
+            name.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` itself is a plain file of this user. A link or someone else's file could be
+/// changed after its content was compared.
+fn is_own_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| {
+        #[cfg(unix)]
+        let own = maho_ext_api::private_dir::is_owned_by_this_user(&found);
+        #[cfg(not(unix))]
+        let own = true;
+        own && found.is_file()
+    })
+}
+
+/// Writes the vendored daemon to the private folder `dir` (content-addressed, so concurrent
+/// sessions share it).
 pub fn install_daemon_script(dir: &Path) -> Result<PathBuf, String> {
+    // A trailing separator would make the system follow a link before it can be seen.
+    let dir = &dir.components().collect::<PathBuf>();
+    ensure_private_dir(dir)?;
     let digest = DESKTOP_DAEMON
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    let path = dir.join(format!("maho-desktop-daemon-{digest:016x}.py"));
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == DESKTOP_DAEMON) {
+    let path = dir.join(format!("{SCRIPT_PREFIX}{digest:016x}.py"));
+    if is_own_file(&path)
+        && std::fs::read_to_string(&path).is_ok_and(|existing| existing == DESKTOP_DAEMON)
+    {
         return Ok(path);
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let staging = dir.join(format!("{}.{}.tmp", path.display(), std::process::id()));
     std::fs::write(&staging, DESKTOP_DAEMON)
         .and_then(|()| std::fs::rename(&staging, &path))
