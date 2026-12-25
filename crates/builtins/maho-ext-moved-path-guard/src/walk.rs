@@ -33,12 +33,13 @@ pub(crate) struct Walk<'a> {
     pub(crate) hosts: HostResolver,
 }
 
-/// The names of `path` with its `..` kept; `.` and repeated separators drop out.
+/// Whether a `..` comes after a name; before one there is no link it could leave.
+// SAFETY-DIVERGENCE(senpi moved-path-guard/resolve-async.ts): only the first `..` of a path counts, so one
+// right below the root hides a later link and `..`; mhc looks at every `..` after the first name.
 fn goes_up(path: &Path) -> bool {
     path.components()
-        .filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
-        .position(|part| part == Component::ParentDir)
-        .is_some_and(|index| index > 0)
+        .skip_while(|part| !matches!(part, Component::Normal(_)))
+        .any(|part| part == Component::ParentDir)
 }
 
 impl Walk<'_> {

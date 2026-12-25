@@ -137,9 +137,15 @@ async fn links_are_followed_before_and_across_a_dot_dot() {
         fixture.home.join("work/link"),
     )
     .expect("link");
-    for command in ["rm ~/alias/db", "cat ~/work/link/../db"] {
-        let reason = fixture.bash(&guard, command.to_owned()).await;
-        let reason = reason.expect(command);
+    // A `..` right below the root must not hide the link and the `..` after it.
+    let above_root = format!("cat /..{}/work/link/../db", fixture.home.display());
+    for command in [
+        "rm ~/alias/db".to_owned(),
+        "cat ~/work/link/../db".to_owned(),
+        above_root,
+    ] {
+        let reason = fixture.bash(&guard, command.clone()).await;
+        let reason = reason.expect(&command);
         assert!(
             reason.ends_with(&fixture.moved_to("userdata/db")),
             "{reason}"
