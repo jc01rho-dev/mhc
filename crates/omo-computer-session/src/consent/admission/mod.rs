@@ -11,7 +11,7 @@ use omo_computer_core::methods::{Effect, Method};
 use omo_computer_core::params::Point;
 use omo_computer_safety::{Call, TargetRef, VerbKind};
 
-use crate::grant::Plan;
+use crate::grant::{is_global_target, Plan};
 use crate::mutate::{Refused, REPLAYED};
 use crate::presence::LeaseEnd;
 use crate::Session;
@@ -131,15 +131,14 @@ impl Session {
             return Err(REPLAYED.into());
         }
 
-        let target_ref = TargetRef::read(request.target.as_deref());
+        // A desktop or display name is the desktop: it names no window to resolve.
+        let target = request.target.as_deref();
+        let target_ref = TargetRef::read(target.filter(|id| !is_global_target(Some(id))));
         // Resolve and verify target identity strictly BEFORE committing any lease.
         let snapshot = match target_ref {
             TargetRef::Desktop => None,
-            TargetRef::Window(id) => self.snapshot_eval_target(id),
+            TargetRef::Window(id) => Some(self.snapshot_eval_target(id).ok_or_else(unavailable)?),
         };
-        if request.target.is_some() && snapshot.is_none() {
-            return Err(unavailable());
-        }
 
         let call = Call {
             verb: verb(request.method),

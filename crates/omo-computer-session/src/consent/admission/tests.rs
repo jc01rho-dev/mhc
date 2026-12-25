@@ -44,6 +44,16 @@ fn click_req(target: Option<&str>, seq: u64) -> EvalRequest {
     }
 }
 
+fn read_req(target: Option<&str>, seq: u64) -> EvalRequest {
+    EvalRequest {
+        method: Method::Capture,
+        target: target.map(str::to_owned),
+        points: Vec::new(),
+        mutation: false,
+        action_seq: seq,
+    }
+}
+
 #[test]
 fn rejected_replay_never_tears_down_live_valid_lease() {
     let sink = RecordingSink::default();
@@ -156,4 +166,38 @@ fn reopen_resets_eval_high_water() {
         .admit_eval(&click_req(Some("101"), 1))
         .expect("seq 1 accepted after reopen");
     session.relinquish_eval(&mut after);
+}
+
+#[test]
+fn reads_and_clicks_are_admitted_on_every_name_of_the_desktop_and_on_a_window() {
+    let sink = RecordingSink::default();
+    let (mut session, _clock) = opened_session(&sink);
+    let targets = [
+        None,
+        Some("desktop"),
+        Some("Desktop"),
+        Some("display:1"),
+        Some("101"),
+    ];
+    let mut seq = 0;
+    for target in targets {
+        for request in [click_req(target, 0), read_req(target, 0)] {
+            seq += 1;
+            let mut admission = session
+                .admit_eval(&EvalRequest {
+                    action_seq: seq,
+                    ..request
+                })
+                .unwrap_or_else(|refused| panic!("{target:?}: {:?}", refused.refusal));
+            assert!(session.recheck_eval(&admission).is_ok(), "{target:?}");
+            session.relinquish_eval(&mut admission);
+            assert!(!session.holds_lease(), "{target:?}");
+        }
+    }
+
+    let refused = session
+        .admit_eval(&read_req(Some("999999"), seq + 1))
+        .expect_err("a window nothing lists");
+    assert_eq!(refused.refusal.code, EngineCode::ControlRequired);
+    assert!(!session.holds_lease());
 }
