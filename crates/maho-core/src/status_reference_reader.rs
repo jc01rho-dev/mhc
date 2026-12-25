@@ -118,6 +118,10 @@ impl StatusReadGate {
         wait: Duration,
         deadline: tokio::time::Instant,
     ) -> Option<ReadOutcome> {
+        // An answer that is out of time would start a read nobody waits for.
+        if deadline <= tokio::time::Instant::now() {
+            return None;
+        }
         let entry = self.join(path, input, read);
         let limit = deadline.min(entry.since + wait);
         let now = tokio::time::Instant::now();
@@ -416,6 +420,24 @@ mod tests {
         assert_timed_out(first.await.expect("join").expect_err("timeout"), "p.key");
         assert_timed_out(second.await.expect("join").expect_err("timeout"), "p.key");
         keep.stop().await;
+    }
+
+    /// A `$concat` part or another key asked for after the answer's time is used up starts no read.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_out_of_time_starts_no_read() {
+        let gate = Arc::new(StatusReadGate::new());
+        let read: StatusReferenceRead = Arc::new(|_input| Ok("secret".to_owned()));
+        let reader = create_status_reference_reader_with_gate(&gate, read, Some(1000));
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        let late = reader(input("p.key", "next")).await;
+        assert_timed_out(late.expect_err("timeout"), "p.key");
+        assert!(
+            gate.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reads
+                .is_empty()
+        );
     }
 
     #[tokio::test(start_paused = true)]
