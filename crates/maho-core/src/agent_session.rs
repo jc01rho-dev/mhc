@@ -6712,6 +6712,7 @@ impl AgentSession {
                             .cloned()
                             .ok_or("missing custody")?;
                         record["state"] = json!("consumed");
+                        crate::work_custody_record::strip_custody_payload(&mut record);
                         record["runId"] = run["runId"].clone();
                         record["transcriptEntryId"] = run["transcriptEntryId"].clone();
                         consumed_record = Some(record);

@@ -1,7 +1,7 @@
 //! A session's durable work registry. Tokens never acknowledge their own delivery.
 use crate::work_custody_record::{
     CustodyPayload, CustodyState as State, ObligationKind, WorkCustodyRecord, custody_is_open,
-    read_work_custody,
+    persisted_custody, read_work_custody,
 };
 pub use maho_ext_api::{
     ENGINE_CUSTODY_KEY_PREFIXES, ENGINE_DELIVERY_KEY_PREFIX, WAKE_SOURCE_KEY_PREFIX,
@@ -274,11 +274,15 @@ impl SessionWorkObligations {
         if payload.item_ids.is_none() && r.state == State::Queued {
             payload.item_ids = r.payload.as_ref().and_then(|p| p.item_ids.clone());
         }
-        r.state = State::Queued;
-        r.payload = Some(payload);
-        r.delivery = None;
         let record_id = r.id.clone();
-        self.install(r);
+        // External admission may already have journaled this exact record (senpi#9305).
+        if r.state != State::Queued || r.delivery.is_some() || r.payload.as_ref() != Some(&payload)
+        {
+            r.state = State::Queued;
+            r.payload = Some(payload);
+            r.delivery = None;
+            self.install(r);
+        }
         self.delivering.insert(ticket.into());
         self.sending.remove(&record_id);
         self.store.changed();
@@ -415,6 +419,7 @@ impl SessionWorkObligations {
         self.store.changed();
     }
     fn install(&mut self, record: WorkCustodyRecord) {
+        let record = persisted_custody(record);
         if self.store.append(&record).is_ok() {
             self.unpersisted.remove(&record.id);
         } else {
@@ -736,6 +741,23 @@ mod tests {
         r.end_delivery(&ticket);
         r.queue(&ticket, payload()).unwrap();
         assert_eq!(r.queued_item_ids(&ticket), Some(vec!["i1".to_owned()]));
+    }
+    /// senpi#9305: the delivery body is journaled by the queued transition only, and once.
+    #[test]
+    fn only_a_queued_record_journals_its_payload() {
+        let (mut r, data) = registry();
+        let ticket = r.admit_external("delivery:notice:n-1", payload()).unwrap();
+        assert!(r.queue(&ticket, payload()).unwrap());
+        r.consumed(&ticket, "run", "entry").unwrap();
+        r.settle_run("run");
+        let journaled: Vec<bool> = data
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry["data"]["payload"].is_object())
+            .collect();
+        assert_eq!(journaled, [true, false, false]);
     }
     #[test]
     fn retirement_and_notices_close_the_expected_states() {
