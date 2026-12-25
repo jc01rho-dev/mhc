@@ -40,6 +40,11 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                         ),
                         entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-opus-5-5",
                             Some("max"),
                         ),
@@ -217,6 +222,11 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                 "unspecified-high",
                 ModelRequirement {
                     fallback_chain: vec![
+                        entry(
+                            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+                            "claude-opus-5-6",
+                            Some("medium"),
+                        ),
                         entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-opus-5-5",

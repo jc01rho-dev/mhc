@@ -123,7 +123,9 @@ async fn dispatch_agent_end(
 }
 
 async fn settle(api: &ExtensionApi, ctx: &ExtensionContext) -> Result<(), ExtensionFailure> {
-    let mut event = ExtensionEvent::AgentSettled;
+    let mut event = ExtensionEvent::AgentSettled {
+        fallback_exhausted: None,
+    };
     api.registered.handlers[&EventKind::AgentSettled][0](&mut event, ctx).await?;
     Ok(())
 }
