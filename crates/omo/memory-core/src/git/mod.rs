@@ -27,6 +27,7 @@ pub mod secret;
 pub mod stable_log_output;
 pub mod timeout_diagnostics;
 pub mod worktree_mutation_queue;
+pub mod worktree_swap_debris;
 
 pub use config_lock::*;
 pub use errors::*;
@@ -41,6 +42,9 @@ pub use repo_status::*;
 pub use repo_tree::*;
 pub use repo_types::*;
 pub use secret::*;
+pub use worktree_swap_debris::{
+    KeptWorktreeSwapArtifact, KeptWorktreeSwapReason, StrandedWorktreeSwapError,
+};
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]

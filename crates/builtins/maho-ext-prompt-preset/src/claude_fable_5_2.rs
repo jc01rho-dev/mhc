@@ -4,7 +4,8 @@ use maho_core::dynamic_prompt::{
         BuildDynamicSystemPromptOptions, DynamicPromptCoreContext, build_dynamic_system_prompt,
     },
     handoff::{
-        CHAT_FINAL_MESSAGE, HandoffSectionOptions, build_handoff_section, reply_language_rule,
+        BriefUpdatesBetweenHandoffs, CHAT_FINAL_MESSAGE, HandoffSectionOptions,
+        build_handoff_section, reply_language_rule,
     },
     tool_categorization::get_tools_prompt_display,
     verification::{APP_UNRUN_CHECK_RULE, build_test_discipline_section},
@@ -61,7 +62,7 @@ fn build_claude_fable52_core(context: &DynamicPromptCoreContext) -> String {
         build_handoff_section(HandoffSectionOptions {
             turn_end_rule_stated_elsewhere: true,
             language_rule_stated_elsewhere: true,
-            brief_updates_between_handoffs: true,
+            brief_updates_between_handoffs: BriefUpdatesBetweenHandoffs::EveryWave,
             surface,
             shared_sections: Some(context.shared_sections),
         }),

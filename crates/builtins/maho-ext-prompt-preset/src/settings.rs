@@ -6,6 +6,7 @@ pub enum PromptPresetName {
     ClaudeFable51,
     ClaudeFable52,
     ClaudeFable55,
+    ClaudeOpus56,
     ClaudeOpus55,
     ClaudeOpus5,
     ClaudeSonnet55,
@@ -47,6 +48,7 @@ impl PromptPresetName {
             Self::ClaudeFable52 => "claude-fable-5-2",
             Self::ClaudeFable55 => "claude-fable-5-5",
             Self::ClaudeFable51 => "claude-fable-5-1",
+            Self::ClaudeOpus56 => "claude-opus-5-6",
             Self::ClaudeOpus55 => "claude-opus-5-5",
             Self::ClaudeOpus5 => "claude-opus-5",
             Self::ClaudeSonnet55 => "claude-sonnet-5-5",
@@ -89,6 +91,7 @@ pub fn parse_prompt_preset(value: Option<&str>) -> Option<PromptPresetName> {
         "claude-fable-5-2" => Some(PromptPresetName::ClaudeFable52),
         "claude-fable-5-5" => Some(PromptPresetName::ClaudeFable55),
         "claude-fable-5-1" => Some(PromptPresetName::ClaudeFable51),
+        "claude-opus-5-6" => Some(PromptPresetName::ClaudeOpus56),
         "claude-opus-5-5" => Some(PromptPresetName::ClaudeOpus55),
         "claude-opus-5" => Some(PromptPresetName::ClaudeOpus5),
         "claude-sonnet-5-5" => Some(PromptPresetName::ClaudeSonnet55),
@@ -139,6 +142,7 @@ pub const VALID_PRESETS: &[&str] = &[
     "claude-fable-5-5",
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5-5",
@@ -196,6 +200,11 @@ mod tests {
             "claude-sonnet-5-5"
         );
         assert_eq!(PromptPresetName::ClaudeHaiku55.as_str(), "claude-haiku-5-5");
+        assert_eq!(PromptPresetName::ClaudeOpus56.as_str(), "claude-opus-5-6");
+        assert_eq!(
+            parse_prompt_preset(Some("claude-opus-5-6")),
+            Some(PromptPresetName::ClaudeOpus56)
+        );
         assert_eq!(PromptPresetName::Gemini4Argon.as_str(), "gemini-4-argon");
     }
 }

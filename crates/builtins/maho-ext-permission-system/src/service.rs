@@ -4,7 +4,7 @@ use crate::{
     external_spellings::{Decision, decide_external_paths},
     types::{
         Action, ActivePermissionPreset, PermissionDecision, PermissionError, PermissionPresetLayer,
-        Reply, ReplyInput, Request, Rule, Ruleset,
+        PermissionPresetName, Reply, ReplyInput, Request, Rule, Ruleset,
     },
     walk_entry_policy::CanonicalIdentity,
     wildcard,
@@ -44,6 +44,22 @@ pub struct AskOptions {
     pub preset_bound: bool,
     /// The `auto` allowlist approved this call's target, so the preset's own ask is approved without prompting.
     pub approve_blanket_ask: bool,
+}
+
+/// Whether full access answers a settings/CLI ask with allow (senpi#2465): only when the person chose it
+/// (CLI, global settings or the default). A repository's own `.senpi/settings.json` naming it must not
+/// silence the user's asks (senpi#6918), and an `auto`-bound call is decided by its preset.
+pub fn full_access_answers_asks(
+    preset: Option<PermissionPresetName>,
+    layer: PermissionPresetLayer,
+    options: &DecisionOptions,
+) -> bool {
+    // An allowlist of the layers a person chooses: any other value, a missing one included, fails closed.
+    let user_chosen = matches!(
+        layer,
+        PermissionPresetLayer::Cli | PermissionPresetLayer::Global | PermissionPresetLayer::Default
+    );
+    !options.preset_bound && preset == Some(PermissionPresetName::FullAccess) && user_chosen
 }
 
 struct PendingEntry {
@@ -175,6 +191,8 @@ impl PermissionService {
         self.refresh_approved();
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
+            let approved = self.approved.borrow().clone();
+            let allows_every_path = self.allows_every_external_path(&approved, options);
             return decide_external_paths(
                 &[pattern],
                 &aliases,
@@ -187,6 +205,7 @@ impl PermissionService {
                         options,
                     )
                 },
+                allows_every_path,
             );
         }
         let targets: Vec<&str> = if aliases.is_empty() {
@@ -271,19 +290,8 @@ impl PermissionService {
             .cloned()
             .collect();
         let preset_name = self.preset.map(|preset| preset.name);
-        let preset_layer = self
-            .preset
-            .map_or(PermissionPresetLayer::Project, |preset| preset.layer);
-        // An allowlist of the layers a person chooses: any other value, a missing one included, fails closed.
-        // The default layer is the person's when nobody picked a preset (senpi decide-target userChosen).
-        let user_chosen = matches!(
-            preset_layer,
-            PermissionPresetLayer::Cli
-                | PermissionPresetLayer::Global
-                | PermissionPresetLayer::Default
-        );
-        let full_access =
-            preset_name == Some(crate::types::PermissionPresetName::FullAccess) && user_chosen;
+        let preset_layer = self.preset_layer();
+        let full_access = full_access_answers_asks(preset_name, preset_layer, options);
         if ancestry.is_some() {
             // The external-spelling path keeps its configured decision (must not erase lexical ancestry).
             let decided = Decision {
@@ -382,6 +390,31 @@ impl PermissionService {
                 rules: vec![decided_rule],
             }
         }
+    }
+    /// No preset: nothing collapses, and the layer is the most restrictive one (senpi#6918).
+    fn preset_layer(&self) -> PermissionPresetLayer {
+        self.preset
+            .map_or(PermissionPresetLayer::Project, |preset| preset.layer)
+    }
+    /// Whether any external path at all is allowed. Where full access answers the asks, only a deny could decide
+    /// otherwise. Elsewhere every rule that covers `external_directory` has to allow, and one of them has to
+    /// cover every path, since a path no rule matches is asked for (senpi#6825).
+    fn allows_every_external_path(&self, approved: &Ruleset, options: &DecisionOptions) -> bool {
+        let rules: Vec<&Rule> = self
+            .static_ruleset
+            .iter()
+            .chain(approved.iter())
+            .filter(|rule| wildcard::matches("external_directory", &rule.permission))
+            .collect();
+        if full_access_answers_asks(
+            self.preset.map(|preset| preset.name),
+            self.preset_layer(),
+            options,
+        ) {
+            return rules.iter().all(|rule| rule.action != Action::Deny);
+        }
+        rules.iter().all(|rule| rule.action == Action::Allow)
+            && rules.iter().any(|rule| rule.pattern == "*")
     }
     /// Whether any rule this service decides with (settings, CLI, persisted and this run's answers)
     /// could deny one of `permissions`: a walk with none skips the per-entry check (senpi#7687).
