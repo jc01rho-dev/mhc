@@ -54,6 +54,34 @@ pub(crate) fn fd_result_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|line| !line.is_empty())
 }
 
+/// The fd arguments matching `pattern`: a pattern without a separator uses fd's basename `--glob`; one with a
+/// separator matches the whole path (and on Windows uses [`maho_machine_ops::windows_path_args`]).
+pub(crate) fn fd_pattern_args(
+    pattern: &str,
+) -> Result<Vec<String>, maho_machine_ops::MachineOpError> {
+    if !pattern.contains('/') {
+        return Ok(vec![
+            "--glob".to_owned(),
+            "--".to_owned(),
+            pattern.to_owned(),
+        ]);
+    }
+    if cfg!(windows) {
+        return maho_machine_ops::windows_path_args(pattern);
+    }
+    let effective = if pattern.starts_with('/') || pattern.starts_with("**/") || pattern == "**" {
+        pattern.to_owned()
+    } else {
+        format!("**/{pattern}")
+    };
+    Ok(vec![
+        "--glob".to_owned(),
+        "--full-path".to_owned(),
+        "--".to_owned(),
+        effective,
+    ])
+}
+
 pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> ToolDefinition {
     let server_pinned = options.operations.is_some()
         || options.filesystem_policy.is_some()
@@ -100,6 +128,9 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     refused.display()
                 )));
             }
+            let identity_walk = maho_machine_ops::identity_walk(&root)
+                .await
+                .map_err(|error| ToolError::Message(error.message))?;
             let custom = options.operations.is_some();
             let results = if let Some(ops) = &options.operations {
                 if !ops.exists(&root).await? {
@@ -126,9 +157,6 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 let fd_path = fd_path.ok_or_else(|| {
                     ToolError::Message("fd is not available and could not be downloaded".into())
                 })?;
-                let identity_walk = maho_machine_ops::identity_walk(&root)
-                    .await
-                    .map_err(|error| ToolError::Message(error.message))?;
                 let mut command = tokio::process::Command::new(fd_path);
                 command
                     .kill_on_drop(true)
@@ -150,24 +178,12 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 if walk.is_none() {
                     command.args(["--max-results", &limit.to_string()]);
                 }
-                let mut pattern = input.pattern;
+                let pattern = input.pattern;
                 #[cfg(windows)]
-                {
-                    pattern = pattern.replace('\\', "/");
-                }
-                if !pattern.contains('/') {
-                    command.args(["--glob", "--"]).arg(&pattern);
-                } else if cfg!(windows) {
-                    let args = maho_machine_ops::windows_path_args(&pattern)
-                        .map_err(|error| ToolError::Message(error.message))?;
-                    command.args(args);
-                } else {
-                    command.args(["--glob", "--full-path"]);
-                    if !pattern.starts_with('/') && !pattern.starts_with("**/") && pattern != "**" {
-                        pattern = format!("**/{pattern}");
-                    }
-                    command.arg("--").arg(&pattern);
-                }
+                let pattern = pattern.replace('\\', "/");
+                let args =
+                    fd_pattern_args(&pattern).map_err(|error| ToolError::Message(error.message))?;
+                command.args(args);
                 command.arg(&root);
                 let output = tokio::select! {
                     result = command.output() => result.map_err(|e| ToolError::Message(format!("Failed to run fd: {e}")))?,
@@ -340,5 +356,33 @@ mod find_input_tests {
         let regex = regex::Regex::new(&args[4]).expect("compiled regex");
         assert!(regex.is_match(r"C:\work\src\a.rs"));
         assert!(!regex.is_match(r"C:\work\src\deep\a.rs"));
+    }
+
+    #[test]
+    fn fd_pattern_args_use_glob_for_names_and_full_path_for_separators() {
+        let by_name = super::fd_pattern_args("*.rs").expect("args");
+        assert_eq!(
+            by_name,
+            vec!["--glob".to_owned(), "--".to_owned(), "*.rs".to_owned()]
+        );
+        #[cfg(not(windows))]
+        {
+            let by_path = super::fd_pattern_args("src/*.rs").expect("args");
+            assert_eq!(
+                by_path,
+                vec![
+                    "--glob".to_owned(),
+                    "--full-path".to_owned(),
+                    "--".to_owned(),
+                    "**/src/*.rs".to_owned()
+                ]
+            );
+        }
+        #[cfg(windows)]
+        {
+            let by_path = super::fd_pattern_args("src/*.rs").expect("args");
+            assert_eq!(by_path[0], "--regex");
+            assert_eq!(by_path[2], "--full-path");
+        }
     }
 }

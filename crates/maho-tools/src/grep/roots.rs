@@ -54,11 +54,35 @@ impl IdentityGuard {
 
     /// The canonical spelling of `path` when it is hidden; `None` for a visible or missing entry.
     pub async fn refused_path(&self, path: &Path) -> Result<Option<PathBuf>, crate::ToolError> {
-        let Ok(canonical) = tokio::fs::canonicalize(path).await else {
-            return Ok(None);
+        if self.path_is_protected(path) {
+            return Ok(Some(path.to_path_buf()));
+        }
+        let canonical = match maho_machine_ops::canonicalize_filesystem_path(path).await {
+            Ok(canonical) => canonical,
+            Err(error)
+                if error.is_filesystem_not_answering()
+                    || error.code == maho_machine_ops::OpErrorCode::Aborted =>
+            {
+                return Err(crate::ToolError::Message(format!(
+                    "identity guard failed: {error}"
+                )));
+            }
+            // A path that cannot be resolved (PermissionDenied, symlink loop, ...) is hidden rather than
+            // exposed: the identity check cannot prove it is safe.
+            Err(_) => return Ok(Some(path.to_path_buf())),
         };
-        let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
-            return Ok(None);
+        if self.path_is_protected(&canonical) {
+            return Ok(Some(canonical));
+        }
+        let metadata = match tokio::fs::metadata(&canonical).await {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::NotADirectory =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Ok(Some(canonical)),
         };
         match self.hides(&canonical, &metadata) {
             Ok(true) => Ok(Some(canonical)),
@@ -67,5 +91,10 @@ impl IdentityGuard {
                 "identity guard failed: {error}"
             ))),
         }
+    }
+
+    fn path_is_protected(&self, path: &Path) -> bool {
+        self.dirs.iter().any(|dir| path.starts_with(dir))
+            || self.files.paths().any(|identity| identity == path)
     }
 }

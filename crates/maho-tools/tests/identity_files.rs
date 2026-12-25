@@ -219,6 +219,46 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ls_find_and_grep_refuse_an_unreadable_protected_directory() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let directory = tempdir().expect("tempdir");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let service = root.join("svc");
+    fs::create_dir_all(&service).expect("create service dir");
+    fs::write(service.join("notes.txt"), "needle\n").expect("write notes");
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let _restore = RestoreMode(service.clone());
+    if fs::read_dir(&service).is_ok() {
+        return;
+    }
+    let ls = create_ls_tool_definition(root.clone(), LsToolOptions::default());
+    let find = create_find_tool_definition(root.clone(), FindToolOptions::default());
+    let grep = create_grep_tool_definition(root.clone(), GrepToolOptions::default());
+    with_device_identity_directory(Some(service.clone()), async {
+        for tool in [&ls, &find, &grep] {
+            let error = run(
+                tool,
+                json!({"pattern": "needle", "path": service.to_string_lossy()}),
+            )
+            .await
+            .expect_err("an unreadable protected directory is refused");
+            assert!(
+                error.to_string().contains("IDENTITY_FILE_REFUSED"),
+                "{error}"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
     // Given: the identity (inside svc/) and its hard link alias.txt both hold the word, as does a normal file
@@ -526,6 +566,14 @@ async fn check_shared_home_tools(home: &Path) {
         #[cfg(unix)]
         fs::hard_link(identity, worktree.join(format!("alias{index}.txt"))).expect("hard link");
     }
+    #[cfg(unix)]
+    for (name, target) in [
+        ("device-link.txt", omo.join("device-identity.json")),
+        ("pending-link.txt", omo.join("device-identity.pending")),
+        ("service-link", service.clone()),
+    ] {
+        std::os::unix::fs::symlink(&target, worktree.join(name)).expect("symlink");
+    }
     for path in [
         omo.join("settings.txt"),
         service.join("notes.txt"),
@@ -595,7 +643,7 @@ async fn check_shared_home_tools(home: &Path) {
     for tool in [&ls, &find, &grep] {
         let error = run(
             tool,
-            json!({"pattern": "*", "path": service.to_string_lossy()}),
+            json!({"pattern": "needle", "path": service.to_string_lossy()}),
         )
         .await
         .expect_err("the protected service directory is refused");
