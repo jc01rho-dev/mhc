@@ -2788,13 +2788,14 @@ mod tests {
 
         assert!(!project_trusted(&runtime));
         assert!(!has_project_skill(&runtime));
-        // The stalled reload built under the trust it read; the runtime that stays was built without it.
+        // The stalled load read the old trust, so its reload discards it and loads again without the trust
+        // before anything is installed (senpi#9485); the trust change then rebuilds once more.
         assert_eq!(
             *gate
                 .trust_seen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            [true, false]
+            [true, false, false]
         );
     }
 

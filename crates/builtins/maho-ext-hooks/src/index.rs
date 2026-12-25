@@ -849,6 +849,7 @@ mod tests {
             }],
             wait_for_answer: true,
             timeout_ms: 1000,
+            required: false,
         };
         let asked = ask_user_notification_input_typed(&ctx, &request, None).expect("asked");
         assert_eq!(asked["kind"], "ask-user-asked");

@@ -52,6 +52,7 @@ pub mod event_bus;
 pub mod exec;
 pub mod frontmatter;
 pub mod high_reasoning_warning;
+pub mod idle_hold_watch;
 pub mod keybindings;
 pub mod kill_guard;
 pub mod linked_sign_in;

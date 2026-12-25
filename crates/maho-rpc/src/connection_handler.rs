@@ -7389,6 +7389,7 @@ mod connection_events_tests {
                     }],
                     wait_for_answer: true,
                     timeout_ms: 10_000,
+                    required: false,
                 },
                 Default::default(),
             )
@@ -7467,6 +7468,7 @@ mod connection_events_tests {
                 }],
                 wait_for_answer: true,
                 timeout_ms: 10_000,
+                required: false,
             },
             Default::default(),
         );
@@ -7675,6 +7677,7 @@ mod connection_events_tests {
                 }],
                 wait_for_answer: true,
                 timeout_ms: 20,
+                required: false,
             },
             Default::default(),
         )
