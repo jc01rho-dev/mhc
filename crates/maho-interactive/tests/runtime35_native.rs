@@ -648,7 +648,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         None,
         |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
         "anthropic",
-        "claude-opus-4-8",
+        "claude-opus-5-6",
         true,
     );
     let session_id = session.session_id();
@@ -676,7 +676,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         AuthLifecycleEvent::LoginCompleted { provider_name, method: maho_interactive::login_outcome::LoginMethod::ApiKey, outcome: AuthLifecycleOutcome::Success } if provider_name == "anthropic")
     );
     assert_eq!(session.model().provider, "anthropic");
-    assert_eq!(session.model().id, "claude-opus-4-8");
+    assert_eq!(session.model().id, "claude-opus-5-6");
     assert_eq!(session.session_id(), session_id);
     assert!(matches!(
         next_auth_lifecycle_event(&mut mode, &mut events, |event| matches!(
@@ -691,7 +691,7 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
         }
     ));
     assert_eq!(session.model().provider, "anthropic");
-    assert_eq!(session.model().id, "claude-opus-4-8");
+    assert_eq!(session.model().id, "claude-opus-5-6");
     assert_eq!(session.session_id(), session_id);
 }
 
@@ -3101,6 +3101,7 @@ async fn extension_question_cancel_releases_composer_and_preserves_unanswered_id
         }],
         wait_for_answer: true,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3132,6 +3133,7 @@ async fn non_wait_question_keeps_composer_until_answer_chord() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3345,6 +3347,7 @@ async fn dropped_async_question_removes_widget_and_keeps_composer() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     assert!(mode.render(80).join("\n").contains("discard-this-question"));
@@ -3374,6 +3377,7 @@ async fn expanded_nonblocking_question_keeps_original_timeout() {
         }],
         wait_for_answer: false,
         timeout_ms: 1000,
+        required: false,
     };
     let answer = ui.question(request, Default::default());
     mode.render(80);
@@ -3406,6 +3410,7 @@ async fn successive_questions_do_not_replace_an_unanswered_request() {
         }],
         wait_for_answer: true,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3443,6 +3448,7 @@ async fn answer_command_addresses_the_second_pending_question_and_settles_only_i
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3496,6 +3502,7 @@ async fn answer_skip_dismisses_the_shown_question_and_keeps_the_other_pending() 
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3537,6 +3544,7 @@ async fn answer_list_numbering_and_unknown_numbers_reject_cleanly() {
         }],
         wait_for_answer: false,
         timeout_ms: 0,
+        required: false,
     };
     let first = ui.question(make("first"), Default::default());
     let second = ui.question(make("second"), Default::default());
@@ -3579,6 +3587,7 @@ fn retained_question(id: &str, wait_for_answer: bool) -> maho_ext_api::QuestionR
         }],
         wait_for_answer,
         timeout_ms: 60_000,
+        required: false,
     }
 }
 

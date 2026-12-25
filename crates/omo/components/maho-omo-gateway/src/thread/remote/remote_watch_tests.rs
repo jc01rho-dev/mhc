@@ -63,18 +63,20 @@ impl LiveAttach {
     }
 
     fn end(&self, reason: &str) {
+        let event = WatchAttachEvent::Ended {
+            reason: reason.to_owned(),
+        };
         let listeners: Vec<WatchEventListener> = {
             let mut ended = lock(&self.ended);
             if *ended {
                 return;
             }
             *ended = true;
+            lock(&self.history).push(event.clone());
             lock(&self.listeners).drain(..).map(|(_, l)| l).collect()
         };
         for listener in listeners {
-            listener(WatchAttachEvent::Ended {
-                reason: reason.to_owned(),
-            });
+            listener(event.clone());
         }
     }
 }
@@ -88,6 +90,8 @@ struct FakeDevice {
     snapshot_after_attach: bool,
     attaches: Mutex<Vec<String>>,
     live: Mutex<Vec<Arc<LiveAttach>>>,
+    shared_attach: Mutex<Option<Arc<LiveAttach>>>,
+    once_attach: Mutex<Option<Arc<LiveAttach>>>,
     locate_key: Mutex<Option<String>>,
     missing: Mutex<HashSet<String>>,
     connects: Mutex<usize>,
@@ -125,6 +129,8 @@ impl FakeDevice {
             snapshot_after_attach,
             attaches: Mutex::new(Vec::new()),
             live: Mutex::new(Vec::new()),
+            shared_attach: Mutex::new(None),
+            once_attach: Mutex::new(None),
             locate_key: Mutex::new(None),
             missing: Mutex::new(HashSet::new()),
             connects: Mutex::new(1),
@@ -138,6 +144,14 @@ impl FakeDevice {
 
     fn current(&self) -> Arc<LiveAttach> {
         lock(&self.live).last().expect("live attach").clone()
+    }
+
+    fn share_attach(&self, entry: Arc<LiveAttach>) {
+        *lock(&self.shared_attach) = Some(entry);
+    }
+
+    fn hold_attach_once(&self, entry: Arc<LiveAttach>) {
+        *lock(&self.once_attach) = Some(entry);
     }
 
     fn snapshot(&self, attach_id: u64) {
@@ -178,8 +192,26 @@ impl FakeDevice {
                     if lock(&me.missing).contains(&session_id) {
                         return Err("session_not_found".to_owned());
                     }
-                    let entry = LiveAttach::new(me.snapshot_after_attach);
-                    lock(&me.live).push(Arc::clone(&entry));
+                    let entry = match lock(&me.once_attach).take() {
+                        Some(entry) => {
+                            lock(&me.live).push(Arc::clone(&entry));
+                            entry
+                        }
+                        None => {
+                            let mut shared = lock(&me.shared_attach);
+                            match shared.clone() {
+                                Some(existing) if !*lock(&existing.ended) => existing,
+                                _ => {
+                                    let fresh = LiveAttach::new(me.snapshot_after_attach);
+                                    lock(&me.live).push(Arc::clone(&fresh));
+                                    if shared.is_some() {
+                                        *shared = Some(Arc::clone(&fresh));
+                                    }
+                                    fresh
+                                }
+                            }
+                        }
+                    };
                     let history = lock(&entry.history).clone();
                     let entry_sub = Arc::clone(&entry);
                     let entry_rel = Arc::clone(&entry);
@@ -949,4 +981,74 @@ async fn new_snapshot_and_overflow_keep_the_retained_status_after_the_resync_onc
             "record agent_start 8",
         ]
     );
+}
+
+// omo: stopped watches must release listeners and holds on a reused remote attachment.
+#[tokio::test]
+async fn stopped_watches_release_a_reused_attach_and_survivors_recover() {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let shared = LiveAttach::new(false);
+    device.share_attach(Arc::clone(&shared));
+
+    let stopped = Recorder::new();
+    let first = watching(&device, stopped.handlers(), false).await;
+    assert_eq!(lock(&shared.listeners).len(), 1);
+    first.stop();
+    assert_eq!(first.ended.await, "stopped");
+    assert!(lock(&shared.listeners).is_empty());
+    assert_eq!(*lock(&shared.detaches), 1);
+
+    let left = Recorder::new();
+    let right = Recorder::new();
+    let a = watching(&device, left.handlers(), false).await;
+    let b = watching(&device, right.handlers(), false).await;
+    assert_eq!(lock(&shared.listeners).len(), 2);
+    for _ in 0..32 {
+        let neighbour = watching(&device, stopped.handlers(), false).await;
+        neighbour.stop();
+        assert_eq!(neighbour.ended.await, "stopped");
+    }
+    assert_eq!(lock(&shared.listeners).len(), 2);
+    assert_eq!(*lock(&shared.detaches), 33);
+    assert!(stopped.entries().is_empty());
+
+    shared.end("peer_detached");
+    left.until(2).await;
+    right.until(2).await;
+    let recovered = device.current();
+    assert_ne!(Arc::as_ptr(&recovered), Arc::as_ptr(&shared));
+    a.stop();
+    b.stop();
+    assert_eq!(a.ended.await, "stopped");
+    assert_eq!(b.ended.await, "stopped");
+    assert!(lock(&recovered.listeners).is_empty());
+    assert!(stopped.entries().is_empty());
+    for seen in [&left, &right] {
+        assert_eq!(
+            seen.entries(),
+            vec!["lost peer_detached", "resync - -> idle settled=[]"]
+        );
+    }
+}
+
+// A hold on a reused attachment can arrive after that attachment already ended.
+#[tokio::test]
+async fn a_hold_arriving_after_the_attach_ended_replays_the_end() {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let ended = LiveAttach::new(false);
+    ended.end("peer_detached");
+    device.hold_attach_once(Arc::clone(&ended));
+
+    let seen = Recorder::new();
+    let watch = watching(&device, seen.handlers(), false).await;
+    seen.until(2).await;
+    watch.stop();
+    assert_eq!(watch.ended.await, "stopped");
+    assert_eq!(
+        seen.entries(),
+        vec!["lost peer_detached", "resync - -> idle settled=[]"]
+    );
+    assert_eq!(*lock(&ended.detaches), 1);
+    assert!(lock(&ended.listeners).is_empty());
+    assert_eq!(*lock(&device.attaches), vec!["s1", "s1"]);
 }

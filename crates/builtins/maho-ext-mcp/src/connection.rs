@@ -49,6 +49,9 @@ pub struct ServerConnection {
     renegotiating_forms: std::sync::atomic::AtomicBool,
     /// Upstream `#era`: outlives renew(), so later connects skip the era probe while it holds (D-36).
     era: Arc<crate::modern::era_memory::McpEraMemory>,
+    /// Upstream `#diagnosticReruns`: outlives renew(), so automatic reconnects of a crashing server share one
+    /// diagnostic rerun.
+    diagnostic_reruns: Mutex<crate::diagnose::McpDiagnosticReruns>,
 }
 impl ServerConnection {
     /// The resolved configuration this connection opens transports from.
@@ -102,7 +105,17 @@ impl ServerConnection {
             readiness: Mutex::new(None),
             renegotiating_forms: std::sync::atomic::AtomicBool::new(false),
             era: Arc::default(),
+            diagnostic_reruns: Mutex::default(),
         })
+    }
+    /// Upstream `forgetDiagnosis`: the next failure reruns the server for its message (after a connect, or when a
+    /// person asks for the current reason). A new map, so a rerun still in flight for a superseded attempt cannot
+    /// fill it.
+    pub fn forget_diagnosis(&self) {
+        *self
+            .diagnostic_reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
     }
     pub fn set_project_policy(&self, resolve: crate::transport::ProjectPolicyResolver) {
         *self
@@ -568,23 +581,42 @@ impl ServerConnection {
             inner.transport = Some(transport.clone());
             self.transition(&mut inner, ServerConnectionState::Connecting, None);
         }
-        let result = match connect_mcp_transport(&transport).await {
-            Ok(client) => Ok(client),
-            // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
-            Err(error)
-                if error.phase.as_deref() == Some("modern-stdio")
-                    || crate::needs_auth::is_mcp_needs_auth_error(&error) =>
-            {
-                Err(error)
-            }
-            Err(error) => Err(crate::diagnose::diagnose_mcp_connect_failure(
-                &self.server_name,
-                &self.config,
-                self.env.as_ref(),
-                &error,
-                self.logger.clone(),
+        let connected = connect_mcp_transport(&transport).await;
+        // Read once the attempt has failed: `/mcp test` forgets the diagnosis and then joins this attempt, and has to
+        // get the current reason from it. A superseded or disposed attempt reports nothing, so it gets no map and
+        // starts no rerun.
+        let reruns = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (inner.generation == generation && inner.state != ServerConnectionState::Disabled).then(
+                || {
+                    self.diagnostic_reruns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                },
             )
-            .await),
+        };
+        let result = match (connected, reruns) {
+            (Ok(client), _) => Ok(client),
+            // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
+            (Err(error), Some(reruns))
+                if error.phase.as_deref() != Some("modern-stdio")
+                    && !crate::needs_auth::is_mcp_needs_auth_error(&error) =>
+            {
+                Err(crate::diagnose::diagnose_mcp_connect_failure(
+                    &self.server_name,
+                    &self.config,
+                    self.env.as_ref(),
+                    &error,
+                    self.logger.clone(),
+                    &reruns,
+                )
+                .await)
+            }
+            (Err(error), _) => Err(error),
         };
         let current = {
             let mut inner = self
@@ -597,6 +629,7 @@ impl ServerConnection {
                 match &result {
                     Ok(_) => {
                         inner.last_error = None;
+                        self.forget_diagnosis();
                         self.transition(&mut inner, ServerConnectionState::Connected, None);
                     }
                     Err(error) => {
