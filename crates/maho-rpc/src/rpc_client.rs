@@ -572,6 +572,7 @@ pub enum RpcClientEventKind {
     LoadedSurfacesChanged,
     AuthAccountsChanged,
     AccountFailover,
+    AccountSignInEnding,
     AuthLoginUrl,
     AuthLoginEnd,
 }
@@ -610,6 +611,7 @@ pub fn classify_rpc_client_event(value: &Value) -> Option<RpcClientEventKind> {
         "loaded_surfaces_changed" => K::LoadedSurfacesChanged,
         "auth_accounts_changed" => K::AuthAccountsChanged,
         "account_failover" => K::AccountFailover,
+        "account_sign_in_ending" => K::AccountSignInEnding,
         "auth_login_url" => K::AuthLoginUrl,
         "auth_login_end" => K::AuthLoginEnd,
         _ => return None,
@@ -619,7 +621,7 @@ pub fn classify_rpc_client_event(value: &Value) -> Option<RpcClientEventKind> {
 pub fn is_provider_account_event(value: &Value) -> bool {
     matches!(
         value["type"].as_str(),
-        Some("auth_accounts_changed" | "account_failover")
+        Some("auth_accounts_changed" | "account_failover" | "account_sign_in_ending")
     )
 }
 
@@ -2741,6 +2743,9 @@ mod tests {
         );
         assert!(is_provider_account_event(
             &json!({"type":"account_failover"})
+        ));
+        assert!(is_provider_account_event(
+            &json!({"type":"account_sign_in_ending"})
         ));
         assert!(!is_provider_account_event(&json!({"type":"agent_start"})));
     }
