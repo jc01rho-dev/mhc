@@ -97,6 +97,9 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
             );
             let handler =
                 api.registered.handlers[&maho_ext_api::EventKind::SessionShutdown][0].clone();
+            let removed_handler = api.registered.handlers
+                [&maho_ext_api::EventKind::SessionExtensionsRemoved][0]
+                .clone();
             let checked = self.0.clone();
             api.register_command(
                 "assert-shutdown-release",
@@ -105,9 +108,18 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                 Arc::new(move |_, ctx| {
                     let registry = registry.clone();
                     let handler = handler.clone();
+                    let removed_handler = removed_handler.clone();
                     let checked = checked.clone();
                     Box::pin(async move {
+                        use maho_ext_anthropic_subscription::guidance::PRESET_APPEND_DEPRECATION;
                         let session = ctx.session_manager.session_id().to_owned();
+                        // `Some` when the session had not been warned yet; the call arms it.
+                        let warn = |id: &str| {
+                            PRESET_APPEND_DEPRECATION
+                                .lock()
+                                .expect("prompt guidance")
+                                .guidance("preset-append", false, id)
+                        };
                         let binding =
                             maho_ext_anthropic_subscription::session_continuity::Snapshot::default(
                             );
@@ -116,6 +128,10 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                             for id in [session.as_str(), "other"] {
                                 held.bindings.remember(id, &binding);
                                 held.bindings.remember_invalidation(id, Some("compaction"));
+                                held.dispatch_shapes.insert(id.into(), Default::default());
+                                held.last_decisions.insert(id.into(), Default::default());
+                                held.checkpoint_recoveries.insert(id.into(), (1, 2));
+                                assert!(warn(id).is_some());
                             }
                         }
                         for (reason, kept) in [
@@ -134,7 +150,85 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                             let held = registry.lock().await;
                             assert_eq!(held.bindings.get(&session).is_some(), kept);
                             assert_eq!(held.bindings.invalidation_reason(&session).is_some(), kept);
+                            assert_eq!(held.dispatch_shapes.contains_key(&session), kept);
+                            assert_eq!(held.last_decisions.contains_key(&session), kept);
+                            assert_eq!(held.checkpoint_recoveries.contains_key(&session), kept);
+                            assert_eq!(warn(&session).is_none(), kept);
                             assert!(held.bindings.get("other").is_some());
+                            assert!(held.dispatch_shapes.contains_key("other"));
+                            assert!(warn("other").is_none());
+                        }
+                        for (reason, kept) in [
+                            (
+                                maho_ext_api::SessionReason::Reload,
+                                Some("extensions_removed"),
+                            ),
+                            (maho_ext_api::SessionReason::Quit, None),
+                        ] {
+                            registry.lock().await.bindings.remember(&session, &binding);
+                            let mut event =
+                                maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
+                                    reason,
+                                    removed: Vec::new(),
+                                };
+                            removed_handler(&mut event, ctx).await.expect("removed");
+                            let held = registry.lock().await;
+                            assert!(held.bindings.get(&session).is_none());
+                            assert_eq!(held.bindings.invalidation_reason(&session), kept);
+                        }
+                        // A close that fails has dropped the entry already; the ended records still go.
+                        #[cfg(unix)]
+                        {
+                            use maho_ext_anthropic_subscription::{
+                                session_registry::{CreateEntry, SessionEntry},
+                                session_registry_state::SessionState,
+                            };
+                            use std::os::unix::fs::PermissionsExt;
+                            let directory = tempfile::tempdir().expect("directory");
+                            let executable = directory.path().join("claude");
+                            std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nf=json.loads(sys.stdin.readline())\nprint(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\nsys.stdin.read()\n").expect("script");
+                            std::fs::set_permissions(
+                                &executable,
+                                std::fs::Permissions::from_mode(0o700),
+                            )
+                            .expect("permissions");
+                            let mut entry = SessionEntry::create(CreateEntry {
+                                session_id: &session,
+                                sdk_session_id: "sdk",
+                                account_name: "default",
+                                model_id: "test",
+                                system_prompt_hash: "prompt",
+                                toolset_hash: "tools",
+                                executable: &executable,
+                                options: &serde_json::json!({"cwd": directory.path()}),
+                                environment: &Default::default(),
+                                generation: 1,
+                                now: 0,
+                                resume_at: None,
+                                verify_initialization: false,
+                            })
+                            .await
+                            .expect("entry");
+                            // No transition leaves `Closed`, so closing this entry is refused.
+                            entry.pump.state = SessionState::Closed;
+                            {
+                                let mut held = registry.lock().await;
+                                held.entries.insert(session.clone(), entry);
+                                held.dispatch_shapes
+                                    .insert(session.clone(), Default::default());
+                            }
+                            let mut event = maho_ext_api::ExtensionEvent::SessionShutdown(
+                                maho_ext_api::SessionShutdownEvent {
+                                    reason: maho_ext_api::SessionReason::Quit,
+                                    target_session_file: None,
+                                    signal: None,
+                                    closed: false,
+                                },
+                            );
+                            assert!(handler(&mut event, ctx).await.is_err());
+                            let held = registry.lock().await;
+                            assert!(held.bindings.get(&session).is_none());
+                            assert!(!held.dispatch_shapes.contains_key(&session));
                         }
                         checked.store(true, std::sync::atomic::Ordering::SeqCst);
                         Ok(())

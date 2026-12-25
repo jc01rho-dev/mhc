@@ -97,13 +97,15 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                     },
                     ExtensionEvent::ThinkingLevelSelect { .. } => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; },
                     ExtensionEvent::SessionShutdown(event) => {
-                        registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                        // A close that fails has already dropped the entry, so the records go before its error does.
+                        let closed = registry.close(&session).await;
                         // A reload keeps the session; every other reason ends it (senpi#9269).
                         if event.reason != maho_ext_api::SessionReason::Reload {
                             registry.forget_ended(&session);
                             boundary.lock().expect("boundary").forget(&session);
                             provider_final.lock().expect("provider final").remove(&session);
                         }
+                        closed.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
                     ExtensionEvent::AgentSettled if ctx.session_manager.is_spawned_child() => {
                         // A task/delegate child is done once its run settles, so its resident process must not sit out
@@ -118,12 +120,13 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         registry.release_when_idle(&session, "child_settled").await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
                     ExtensionEvent::SessionExtensionsRemoved { reason, .. } => {
-                        registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                        let closed = registry.close(&session).await;
                         registry.bindings.forget(&session);
                         // A replacement already ended the session in session_shutdown; only the ledger record
                         // below outlives it (senpi#9269).
                         let kept = (*reason == maho_ext_api::SessionReason::Reload).then_some("extensions_removed");
                         registry.bindings.remember_invalidation(&session, kept);
+                        closed.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
                     ExtensionEvent::MessageUpdate { message, .. } => {
                         if let maho_ext_api::AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) = message
