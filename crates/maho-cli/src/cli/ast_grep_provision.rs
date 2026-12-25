@@ -53,6 +53,10 @@ pub fn fetch_with(
 ) -> impl Fn(&str) -> Result<SgFetchResponse, String> {
     move |url: &str| {
         let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(maho_ai::utils::http_client::tls_config(&[
+                b"h2",
+                b"http/1.1",
+            ]))
             .connect_timeout(connect)
             .timeout(total)
             .build()

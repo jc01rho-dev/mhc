@@ -131,7 +131,7 @@ impl Default for HttpCursorTransport {
 impl HttpCursorTransport {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::utils::http_client::client(),
         }
     }
 

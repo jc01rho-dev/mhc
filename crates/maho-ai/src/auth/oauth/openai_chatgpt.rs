@@ -884,7 +884,7 @@ struct NoRedirectTransport(Result<reqwest::Client, reqwest::Error>);
 impl Default for NoRedirectTransport {
     fn default() -> Self {
         Self(
-            reqwest::Client::builder()
+            crate::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build(),
         )

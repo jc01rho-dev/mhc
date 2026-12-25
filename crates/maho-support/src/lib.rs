@@ -1,11 +1,14 @@
 //! Small helpers shared by the MIT harness crates (clean-room rewrite, see `PROVENANCE.md`).
 //!
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
-//! process-wide log hook and a safe PATH lookup, directory links, plus a few string helpers.
+//! process-wide log hook, a safe PATH lookup and directory links, plus a few string helpers. Behind the `http`
+//! feature, `http` builds the HTTPS clients that trust the system certificates.
 
 pub mod atomic;
 pub mod dir_link;
 pub mod git_env;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;

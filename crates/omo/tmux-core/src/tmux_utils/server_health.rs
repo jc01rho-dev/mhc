@@ -71,6 +71,7 @@ fn http_get_status(target: &str, timeout: Duration) -> Result<u16, String> {
         scope
             .spawn(|| {
                 let client = reqwest::blocking::Client::builder()
+                    .use_preconfigured_tls(maho_support::http::tls_config(&[b"h2", b"http/1.1"]))
                     .timeout(timeout)
                     .redirect(reqwest::redirect::Policy::custom(|attempt| {
                         if attempt.previous().len() > 20 {
