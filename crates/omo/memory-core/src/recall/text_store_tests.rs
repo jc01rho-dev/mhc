@@ -8,6 +8,7 @@ use crate::git::{GitCommitAuthor, GitMemoryRepo, GitSeedFile, InitializeGitRepoO
 use crate::locks::{
     AcquireLockOptions, CreateLockRecordOptions, acquire_lock, create_lock_record, release_lock,
 };
+use crate::recall::NoteText;
 use crate::recall::bm25::RecallQueryExpansions;
 use crate::recall::bm25_persist::{RecallTermPersistence, with_recall_term_saves_excluded};
 use crate::recall::project_corpus::qualify_project_documents;
@@ -234,6 +235,29 @@ fn twin_notes_of_one_blob_both_match_a_stored_search() {
 
     let paths: Vec<&str> = found.iter().map(|found| found.path.as_str()).collect();
     assert_eq!(paths, ["reference/twin-a.md", "reference/twin-b.md"]);
+}
+
+#[test]
+fn stored_bodies_compare_by_their_text_not_by_their_blob() {
+    let body = FILLER.repeat(300);
+    let (_dir, repo) = memory(
+        ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                (
+                    format!("reference/{name}.md"),
+                    format!("---\ndescription: {name}\n---\n{body}"),
+                )
+            })
+            .collect(),
+    );
+
+    let documents = cache().load(&repo).expect("load").documents.clone();
+
+    assert!(all_on_disk(&documents));
+    assert_ne!(documents[0].description, documents[1].description);
+    assert_eq!(documents[0].body, documents[1].body);
+    assert_eq!(documents[0].body, NoteText::from(body.as_str()));
 }
 
 #[test]

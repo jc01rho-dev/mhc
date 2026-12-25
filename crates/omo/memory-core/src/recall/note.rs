@@ -129,10 +129,13 @@ impl From<&str> for NoteText {
 
 impl PartialEq for NoteText {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Text::Stored(left), Text::Stored(right)) => left.entry.oid == right.entry.oid,
-            _ => self.read() == other.read(),
+        // One blob has one body. Two blobs may too: the id covers the frontmatter.
+        if let (Text::Stored(left), Text::Stored(right)) = (&self.0, &other.0)
+            && left.entry.oid == right.entry.oid
+        {
+            return true;
         }
+        self.read() == other.read()
     }
 }
 
