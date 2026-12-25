@@ -285,7 +285,7 @@ fn case_path(case: &str) -> std::path::PathBuf {
         .join(format!("{case}.json"))
 }
 
-fn load_case(case: &str) -> serde_json::Value {
+pub(crate) fn load_case(case: &str) -> serde_json::Value {
     let path = case_path(case);
     serde_json::from_str(
         &std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}")),

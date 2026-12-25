@@ -107,7 +107,37 @@ fn answered_lines(response: &QuestionResponse, questions: &[Question]) -> Vec<St
     }
     lines
 }
-pub fn format_result_text(response: &QuestionResponse, questions: &[Question]) -> String {
+/// senpi#6283: a partial answer still gates the action on the unanswered question, so its closing line names
+/// that question instead of contradicting the answers above it with "No answer:".
+const PARTIAL_GATED_NO_ANSWER: &str = "The unanswered question still gates the action: do not take the action it gates until it is answered. Keep that action pending and end the turn.";
+const GATED_NO_ANSWER: &str =
+    "No answer: do not take the action it gates. Keep that action pending and end the turn.";
+
+/// A typed message answers the whole question (senpi#3774), so it is never gated.
+fn typed_answer(response: &QuestionResponse) -> bool {
+    response.status == QuestionStatus::CommentSubmitted
+        && response.resolved_by == Some(QuestionResolvedBy::TypedMessage)
+}
+
+/// Whether a required call must refuse the gated action: any settlement without an answer, or an
+/// answered/comment-submitted call that still leaves a question unanswered (senpi#2966, senpi#6283).
+pub fn required_gated(response: &QuestionResponse, required: bool) -> bool {
+    required
+        && !typed_answer(response)
+        && (!matches!(
+            response.status,
+            QuestionStatus::Answered | QuestionStatus::CommentSubmitted
+        ) || !response.unanswered.is_empty())
+}
+
+pub fn format_result_text(
+    response: &QuestionResponse,
+    questions: &[Question],
+    required: bool,
+) -> String {
+    if required_gated(response, required) {
+        return format_required_no_answer(response, questions);
+    }
     match response.status {
         QuestionStatus::Answered | QuestionStatus::CommentSubmitted => {
             let mut lines = Vec::new();
@@ -210,44 +240,95 @@ pub fn format_result_text(response: &QuestionResponse, questions: &[Question]) -
     }
 }
 pub fn format_required_no_answer(response: &QuestionResponse, questions: &[Question]) -> String {
-    let reason = match response.status {
-        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/ask-user/format.ts): upstream appends Korean timeout explanation; mhc uses English-only timeout message.
-        QuestionStatus::TimedOut => {
-            let minutes = (response
-                .auto_resolved_after_ms
-                .unwrap_or(crate::schema::DEFAULT_ASK_USER_TIMEOUT_MS)
-                as f64
-                / 60_000.0)
-                .round();
-            format!("The user did not answer within {minutes} minutes.")
+    let partial = matches!(
+        response.status,
+        QuestionStatus::Answered | QuestionStatus::CommentSubmitted
+    ) && !response.unanswered.is_empty();
+    let comment = if response.status == QuestionStatus::CommentSubmitted {
+        response.comment.as_deref().unwrap_or("").trim()
+    } else {
+        ""
+    };
+    // Registered before the answered lines so the comment keeps its place ahead of them, exactly
+    // as the non-gated comment-submitted branch renders it.
+    let comment_line = (!comment.is_empty()).then(|| format!("The user responded: {comment}"));
+    let selected = answered_lines(response, questions);
+    // A comment-only reply still gates: a comment is not an answer to the gating question, so the
+    // action stays pending until the question is actually answered. The reason line says so rather
+    // than claiming a partial answer (senpi#6283).
+    let reason = if partial {
+        if !selected.is_empty() {
+            "The user answered only part of the question.".to_owned()
+        } else if !comment.is_empty() {
+            "The user left a comment without answering the question.".to_owned()
+        } else {
+            "The user did not answer the question.".to_owned()
         }
-        QuestionStatus::Cancelled => "The user dismissed the question.".into(),
-        QuestionStatus::OrphanedAfterRestart => {
-            "The pending question could not be resumed after a restart.".into()
+    } else {
+        match response.status {
+            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/ask-user/format.ts): upstream appends Korean timeout explanation; mhc uses English-only timeout message.
+            QuestionStatus::TimedOut => {
+                let minutes = (response
+                    .auto_resolved_after_ms
+                    .unwrap_or(crate::schema::DEFAULT_ASK_USER_TIMEOUT_MS)
+                    as f64
+                    / 60_000.0)
+                    .round();
+                format!("The user did not answer within {minutes} minutes.")
+            }
+            QuestionStatus::Cancelled => "The user dismissed the question.".into(),
+            QuestionStatus::OrphanedAfterRestart => {
+                "The pending question could not be resumed after a restart.".into()
+            }
+            _ => "This session has no user attached (subagent or headless).".into(),
         }
-        _ => "This session has no user attached (subagent or headless).".into(),
     };
     let mut lines = vec![reason];
-    let selected = answered_lines(response, questions);
+    if let Some(line) = comment_line {
+        lines.push(line);
+    }
     if !selected.is_empty() {
+        // A partial answer's answered lines are real answers, not idle selections, so they stand on their
+        // own; the unanswered questions are named below and the gated action is refused (senpi#2966).
+        if partial {
+            lines.extend(selected);
+        } else {
+            lines.push(format!(
+                "Before going idle the user had selected (not an answer): {}",
+                selected.join("; ")
+            ));
+        }
+    }
+    if partial {
         lines.push(format!(
-            "Before going idle the user had selected (not an answer): {}",
-            selected.join("; ")
+            "Unanswered: {}",
+            response
+                .unanswered
+                .iter()
+                .map(|id| questions
+                    .iter()
+                    .find(|question| question.id == *id)
+                    .map_or(id.as_str(), |question| question.header.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
-    lines.push(
-        "No answer: do not take the action it gates. Keep that action pending and end the turn."
-            .into(),
-    );
+    let closing = if partial {
+        PARTIAL_GATED_NO_ANSWER
+    } else {
+        GATED_NO_ANSWER
+    };
+    lines.push(closing.into());
     lines.join("\n")
 }
 pub fn format_user_message(
     response: &QuestionResponse,
     request_id: &str,
     questions: &[Question],
+    required: bool,
 ) -> String {
     format!(
         "[Answer to question {request_id}]\n{}",
-        format_result_text(response, questions)
+        format_result_text(response, questions, required)
     )
 }

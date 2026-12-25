@@ -98,11 +98,13 @@ fn settle_unrestorable(
     dangling: &DanglingQuestion,
     timeout: u64,
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
+    let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
     let lost = maho_ext_api::QuestionRequest {
         request_id: dangling.tool_call_id.clone(),
         questions: vec![],
         wait_for_answer: false,
         timeout_ms: timeout,
+        required,
     };
     let response = maho_ext_api::QuestionResponse {
         status: maho_ext_api::QuestionStatus::OrphanedAfterRestart,
@@ -115,7 +117,7 @@ fn settle_unrestorable(
     };
     sender.append_entry(crate::notify::ASK_USER_SETTLEMENT_ENTRY,Some(serde_json::json!({"requestId":lost.request_id,"status":crate::format::status_name(response.status)})))?;
     crate::notify::emit_closed(&sender.events, &lost.request_id, &response);
-    if let Some(text) = crate::tool::answer_delivery(&lost, &response, false) {
+    if let Some(text) = crate::tool::answer_delivery(&lost, &response, false, required) {
         let deliver_as = if ctx.is_idle() {
             maho_ext_api::StreamingBehavior::FollowUp
         } else {
@@ -939,5 +941,31 @@ mod tests {
             closed.lock().expect("closed").clone(),
             vec![serde_json::json!({"requestId":"call","status":"orphaned-after-restart"}); 2]
         );
+    }
+    // senpi#2966 gap 2: the settleUnrestorable pass-through carries `required` onto the orphaned request, so a
+    // required call whose recorded arguments can no longer form a valid request still refuses the gated action
+    // when it is resumed.
+    #[test]
+    fn required_unrestorable_call_still_refuses_the_gated_action() {
+        let capture = Arc::new(Capture::default());
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("ask-user", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        );
+        let dangling = DanglingQuestion {
+            tool_call_id: "call".into(),
+            variant: AskUserVariant::Claude,
+            args: serde_json::json!({"questions":[],"waitForAnswer":true,"required":true}),
+        };
+        settle_unrestorable(&api, &context(), &dangling, 60_000).expect("settled");
+        let messages = capture.messages.lock().expect("messages").clone();
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0].0;
+        assert!(text.contains("do not take the action it gates"), "{text}");
+        assert!(!text.to_lowercase().contains("best judgment"), "{text}");
     }
 }

@@ -545,6 +545,7 @@ mod tests {
             request_id: "req-4331".into(),
             wait_for_answer: false,
             timeout_ms: 0,
+            required: false,
             questions: vec![super::super::ask_user_question_state::Question {
                 id: "db".into(),
                 header: "Database".into(),
