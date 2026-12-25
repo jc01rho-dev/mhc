@@ -448,16 +448,13 @@ impl ResidentStringStore {
 
     /// Holds every string of `value` that `wanted` names in memory again, and takes its id out of `wanted`.
     pub fn restore(&self, value: &Value, wanted: &mut HashSet<String>) {
-        if wanted.is_empty() {
-            return;
-        }
         let mut pending = vec![value];
         while let Some(value) = pending.pop() {
+            if wanted.is_empty() {
+                return;
+            }
             match value {
                 Value::String(text) => {
-                    if wanted.is_empty() {
-                        continue;
-                    }
                     if text.len() < RESTORABLE_STRING_MIN_LENGTH
                         || text.starts_with(RESIDENT_STRING_PREFIX)
                     {
@@ -465,7 +462,7 @@ impl ResidentStringStore {
                     }
                     let id = content_hash(text);
                     if wanted.remove(&id) {
-                        self.restore_string(text);
+                        self.restore_string(id, text);
                     }
                 }
                 Value::Array(items) => pending.extend(items.iter().rev()),
@@ -475,8 +472,7 @@ impl ResidentStringStore {
         }
     }
 
-    fn restore_string(&self, text: &str) {
-        let id = content_hash(text);
+    fn restore_string(&self, id: String, text: &str) {
         let mut inner = self.inner.lock().expect("resident store lock");
         if inner.strings.contains_key(&id) {
             return;
@@ -644,7 +640,15 @@ fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many strings `content_hash` hashed on this thread.
+    static CONTENT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn content_hash(text: &str) -> String {
+    #[cfg(test)]
+    CONTENT_HASHES.with(|count| count.set(count.get() + 1));
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
@@ -1506,5 +1510,22 @@ mod tests {
             replaced,
             serde_json::json!({"a": "[lost]", "b": "kept", "c": ["[lost]"]})
         );
+    }
+
+    /// senpi#1631: a session file holds every picture of the conversation, so a restore hashes a string once and
+    /// none after the last one it looked for.
+    #[test]
+    fn a_restore_hashes_the_string_it_finds_once_and_no_later_one() {
+        let store = ResidentStringStore::default();
+        let lost = "l".repeat(2 * KB);
+        let id = content_hash(&lost);
+        let mut wanted = HashSet::from([id.clone()]);
+        let hashed = CONTENT_HASHES.with(std::cell::Cell::get);
+        store.restore(&serde_json::json!([lost, "z".repeat(2 * KB)]), &mut wanted);
+        assert_eq!(CONTENT_HASHES.with(std::cell::Cell::get) - hashed, 1);
+        assert!(wanted.is_empty());
+        let mut hydrated = serde_json::json!(format!("{RESIDENT_STRING_PREFIX}{id}"));
+        assert!(store.hydrate_from_memory(&mut hydrated).is_empty());
+        assert_eq!(hydrated.as_str(), Some(lost.as_str()));
     }
 }
