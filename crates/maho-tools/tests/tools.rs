@@ -113,6 +113,34 @@ async fn read_decodes_cp949_and_utf16_and_tells_the_model() {
         assert_eq!(result.content, content);
     }
 }
+#[tokio::test]
+async fn read_offset_limit_counts_the_lines_of_decoded_utf16_and_cp949_text() {
+    use maho_tools::{model_only_text::model_only_text, text_encoding::TextEncoding};
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    for (encoding, note) in [
+        (TextEncoding::Utf16Le, "[decoded as UTF-16 LE]"),
+        (TextEncoding::Utf16Be, "[decoded as UTF-16 BE]"),
+        (TextEncoding::Cp949, "[decoded as CP949 (guessed)]"),
+    ] {
+        let bytes = encoding
+            .encode("첫째 줄\n둘째 줄\n셋째 줄\n넷째 줄\n")
+            .unwrap();
+        std::fs::write(dir.path().join("a"), bytes).unwrap();
+        let result = execute(&tool, json!({"path":"a","offset":2,"limit":2}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content,
+            [
+                ToolContent::text("둘째 줄\n셋째 줄\n"),
+                model_only_text("[1 more lines in file. Use offset=4 to continue.]"),
+                model_only_text(note),
+            ],
+            "{note}"
+        );
+    }
+}
 fn large_json() -> String {
     serde_json::to_string_pretty(
         &(0..25)

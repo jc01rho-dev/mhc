@@ -264,3 +264,28 @@ async fn edit_keeps_the_ending_of_every_untouched_line() {
         assert_eq!(String::from_utf8(after).unwrap(), expected, "{before:?}");
     }
 }
+
+#[tokio::test]
+async fn several_separate_edits_keep_the_ending_of_each_line_of_a_mixed_file() {
+    let temp = tempfile::tempdir().expect("create the edit fixture dir");
+    let file = temp.path().join("sample.txt");
+    std::fs::write(&file, "one\r\ntwo\nthree\rfour\r\nfive\nsix").expect("write the edits fixture");
+    let tool = create_edit_tool_definition(temp.path().into(), EditToolOptions::default());
+    (tool.execute)(ToolCall {
+        id: "edit-several",
+        params: json!({"path": "sample.txt", "edits": [
+            {"oldText": "five\nsix", "newText": "5\nsix"},
+            {"oldText": "one", "newText": "1"},
+            {"oldText": "three", "newText": "3\nadded"},
+        ]}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("the edits apply");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read the edited file"),
+        "1\r\ntwo\n3\radded\r\nfour\r\n5\nsix"
+    );
+}
