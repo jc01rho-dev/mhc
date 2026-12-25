@@ -6265,7 +6265,7 @@ fn extension_settings_read_live_configured_values() {
         &serde_json::json!({
             "lookAt":{"enabled":false,"models":["faux/faux-1"]},
             "askUser":{"enabled":false,"timeoutMinutes":200},
-            "images":{"autoResize":false,"blockImages":true},
+            "images":{"autoResize":false,"blockImages":true,"maxHistoricalImages":3},
             "compaction":{"reserveTokens":100,"keepRecentTokens":200,"modelOverrides":{"faux/faux-1":{"reserveTokens":300,"keepRecentTokens":400}}},
             "promptCache":{"goalBackstopMaxSeconds":99,"keepAlive":{"enabled":true,"maxRequestsPerSession":7,"maxCostUsdPerSession":0.3,"marginSeconds":11}}
         }).as_object().unwrap().clone())).unwrap();
@@ -6287,7 +6287,8 @@ fn extension_settings_read_live_configured_values() {
         actions.get_image_settings(),
         maho_ext_api::ImageSettings {
             auto_resize: false,
-            block_images: true
+            block_images: true,
+            max_historical_images: Some(3),
         }
     );
     assert_eq!(
@@ -16902,8 +16903,663 @@ async fn spent_account_session(
     (session, provider)
 }
 
+/// senpi#9308 fixture: a keyed faux session whose session policy delegates `faux/<first>` to the
+/// listed models, with scripted responses.
+fn designated_fallback_session(
+    models: &[&str],
+    responses: Vec<maho_ai::types::AssistantMessage>,
+    chain: Value,
+) -> (AgentSession, maho_ai::providers::faux::FauxProviderHandle) {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(
+            models
+                .iter()
+                .map(|id| FauxModelDefinition {
+                    id: (*id).to_owned(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(8_192),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(responses.into_iter().map(Into::into).collect());
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("faux auth");
+    session
+        .agent
+        .set_model(provider.get_model(Some(models[0])).expect("primary model"));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({
+                "enabled": true,
+                "maxRetries": 0,
+                "baseDelayMs": 1,
+                "fallbackChains": chain,
+            }),
+        )]))
+    });
+    (session, provider)
+}
+
 fn spent_primary_calls(provider: &maho_ai::providers::faux::FauxProviderHandle) -> usize {
     provider.get_call_log().len()
+}
+
+const FALLBACK_OUTAGE: &str = "503 upstream_unavailable";
+
+fn failed_assistant(error_message: &str) -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some(error_message.to_owned()),
+            ..Default::default()
+        },
+    )
+}
+
+/// senpi summary-title-model-fallback.test.ts "branch summaries and session titles use the model
+/// fallback chain": a 503 from the session model compacts on the listed fallback, leaving the session model
+/// on its own pick.
+#[tokio::test]
+async fn compaction_walks_the_designated_fallback_chain_on_a_503() {
+    let (session, provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        vec![
+            failed_assistant(FALLBACK_OUTAGE),
+            maho_ai::providers::faux::faux_assistant_message("digest", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("prefix digest", Default::default()),
+        ],
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens":1}),
+        )]))
+    });
+    for text in ["older turn", "recent turn"] {
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":text.repeat(100),"timestamp":1}),
+            )
+        });
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                    "prior answer".repeat(100),
+                    Default::default(),
+                ))
+                .expect("assistant"),
+            )
+        });
+    }
+    session.rebuild_session_context().expect("context");
+    let result = session.compact(None).await.expect("compaction after 503");
+    assert!(result.summary.starts_with("digest"));
+    assert_eq!(
+        provider
+            .get_call_log()
+            .iter()
+            .map(|call| call.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["faux-1", "faux-2", "faux-2"]
+    );
+    assert_eq!(session.model().id, "faux-1");
+}
+
+/// senpi#9320: a session with its own retry-fallback profile compacts only inside its designated chain, so a
+/// `compaction.model` override outside that chain is not used.
+#[tokio::test]
+async fn compaction_override_outside_the_designated_chain_keeps_the_session_model() {
+    let (session, provider) = designated_fallback_session(
+        &["faux-1", "faux-2", "faux-3"],
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("digest", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("prefix digest", Default::default()),
+        ],
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens":1, "model":"faux/faux-3"}),
+        )]))
+    });
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated session model");
+    assert_eq!(resolved.id, "faux-1");
+    let notice = session
+        .state()
+        .compaction_model_fallback_notice
+        .clone()
+        .expect("fallback notice");
+    assert!(
+        notice.ends_with("\u{0}outside_designated_chain"),
+        "notice: {notice:?}"
+    );
+    for text in ["older turn", "recent turn"] {
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":text.repeat(100),"timestamp":1}),
+            )
+        });
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(
+                serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                    "prior answer".repeat(100),
+                    Default::default(),
+                ))
+                .expect("assistant"),
+            )
+        });
+    }
+    session.rebuild_session_context().expect("context");
+    let _ = session
+        .compact(None)
+        .await
+        .expect("compaction on session model");
+    assert!(
+        provider
+            .get_call_log()
+            .iter()
+            .all(|call| call.model_id == "faux-1"),
+        "only the designated session model may serve compaction"
+    );
+}
+
+/// senpi summary-title-model-fallback.test.ts: a branch summary walks the fallback chain when the session
+/// model fails, and settles on the fallback's summary.
+#[tokio::test]
+async fn branch_summary_walks_the_designated_fallback_chain() {
+    let (session, provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        vec![
+            failed_assistant(FALLBACK_OUTAGE),
+            maho_ai::providers::faux::faux_assistant_message(
+                "summary by the fallback",
+                Default::default(),
+            ),
+        ],
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let root = session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"first branch","timestamp":0}),
+        )
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"abandoned work","timestamp":1}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+    let result = session
+        .navigate_tree(
+            root["id"].as_str().expect("root"),
+            TreeNavigationOptions {
+                summarize: Some(true),
+                intent: Some(TreeNavigationIntent::Resume),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("branch summary by fallback");
+    let summary = result.summary_entry.expect("summary entry");
+    assert!(
+        summary["summary"]
+            .as_str()
+            .expect("summary")
+            .ends_with("summary by the fallback")
+    );
+    assert_eq!(
+        provider
+            .get_call_log()
+            .iter()
+            .map(|call| call.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["faux-1", "faux-2"]
+    );
+    assert_eq!(session.model().id, "faux-1");
+}
+
+/// senpi summary-title-model-fallback.test.ts: a session title walks the fallback chain when the session
+/// model fails the title request.
+#[tokio::test]
+async fn session_title_walks_the_designated_fallback_chain() {
+    let (session, provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        vec![
+            failed_assistant(FALLBACK_OUTAGE),
+            maho_ai::providers::faux::faux_assistant_message(
+                "<title>Named by the fallback</title>",
+                Default::default(),
+            ),
+        ],
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session
+        .generate_session_title_if_needed("Inspect the workspace")
+        .await;
+    assert_eq!(
+        session.session_name().as_deref(),
+        Some("Named by the fallback")
+    );
+    assert_eq!(
+        provider
+            .get_call_log()
+            .iter()
+            .map(|call| call.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["faux-1", "faux-2"]
+    );
+    assert_eq!(session.model().id, "faux-1");
+}
+
+/// senpi `_withFallbackModels`: the last model's error is returned; an aborted request stops at the first.
+#[tokio::test]
+async fn with_fallback_models_returns_the_last_error_and_respects_abort() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    let error = session
+        .with_fallback_models::<(), _, _>(&model, &signal, true, |candidate| {
+            let seen = Arc::clone(&seen);
+            async move {
+                lock(&seen).push(format!("{}/{}", candidate.provider, candidate.id));
+                Err(format!("503 {}", candidate.id))
+            }
+        })
+        .await
+        .expect_err("every model fails");
+    assert_eq!(error, "503 faux-2");
+    assert_eq!(lock(&asked).clone(), ["faux/faux-1", "faux/faux-2"]);
+
+    let asked_abort = Arc::new(Mutex::new(Vec::new()));
+    let seen_abort = Arc::clone(&asked_abort);
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let abort_signal = controller.signal();
+    controller.abort(None);
+    let error = session
+        .with_fallback_models::<(), _, _>(&model, &abort_signal, true, |candidate| {
+            let seen = Arc::clone(&seen_abort);
+            async move {
+                lock(&seen).push(format!("{}/{}", candidate.provider, candidate.id));
+                Err(format!("503 {}", candidate.id))
+            }
+        })
+        .await
+        .expect_err("aborted request");
+    assert_eq!(error, "503 faux-1");
+    assert_eq!(lock(&asked_abort).clone(), ["faux/faux-1"]);
+}
+
+/// senpi `permitsFallback` (senpi#9073): a session's own reasons also decide whether a request outside its turns
+/// changes models, judged by the provider's words behind the summary's label.
+#[tokio::test]
+async fn with_fallback_models_keeps_to_the_session_retry_reasons() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|settings| {
+        crate::agent_session_runtime::apply_retry_fallback_profile(
+            settings,
+            &serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                "retryReasons": ["server_error"],
+            }),
+        );
+    });
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    for (failure, asked) in [
+        ("Summarization failed: 503 down", &["faux-1", "faux-2"][..]),
+        ("503 down", &["faux-1", "faux-2"]),
+        ("Summarization failed: 429 rate_limit_error", &["faux-1"]),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::clone(&seen);
+        session
+            .with_fallback_models::<(), _, _>(&model, &signal, false, |candidate| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    lock(&requests).push(candidate.id.clone());
+                    Err(failure.to_owned())
+                }
+            })
+            .await
+            .expect_err("every model fails");
+        assert_eq!(lock(&seen).clone(), asked, "{failure}");
+    }
+}
+
+/// senpi `_withFallbackModels`: an exhausted overflow and a cancelled execution never move to another model.
+#[tokio::test]
+async fn with_fallback_models_stops_on_an_exhausted_overflow_and_a_cancellation() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    let exhausted = crate::compaction::overflow_retry::SummarizationOverflowExhaustedError {
+        attempts: 3,
+        elapsed_ms: 1.0,
+    }
+    .to_string();
+    for terminal in [exhausted.as_str(), "Compaction cancelled"] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let error = session
+            .with_fallback_models::<(), _, _>(&model, &signal, true, |candidate| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    lock(&seen).push(candidate.id.clone());
+                    Err(terminal.to_owned())
+                }
+            })
+            .await
+            .expect_err("terminal error");
+        assert_eq!(error, terminal);
+        assert_eq!(lock(&asked).clone(), ["faux-1"]);
+    }
+}
+
+/// A health failure the walk records reaches the synchronous compaction-model resolver.
+#[tokio::test]
+async fn with_fallback_models_publishes_the_account_it_spends() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let model = session.model();
+    session
+        .with_fallback_models::<(), _, _>(&model, &signal, true, |candidate| async move {
+            Err(if candidate.id == "faux-1" {
+                "You've hit your session limit".to_owned()
+            } else {
+                "503 faux-2".to_owned()
+            })
+        })
+        .await
+        .expect_err("every model fails");
+    let now = session.fallback_now();
+    assert!(session.state().spent_accounts.is_spent("faux", now));
+}
+
+/// The last rung's failure, or a chain-less model's, is counted like any other: the account it spends stays
+/// spent.
+#[tokio::test]
+async fn with_fallback_models_counts_the_last_and_the_only_models_failure() {
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    for (models, chain, limited) in [
+        (vec!["faux-1"], serde_json::json!({}), "faux-1"),
+        (
+            vec!["faux-1", "faux-2"],
+            serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+            "faux-2",
+        ),
+    ] {
+        let (session, _provider) = designated_fallback_session(&models, Vec::new(), chain);
+        let model = session.model();
+        session
+            .with_fallback_models::<(), _, _>(&model, &signal, true, move |candidate| async move {
+                Err(if candidate.id == limited {
+                    "You've hit your session limit".to_owned()
+                } else {
+                    FALLBACK_OUTAGE.to_owned()
+                })
+            })
+            .await
+            .expect_err("every model fails");
+        let now = session.fallback_now();
+        assert!(
+            session.state().spent_accounts.is_spent("faux", now),
+            "{limited}'s account limit is recorded"
+        );
+    }
+}
+
+fn designate_chain(session: &AgentSession, key: &str, rungs: &[&str]) {
+    let chains = Map::from_iter([(key.to_owned(), serde_json::json!(rungs))]);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"fallbackChains": chains}),
+        )]))
+    });
+}
+
+fn registry_model(session: &AgentSession, id: &str) -> Model {
+    session
+        .model_registry()
+        .get_all()
+        .into_iter()
+        .find(|model| model.id == id)
+        .expect("registered model")
+}
+
+/// The published spent accounts rule a designated rung out even when the controller no longer holds it.
+#[tokio::test]
+async fn spent_session_skips_a_designated_rung_its_published_accounts_name_spent() {
+    let (session, _provider) = spent_account_session(
+        &[("roomy", 128_000), ("spare", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy", "spare/spare"]);
+    let roomy = registry_model(&session, "roomy");
+    {
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        controller.note_health_failure(&roomy, Some(SPENT_ACCOUNT_LIMIT));
+        session.state().spent_accounts = controller.spent_accounts();
+        controller.note_served(&roomy);
+    }
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("unspent rung");
+    assert_eq!(resolved.provider, "spare");
+}
+
+/// Without an installed controller the resolver reads the designated chain from the settings.
+#[tokio::test]
+async fn spent_session_reads_its_designated_chain_without_a_controller() {
+    let (session, _provider) = spent_account_session(
+        &[("other", 128_000), ("roomy", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy"]);
+    *session.retry_fallback.lock().await = None;
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated rung");
+    assert_eq!(resolved.provider, "roomy");
+}
+
+/// A spent session takes a designated `compaction.model` only while that rung can serve.
+#[tokio::test]
+async fn spent_session_skips_a_designated_override_that_is_cooling_down() {
+    let (session, _provider) = spent_account_session(
+        &[("roomy", 128_000), ("spare", 128_000)],
+        serde_json::json!({"keepRecentTokens":1, "model":"roomy/roomy"}),
+    )
+    .await;
+    designate_chain(&session, "faux/primary", &["roomy/roomy", "spare/spare"]);
+    let roomy = registry_model(&session, "roomy");
+    session
+        .retry_fallback
+        .lock()
+        .await
+        .as_mut()
+        .expect("controller")
+        .note_health_failure(&roomy, Some("insufficient_quota for this model"));
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("servable rung");
+    assert_eq!(resolved.provider, "spare");
+}
+
+/// A designated override that is only cooling down still belongs to the chain.
+#[tokio::test]
+async fn compaction_override_cooling_down_is_not_outside_the_designated_chain() {
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1", "faux-2"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["faux/faux-2"]}),
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"model":"faux/faux-2"}),
+        )]))
+    });
+    let rung = registry_model(&session, "faux-2");
+    {
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        controller.note_health_failure(&rung, Some("insufficient_quota for this model"));
+        assert!(
+            controller
+                .compaction_fallback_candidates(&session.model(), None, usize::MAX)
+                .is_empty(),
+            "the rung is cooling down"
+        );
+    }
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated override");
+    assert_eq!(resolved.id, "faux-2");
+    assert_eq!(session.state().compaction_model_fallback_notice, None);
+}
+
+/// A designated override without credentials keeps the pre-availability-pass answer: unknown, so kept.
+#[tokio::test]
+async fn compaction_override_without_credentials_is_not_outside_the_designated_chain() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let (session, _provider) = designated_fallback_session(
+        &["faux-1"],
+        Vec::new(),
+        serde_json::json!({"faux/faux-1": ["locked/locked"]}),
+    );
+    let locked = faux_provider(RegisterFauxProviderOptions {
+        provider: Some("locked".to_owned()),
+        models: Some(vec![FauxModelDefinition {
+            id: "locked".to_owned(),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    })
+    .expect("valid locked provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(locked.provider.clone());
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"model":"locked/locked"}),
+        )]))
+    });
+    let rung = registry_model(&session, "locked");
+    assert!(!session.model_registry().has_configured_auth(&rung));
+    assert!(!session.model_runtime().has_fresh_availability_snapshot());
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated override");
+    assert_eq!(resolved.provider, "locked");
+    assert_eq!(session.state().compaction_model_fallback_notice, None);
+}
+
+/// senpi `_resolveCompactionModel` (senpi#6175): a spent session with its own fallback profile compacts on a
+/// designated rung that fits, never on another authenticated model.
+#[tokio::test]
+async fn spent_session_with_a_fallback_profile_compacts_only_on_its_designated_chain() {
+    let (session, _provider) = spent_account_session(
+        &[("tiny", 1_000), ("other", 128_000), ("roomy", 128_000)],
+        serde_json::json!({"keepRecentTokens":1}),
+    )
+    .await;
+    let designate = |rung: &str| {
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([(
+                "retry".to_owned(),
+                serde_json::json!({"fallbackChains": {"faux/primary": [rung]}}),
+            )]))
+        });
+    };
+    designate("roomy/roomy");
+    let resolved = session
+        .resolve_compaction_model(&session.model())
+        .expect("designated rung");
+    assert_eq!(resolved.provider, "roomy");
+    designate("tiny/tiny");
+    let error = session
+        .resolve_compaction_model(&session.model())
+        .expect_err("only models outside the chain fit");
+    assert_eq!(
+        error,
+        "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+}
+
+/// senpi `waitForSessionWork` parks while a prompt start is pending and is woken when it ends; it never
+/// wakes itself.
+#[test]
+fn wait_for_session_work_sleeps_until_the_pending_prompt_start_ends() {
+    struct Wakes(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let session = test_session();
+    let start = session.claim_prompt_start(&mut session.state());
+    let wakes = Arc::new(Wakes(Default::default()));
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut wait = std::pin::pin!(session.wait_for_session_work());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(start);
+    assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(wait.as_mut().poll(&mut context).is_ready());
 }
 
 /// senpi 3131-spent-account.test.ts "reports the account limit without a summary request when no usable
@@ -26900,6 +27556,50 @@ mod compaction_log_attempts {
         (root, session)
     }
 
+    // senpi#9349: the log counts each message's own estimate instead of a stale assistant usage.
+    #[test]
+    fn compaction_log_tokens_estimate_each_message_instead_of_trusting_stale_usage() {
+        let (_root, session) = fixture();
+        let prompt = make_user_message(&"x".repeat(4000), None, None, None);
+        let assistant = session_message_from_value(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "ok" }],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": {
+                "input": 90000,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 90001,
+                "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+            },
+            "stopReason": "stop",
+            "timestamp": 1
+        }))
+        .expect("assistant message");
+        session.agent.set_messages(vec![prompt, assistant]);
+        let values: Vec<Value> = session
+            .messages()
+            .iter()
+            .filter_map(|message| session_message_to_value(message).ok())
+            .collect();
+        let expected: u64 = crate::messages::filter_context_excluded_messages(values)
+            .iter()
+            .map(crate::compaction::estimate_tokens)
+            .sum();
+        assert_eq!(
+            session.estimate_compaction_log_tokens("active"),
+            Some(expected)
+        );
+        assert!(expected > 0, "the history is counted");
+        assert!(
+            expected < 90_000,
+            "stale assistant usage must not decide the log estimate: {expected}"
+        );
+    }
+
     #[test]
     fn malformed_raw_fallback_chain_logs_startup_validation_warning() {
         let mut settings = SettingsManager::from_storage(
@@ -30455,10 +31155,20 @@ mod model_switch_marker {
             )
         };
         let (session, _calls, _core) = fallback_session(
-            retry_settings(json!({"maxRetries": 1, "retryReasons": ["rate_limit"]})),
+            retry_settings(json!({"maxRetries": 1})),
             None,
             BTreeMap::new(),
         );
+        session.with_settings_manager_mut(|settings| {
+            crate::agent_session_runtime::apply_retry_fallback_profile(
+                settings,
+                &json!({
+                    "modelFallback": true,
+                    "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                    "retryReasons": ["rate_limit"],
+                }),
+            );
+        });
         // A hard error, whose only way on is another model.
         let hard = failed("The provider failed to complete the request.");
         assert!(!session.will_retry(Some(&hard)).await);

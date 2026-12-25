@@ -2362,15 +2362,13 @@ mod tests {
             .expect("host settings");
         let resolved = |runtime: &AgentSessionRuntime| {
             runtime.session().with_settings_manager(|settings| {
-                crate::retry_fallback::settings::resolve_retry_fallback_settings(
-                    settings.get().get("retry"),
-                )
-                .retry_reasons
+                settings.get_retry_fallback_settings().retry_reasons
             })
         };
         assert_eq!(
             resolved(&runtime),
-            Some(vec![SessionRetryReason::Overloaded])
+            None,
+            "a settings file's list is no session policy"
         );
         runtime.set_retry_fallback(&serde_json::json!({
             "modelFallback": true,

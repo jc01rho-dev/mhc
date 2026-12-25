@@ -2124,6 +2124,24 @@ impl SettingsManager {
         )
     }
 
+    /// senpi `getRetryFallbackSettings()`: chains in the session-only override layer
+    /// (`applyRetryFallbackProfile`, `set_retry_fallback`, or an SDK `applyOverrides` call) are the session's
+    /// whole policy (senpi#4673, senpi#6175). Only a chains object counts: senpi also counts `null` or any
+    /// other value, which supplies no chain and would leave the session with none.
+    pub fn get_retry_fallback_settings(
+        &self,
+    ) -> crate::retry_fallback::settings::ResolvedRetryFallbackSettings {
+        let session_policy = self
+            .overrides
+            .get("retry")
+            .and_then(|retry| retry.get("fallbackChains"))
+            .is_some_and(Value::is_object);
+        crate::retry_fallback::settings::resolve_retry_fallback_settings_with_policy(
+            self.get_value("retry"),
+            session_policy,
+        )
+    }
+
     /// `getRetrySettings`. The `maxRetries` default is derived from the shipped profile so the one
     /// `retry.maxRetries` key means the same budget on every consumer.
     pub fn get_retry_settings(&self) -> maho_ai::utils::retry::RetryPolicy {
@@ -3541,6 +3559,30 @@ mod tests {
         assert_eq!(manager.get_provider_concurrency_limit("z"), None);
         assert_eq!(manager.get_provider_concurrency_limit("missing"), None);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_a_chains_object_override_is_a_session_fallback_policy() {
+        let shipped = crate::retry_fallback::settings::default_fallback_chains();
+        assert!(!shipped.is_empty());
+        for (chains, session_policy) in [
+            (r#"{"a/b":["c/d"]}"#, true),
+            ("{}", true),
+            ("null", false),
+            (r#"["c/d"]"#, false),
+            (r#""c/d""#, false),
+        ] {
+            let mut manager =
+                SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), true);
+            manager.apply_overrides(&settings(&format!(
+                r#"{{"retry":{{"fallbackChains":{chains}}}}}"#
+            )));
+            let resolved = manager.get_retry_fallback_settings();
+            assert_eq!(resolved.session_policy, session_policy, "{chains}");
+            if !session_policy {
+                assert_eq!(resolved.chains, shipped, "{chains}");
+            }
+        }
     }
 
     #[test]

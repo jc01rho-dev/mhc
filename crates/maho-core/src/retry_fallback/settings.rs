@@ -27,9 +27,13 @@ pub struct ResolvedRetryFallbackSettings {
     /// serve the model, hop to the next rung on another provider or model id, skipping the failing model's other
     /// thinking levels (senpi#8557).
     pub model_config_fallback: bool,
-    /// senpi `retry.retryReasons` (senpi#9073): when present, only the listed failure reasons may switch models.
+    /// senpi `retry.retryReasons` (senpi#9073) of a session policy: when present, only the listed failure reasons may switch models.
     /// An empty list disallows every switch.
     pub retry_reasons: Option<Vec<SessionRetryReason>>,
+    /// senpi#4673/#6175: true when the chains came from a session-only policy profile
+    /// (`open_session.retryFallback`, `set_retry_fallback`, `apply_overrides`), so they are the session's whole
+    /// policy and the shipped defaults are not merged back under them.
+    pub session_policy: bool,
 }
 
 pub fn default_fallback_chains() -> FallbackChains {
@@ -60,7 +64,20 @@ pub fn default_fallback_chains() -> FallbackChains {
 }
 
 pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetryFallbackSettings {
-    let mut chains = default_fallback_chains();
+    resolve_retry_fallback_settings_with_policy(settings, false)
+}
+
+/// senpi `resolveRetryFallbackSettings(settings, { sessionPolicy })` (senpi#4673, senpi#6175): a session
+/// policy's chains are the whole policy, so the shipped defaults are not merged back under them.
+pub fn resolve_retry_fallback_settings_with_policy(
+    settings: Option<&Value>,
+    session_policy: bool,
+) -> ResolvedRetryFallbackSettings {
+    let mut chains = if session_policy {
+        FallbackChains::new()
+    } else {
+        default_fallback_chains()
+    };
     if let Some(value) = settings.and_then(|v| v.get("fallbackChains"))
         && let Ok(overrides) = serde_json::from_value::<FallbackChains>(value.clone())
     {
@@ -84,10 +101,10 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             .and_then(|s| s.get("modelConfigFallback"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        // senpi#9073: a session profile can narrow switch reasons; omitted or null leaves the setting unset.
-        // The fork carries no separate `sessionPolicy` flag here, so a settings file's array counts too. Only an
+        // senpi#9073: only a session policy narrows switch reasons; omitted or null leaves the setting unset. An
         // empty array forbids every switch: one that names no known reason is a typo, not that choice.
         retry_reasons: settings
+            .filter(|_| session_policy)
             .and_then(|s| s.get("retryReasons"))
             .and_then(Value::as_array)
             .and_then(|reasons| {
@@ -98,6 +115,7 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
                     .collect();
                 (reasons.is_empty() || !known.is_empty()).then_some(known)
             }),
+        session_policy,
     }
 }
 
@@ -137,6 +155,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn a_session_policy_keeps_only_its_own_chains() {
+        let settings = json!({"fallbackChains":{"faux/primary":[]}});
+        let resolved = resolve_retry_fallback_settings_with_policy(Some(&settings), true);
+        assert!(resolved.session_policy);
+        assert_eq!(resolved.chains.len(), 1);
+        assert_eq!(resolved.chains["faux/primary"], Vec::<String>::new());
+        // Without the session policy the same value layers over the defaults.
+        let layered = resolve_retry_fallback_settings_with_policy(Some(&settings), false);
+        assert!(!layered.session_policy);
+        assert_eq!(layered.chains.len(), default_fallback_chains().len() + 1);
+    }
+    #[test]
     fn malformed_chains_restore_all_defaults() {
         let settings = json!({"fallbackChains":{"custom":["a/b"],"invalid":[1]}});
         assert_eq!(
@@ -148,7 +178,7 @@ mod tests {
     fn unrelated_chain_preserves_defaults() {
         let settings = json!({"fallbackChains":{"a/b":["c/d"]}});
         let resolved = resolve_retry_fallback_settings(Some(&settings));
-        assert_eq!(resolved.chains.len(), 8);
+        assert_eq!(resolved.chains.len(), default_fallback_chains().len() + 1);
         assert_eq!(resolved.chains["a/b"], ["c/d"]);
     }
     /// senpi#8758: a spent OpenAI account ended every GPT Astra turn, because no shipped chain governed the model.
@@ -254,7 +284,9 @@ mod tests {
     /// senpi#9073: `retryReasons` narrows which reasons a session may switch models for.
     #[test]
     fn retry_reasons_parse_known_reasons_and_ignore_an_absent_or_null_value() {
-        let listed = resolve_retry_fallback_settings(Some(&json!({
+        let resolve =
+            |settings: Option<&Value>| resolve_retry_fallback_settings_with_policy(settings, true);
+        let listed = resolve(Some(&json!({
             "retryReasons": ["rate_limit", "overloaded", "server_error"]
         })));
         assert_eq!(
@@ -265,22 +297,25 @@ mod tests {
                 SessionRetryReason::ServerError,
             ])
         );
-        let empty = resolve_retry_fallback_settings(Some(&json!({"retryReasons": []})));
+        let empty = resolve(Some(&json!({"retryReasons": []})));
         assert_eq!(empty.retry_reasons, Some(Vec::new()));
-        let mistyped =
-            resolve_retry_fallback_settings(Some(&json!({"retryReasons": ["rate-limit"]})));
+        let mistyped = resolve(Some(&json!({"retryReasons": ["rate-limit"]})));
         assert_eq!(mistyped.retry_reasons, None);
-        let partly_mistyped = resolve_retry_fallback_settings(Some(
-            &json!({"retryReasons": ["rate-limit", "overloaded"]}),
-        ));
+        let partly_mistyped = resolve(Some(&json!({"retryReasons": ["rate-limit", "overloaded"]})));
         assert_eq!(
             partly_mistyped.retry_reasons,
             Some(vec![SessionRetryReason::Overloaded])
         );
         assert_eq!(
-            resolve_retry_fallback_settings(Some(&json!({"retryReasons": null}))).retry_reasons,
+            resolve(Some(&json!({"retryReasons": null}))).retry_reasons,
             None
         );
-        assert_eq!(resolve_retry_fallback_settings(None).retry_reasons, None);
+        assert_eq!(resolve(None).retry_reasons, None);
+        // A settings file's list is no session policy.
+        assert_eq!(
+            resolve_retry_fallback_settings(Some(&json!({"retryReasons": ["rate_limit"]})))
+                .retry_reasons,
+            None
+        );
     }
 }
