@@ -148,8 +148,8 @@ fn launch_for(
     if let Some(cwd) = cwd {
         options = options.cwd(cwd);
     }
-    // A native PTY backend starts its child from the real process environment, so a secret absent from the
-    // map is still inherited: every secret-looking name is unset explicitly as well.
+    // Every secret-looking name of the map and of this process is also named as unset, so a backend that
+    // merges the map over the process environment does not put it back.
     if let Some(passthrough) = &policy.env_passthrough {
         let inherited = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
         options.env_remove.extend(
