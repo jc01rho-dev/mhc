@@ -257,6 +257,34 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn a_backfill_waits_until_both_settings_files_parse() {
+        const CANONICAL: &str = r#"{"favoriteModels":[]}"#;
+        for (broken, repaired) in [
+            ("settings.json", FLAT_SETTINGS),
+            ("agent/settings.json", CANONICAL),
+        ] {
+            let home = tempfile::tempdir().expect("temp");
+            let flat = home.path().join(".omo");
+            let agent = flat.join("agent");
+            write(&flat.join("settings.json"), FLAT_SETTINGS);
+            write(&agent.join("settings.json"), CANONICAL);
+            write(&flat.join(broken), "{ not json");
+
+            let env = HashMap::new();
+            let first = adopt_legacy_flat_state(&env, home.path(), &agent).expect("adopt");
+            assert!(!first.adopted(), "{broken}");
+            assert!(!agent.join(ADOPTION_MARKER).exists(), "{broken}");
+            let kept = fs::read_to_string(flat.join(broken)).expect("kept");
+            assert_eq!(kept, "{ not json", "{broken}");
+
+            write(&flat.join(broken), repaired);
+            let retried = adopt_legacy_flat_state(&env, home.path(), &agent).expect("retry");
+            assert_eq!(retried.backfilled, ["retry"], "{broken}");
+            assert!(agent.join(ADOPTION_MARKER).exists(), "{broken}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_backfill_renames_over_the_settings_file_and_keeps_its_link_and_mode() {

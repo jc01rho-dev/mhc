@@ -739,7 +739,7 @@ mod tests {
         let probe = root.path().join("probe.cjs");
         fs::write(
             &probe,
-            "console.log(JSON.stringify({dir:process.env.OMO_CODING_AGENT_DIR,omoHome:process.env.OMO_HOME,args:process.argv.slice(4)}))",
+            "console.log(JSON.stringify({dir:process.env.OMO_CODING_AGENT_DIR,senpiDir:process.env.SENPI_CODING_AGENT_DIR,omoHome:process.env.OMO_HOME,args:process.argv.slice(4)}))",
         )
         .expect("probe");
         let options = InstallOptions {
@@ -764,7 +764,7 @@ mod tests {
                 .args(args)
                 .current_dir(&cwd)
                 .env("HOME", &home)
-                .env("OMO_HOME", "from-env")
+                .env_remove("OMO_HOME")
                 .env_remove("OMO_CODING_AGENT_DIR")
                 .env_remove("SENPI_CODING_AGENT_DIR")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -779,7 +779,7 @@ mod tests {
 
         let flagged = seen(
             &["--omo-home", "picked", "a", "--", "--omo-home"],
-            &pinned(" "),
+            &[("OMO_HOME", "from-env"), ("OMO_CODING_AGENT_DIR", " ")],
         );
         assert_eq!(flagged["dir"], serde_json::json!(cwd.join("picked/agent")));
         assert_eq!(
@@ -794,6 +794,25 @@ mod tests {
         );
         assert_eq!(from_env["omoHome"], serde_json::json!(cwd.join("from-env")));
         assert_eq!(
+            seen(&[], &[])["dir"],
+            serde_json::json!(home.join(".omo/agent"))
+        );
+        // As `mhc --omo-home`: a `~` the shell left in an omo home is a directory name.
+        assert_eq!(
+            seen(&["--omo-home=~/picked"], &[])["dir"],
+            serde_json::json!(cwd.join("~/picked/agent"))
+        );
+        let pins = [
+            ("OMO_CODING_AGENT_DIR", "omo"),
+            ("SENPI_CODING_AGENT_DIR", "senpi"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ];
+        for (skipped, winner) in ["omo", "senpi", "pi"].into_iter().enumerate() {
+            let chosen = seen(&[], &pins[skipped..]);
+            assert_eq!(chosen["dir"], serde_json::json!(cwd.join(winner)));
+            assert_eq!(chosen["senpiDir"], chosen["dir"]);
+        }
+        assert_eq!(
             seen(&["--omo-home=picked"], &pinned("pinned"))["dir"],
             serde_json::json!(cwd.join("pinned"))
         );
@@ -802,7 +821,9 @@ mod tests {
             serde_json::json!(home.join("pinned"))
         );
         assert_eq!(seen(&[], &pinned("~"))["dir"], serde_json::json!(home));
-        assert_eq!(run(&["--omo-home"], &[]).status.code(), Some(2));
+        for refused in [&["--omo-home"][..], &["--omo-home="], &["--omo-home", "-x"]] {
+            assert_eq!(run(refused, &[]).status.code(), Some(2), "{refused:?}");
+        }
     }
 
     #[test]
