@@ -82,7 +82,7 @@ where
         background == Some("stop"),
         stop,
         |turn_id| async move { stop_turn_background(session, &turn_id, turn_started_at_ms).await },
-        || async move { stop_background_set(session).await },
+        || async move { stop_bash_and_eval_background(session).await },
     )
     .await
 }
@@ -115,8 +115,16 @@ pub fn merge_stop_outcomes(
 }
 
 /// senpi `stopBackgroundSet`: every background bash session (the registered run-jobs, whichever turn started them)
-/// and every detached eval cell, each named as it stopped (senpi#7862). Stopped work never starts a turn.
+/// and every detached eval cell, each named as it stopped (senpi#7862), then every delegated task of this
+/// session. Stopped work never starts a turn.
 pub async fn stop_background_set(session: &AgentSession) -> RunBackgroundStopOutcome {
+    let local = stop_bash_and_eval_background(session).await;
+    merge_stop_outcomes(local, stop_task_background_jobs(&session.session_id(), 0))
+}
+
+/// [`stop_background_set`] without the delegated tasks: an interrupt stops those by turn
+/// ([`stop_turn_background`]).
+async fn stop_bash_and_eval_background(session: &AgentSession) -> RunBackgroundStopOutcome {
     let bash = session.stop_all_run_background_jobs().await;
     let cells = stop_eval_cells(session).await;
     merge_stop_outcomes(bash, cells)
@@ -666,10 +674,107 @@ mod tests {
         }
     }
 
+    /// The job registry is process-wide: this empties a test's jobs again, also when an assertion fails.
+    struct RegisteredTaskJobs(std::sync::Arc<FakeTaskJobs>);
+
+    impl Drop for RegisteredTaskJobs {
+        fn drop(&mut self) {
+            self.0
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    fn register_task_jobs(
+        kind: &str,
+        jobs: Vec<(String, maho_ext_api::BackgroundJob)>,
+    ) -> RegisteredTaskJobs {
+        let fake = std::sync::Arc::new(FakeTaskJobs(std::sync::Mutex::new(jobs)));
+        maho_ext_api::register_background_jobs(kind, fake.clone());
+        RegisteredTaskJobs(fake)
+    }
+
+    fn task_ids(owner: &str) -> Vec<String> {
+        maho_ext_api::running_background_jobs(owner, 0)
+            .into_iter()
+            .map(|job| job.id)
+            .collect()
+    }
+
+    fn stopped_task(id: &str) -> RunBackgroundStopOutcome {
+        RunBackgroundStopOutcome {
+            stopped: vec![StoppedRunBackgroundJob {
+                kind: RunBackgroundJobKind::Task,
+                id: id.into(),
+                description: Some(format!("job {id}")),
+            }],
+            failed: Vec::new(),
+        }
+    }
+
+    fn hold_call() -> maho_ai::types::AssistantMessage {
+        use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+        use maho_ai::types::{ContentBlock, StopReason, ToolCall};
+
+        faux_assistant_message(
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "call-hold".into(),
+                name: "hold".into(),
+                arguments: Default::default(),
+                ..Default::default()
+            })],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A `hold` tool that reports its start and runs until its turn is aborted.
+    fn hold_tool(started: tokio::sync::mpsc::UnboundedSender<()>) -> maho_agent::types::AgentTool {
+        maho_agent::types::AgentTool {
+            label: "hold".into(),
+            prepare_arguments: None,
+            execute: std::sync::Arc::new(move |_, _, signal, _| {
+                let started = started.clone();
+                Box::pin(async move {
+                    started.send(()).expect("tool start receiver");
+                    signal.expect("cancellation signal").cancelled().await;
+                    maho_agent::types::AgentToolResult::text("aborted")
+                })
+            }),
+            replay: None,
+            execution_mode: None,
+            tool: maho_ai::types::Tool {
+                name: "hold".into(),
+                description: "Hold".into(),
+                parameters: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                constrained_sampling: None,
+            },
+        }
+    }
+
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    async fn interrupt_with_background_stop(session: &AgentSession) -> InterruptOutcome {
+        let aborting = session.clone();
+        tokio::time::timeout(
+            DEADLINE,
+            interrupt_running_turn(session, None, Some("stop"), || async move {
+                aborting.abort().await;
+            }),
+        )
+        .await
+        .expect("interrupt deadline")
+    }
+
     #[tokio::test]
     async fn an_interrupt_stops_only_the_tasks_the_interrupted_turn_started() {
         use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
-        use maho_ai::types::{ContentBlock, StopReason, ToolCall};
         use maho_test_support::faux::FauxScript;
         use maho_test_support::faux_session::FauxSession;
 
@@ -679,18 +784,7 @@ mod tests {
             responses: Vec::new(),
         })
         .with_native_responses(vec![
-            faux_assistant_message(
-                vec![ContentBlock::ToolCall(ToolCall {
-                    id: "call-hold".into(),
-                    name: "hold".into(),
-                    arguments: Default::default(),
-                    ..Default::default()
-                })],
-                FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::ToolUse),
-                    ..Default::default()
-                },
-            ),
+            hold_call(),
             faux_assistant_message("unreached", FauxAssistantMessageOptions::default()),
         ])
         .run_native_handle()
@@ -698,72 +792,31 @@ mod tests {
         .expect("native session");
         let session = native.agent_session().clone();
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        session
-            .agent()
-            .set_tools(vec![maho_agent::types::AgentTool {
-                label: "hold".into(),
-                prepare_arguments: None,
-                execute: std::sync::Arc::new(move |_, _, signal, _| {
-                    let started = started_tx.clone();
-                    Box::pin(async move {
-                        started.send(()).expect("tool start receiver");
-                        signal.expect("cancellation signal").cancelled().await;
-                        maho_agent::types::AgentToolResult::text("aborted")
-                    })
-                }),
-                replay: None,
-                execution_mode: None,
-                tool: maho_ai::types::Tool {
-                    name: "hold".into(),
-                    description: "Hold".into(),
-                    parameters: json!({"type": "object"}),
-                    output_schema: None,
-                    freeform: None,
-                    constrained_sampling: None,
-                },
-            }]);
+        session.agent().set_tools(vec![hold_tool(started_tx)]);
         let prompting = session.clone();
         let prompt =
             tokio::spawn(async move { prompting.prompt("delegate", Default::default()).await });
-        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx.recv())
+        tokio::time::timeout(DEADLINE, started_rx.recv())
             .await
             .expect("tool start deadline")
             .expect("tool started");
 
         let session_id = session.session_id();
+        let neighbour = format!("{session_id}-neighbour");
         let during_turn = maho_ai::utils::diagnostics::now_ms() as u64;
-        let fake = std::sync::Arc::new(FakeTaskJobs(std::sync::Mutex::new(vec![
-            (session_id.clone(), task_job("earlier-turn", 1)),
-            (session_id.clone(), task_job("this-turn", during_turn)),
-            (
-                "another-session".to_owned(),
-                task_job("neighbour", during_turn),
-            ),
-        ])));
-        maho_ext_api::register_background_jobs("maho-rpc-interrupt-turn-test", fake);
-
-        let aborting = session.clone();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            interrupt_running_turn(&session, None, Some("stop"), || async move {
-                aborting.abort().await;
-            }),
-        )
-        .await
-        .expect("interrupt deadline");
-        assert!(outcome.interrupted);
-        assert_eq!(
-            outcome.background,
-            Some(RunBackgroundStopOutcome {
-                stopped: vec![StoppedRunBackgroundJob {
-                    kind: RunBackgroundJobKind::Task,
-                    id: "this-turn".into(),
-                    description: Some("job this-turn".into()),
-                }],
-                failed: Vec::new(),
-            })
+        let _jobs = register_task_jobs(
+            "maho-rpc-interrupt-turn-test",
+            vec![
+                (session_id.clone(), task_job("earlier-turn", 1)),
+                (session_id.clone(), task_job("this-turn", during_turn)),
+                (neighbour.clone(), task_job("neighbour", during_turn)),
+            ],
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+
+        let outcome = interrupt_with_background_stop(&session).await;
+        assert!(outcome.interrupted);
+        assert_eq!(outcome.background, Some(stopped_task("this-turn")));
+        tokio::time::timeout(DEADLINE, prompt)
             .await
             .expect("prompt deadline")
             .expect("prompt task")
@@ -772,13 +825,100 @@ mod tests {
         let idle = interrupt_running_turn(&session, None, Some("stop"), || async {}).await;
         assert!(!idle.interrupted);
         assert_eq!(idle.background, Some(RunBackgroundStopOutcome::default()));
-        let ids = |owner: &str| -> Vec<String> {
-            maho_ext_api::running_background_jobs(owner, 0)
-                .into_iter()
-                .map(|job| job.id)
-                .collect()
-        };
-        assert_eq!(ids(&session_id), ["earlier-turn"]);
-        assert_eq!(ids("another-session"), ["neighbour"]);
+        assert_eq!(task_ids(&session_id), ["earlier-turn"]);
+        assert_eq!(task_ids(&neighbour), ["neighbour"]);
+
+        // The public whole-set stop takes every delegated task of the session, whichever turn started it.
+        let whole = stop_background_set(&session).await;
+        assert_eq!(whole, stopped_task("earlier-turn"));
+        assert!(task_ids(&session_id).is_empty());
+        assert_eq!(task_ids(&neighbour), ["neighbour"]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_retry_still_stops_the_tasks_its_failed_attempt_started() {
+        use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+        use maho_ai::types::StopReason;
+        use maho_ext_api::{AgentEvent, AgentSessionEvent};
+        use maho_test_support::faux::FauxScript;
+        use maho_test_support::faux_session::FauxSession;
+
+        let native = FauxSession::new(FauxScript {
+            name: "interrupt-retried-turn-tasks".into(),
+            prompt: String::new(),
+            responses: Vec::new(),
+        })
+        .with_settings(json!({"retry": {"enabled": true, "maxRetries": 1, "baseDelayMs": 20}}))
+        .with_native_responses(vec![
+            faux_assistant_message(
+                "",
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("overloaded_error".into()),
+                    ..Default::default()
+                },
+            ),
+            hold_call(),
+            faux_assistant_message("unreached", FauxAssistantMessageOptions::default()),
+        ])
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session().clone();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        session.agent().set_tools(vec![hold_tool(started_tx)]);
+        let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (delay_tx, mut delay_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let observed = session.clone();
+        let _subscription = session.subscribe(std::sync::Arc::new(
+            move |event: &AgentSessionEvent| match event {
+                AgentSessionEvent::Agent(AgentEvent::AgentStart) => {
+                    turn_tx
+                        .send(observed.turn_started_at_ms())
+                        .expect("turn start receiver");
+                }
+                AgentSessionEvent::AutoRetryStart { delay_ms, .. } => {
+                    delay_tx.send(*delay_ms).expect("retry delay receiver");
+                }
+                _ => {}
+            },
+        ));
+        let prompting = session.clone();
+        let prompt =
+            tokio::spawn(async move { prompting.prompt("delegate", Default::default()).await });
+        tokio::time::timeout(DEADLINE, started_rx.recv())
+            .await
+            .expect("tool start deadline")
+            .expect("tool started");
+
+        let first_attempt = tokio::time::timeout(DEADLINE, turn_rx.recv())
+            .await
+            .expect("first attempt deadline")
+            .expect("first attempt");
+        assert_ne!(first_attempt, 0);
+        // A restamped retry would read at least the backoff later than the attempt it continues.
+        let delay_ms = tokio::time::timeout(DEADLINE, delay_rx.recv())
+            .await
+            .expect("retry deadline")
+            .expect("the attempt was retried");
+        assert!(delay_ms > 0);
+        let retried = tokio::time::timeout(DEADLINE, turn_rx.recv())
+            .await
+            .expect("retry start deadline")
+            .expect("the retry started");
+        assert_eq!(retried, first_attempt);
+        let session_id = session.session_id();
+        let _jobs = register_task_jobs(
+            "maho-rpc-interrupt-retry-test",
+            vec![(session_id.clone(), task_job("first-attempt", first_attempt))],
+        );
+
+        let outcome = interrupt_with_background_stop(&session).await;
+        assert_eq!(outcome.background, Some(stopped_task("first-attempt")));
+        tokio::time::timeout(DEADLINE, prompt)
+            .await
+            .expect("prompt deadline")
+            .expect("prompt task")
+            .expect("prompt result");
     }
 }
