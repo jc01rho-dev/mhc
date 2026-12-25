@@ -510,7 +510,7 @@ mod owner_acl {
         // SAFETY: `handle` is a freshly created, valid, exclusively owned file handle.
         let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
         file.write_all(content)
-            .and_then(|()| file.sync_all())
+            .and_then(|()| maho_support::atomic::tolerate_refusal(file.sync_all()))
             .map_err(|error| error.to_string())
     }
 

@@ -276,7 +276,7 @@ pub fn rename_over_with(
 }
 
 /// Some filesystems cannot fsync or chmod; those failure kinds are not fatal.
-fn tolerate_refusal(result: io::Result<()>) -> io::Result<()> {
+pub fn tolerate_refusal(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(error)
             if matches!(
