@@ -127,6 +127,15 @@ fn suspected_noop_report_stops_the_cell_and_keeps_a_fresh_snapshot_for_the_block
     let packet = &blocked.detail.expect("fresh snapshot detail")["observation"];
     assert!(packet["generation"].as_u64().expect("generation") > prior.generation);
     assert!(packet["tree"].as_str().expect("outline").contains("Save"));
+    let pointless = session
+        .click(params(json!({"target":"101","callId":"no-point"})))
+        .expect_err("still blocked without a point");
+    assert_eq!(wire(&pointless), ("ControlRequired", Some("needs_observe")));
+    assert!(pointless.stamps.session.is_some());
+    assert_eq!(
+        pointless.detail.expect("the same read")["observation"],
+        *packet
+    );
     assert_eq!(
         wire(
             &session

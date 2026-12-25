@@ -32,18 +32,18 @@ pub(super) enum Cell {
 }
 
 impl Cell {
-    pub(super) fn blocked(&self) -> Option<Refusal> {
-        matches!(self, Self::Stopped { .. }).then_some(Refusal::new(
-            EngineCode::ControlRequired,
-            Reason::NeedsObserve,
-        ))
-    }
-
-    pub(super) fn snapshot(&self) -> Option<&Observation> {
-        match self {
-            Self::Stopped { snapshot, .. } => snapshot.as_deref(),
-            Self::Ready => None,
-        }
+    /// The refusal a stopped cell answers, with the read taken when it stopped.
+    pub(super) fn refusal(&self) -> Option<Refused> {
+        let Self::Stopped { snapshot, .. } = self else {
+            return None;
+        };
+        let refusal = Refusal::new(EngineCode::ControlRequired, Reason::NeedsObserve);
+        Some(Refused {
+            detail: snapshot
+                .as_ref()
+                .map(|packet| Box::new(json!({ "observation": packet }))),
+            ..refusal.into()
+        })
     }
 }
 
@@ -73,8 +73,9 @@ impl Session {
     }
 
     pub(crate) fn missing_point(&mut self, target: Option<&str>) -> Refused {
-        if let Some(blocked) = self.funnel.cell.blocked() {
-            return blocked.into();
+        if let Some(blocked) = self.funnel.cell.refusal() {
+            // Only an object-mode cell stops, so the refusal carries the session state.
+            return self.stamp(blocked, true);
         }
         if self.object_cell() {
             if let Some(window) = self.observable(target) {
@@ -112,7 +113,7 @@ impl Session {
         mut result: Result<ExecReply, Refused>,
         sent: bool,
     ) -> Result<ExecReply, Refused> {
-        if self.funnel.cell.blocked().is_some() || !self.object_cell() {
+        if matches!(self.funnel.cell, Cell::Stopped { .. }) || !self.object_cell() {
             return result;
         }
         let report_stops = match &result {
