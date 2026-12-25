@@ -22,7 +22,7 @@ pub fn should_use_pipe_fallback(value: Option<&str>) -> bool {
 /// group, and grandchildren inheriting the pipes would otherwise keep them open), falling back to
 /// a direct kill when the group is already gone.
 #[cfg(unix)]
-pub fn terminate_child_tree(pid: u32, signal: &str) -> PtyResult<&'static str> {
+fn terminate_child_tree(pid: u32, signal: &str) -> PtyResult<&'static str> {
     use nix::sys::signal::{Signal, kill, killpg};
     use std::str::FromStr;
     let name = signal.to_ascii_uppercase();
@@ -55,7 +55,7 @@ fn stop_child_tree(pid: u32, signal: &str) -> PtyResult<Option<String>> {
 /// with `taskkill.exe`, each found by its full path under its own time limit (senpi#9439, senpi#9474). The native
 /// backend's in-process walk needs none of them and names the step that failed. The waiter thread holds the shell's
 /// handle until the session settles, so the pid cannot name another process here.
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn stop_child_tree(pid: u32, _signal: &str) -> PtyResult<Option<String>> {
     Ok(maho_pty::terminate_process_tree(pid))
 }
