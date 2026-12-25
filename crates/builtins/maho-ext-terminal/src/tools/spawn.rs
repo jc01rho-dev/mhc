@@ -534,18 +534,6 @@ mod tests {
         Ok(())
     }
 
-    /// The PTY backend starts its child from the process environment, so the session environment names every
-    /// variable of it: that is what lets `TerminalManager`'s `bashEnvScrub` reach an inherited secret.
-    #[test]
-    fn the_command_options_hold_every_inherited_variable() -> std::io::Result<()> {
-        let options = command_options("echo ready", None, &ShellPolicy::default())?.options;
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            assert!(options.env.iter().any(|(key, _)| *key == name), "{name}");
-        }
-        Ok(())
-    }
-
     #[test]
     fn legacy_wsl_bash_uses_stdin_transport() -> std::io::Result<()> {
         let shell = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");

@@ -777,10 +777,7 @@ impl Extension for TerminalExtension {
 
 impl Extension for TaskChildTerminalExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        TerminalExtension.register_with_manager(
-            api,
-            TerminalManager::default().with_env_passthrough(self.env_passthrough.clone()),
-        );
+        TerminalExtension.register_for(api, Some(self));
     }
 }
 
@@ -789,23 +786,24 @@ impl TerminalExtension {
     /// first manifest sync, so a test waits for that task instead of guessing how many scheduler
     /// turns it needs.
     pub fn register_with_first_sync(&self, api: &mut ExtensionApi) -> FirstMonitorSync {
-        self.register_with_manager(api, TerminalManager::default())
+        self.register_for(api, None)
     }
 
-    fn register_with_manager(
+    fn register_for(
         &self,
         api: &mut ExtensionApi,
-        manager: TerminalManager,
+        task_child: Option<&TaskChildTerminalExtension>,
     ) -> FirstMonitorSync {
         // The session cwd the child placement reads, set by the first session-start handler.
         let session_cwd: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
-        let manager = Arc::new(Mutex::new(manager));
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let backgrounds: Backgrounds = Arc::new(Mutex::new(indexmap::IndexMap::new()));
         let configuration = Arc::new(Mutex::new((
             crate::settings::TERMINAL_SETTINGS_DEFAULTS,
             crate::settings::ShellPolicy::default(),
         )));
         let start_configuration = configuration.clone();
+        let parent_environment = task_child.map(|child| child.env_passthrough.clone());
         let configuration_manager = manager.clone();
         let start_cwd = session_cwd.clone();
         // Upstream `state.ctx`, read by the monitor-ended sink at call time.
@@ -816,6 +814,7 @@ impl TerminalExtension {
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
                 let configuration = start_configuration.clone();
+                let parent_environment = parent_environment.clone();
                 let manager = configuration_manager.clone();
                 let context_cwd = start_cwd.clone();
                 let session_ctx = start_ctx.clone();
@@ -827,7 +826,11 @@ impl TerminalExtension {
                     *session_ctx
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
-                    let loaded = crate::settings::load_session_settings(ctx);
+                    let mut loaded = crate::settings::load_session_settings(ctx);
+                    // The settings files do not hold what the parent's session changed for itself.
+                    if let Some(env_passthrough) = parent_environment {
+                        loaded.1.env_passthrough = env_passthrough;
+                    }
                     let load_error = loaded.1.load_error.clone();
                     manager
                         .lock()
