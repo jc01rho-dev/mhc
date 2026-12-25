@@ -164,6 +164,9 @@ pub mod supervisor_route;
 #[path = "syntax_highlight.rs"]
 pub mod syntax_highlight;
 #[cfg(feature = "omo")]
+#[path = "task_child_extensions.rs"]
+pub mod task_child_extensions;
+#[cfg(feature = "omo")]
 #[path = "task_runners.rs"]
 pub mod task_runners;
 #[path = "telemetry_default.rs"]

@@ -1034,6 +1034,8 @@ struct AgentSessionState {
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
     extension_mode: ExtensionMode,
+    /// The mode the bound extensions see from the next run's `agent_start` on.
+    extension_mode_on_next_run: Option<ExtensionMode>,
     extension_ui_context: Option<Arc<dyn ExtensionUi>>,
     extension_bound_ui: Option<(Arc<dyn ExtensionUi>, Arc<dyn ExtensionUi>)>,
     extension_abort_handler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -6148,6 +6150,7 @@ impl AgentSession {
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
             extension_mode: ExtensionMode::Print,
+            extension_mode_on_next_run: None,
             extension_ui_context: None,
             extension_bound_ui: None,
             extension_abort_handler: None,
@@ -6740,6 +6743,12 @@ impl AgentSession {
                         // `queued` (senpi#3900).
                         state.agent_end_continuation =
                             Some(if pending.retry { "retry" } else { "queued" });
+                    }
+                    // Before any handler or listener of this event runs, as upstream's own subscriber does it.
+                    if let Some(mode) = state.extension_mode_on_next_run.take()
+                        && let Some(runner) = state.extension_runner_snapshot.as_ref()
+                    {
+                        runner.switch_live_mode(mode);
                     }
                     // The new run is not the aborted one's kept queue.
                     state.resume_queue_after_abort = false;
@@ -23067,6 +23076,15 @@ impl AgentSession {
     ) {
         {
             let mut state = self.state();
+            // senpi `buildToolRegistry` lists the SDK's `customTools` after the extensions' tools, so a caller's
+            // own definition of a name wins (a curated child's read-only `bash` over the terminal's).
+            if state
+                .custom_tools
+                .iter()
+                .any(|custom| custom.name == definition.name)
+            {
+                return;
+            }
             if (source_info.source == "builtin" || source_info.path.starts_with("<builtin:"))
                 && state
                     .default_tool_names
@@ -23641,6 +23659,20 @@ impl AgentSession {
     /// read live through the shared runtime), for UI paths that cannot await the runner lock.
     fn extension_runner_snapshot(&self) -> Option<ExtensionRunner> {
         self.state().extension_runner_snapshot.clone()
+    }
+
+    /// Upstream `session.extensionRunner.setUIContext(uiContext, mode)`: the bound extensions see `mode` from here
+    /// on, while the session's own bound mode stays. It replaces a switch still due at the next run.
+    pub fn switch_extension_mode(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = None;
+        if let Some(runner) = self.extension_runner_snapshot() {
+            runner.switch_live_mode(mode);
+        }
+    }
+
+    /// [`Self::switch_extension_mode`] at the next run's `agent_start`, before that event reaches an extension.
+    pub fn switch_extension_mode_on_next_run(&self, mode: ExtensionMode) {
+        self.state().extension_mode_on_next_run = Some(mode);
     }
 
     /// The extension runner currently bound to the session, if any.

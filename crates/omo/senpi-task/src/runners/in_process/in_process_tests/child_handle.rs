@@ -662,3 +662,79 @@ fn given_a_wake_still_running_in_the_gap_before_the_reply_thread_regained_the_lo
         RunnerOutcome::completed("the build is green")
     );
 }
+
+/// omo#17785: an open-todo reminder continues a turn that ended with no work pending. The prompt covers every
+/// continuation, and the last answer is its outcome.
+#[test]
+fn given_a_turn_continued_twice_before_its_prompt_returned_when_it_settles_then_the_last_answer_is_the_outcome()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "finish the list");
+    fake.wait_prompt_calls(1);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.emit(&assistant_end("one task left", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    for answer in ["still one left", "stopped: the task is blocked"] {
+        fake.emit(&json!({ "type": "agent_start" }));
+        fake.emit(&assistant_end(answer, "stop", None));
+        fake.emit(&json!({ "type": "agent_end" }));
+    }
+    fake.resolve_prompt();
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("stopped: the task is blocked")
+    );
+    assert!(!handle.holding());
+}
+
+#[test]
+fn given_a_continuation_still_running_when_the_prompt_returns_then_its_answer_is_awaited() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "finish the list");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("one task left", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.resolve_prompt();
+    fake.emit(&assistant_end("all done", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
+}
+
+#[test]
+fn given_a_continuation_running_when_the_task_is_cancelled_then_it_ends_cancelled() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "finish the list");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("one task left", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.resolve_prompt();
+
+    handle.abort_turn().expect("abort");
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::Cancelled);
+}
+
+#[test]
+fn given_a_woken_turn_that_is_continued_when_it_settles_then_the_continuation_answers() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    fake.set_settling(true);
+    fake.set_pending_work(None);
+    let turn = |answer: &str| {
+        fake.emit(&json!({ "type": "agent_start" }));
+        fake.emit(&assistant_end(answer, "stop", None));
+        fake.emit(&json!({ "type": "agent_end" }));
+    };
+    turn("the build is green, one task left");
+    // The hold took the woken answer and is waiting for the turn to settle: the reminder's turn starts now.
+    fake.wait_settle_waits(1);
+    turn("all done");
+    fake.set_settling(false);
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
+}

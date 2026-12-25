@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ const DEFAULT_TERMINATION_GRACE_MS: u64 = 1_000;
 const DEFAULT_TERMINATION_WAIT_MS: u64 = 2_000;
 
 enum Event {
+    Cancel,
     Chunk {
         stdout: bool,
         bytes: Vec<u8>,
@@ -82,6 +84,28 @@ enum Event {
         code: Option<i32>,
         signal: Option<i32>,
     },
+}
+
+/// Ends a [`run_cancellable_process_with_tree_timeout`] run from another thread.
+#[derive(Default)]
+pub struct ProcessTreeCancel(Mutex<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    run: Option<mpsc::Sender<Event>>,
+}
+
+impl ProcessTreeCancel {
+    /// Terminates the running process tree; a run that has not spawned yet spawns nothing.
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(run) = &state.run {
+            // A send fails only once the run has returned, when there is nothing left to end.
+            let _ = run.send(Event::Cancel);
+        }
+    }
 }
 
 fn pump(
@@ -120,6 +144,22 @@ fn status_signal(_status: &std::process::ExitStatus) -> Option<i32> {
 /// Spawn `command` detached into its own process group and collect output up to `max_buffer`
 /// bytes per stream; overflow exits 1 with no partial text, timeout exits 124.
 pub fn run_process_with_tree_timeout(options: &ProcessTreeRunOptions<'_>) -> ProcessTreeRunResult {
+    run_cancellable_process_with_tree_timeout(options, &ProcessTreeCancel::default())
+}
+
+/// [`run_process_with_tree_timeout`] that `cancel` ends early: the tree is terminated and the run exits 130.
+pub fn run_cancellable_process_with_tree_timeout(
+    options: &ProcessTreeRunOptions<'_>,
+    cancel: &ProcessTreeCancel,
+) -> ProcessTreeRunResult {
+    if cancel
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .cancelled
+    {
+        return finish(130, None, &[], &[], None, false);
+    }
     let mut command = Command::new(&options.command);
     command
         .args(&options.args)
@@ -149,6 +189,14 @@ pub fn run_process_with_tree_timeout(options: &ProcessTreeRunOptions<'_>) -> Pro
     };
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
+    {
+        let mut state = cancel.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A cancel that arrived while the child was spawning ends it through the same event.
+        if state.cancelled {
+            let _ = tx.send(Event::Cancel);
+        }
+        state.run = Some(tx.clone());
+    }
     let pumps: Vec<_> = [
         child.stdout.take().map(|s| pump(s, true, tx.clone())),
         child.stderr.take().map(|s| pump(s, false, tx.clone())),
@@ -190,6 +238,11 @@ pub fn run_process_with_tree_timeout(options: &ProcessTreeRunOptions<'_>) -> Pro
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(remaining) {
+            Ok(Event::Cancel) => {
+                let report = terminate();
+                let signal = drain_signal(&rx);
+                return finish(130, signal, &stdout, &stderr, Some(report), false);
+            }
             Ok(Event::Chunk {
                 stdout: is_stdout,
                 bytes,
@@ -219,7 +272,7 @@ pub fn run_process_with_tree_timeout(options: &ProcessTreeRunOptions<'_>) -> Pro
 fn drain_signal(rx: &Receiver<Event>) -> Option<i32> {
     rx.try_iter().find_map(|event| match event {
         Event::Closed { signal, .. } => signal,
-        Event::Chunk { .. } => None,
+        Event::Cancel | Event::Chunk { .. } => None,
     })
 }
 

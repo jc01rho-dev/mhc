@@ -346,6 +346,40 @@ fn given_a_non_curated_child_when_the_session_is_constructed_then_no_bash_overri
     assert!(bash_tools_for("scout").is_empty());
 }
 
+fn curated_tools_for(allowlist: Option<&[&str]>) -> Vec<String> {
+    let dir = tmp();
+    let fake = FakeSession::new("child-session-1");
+    let (runner, captured) = fake_runner(&fake);
+    let spec = ChildSpec {
+        agent_type: Some("explore".to_string()),
+        tool_allowlist: allowlist.map(strings),
+        member_scoped_tools: Some(vec![make_tool("task_send")]),
+        ..base_spec(&dir.path().to_string_lossy())
+    };
+    let handle = runner.start(&spec).expect("start");
+    fake.resolve_prompt();
+    handle.wait_for_idle();
+    last_options(&captured).tools.expect("curated allowlist")
+}
+
+/// A curated child's session loads its own extensions, so its allowlist is what keeps their tools out.
+#[test]
+fn given_a_curated_child_when_the_session_is_constructed_then_its_allowlist_never_exceeds_the_builtin_one()
+ {
+    assert_eq!(
+        curated_tools_for(Some(&["bash", "eval", "read", "write", "task_send"])),
+        strings(&["bash", "read", "task_send"])
+    );
+
+    let unrestricted = curated_tools_for(None);
+    for name in ["read", "bash", "grep", "task_send"] {
+        assert!(unrestricted.iter().any(|tool| tool == name), "{name}");
+    }
+    for name in ["eval", "write", "edit", "x_search"] {
+        assert!(!unrestricted.iter().any(|tool| tool == name), "{name}");
+    }
+}
+
 #[test]
 fn given_a_started_child_when_the_session_is_constructed_then_a_persisted_session_manager_rooted_at_the_spec_session_dir_is_used()
  {
