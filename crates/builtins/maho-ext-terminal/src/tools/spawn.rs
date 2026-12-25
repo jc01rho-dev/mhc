@@ -538,8 +538,7 @@ mod tests {
     /// variable of it: that is what lets `TerminalManager`'s `bashEnvScrub` reach an inherited secret.
     #[test]
     fn the_command_options_hold_every_inherited_variable() -> std::io::Result<()> {
-        let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
-        let (options, _) = command_options_withholding("echo ready", None, shell, &[])?;
+        let options = command_options("echo ready", None, &ShellPolicy::default())?.options;
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy();
             assert!(options.env.iter().any(|(key, _)| *key == name), "{name}");
