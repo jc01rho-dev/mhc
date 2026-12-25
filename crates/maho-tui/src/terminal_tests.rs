@@ -2016,6 +2016,59 @@ fn windows_terminal_on_wsl_marks_direct_sessions() {
     assert_eq!(checks.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn windows_terminal_native_session_marks_direct_windows_sessions() {
+    let base: &[(&str, &str)] = &[("WT_SESSION", "0e7c4f3a-2b1d-4c5e-9f60-1a2b3c4d5e6f")];
+    assert!(is_windows_terminal_native_session(&env_from(base), "win32"));
+    assert!(!is_windows_terminal_native_session(
+        &env_from(base),
+        "linux"
+    ));
+    assert!(!is_windows_terminal_native_session(
+        &env_from(base),
+        "darwin"
+    ));
+    assert!(!is_windows_terminal_native_session(
+        &env_from(&[("WT_SESSION", " \t")]),
+        "win32"
+    ));
+    assert!(!is_windows_terminal_native_session(
+        &env_from(&[("WT_SESSION", "")]),
+        "win32"
+    ));
+    assert!(!is_windows_terminal_native_session(&env_from(&[]), "win32"));
+    for blocked in [
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "TMUX",
+        "STY",
+        "ZELLIJ",
+        "HERDR_PANE_ID",
+        "HERDR_ENV",
+        "HC_TERMINAL_ID",
+    ] {
+        let value = if blocked == "HERDR_ENV" { "1" } else { "x" };
+        let mut pairs: Vec<(&str, &str)> = base.to_vec();
+        pairs.push((blocked, value));
+        assert!(
+            !is_windows_terminal_native_session(&env_from(&pairs), "win32"),
+            "{blocked}"
+        );
+    }
+    // Blank SSH markers do not make the session remote.
+    let mut blank_ssh: Vec<(&str, &str)> = base.to_vec();
+    blank_ssh.push(("SSH_TTY", "  "));
+    assert!(is_windows_terminal_native_session(
+        &env_from(&blank_ssh),
+        "win32"
+    ));
+    // Native Windows is not WSL, so the WSL marker does not claim it here.
+    let mut wsl: Vec<(&str, &str)> = base.to_vec();
+    wsl.push(("WSL_INTEROP", "/run/WSL/1_interop"));
+    assert!(is_windows_terminal_native_session(&env_from(&wsl), "win32"));
+}
+
 #[cfg(unix)]
 #[test]
 fn fd_has_input_reports_readable_bytes_and_peer_hangup() {

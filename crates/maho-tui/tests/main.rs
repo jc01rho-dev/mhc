@@ -13,6 +13,8 @@ pub mod input_tests;
 pub mod issue_622_tests;
 #[path = "layout_tests.rs"]
 pub mod layout_tests;
+#[path = "main_screen_kitty_cache_tests.rs"]
+pub mod main_screen_kitty_cache_tests;
 #[path = "markdown_emphasis.rs"]
 pub mod markdown_emphasis;
 #[path = "markdown_golden.rs"]
@@ -40,6 +42,8 @@ pub mod tui_main_screen_mouse;
 pub mod tui_screen_golden;
 #[path = "width_golden.rs"]
 pub mod width_golden;
+#[path = "write_backpressure_tests.rs"]
+pub mod write_backpressure_tests;
 
 // Helpers several test modules share, declared once so each file compiles once.
 #[path = "common/mod.rs"]

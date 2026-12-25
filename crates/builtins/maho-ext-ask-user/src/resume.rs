@@ -130,10 +130,7 @@ fn settle_unrestorable(
                 expand_prompt_templates: false,
                 ahead: true,
                 // The origin marks the frame as an engine answer, unlike identical text a user typed (senpi#3888).
-                details: Some(serde_json::json!({
-                    "origin": "ask-user-answer",
-                    "requestId": lost.request_id.clone()
-                })),
+                details: Some(crate::format::ask_user_answer_details(&lost.request_id)),
             },
         )?;
     }

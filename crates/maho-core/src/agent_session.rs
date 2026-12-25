@@ -2660,6 +2660,19 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             })
         })
     }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session.upgrade().map_or_else(Vec::new, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(session_entry_from_value)
+                    .collect()
+            })
+        })
+    }
     fn get_branch_tail(
         &self,
         min_entries: usize,
@@ -4616,7 +4629,8 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
                     custom_type: "extension-user-message".to_owned(),
                     content,
                     display: true,
-                    details: None,
+                    // A held ask-user answer keeps its origin marker (senpi#3888 review).
+                    details: options.details,
                 },
                 maho_ext_api::SendMessageOptions {
                     trigger_turn: true,
@@ -5139,6 +5153,18 @@ impl maho_ext_api::SessionManager for SessionContextManager {
     fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
         self.session
             .with_session_manager(|manager| manager.current_branch())
+            .into_iter()
+            .map(session_entry_from_value)
+            .collect()
+    }
+    fn get_full_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| {
+                manager
+                    .leaf_id()
+                    .map(|leaf| manager.full_branch(leaf))
+                    .unwrap_or_default()
+            })
             .into_iter()
             .map(session_entry_from_value)
             .collect()
@@ -9577,6 +9603,9 @@ impl AgentSession {
             if !options.media.is_empty() {
                 input["media"] = serde_json::to_value(&options.media).map_err(|e| e.to_string())?;
             }
+            if let Some(details) = &options.details {
+                input["details"] = details.clone();
+            }
             if options.expand_prompt_templates.unwrap_or(true) {
                 input["prepare"] = json!(true);
             }
@@ -11338,6 +11367,9 @@ impl AgentSession {
             }
             if !prepared_media.is_empty() {
                 held["media"] = serde_json::to_value(prepared_media).map_err(|e| e.to_string())?;
+            }
+            if let Some(details) = &options.details {
+                held["details"] = details.clone();
             }
             self.hold_input(held)?;
             self.state()
@@ -15944,6 +15976,10 @@ impl AgentSession {
                 && !quota_exhausted
                 && !maho_ai::utils::retry::is_provider_timeout_error(&message)
                 && RATE_LIMIT_PATTERN.is_match(&error);
+            // senpi `is429Class`: a rate-limit-shaped failure marks the run limited (senpi#3709).
+            if rate_limited {
+                self.state().run_limit.failure = true;
+            }
             let tier_routed = rate_limited
                 && profile.fallback.rate_limited
                     == maho_ai::utils::retry_profile::types::FallbackRateLimited::Tiered;
@@ -25085,8 +25121,8 @@ impl AgentSession {
                 });
             }
         }
-        // core-c (main): take the run's fallback-exhausted report.
-        let _ = self
+        // senpi `_takeRunFallbackExhaustion()`: consumed once per settle, whether or not a handler reads it.
+        let fallback_exhausted = self
             .state()
             .run_limit
             .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
@@ -25141,8 +25177,10 @@ impl AgentSession {
         let handler_session = self.clone();
         let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
             if let Some(mut runner) = runner
-                && let Err(error) =
-                    Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
+                && let Err(error) = Box::pin(
+                    runner.emit(maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted }),
+                )
+                .await
             {
                 handler_session.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
@@ -27576,7 +27614,13 @@ impl AgentSession {
             AgentSessionEvent::RetryFallbackExhausted { .. }
                 | AgentSessionEvent::RetryFallbackUnavailable { .. }
         ) {
-            self.state().run_fallback_exhausted = true;
+            let mut state = self.state();
+            state.run_fallback_exhausted = true;
+            state.run_limit.fallback_exhausted = true;
+            // senpi#8758: a usage limit no chain governs is exhausted on a limit by definition.
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                state.run_limit.failure = true;
+            }
         }
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.
         let listeners = Arc::clone(&lock(&self.event_listeners));

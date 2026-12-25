@@ -362,6 +362,10 @@ impl Backend for MacosBackend {
         }
     }
 
+    fn resume_canary(&mut self) {
+        MacosBackend::resume_canary(self);
+    }
+
     fn user_input_feed(
         &mut self,
     ) -> Option<std::sync::Arc<dyn senpi_desktop_core::user_input::UserInputFeed>> {
