@@ -92,10 +92,17 @@ pub struct UsagePollerDeps {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
+/// The times of the cached reading and of the expired-token look an account last handed the store.
+#[derive(Default)]
+struct Adopted {
+    updated_at: Option<i64>,
+    token_expired_at: Option<i64>,
+}
+
 pub struct UsagePoller {
     deps: UsagePollerDeps,
-    /// The cached reading each account last handed the store, so an unchanged reading is not re-announced.
-    adopted: Mutex<HashMap<String, i64>>,
+    /// What each account last handed the store, so an unchanged reading or token expiry is not re-announced.
+    adopted: Mutex<HashMap<String, Adopted>>,
     /// One pass at a time; `fill` waits for the pass in flight before looking itself.
     pass: tokio::sync::Mutex<()>,
 }
@@ -187,10 +194,11 @@ impl UsagePoller {
             let Some(reading) = cache.accounts.get(key) else {
                 continue;
             };
+            let last = adopted.entry(key.clone()).or_default();
             // A placeholder says only that the next look is scheduled: handing it to the store would blank the windows
             // a turn's rate-limit event recorded before the first poll (senpi#5627).
-            if !reading.pending && adopted.get(key) != Some(&reading.updated_at) {
-                adopted.insert(key.clone(), reading.updated_at);
+            if !reading.pending && last.updated_at != Some(reading.updated_at) {
+                last.updated_at = Some(reading.updated_at);
                 let report = match &reading.error {
                     Some(error) => PollReport::Error {
                         error: error.clone(),
@@ -205,15 +213,18 @@ impl UsagePoller {
                 };
                 (self.deps.report)(account.provider.as_str(), &account.account, report);
             }
-            if let Some(token_expired_at) = reading.token_expired_at {
-                (self.deps.report)(
-                    account.provider.as_str(),
-                    &account.account,
-                    PollReport::Error {
-                        error: super::limit_store::TOKEN_EXPIRED.to_owned(),
-                        reported_at_ms: token_expired_at,
-                    },
-                );
+            if last.token_expired_at != reading.token_expired_at {
+                last.token_expired_at = reading.token_expired_at;
+                if let Some(token_expired_at) = reading.token_expired_at {
+                    (self.deps.report)(
+                        account.provider.as_str(),
+                        &account.account,
+                        PollReport::Error {
+                            error: super::limit_store::TOKEN_EXPIRED.to_owned(),
+                            reported_at_ms: token_expired_at,
+                        },
+                    );
+                }
             }
         }
     }
@@ -382,9 +393,28 @@ pub struct UsagePollingOptions {
 pub struct UsagePollingHandle {
     stop: tokio::sync::watch::Sender<bool>,
     poller: Arc<UsagePoller>,
+    report: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl UsagePollingHandle {
+    /// Only the caller's wait ends at `FILL_WAIT`: the look runs in its own task, so a slower one still lands in the
+    /// cache and releases its claim.
+    async fn fill(&self, provider: UsageProvider) -> bool {
+        let poller = Arc::clone(&self.poller);
+        let signal = self.stop.subscribe();
+        let look = tokio::spawn(async move { poller.fill(provider, signal).await });
+        match tokio::time::timeout(FILL_WAIT, look).await {
+            Ok(Ok(done)) => done,
+            Ok(Err(error)) => {
+                (self.report)(format!(
+                    "maho subscription limits: usage refresh failed: {error}"
+                ));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn stop(&self) {
         let _ = self.stop.send(true);
         if let Some(slot) = RUNNING.get() {
@@ -415,7 +445,7 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
         now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
     }));
     let (stop, signal) = tokio::sync::watch::channel(false);
-    let report = options.report;
+    let report = Arc::clone(&options.report);
     let mut stopped = signal.clone();
     let polled = Arc::clone(&poller);
     tokio::spawn(async move {
@@ -440,6 +470,7 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
     let handle = UsagePollingHandle {
         stop,
         poller: Arc::clone(&poller),
+        report: options.report,
     };
     *running = Some(handle.clone());
     handle
@@ -453,13 +484,10 @@ pub async fn fill_subscription_usage(provider: UsageProvider) -> bool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     });
-    let Some(handle) = handle else {
-        return true;
-    };
-    let signal = handle.stop.subscribe();
-    tokio::time::timeout(FILL_WAIT, handle.poller.fill(provider, signal))
-        .await
-        .unwrap_or(false)
+    match handle {
+        Some(handle) => handle.fill(provider).await,
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -957,6 +985,92 @@ mod tests {
         assert!(fill.await.expect("fill"));
         first.await.expect("first pass");
         assert_eq!(state.lock().expect("lock").requests, 1);
+    }
+
+    /// The wait is the caller's alone: a look slower than `FILL_WAIT` still lands and releases its claim, so the next
+    /// one is not turned away by it.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_past_the_callers_wait_still_lands_and_releases_its_claim() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache_path = directory.path().join("subscription-usage.json");
+        let state = fill_state(AccessOutcome::Access("dummy-access".into()));
+        let (answer, gate) = tokio::sync::oneshot::channel();
+        state.lock().expect("lock").answer = Some(gate);
+        let (landed, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let handle = UsagePollingHandle {
+            stop: tokio::sync::watch::channel(false).0,
+            poller: Arc::new(UsagePoller::new(UsagePollerDeps {
+                report: Arc::new(move |_, _, report| {
+                    landed.send(report).expect("the test is listening");
+                }),
+                ..fill_poller(directory.path(), Arc::clone(&state), Arc::default()).deps
+            })),
+            report: Arc::new(|failure| panic!("{failure}")),
+        };
+        assert!(!handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert!(
+            read_usage_cache(&cache_path)
+                .fetching
+                .contains_key("anthropic-subscription/my")
+        );
+
+        answer
+            .send(())
+            .expect("the look is still waiting for its answer");
+        let report = tokio::time::timeout(Duration::from_secs(5), reported.recv())
+            .await
+            .expect("bounded wait")
+            .expect("report");
+        assert!(matches!(report, PollReport::Windows { .. }));
+        let cache = read_usage_cache(&cache_path);
+        assert!(cache.fetching.is_empty());
+        assert_eq!(
+            cache.accounts["anthropic-subscription/my"].windows[0].used_percent,
+            41.0
+        );
+        assert!(handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert_eq!(state.lock().expect("lock").requests, 1);
+    }
+
+    #[tokio::test]
+    async fn a_look_that_fails_as_a_whole_is_reported_and_ends_the_wait() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let failures: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&failures);
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let handle = UsagePollingHandle {
+            stop: tokio::sync::watch::channel(false).0,
+            poller: Arc::new(UsagePoller::new(UsagePollerDeps {
+                list_accounts: Arc::new(|| panic!("no account listing")),
+                ..fill_poller(directory.path(), state, Arc::default()).deps
+            })),
+            report: Arc::new(move |failure| sink.lock().expect("lock").push(failure)),
+        };
+        assert!(handle.fill(UsageProvider::AnthropicSubscription).await);
+        assert_eq!(failures.lock().expect("lock").len(), 1);
+    }
+
+    /// An expired token is announced once for each look that found it, not on every pass that reads it back.
+    #[tokio::test]
+    async fn an_expired_token_is_reported_once_for_each_look_that_found_it() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = fill_state(AccessOutcome::TokenExpired);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let poller = fill_poller(directory.path(), Arc::clone(&state), Arc::clone(&reports));
+        let first = state.lock().expect("lock").now;
+        let second = first + poll_interval_ms(UsageProvider::AnthropicSubscription);
+        for now in [first, first + 30_000, second, second + 30_000] {
+            state.lock().expect("lock").now = now;
+            poller.poll_once(fill_signal()).await;
+        }
+        assert_eq!(state.lock().expect("lock").looks, 2);
+        assert_eq!(
+            *reports.lock().expect("lock"),
+            [first, second].map(|reported_at_ms| PollReport::Error {
+                error: crate::subscription_limits::limit_store::TOKEN_EXPIRED.to_owned(),
+                reported_at_ms,
+            })
+        );
     }
 
     #[tokio::test]
