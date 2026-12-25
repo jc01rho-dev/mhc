@@ -11,8 +11,8 @@ use super::creator_handoff::{
 };
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
-    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, helper_access,
-    helperless_read_outcome, owner_marker_probe,
+    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing,
+    dedicated_store_unreadable_error, helper_access, helperless_read_outcome, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};
@@ -178,7 +178,7 @@ pub struct HelperBinding {
     no_dialog: bool,
     row9b: Row9bChoice,
     owner_marker: Option<super::darwin_backend::MarkerProbe>,
-    dedicated_active: Arc<dyn Fn() -> bool + Send + Sync>,
+    store_state: Arc<dyn Fn() -> DedicatedStoreState + Send + Sync>,
     access: Arc<dyn Fn() -> HelperAccess + Send + Sync>,
     /// The resolver's verdict cached at first use, shared by `backend()` and `guard_helperless()`
     /// so both read the same answer without re-running locate/codesign.
@@ -213,7 +213,12 @@ impl HelperBinding {
         if !self.eligible {
             return Ok(None);
         }
-        let dedicated = (self.dedicated_active)();
+        let state = (self.store_state)();
+        if state == DedicatedStoreState::Unreadable {
+            let home = self.home.clone().unwrap_or_else(account_home);
+            return Err(dedicated_store_unreadable_error(&home));
+        }
+        let dedicated = state == DedicatedStoreState::Active;
         let known = self
             .backends
             .lock()
@@ -430,12 +435,12 @@ pub fn bind_keychain_helper(input: BindInput) -> HelperBinding {
     };
     let options = input.options.clone();
     // A store given helper options (a test) never reads the real marker unless it hands one in.
-    let dedicated_active: Arc<dyn Fn() -> bool + Send + Sync> = match &options {
+    let store_state: Arc<dyn Fn() -> DedicatedStoreState + Send + Sync> = match &options {
         Some(given) => match &given.dedicated_store {
-            Some(marker) => marker.clone(),
-            None => Arc::new(|| false),
+            Some(state) => state.clone(),
+            None => Arc::new(|| DedicatedStoreState::Absent),
         },
-        None => Arc::new(|| dedicated_store_state(&account_home()) == DedicatedStoreState::Active),
+        None => Arc::new(|| dedicated_store_state(&account_home())),
     };
     let no_dialog = match &options {
         Some(given) => given.no_dialog || std::env::var(HANDOFF_ENV).as_deref() == Ok("1"),
@@ -471,7 +476,7 @@ pub fn bind_keychain_helper(input: BindInput) -> HelperBinding {
         owner_marker: options
             .as_ref()
             .and_then(|given| given.owner_marker.clone()),
-        dedicated_active,
+        store_state,
         access,
         access_verdict: Mutex::new(None),
         home: options.as_ref().and_then(|given| given.home.clone()),

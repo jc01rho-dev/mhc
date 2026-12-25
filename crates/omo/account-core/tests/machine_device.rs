@@ -1,5 +1,5 @@
 use account_core::machine_device::{
-    MachineAlreadySignedIn, MachineCredentialUnreadable, MachineDeviceOptions,
+    HELD_RECOVERY, MachineAlreadySignedIn, MachineCredentialUnreadable, MachineDeviceOptions,
     MachineHeldByDeviceService, MachineRefusal, refuse_second_machine_device,
 };
 use account_core::protocol::{Credentials, DeviceRef, Grant, SignInError, Token};
@@ -220,13 +220,9 @@ fn a_stored_device_name_is_stripped_of_terminal_controls_in_the_refusal() {
 
 #[test]
 fn a_device_the_device_service_already_holds_refuses_a_new_device_even_with_an_empty_store() {
-    let refusal = already(refuse(&nothing_stored(), Some(&service(desktop()))));
+    let refusal = held_by_device_service(refuse(&nothing_stored(), Some(&service(desktop()))));
     assert!(refusal.message.contains("OmO Desktop on Studio"));
-    assert!(
-        refusal
-            .message
-            .starts_with("This computer's OmO device service already holds its device,")
-    );
+    assert!(refusal.message.ends_with(HELD_RECOVERY));
 }
 
 #[test]
@@ -333,12 +329,9 @@ fn an_unreadable_stored_sign_in_refuses_with_one_recovery_chosen_by_what_the_dev
         unreadable_refusal(refuse(&session, None)).message,
         absent_message
     );
-    assert_eq!(
-        unreadable_refusal(refuse(&session, Some(&service(desktop())))).message,
-        format!(
-            "{absent_message} This computer's OmO device service holds that device, OmO Desktop on Studio, so these steps also sign out the device service, and the OmO desktop app if it is installed, on this computer."
-        )
-    );
+    let held = held_by_device_service(refuse(&session, Some(&service(desktop()))));
+    assert!(held.message.contains("OmO Desktop on Studio"));
+    assert!(held.message.ends_with(HELD_RECOVERY));
     let unknown = already(refuse(&session, Some(&service(timed_out()))));
     assert!(
         unknown
@@ -396,7 +389,8 @@ fn a_stored_sign_in_the_service_ended_no_longer_counts_so_the_machine_may_enroll
 
 #[test]
 fn an_ended_sign_in_still_meets_a_device_the_device_service_holds() {
-    let refusal = already(refuse(&ended("device_revoked"), Some(&service(desktop()))));
+    let refusal =
+        held_by_device_service(refuse(&ended("device_revoked"), Some(&service(desktop()))));
     assert!(refusal.message.contains("OmO Desktop on Studio"));
 }
 

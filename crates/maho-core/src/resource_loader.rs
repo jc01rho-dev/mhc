@@ -814,6 +814,18 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_byte_prompt_file_reads_as_an_empty_override() {
+        // senpi#9381: an empty --system-prompt file stays an explicit override (Some("")), not None.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("empty.md");
+        write(&path, "");
+        assert_eq!(
+            resolve_prompt_input(Some(&path.to_string_lossy()), "system prompt").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
     fn a_literal_prompt_input_passes_through_and_an_empty_one_is_none() {
         assert_eq!(
             resolve_prompt_input(Some("be brief"), "system prompt").as_deref(),
