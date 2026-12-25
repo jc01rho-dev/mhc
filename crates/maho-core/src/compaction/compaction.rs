@@ -59,11 +59,10 @@ fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
-/// senpi `providerVisiblePayload` (senpi#9012): only the fields a provider request carries, so local UI
-/// `details` metadata (toolResult, custom, compaction summary) never pays the CJK surcharge.
-pub fn provider_visible_payload(message: &Value) -> Value {
-    let role = message_role(message);
-    let fields: &[&str] = match role {
+/// The fields of `message` a provider request carries (senpi#9012), `None` when it carries the whole
+/// message, so a caller can walk them in place without copying image payloads.
+pub fn provider_visible_fields(message: &Value) -> Option<&'static [&'static str]> {
+    let fields: &'static [&'static str] = match message_role(message) {
         Some("system") => &["content", "sections", "toolsAdded"],
         Some("user") | Some("assistant") => &["content"],
         Some("toolResult") => &["toolName", "content"],
@@ -71,10 +70,19 @@ pub fn provider_visible_payload(message: &Value) -> Value {
         Some("bashExecution") => &["command", "output"],
         Some("branchSummary") | Some("compactionSummary") => &["summary"],
         Some("configurationUpdate") => &[],
-        _ => return message.clone(),
+        _ => return None,
+    };
+    Some(fields)
+}
+
+/// senpi `providerVisiblePayload` (senpi#9012): only the fields a provider request carries, so local UI
+/// `details` metadata (toolResult, custom, compaction summary) never pays the CJK surcharge.
+pub fn provider_visible_payload(message: &Value) -> Value {
+    let Some(fields) = provider_visible_fields(message) else {
+        return message.clone();
     };
     let mut projected = serde_json::Map::new();
-    if let Some(role) = role {
+    if let Some(role) = message_role(message) {
         projected.insert("role".to_string(), Value::String(role.to_string()));
     }
     for field in fields {
@@ -2825,110 +2833,128 @@ mod tests {
     #[tokio::test]
     async fn a_refused_source_context_retries_as_text_without_images() {
         let model = summary_model();
-        let captured: Captured = Mutex::new(Vec::new());
-        let count = std::sync::atomic::AtomicUsize::new(0);
-        let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
-            captured
-                .lock()
-                .expect("captured")
-                .push((context.clone(), options));
-            let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-            let mut message = assistant_response(
-                if first { "error" } else { "stop" },
-                if first {
-                    Some("maximum context length exceeded")
-                } else {
-                    None
-                },
-            );
-            message.content = vec![ContentBlock::Text(TextContent {
-                text: "digest".into(),
-                ..Default::default()
-            })];
-            let stream = AssistantMessageEventStream::assistant();
-            if first {
-                stream.push(maho_ai::types::AssistantMessageEvent::Error {
-                    reason: maho_ai::types::ErrorReason::Error,
-                    error: message,
-                });
-            } else {
-                stream.push(maho_ai::types::AssistantMessageEvent::Done {
-                    reason: maho_ai::types::DoneReason::Stop,
-                    message,
-                });
-            }
-            stream.end(None);
-            stream
-        };
-        let request = SummarizationRequest {
-            model: &model,
-            api_key: None,
-            headers: None,
-            env: None,
-            signal: None,
-            extra_body: None,
-            thinking_level: None,
-            stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
-            transform_context: None,
-            retry: None,
-            callbacks: None,
-            session_id: None,
-            summarization_max_duration_ms: None,
-        };
-        let source_context = Context {
-            active_tool_names: None,
-            system_prompt: Some("system".into()),
-            messages: vec![Message::User(UserMessage {
-                content: UserContent::Blocks(vec![ContentBlock::Image(
-                    maho_ai::types::ImageContent {
-                        data: "AAAA".into(),
-                        mime_type: "image/png".into(),
+        for prefix in [false, true] {
+            let captured: Captured = Mutex::new(Vec::new());
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
+                captured
+                    .lock()
+                    .expect("captured")
+                    .push((context.clone(), options));
+                let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let mut message = assistant_response(
+                    if first { "error" } else { "stop" },
+                    if first {
+                        Some("maximum context length exceeded")
+                    } else {
+                        None
                     },
-                )]),
-                timestamp: 0,
-                client_message_id: None,
-                client_turn_id: None,
-                details: None,
-            })],
-            tools: None,
-        };
-        let result = generate_summary_with_usage(
-            &[user("new work")],
-            1000,
-            None,
-            None,
-            Some(&source_context),
-            None,
-            &request,
-        )
-        .await;
-        assert!(result.is_ok(), "{result:?}");
-        let calls = captured.lock().expect("captured");
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].0.system_prompt.as_deref(), Some("system"));
-        let has_image = |context: &Context| {
-            context.messages.iter().any(|message| {
-                matches!(
-                    message,
-                    Message::User(UserMessage {
-                        content: UserContent::Blocks(blocks),
-                        ..
-                    }) if blocks
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::Image(_)))
+                );
+                message.content = vec![ContentBlock::Text(TextContent {
+                    text: "digest".into(),
+                    ..Default::default()
+                })];
+                let stream = AssistantMessageEventStream::assistant();
+                if first {
+                    stream.push(maho_ai::types::AssistantMessageEvent::Error {
+                        reason: maho_ai::types::ErrorReason::Error,
+                        error: message,
+                    });
+                } else {
+                    stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                        reason: maho_ai::types::DoneReason::Stop,
+                        message,
+                    });
+                }
+                stream.end(None);
+                stream
+            };
+            let request = SummarizationRequest {
+                model: &model,
+                api_key: None,
+                headers: None,
+                env: None,
+                signal: None,
+                extra_body: None,
+                thinking_level: None,
+                stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
+                transform_context: None,
+                retry: None,
+                callbacks: None,
+                session_id: None,
+                summarization_max_duration_ms: None,
+            };
+            let source_context = Context {
+                active_tool_names: None,
+                system_prompt: Some("system".into()),
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Blocks(vec![ContentBlock::Image(
+                        maho_ai::types::ImageContent {
+                            data: "AAAA".into(),
+                            mime_type: "image/png".into(),
+                        },
+                    )]),
+                    timestamp: 0,
+                    client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
+                })],
+                tools: None,
+            };
+            let result = if prefix {
+                generate_turn_prefix_summary(
+                    &[user("new work")],
+                    1000,
+                    Some(&source_context),
+                    None,
+                    &request,
                 )
-            })
-        };
-        assert!(has_image(&calls[0].0));
-        // The native context was refused; the retried text request carries no image and no native
-        // context (senpi#9482).
-        assert_eq!(
-            calls[1].0.system_prompt.as_deref(),
-            Some(super::super::utils::SUMMARIZATION_SYSTEM_PROMPT)
-        );
-        assert!(!has_image(&calls[1].0));
-        assert_eq!(calls[1].0.messages.len(), 1);
-        assert!(last_prompt(&calls[1].0).starts_with("<conversation>"));
+                .await
+            } else {
+                generate_summary_with_usage(
+                    &[user("new work")],
+                    1000,
+                    None,
+                    None,
+                    Some(&source_context),
+                    None,
+                    &request,
+                )
+                .await
+            };
+            assert!(result.is_ok(), "{result:?}");
+            let calls = captured.lock().expect("captured");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0.system_prompt.as_deref(), Some("system"));
+            let has_image = |context: &Context| {
+                context.messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        Message::User(UserMessage {
+                            content: UserContent::Blocks(blocks),
+                            ..
+                        }) if blocks
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::Image(_)))
+                    )
+                })
+            };
+            assert!(has_image(&calls[0].0));
+            // The native context was refused; the retried text request carries no image and no native
+            // context (senpi#9482).
+            assert_eq!(
+                calls[1].0.system_prompt.as_deref(),
+                Some(super::super::utils::SUMMARIZATION_SYSTEM_PROMPT)
+            );
+            assert!(!has_image(&calls[1].0));
+            assert_eq!(calls[1].0.messages.len(), 1);
+            let text_prompt = if prefix {
+                "# Conversation\n"
+            } else {
+                "<conversation>"
+            };
+            assert!(last_prompt(&calls[1].0).starts_with(text_prompt));
+        }
     }
 
     #[tokio::test]

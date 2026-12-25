@@ -557,7 +557,7 @@ async fn run_extension_compaction_with_body(
         if maho_ai::utils::overflow::is_context_overflow(&response, Some(snapshot.context_window)) {
             // Pictures are most of the bytes: they go first, and the text stays whole
             // (senpi#9482).
-            if sent.load(std::sync::atomic::Ordering::SeqCst) {
+            if !without_images && sent.load(std::sync::atomic::Ordering::SeqCst) {
                 without_images = true;
                 continue;
             }

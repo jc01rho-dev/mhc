@@ -553,7 +553,8 @@ fn select_elided_images<M, B>(
     // Measured over every image, so the byte cutoff does not move when the historical limit drops
     // one.
     let total: usize = images.iter().map(|image| image.bytes).sum();
-    if total > budget_bytes {
+    // A zero budget (`without_images`) leaves no image at all, one with an empty payload included.
+    if total > budget_bytes || budget_bytes == 0 {
         let protected_from = images.len().saturating_sub(always_keep_newest);
         let step = (budget_bytes / 2).max(1);
         let threshold = (total - budget_bytes).div_ceil(step) * step;
@@ -1475,6 +1476,8 @@ mod tests {
 
         let without_images = compaction_image_options(false, Some(2), true);
         assert_eq!(without_images.elide.budget_bytes, Some(0));
+        let empty = convert_to_llm_for_transport(vec![image_message(0, 1)], &without_images);
+        assert_eq!(empty[0]["content"][0]["type"], "text");
         let converted = convert_to_llm_for_transport(messages, &without_images);
         assert_eq!(converted[0]["content"][0]["type"], "text");
         assert!(

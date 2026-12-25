@@ -68,23 +68,33 @@ fn snapshot_value_cjk(value: &Value, content_block: bool, out: &mut usize) {
     }
 }
 
+fn charge_field_cjk(key: &str, value: &Value, out: &mut usize) {
+    *out += cjk_extra_chars(key);
+    if key == "content"
+        && let Value::Array(blocks) = value
+    {
+        for block in blocks {
+            snapshot_value_cjk(block, true, out);
+        }
+    } else {
+        snapshot_value_cjk(value, false, out);
+    }
+}
+
 fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
-    // senpi#9012: only the provider-visible fields are charged, not local UI details metadata.
-    let payload = maho_core::compaction::compaction::provider_visible_payload(message);
     let mut extra = 0usize;
-    if let Value::Object(map) = &payload {
-        for (key, value) in map {
-            extra += cjk_extra_chars(key);
-            if key == "content"
-                && let Value::Array(blocks) = value
-            {
-                for block in blocks {
-                    snapshot_value_cjk(block, true, &mut extra);
-                }
-            } else {
-                snapshot_value_cjk(value, false, &mut extra);
+    // senpi#9012: only the provider-visible fields are charged, not local UI details metadata. Walked in
+    // place: a projected copy of the message would duplicate every image payload.
+    if let Some(fields) = maho_core::compaction::compaction::provider_visible_fields(message) {
+        for &field in fields {
+            if let Some(value) = message.get(field) {
+                charge_field_cjk(field, value, &mut extra);
             }
+        }
+    } else if let Value::Object(map) = message {
+        for (key, value) in map {
+            charge_field_cjk(key, value, &mut extra);
         }
     }
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
