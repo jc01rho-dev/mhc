@@ -1,6 +1,6 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup)."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup, directory links)."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -9,8 +9,17 @@ license = "MIT"
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
 
+[target.'cfg(windows)'.dependencies]
+# dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": dir_link.rs calls DeviceIoControl to make
+# a Windows junction.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
