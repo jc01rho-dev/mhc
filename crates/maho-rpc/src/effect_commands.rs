@@ -563,8 +563,9 @@ fn defer_tracked_model(
     });
     let resume_ledger = Arc::downgrade(ledger);
     let resume_session = Arc::clone(session);
+    let resume_runtime = runtime.clone();
     let on_idle: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |waiting_id| {
-        let Some(handle) = runtime
+        let Some(handle) = resume_runtime
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
@@ -618,7 +619,34 @@ fn defer_tracked_model(
             });
         }
     } else if !session.is_streaming() {
-        on_idle(waiting_id);
+        // Compaction is read once: it can end between two reads, and then neither branch would run.
+        if session.is_compacting() {
+            // Compaction settling without an active streaming turn does not emit `AgentIdle` (senpi#3931):
+            // wait for the session's work to settle, then apply the held switch.
+            if let Some(handle) = runtime
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                let wait_session = Arc::clone(session);
+                let wait_on_idle = Arc::clone(&on_idle);
+                handle.spawn(async move {
+                    wait_session.wait_for_session_work().await;
+                    wait_on_idle(waiting_id);
+                });
+            } else if ledger.take_waiting_model_if(waiting_id) {
+                // Unlike the idle path, no later `AgentIdle` would retry this switch: fail it now.
+                on_cancel(EffectOutcome {
+                    kind: EffectOutcomeKind::Error,
+                    reason: Some("no_runtime".into()),
+                    detail: Some("no async runtime could wait for compaction to settle".into()),
+                    action: Some("send set_model again with a new effectId".into()),
+                    abort_source: None,
+                    aborted_by: None,
+                });
+            }
+        } else {
+            on_idle(waiting_id);
+        }
     }
     answer
 }
@@ -660,7 +688,7 @@ fn deliver_tracked_model_locked(
                 ),
             };
         }
-        if session.is_streaming() {
+        if session.is_streaming() || session.is_compacting() {
             return defer_tracked_model(&ledger, &session, req);
         }
         if !session.has_availability_snapshot() {
@@ -722,7 +750,7 @@ fn deliver_tracked_model_locked(
                     failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
                 );
             }
-            if session.is_streaming() {
+            if session.is_streaming() || session.is_compacting() {
                 return defer_tracked_model(&ledger, &session, req);
             }
         }
@@ -772,7 +800,7 @@ fn deliver_tracked_model_locked(
                 ),
             };
         }
-        if session.is_streaming() {
+        if session.is_streaming() || session.is_compacting() {
             return defer_tracked_model(&ledger, &session, req);
         }
         let Some(model) = model else {
@@ -1607,6 +1635,157 @@ mod tests {
             Some("interrupted")
         );
         forget("ec-tracked-idle");
+    }
+
+    #[tokio::test]
+    async fn tracked_set_model_defers_while_compacting_and_applies_after_compaction_settles() {
+        let (fake, ctx) = context("ec-tracked-compaction");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        fake.compacting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let deferred = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-compacting","settingsRevision":"rev-1","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(deferred["data"]["effect"]["disposition"], "turn_active");
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a switch must not apply while compaction holds the session"
+        );
+        // Compaction settling emits no AgentIdle (senpi#3931): the wait on session work applies it.
+        fake.compacting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fake.compaction_settled.notify_one();
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-compacting", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held switch settled after compaction");
+        assert_eq!(settled.disposition.as_deref(), Some("applied"));
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        forget("ec-tracked-compaction");
+    }
+
+    /// Compaction without a turn emits no `AgentIdle`, so a compaction that ends while the switch is being held
+    /// must still apply it.
+    #[tokio::test]
+    async fn defer_tracked_model_applies_when_compaction_ends_while_the_switch_is_held() {
+        let (fake, ctx) = context("ec-tracked-compaction-race");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let command = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-compaction-race","settingsRevision":"rev-1","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-compaction-race",
+                &command,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-1".into(),
+                }),
+            )
+            .await
+            .expect("begin e-compaction-race");
+        fake.compaction_ends_after_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = defer_tracked_model(
+            &ledger,
+            &ctx.session,
+            TrackedModelRequest {
+                id: Value::Null,
+                effect_id: "e-compaction-race".into(),
+                provider: "anthropic".into(),
+                model_id: "claude".into(),
+                expected_durable: durable,
+                session_id: None,
+            },
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-compaction-race", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held switch applied although compaction ended mid-check");
+        assert_eq!(settled.disposition.as_deref(), Some("applied"));
+        forget("ec-tracked-compaction-race");
+    }
+
+    /// No `AgentIdle` follows a compaction without a turn, so a switch nothing can wait for must not stay held.
+    #[tokio::test]
+    async fn defer_tracked_model_fails_a_compaction_hold_that_no_runtime_can_wait_for() {
+        let (fake, ctx) = context("ec-tracked-compaction-no-runtime");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let command = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-no-runtime","settingsRevision":"rev-1","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-no-runtime",
+                &command,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-1".into(),
+                }),
+            )
+            .await
+            .expect("begin e-no-runtime");
+        fake.compacting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let thread_ledger = Arc::clone(&ledger);
+        let thread_session = Arc::clone(&ctx.session);
+        std::thread::spawn(move || {
+            let _ = defer_tracked_model(
+                &thread_ledger,
+                &thread_session,
+                TrackedModelRequest {
+                    id: Value::Null,
+                    effect_id: "e-no-runtime".into(),
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    expected_durable: durable,
+                    session_id: None,
+                },
+            );
+        })
+        .join()
+        .expect("non-tokio defer thread");
+        let failed = ledger.status("e-no-runtime", None).expect("status");
+        assert_eq!(failed.state, EffectState::Failed);
+        assert_eq!(
+            failed.outcome.as_ref().and_then(|o| o.reason.as_deref()),
+            Some("no_runtime")
+        );
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        forget("ec-tracked-compaction-no-runtime");
     }
 
     #[tokio::test]
