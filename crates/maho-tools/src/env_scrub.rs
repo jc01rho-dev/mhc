@@ -10,7 +10,7 @@ pub use maho_process_env::host_identity_env::{
     HOST_STARTUP_EVENTS_ENV, HOST_WATCH_ENV_NAMES, HOST_WATCH_FD_ENV, HOST_WATCH_LIFETIME_FIFO_ENV,
     HOST_WATCH_PPID_ENV, HOST_WATCH_PSTART_ENV, HOST_WATCH_PSTART_TICKS_ENV, INTERNAL_KEY_FD_ENV,
     ORIGIN_HOST_INSTANCE_ENV, RPC_CLIENT_CAPABILITIES_ENV, SOCKET_SECRET_FILE_ENV,
-    child_environment_of, is_host_handoff_env_name, present_host_handoff_env_names,
+    child_environment_of, is_host_handoff_env_name,
 };
 
 #[cfg(test)]

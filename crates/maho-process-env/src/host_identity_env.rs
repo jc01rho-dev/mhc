@@ -92,21 +92,6 @@ pub fn is_host_handoff_env_name(name: &str, windows: bool) -> bool {
     })
 }
 
-/// The host hand-off names in `present_names`, each once.
-///
-/// A native PTY starts its child from the real process environment and lays its override map on top,
-/// so a name that is only missing from the map comes back: a PTY launch unsets these explicitly.
-pub fn present_host_handoff_env_names<I>(present_names: I, windows: bool) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let names: std::collections::BTreeSet<String> = present_names
-        .into_iter()
-        .filter(|name| is_host_handoff_env_name(name, windows))
-        .collect();
-    names.into_iter().collect()
-}
-
 /// senpi `childEnvironmentOf`: the environment a session command may inherit.
 ///
 /// Removes every host hand-off name, and - when the host published a non-blank instance id - sets
@@ -282,18 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn present_handoff_names_are_listed_once_and_unrelated_names_are_not() {
-        let present = [
-            "SENPI_RPC_INTERNAL_KEY_DYNAMIC",
-            "MAHO_RPC_HOST_GENERATION",
-            "MAHO_RPC_HOST_GENERATION",
-            "UNRELATED",
-        ]
-        .map(str::to_owned);
-        assert_eq!(
-            present_host_handoff_env_names(present, false),
-            ["MAHO_RPC_HOST_GENERATION", "SENPI_RPC_INTERNAL_KEY_DYNAMIC"]
-        );
+    fn the_internal_key_namespace_and_the_brand_alias_are_handoff_names() {
+        for name in ["SENPI_RPC_INTERNAL_KEY_DYNAMIC", "MAHO_RPC_HOST_GENERATION"] {
+            assert!(is_host_handoff_env_name(name, false), "{name}");
+        }
+        assert!(!is_host_handoff_env_name("UNRELATED", false));
     }
 
     #[test]

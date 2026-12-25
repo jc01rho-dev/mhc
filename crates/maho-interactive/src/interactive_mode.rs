@@ -12728,7 +12728,16 @@ impl InteractiveMode {
         message: &maho_ai::types::AssistantMessage,
     ) -> maho_ai::types::AssistantMessage {
         let mut rendered = message.clone();
-        if message.stop_reason != maho_ai::types::StopReason::Aborted {
+        // The session's own stop is not a failure: its own text stands (senpi#4172).
+        if message.stop_reason != maho_ai::types::StopReason::Aborted
+            || matches!(
+                message.abort_source,
+                Some(
+                    maho_ai::types::AbortSource::Compaction
+                        | maho_ai::types::AbortSource::StreamRule
+                )
+            )
+        {
             return rendered;
         }
         let retry_attempt = self.remote_state_snapshot().map_or_else(
@@ -15819,9 +15828,12 @@ impl InteractiveMode {
                     {
                         // A card that never ran says so instead of repeating the raw provider error
                         // (senpi#5064): an error stop shows its classified notice once elsewhere.
-                        let unrun = crate::aborted_error_label::unrun_tool_call_text(
-                            &serde_json::to_value(assistant).unwrap_or(serde_json::Value::Null),
-                        );
+                        // The session's own stop leaves its tool calls unrun, not failed (senpi#4172).
+                        let rendered =
+                            serde_json::to_value(assistant).unwrap_or(serde_json::Value::Null);
+                        let unrun = crate::aborted_error_label::unrun_tool_call_text(&rendered);
+                        let own_stop =
+                            crate::aborted_error_label::unrun_after_own_stop(&rendered).is_some();
                         for component in self.pending_tools.values() {
                             component.borrow_mut().update_result(
                                 ToolExecutionResult {
@@ -15829,7 +15841,7 @@ impl InteractiveMode {
                                         unrun.clone(),
                                     )],
                                     details: None,
-                                    is_error: true,
+                                    is_error: !own_stop,
                                 },
                                 false,
                             );

@@ -116,6 +116,29 @@ fn render_turn(message: &Value) -> Vec<(DescriptorKind, String)> {
 }
 
 #[test]
+fn the_sessions_own_stop_renders_as_a_notice_and_any_other_abort_as_an_error() {
+    let kinds = |source: Option<&str>| {
+        let mut turn = serde_json::json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": "aborted",
+            "errorMessage": "Output interrupted by the collapse-repetition stream rule",
+        });
+        if let Some(source) = source {
+            turn["abortSource"] = source.into();
+        }
+        render_turn(&turn)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .filter(|kind| matches!(kind, DescriptorKind::NoticeText | DescriptorKind::ErrorText))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(Some("compaction")), [DescriptorKind::NoticeText]);
+    assert_eq!(kinds(Some("stream_rule")), [DescriptorKind::NoticeText]);
+    assert_eq!(kinds(None), [DescriptorKind::ErrorText]);
+}
+
+#[test]
 fn a_refused_account_pool_renders_a_calm_notice_and_an_invalid_pool_falls_back_to_the_error() {
     // senpi#8286: only a pool that passes the bounded parser reaches the terminal, and as a notice.
     let turn = |name: &str| {

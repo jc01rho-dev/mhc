@@ -148,7 +148,7 @@ pub async fn proxy_with_hop_failure<C>(
 
 #[cfg(windows)]
 pub(crate) async fn proxy_named_pipe(
-    client: tokio::net::windows::named_pipe::NamedPipeServer,
+    client: impl AsyncRead + AsyncWrite + Send + 'static,
     internal: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
     admission: Arc<HostAdmission>,
 ) {
