@@ -80,6 +80,9 @@ impl maho_tui::tui::Component for BoxedComponent {
     fn wants_key_release(&self) -> bool {
         self.0.wants_key_release()
     }
+    fn captures_viewport_input(&self) -> bool {
+        self.0.captures_viewport_input()
+    }
     fn is_animating(&self) -> bool {
         self.0.is_animating()
     }

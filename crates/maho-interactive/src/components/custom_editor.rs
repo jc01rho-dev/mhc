@@ -261,6 +261,9 @@ impl Component for CustomEditor {
     fn has_input_handler(&self) -> bool {
         true
     }
+    fn captures_viewport_input(&self) -> bool {
+        self.editor.captures_viewport_input()
+    }
     fn invalidate(&mut self) {
         self.editor.invalidate();
     }

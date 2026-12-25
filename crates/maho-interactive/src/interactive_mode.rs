@@ -1465,6 +1465,9 @@ impl<T: Component> Component for SharedDialog<T> {
     fn wants_key_release(&self) -> bool {
         self.0.borrow().wants_key_release()
     }
+    fn captures_viewport_input(&self) -> bool {
+        self.0.borrow().captures_viewport_input()
+    }
     fn is_animating(&self) -> bool {
         self.0.borrow().is_animating()
     }
@@ -16883,6 +16886,26 @@ impl Component for InteractiveMode {
     }
     fn has_input_handler(&self) -> bool {
         true
+    }
+    /// senpi asks the focused component. Here the mode owns focus, so this answers for the component
+    /// `handle_filtered_input_at` would hand the next key to, in the same order.
+    fn captures_viewport_input(&self) -> bool {
+        if self.reload_box.is_some()
+            || (self.async_question_widget.is_none() && self.question.is_some())
+            || self.share.is_some()
+        {
+            return false;
+        }
+        if let Some(dialog) = &self.ui_dialog {
+            return dialog.captures_viewport_input();
+        }
+        if self.login_dialog.is_some() || self.rename_input.is_some() {
+            return false;
+        }
+        match &self.custom_editor {
+            Some(editor) => editor.captures_viewport_input(),
+            None => self.editor.captures_viewport_input(),
+        }
     }
     fn focusable_get(&self) -> Option<bool> {
         Some(maho_tui::tui::Focusable::focused(&self.editor))
