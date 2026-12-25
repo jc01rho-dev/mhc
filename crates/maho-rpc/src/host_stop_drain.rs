@@ -444,6 +444,44 @@ mod tests {
             "{waited:?}"
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn the_held_wait_ends_when_the_marker_appears_or_the_generation_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("drain-held.json");
+        // No process can hold this pid, so the generation reads as gone.
+        let started = tokio::time::Instant::now();
+        wait_for_held(&file, u32::MAX).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let waiting = tokio::spawn({
+            let file = file.clone();
+            async move { wait_for_held(&file, std::process::id()).await }
+        });
+        // Lets the waiter find no marker and arm its first poll before the marker is written.
+        tokio::task::yield_now().await;
+        crate::host_stop_intent::write_drain_held(&file, 99).unwrap();
+        waiting.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(HELD_POLL_MS));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn only_a_watcher_that_reports_holds_is_waited_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("host.sock", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = generation_paths(&paths, "g");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        let pid = std::process::id();
+        let watch = |record: Value| {
+            std::fs::write(&generation.drain_watch_file, record.to_string()).unwrap();
+        };
+        watch(serde_json::json!({ "pid": pid }));
+        let started = tokio::time::Instant::now();
+        assert!(ask_through_request(&paths, "g", pid).await.unwrap());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(generation.drain_request_file.exists());
+        watch(serde_json::json!({ "pid": pid, "reportsHeld": true }));
+        assert!(ask_through_request(&paths, "g", pid).await.unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(HELD_WAIT_MS));
+    }
     #[test]
     fn generation_ids_reject_traversal_and_bad_leading_characters() {
         assert!(is_generation_id("a1b2-c3.d_e"));
