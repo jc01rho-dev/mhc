@@ -486,6 +486,31 @@ fn replace_file_is_private_from_creation_and_sets_the_final_mode() {
 
 #[cfg(unix)]
 #[test]
+fn replace_file_gives_a_new_file_the_umask_permission_and_keeps_secrets_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, "x").unwrap();
+    let target = dir.path().join("new");
+    let created = std::cell::Cell::new(None);
+    replace_file_with(&target, b"new", None, &|step| {
+        if step == AtomicStep::Write {
+            let temps = temp_leftovers(dir.path());
+            created.set(Some(mode(&dir.path().join(&temps[0]))));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(created.get(), Some(mode(&plain)));
+    assert_eq!(mode(&target), mode(&plain));
+    let secret = dir.path().join("secret");
+    replace_private_file(&secret, b"new").unwrap();
+    assert_eq!(mode(&secret), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
 fn replace_file_saves_when_the_mount_refuses_chmod() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

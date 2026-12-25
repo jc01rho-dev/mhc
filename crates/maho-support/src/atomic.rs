@@ -55,9 +55,12 @@ pub fn write_atomically_with(path: &Path, bytes: &[u8], hook: AtomicHook<'_>) ->
 /// target does not exist yet.
 ///
 /// `mode` is the Unix permission of the result; `None` keeps the permission of the replaced file.
-/// The temp file is readable by its owner only until the content is complete. A mount that refuses
-/// chmod (WSL drives, some FUSE and network mounts) keeps that permission, and the save succeeds.
-/// Windows ignores `mode`.
+/// When the result has such a permission (a given mode, or a replaced file), the temp file is
+/// readable by its owner only until the content is complete. A new file with `None` follows the
+/// umask from the start, like [`std::fs::write`], as upstream writes settings and trust; a file
+/// with secrets goes through [`replace_private_file`]. A mount that refuses chmod (WSL drives,
+/// some FUSE and network mounts) keeps the private permission, and the save succeeds. Windows
+/// ignores `mode`.
 pub fn replace_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     replace_file_with(path, bytes, mode, &|_| Ok(()))
 }
