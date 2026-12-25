@@ -28,9 +28,11 @@ use senpi_task::runners::in_process::child_handle::{ChildSession, InProcessChild
 use senpi_task::runners::in_process::child_options::{
     ChildResourceLoader, ChildSessionOptions, build_child_session_options,
 };
+use senpi_task::runners::in_process::curated_readonly_bash::CuratedReadonlyBashTool;
 use senpi_task::runners::in_process::runner::ChildSpec;
 use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
 use senpi_task::runners::in_process::session_manager::ChildSessionManager;
+use senpi_task::runners::in_process::shared_tool_filter::ChildTool;
 
 /// Upper bound of one awaited event; no test waits for it to pass.
 const BOUND: Duration = Duration::from_secs(60);
@@ -374,41 +376,58 @@ async fn a_childs_background_command_is_its_own_and_its_allow_list_still_limits_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_curated_child_keeps_the_read_only_bash_and_gains_no_builtin_tool() {
-    let machine = Machine::new(Arc::new(|_, _| say("looked")));
-    let base = machine.options(None);
-    let spec = ChildSpec {
-        cwd: machine.cwd(),
-        agent_type: Some("explore".into()),
-        agent_dir: base.agent_dir.clone(),
-        auth_storage: base.auth_storage.clone(),
-        model_registry: base.model_registry.clone(),
-        model_runtime: base.model_runtime.clone(),
-        model: base.model.clone(),
-        ..Default::default()
-    };
-    let children = machine.root.path().join("curated");
-    let options = build_child_session_options(
-        &spec,
-        ChildSessionManager::create(&machine.cwd(), &children.to_string_lossy())
-            .expect("child session manager"),
-        &[],
-        &[],
-        None,
-    )
-    .expect("child options");
-    // The caller's own terminal `bash` must not reach the curated one.
-    let parent = machine.parent(serde_json::json!({})).await;
-    let child = machine.child(options, Some(&parent));
-    prompt(&child, "look around").await;
+    for sandbox in ["off", "auto"] {
+        let machine = Machine::new(Arc::new(|_, _| say("looked")));
+        let base = machine.options(None);
+        let spec = ChildSpec {
+            cwd: machine.cwd(),
+            agent_type: Some("explore".into()),
+            agent_dir: base.agent_dir.clone(),
+            auth_storage: base.auth_storage.clone(),
+            model_registry: base.model_registry.clone(),
+            model_runtime: base.model_runtime.clone(),
+            model: base.model.clone(),
+            ..Default::default()
+        };
+        let parent = machine
+            .parent(serde_json::json!({ "bashSandbox": sandbox }))
+            .await;
+        // The caller's own `bash` is among the shared tools and must not reach the curated one.
+        let shared = live_parent_tools(parent.weak_accessor(), tokio::runtime::Handle::current())();
+        assert!(shared.iter().any(|tool| tool.name() == "bash"), "{sandbox}");
+        let children = machine.root.path().join("curated");
+        let options = build_child_session_options(
+            &spec,
+            ChildSessionManager::create(&machine.cwd(), &children.to_string_lossy())
+                .expect("child session manager"),
+            &shared,
+            &[],
+            None,
+        )
+        .expect("child options");
+        let child = machine.child(options, Some(&parent));
+        prompt(&child, "look around").await;
 
-    let request = machine.request(0);
-    let names = tool_names(&request);
-    assert!(tool(&request, "bash").parameters["properties"]["program"].is_object());
-    for name in ["eval", "edit", "write", "todo", "monitor", "bash_input"] {
-        assert!(!names.contains(name), "{name} in {names:?}");
+        let request = machine.request(0);
+        let names = tool_names(&request);
+        let offered = tool(&request, "bash");
+        assert!(offered.parameters["properties"]["program"].is_object());
+        let parents = parent
+            .get_tool_definition("bash")
+            .expect("the parent's bash")
+            .description;
+        assert_ne!(offered.description, parents, "{sandbox}");
+        assert_eq!(
+            offered.description,
+            CuratedReadonlyBashTool::new(&machine.cwd(), None).description(),
+            "{sandbox}"
+        );
+        for name in ["eval", "edit", "write", "todo", "monitor", "bash_input"] {
+            assert!(!names.contains(name), "{sandbox}: {name} in {names:?}");
+        }
+        dispose(child).await;
+        parent.dispose().await;
     }
-    dispose(child).await;
-    parent.dispose().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

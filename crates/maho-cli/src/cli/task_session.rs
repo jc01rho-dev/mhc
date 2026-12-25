@@ -959,13 +959,14 @@ fn create_native_child_session(
             {
                 return Ok(definition.clone());
             }
-            let parent_definition = parent().and_then(|parent| parent.get_tool_definition(&name));
             let tool = tool.clone();
             let description = tool.description().to_owned();
-            let Some(parameters) = tool
-                .parameters()
-                .or_else(|| parent_definition.map(|tool| tool.parameters))
-            else {
+            // The parent's definition is looked up only for a shared tool without a schema of its own.
+            let Some(parameters) = tool.parameters().or_else(|| {
+                parent()
+                    .and_then(|parent| parent.get_tool_definition(&name))
+                    .map(|definition| definition.parameters)
+            }) else {
                 return Err(HostError {
                     message: format!("Shared parent tool {name} has no native schema"),
                 });
