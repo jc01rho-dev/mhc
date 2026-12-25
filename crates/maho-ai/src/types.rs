@@ -1062,6 +1062,9 @@ pub enum AbortSource {
     Provider,
     /// The session's compaction stopped the turn to rebuild its context (senpi#4172).
     Compaction,
+    /// A stream rule (TTSR) cut the output off to correct it.
+    #[serde(rename = "stream_rule")]
+    StreamRule,
 }
 
 #[path = "utils/tool_name_match.rs"]

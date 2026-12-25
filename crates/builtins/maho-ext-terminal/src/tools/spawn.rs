@@ -148,8 +148,8 @@ fn launch_for(
     if let Some(cwd) = cwd {
         options = options.cwd(cwd);
     }
-    // A native PTY backend starts its child from the real process environment, so a secret absent from the
-    // map is still inherited: every secret-looking name is unset explicitly as well.
+    // Every secret-looking name of the map and of this process is also named as unset, so a backend that
+    // merges the map over the process environment does not put it back.
     if let Some(passthrough) = &policy.env_passthrough {
         let inherited = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
         options.env_remove.extend(
@@ -161,6 +161,9 @@ fn launch_for(
         env.retain(|name, _| !options.env_remove.contains(name));
     }
     options.env = env.into_iter().collect();
+    // That record is the child's whole environment: a name absent from it (deleted from `process.env`, or only in
+    // the host process or the Windows registry) does not reach the command.
+    let mut options = options.exact_env();
     // senpi#7901: every name the launch declared engine-only is unset explicitly too.
     withhold_engine_only_env(&mut options, engine_only);
     Ok(ShellLaunch {
@@ -473,8 +476,8 @@ mod tests {
         assert!(path.split(delimiter).any(|entry| entry == bin));
         Ok(())
     }
-    /// senpi#7901: a native PTY backend builds its child from the real process environment, so withholding a
-    /// name from the options' env map cannot unset it; the options must also name it for removal.
+    /// senpi#7901: the options name a withheld variable for removal as well as dropping it, so a backend that
+    /// merges them over the host environment still unsets it.
     #[test]
     fn an_engine_only_name_is_removed_from_the_pty_child() {
         let mut options = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
@@ -531,6 +534,38 @@ mod tests {
                 .any(|(key, _)| key.eq_ignore_ascii_case("path")),
             "the rest of the environment stays"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_deleted_from_process_env_does_not_reach_the_pty_child() -> std::io::Result<()> {
+        // Cargo sets this for the test process, so the PTY backend's own base environment holds it.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        maho_ext_api::process_env::delete("CARGO_PKG_NAME");
+        let options = command_options(
+            "printf '%s' \"${CARGO_PKG_NAME-unset}\"",
+            None,
+            &ShellPolicy::default(),
+        )?
+        .options;
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&output);
+        let mut session = maho_pty::PtySession::start(
+            options.timeout(std::time::Duration::from_secs(60)),
+            move |chunk| {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(chunk);
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        let exit = session.wait().map_err(std::io::Error::other)?;
+        assert_eq!(exit.exit_code, Some(0));
+        let output = output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(String::from_utf8_lossy(&output), "unset");
         Ok(())
     }
 
