@@ -132,6 +132,84 @@ struct BlockFields {
     model_blocks: Option<ModelBlocks>,
 }
 
+/// A refusal that is written to its own store (senpi#9074): a model-only update carries the key
+/// whose block it adds, so it never publishes or clears account-level fields.
+#[derive(Clone, Debug)]
+struct BlockUpdate {
+    blocked: AccountSlot,
+    model_block: Option<(String, f64)>,
+}
+
+/// The selected view mixes session and shared blocks. Only write this refusal to its own store.
+fn updated_fields(current: Option<&BlockFields>, update: &BlockUpdate, now: f64) -> BlockFields {
+    if let Some((key, blocked_until)) = &update.model_block {
+        return BlockFields {
+            blocked_until: current.and_then(|current| current.blocked_until),
+            block_reason: current.and_then(|current| current.block_reason.clone()),
+            blocked_at: current.and_then(|current| current.blocked_at),
+            model_blocks: Some(with_model_block(
+                current.and_then(|current| current.model_blocks.as_ref()),
+                key,
+                *blocked_until,
+                now,
+            )),
+        };
+    }
+    BlockFields {
+        blocked_until: update.blocked.blocked_until,
+        block_reason: update.blocked.block_reason.clone(),
+        blocked_at: update.blocked.blocked_at,
+        model_blocks: prune_model_blocks(
+            current.and_then(|current| current.model_blocks.as_ref()),
+            now,
+            None,
+        ),
+    }
+}
+
+fn block_fields_from_value(value: Option<&Value>) -> BlockFields {
+    let Some(value) = value else {
+        return BlockFields::default();
+    };
+    BlockFields {
+        blocked_until: value.get("blockedUntil").and_then(Value::as_f64),
+        block_reason: value
+            .get("blockReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        blocked_at: value.get("blockedAt").and_then(Value::as_f64),
+        model_blocks: value
+            .get("modelBlocks")
+            .cloned()
+            .and_then(|blocks| serde_json::from_value(blocks).ok()),
+    }
+}
+
+fn apply_block_fields(object: &mut Map<String, Value>, fields: &BlockFields) -> anyhow::Result<()> {
+    for key in ["blockedUntil", "blockReason", "blockedAt", "modelBlocks"] {
+        object.remove(key);
+    }
+    if let Some(until) = fields.blocked_until {
+        object.insert("blockedUntil".into(), json!(until));
+    }
+    if let Some(reason) = &fields.block_reason {
+        object.insert("blockReason".into(), json!(reason));
+    }
+    if let Some(at) = fields.blocked_at {
+        object.insert("blockedAt".into(), json!(at));
+    }
+    if let Some(blocks) = &fields.model_blocks {
+        object.insert("modelBlocks".into(), serde_json::to_value(blocks)?);
+    }
+    Ok(())
+}
+
+struct ServedTurn<'a> {
+    model: Option<&'a str>,
+    started_at: f64,
+    now: f64,
+}
+
 /// Blocks that bind only the session that hit them, in memory for the process: a plain rate limit and a one-model
 /// limit. Another session on the same account keeps using it and finds out on its own request (senpi#3466).
 static SESSION_BLOCKS: LazyLock<Mutex<HashMap<String, HashMap<String, BlockFields>>>> =
@@ -169,22 +247,15 @@ fn is_shared_verdict(classification: SdkErrorClassification, error: &Value) -> b
     }
 }
 
-fn remember_session_block(session_key: Option<&str>, account: &AccountSlot) {
+fn remember_session_block(session_key: Option<&str>, update: &BlockUpdate, now: f64) {
     let Some(session_key) = session_key else {
         return;
     };
-    session_blocks()
-        .entry(session_key.to_owned())
-        .or_default()
-        .insert(
-            account.name.clone(),
-            BlockFields {
-                blocked_until: account.blocked_until,
-                block_reason: account.block_reason.clone(),
-                blocked_at: account.blocked_at,
-                model_blocks: account.model_blocks.clone(),
-            },
-        );
+    let mut sessions = session_blocks();
+    let blocks = sessions.entry(session_key.to_owned()).or_default();
+    let name = update.blocked.name.clone();
+    let next = updated_fields(blocks.get(&name), update, now);
+    blocks.insert(name, next);
 }
 
 /// Drops elapsed session blocks for every session, so sessions that ended leave nothing behind.
@@ -231,15 +302,43 @@ fn with_session_blocks(
         .collect()
 }
 
-fn forget_session_block(session_key: Option<&str>, name: &str) {
+fn forget_session_block(session_key: Option<&str>, name: &str, served: Option<ServedTurn<'_>>) {
     let Some(session_key) = session_key else {
         return;
     };
     let mut sessions = session_blocks();
-    if let Some(blocks) = sessions.get_mut(session_key)
-        && blocks.remove(name).is_some()
-        && blocks.is_empty()
-    {
+    let Some(blocks) = sessions.get_mut(session_key) else {
+        return;
+    };
+    let Some(current) = blocks.get(name).cloned() else {
+        return;
+    };
+    if let Some(served) = served {
+        let model_blocks =
+            prune_model_blocks(current.model_blocks.as_ref(), served.now, served.model);
+        if current.blocked_at.unwrap_or(0.0) > served.started_at {
+            blocks.insert(
+                name.to_owned(),
+                BlockFields {
+                    model_blocks,
+                    ..current
+                },
+            );
+            return;
+        }
+        if let Some(model_blocks) = model_blocks {
+            blocks.insert(
+                name.to_owned(),
+                BlockFields {
+                    model_blocks: Some(model_blocks),
+                    ..BlockFields::default()
+                },
+            );
+            return;
+        }
+    }
+    blocks.remove(name);
+    if blocks.is_empty() {
         sessions.remove(session_key);
     }
 }
@@ -303,7 +402,7 @@ pub(crate) fn kind_name(kind: SdkErrorKind) -> &'static str {
         SdkErrorKind::Other => "other",
     }
 }
-pub fn blocked_account(
+fn blocked_account(
     account: &AccountSlot,
     classification: SdkErrorClassification,
     now: f64,
@@ -311,7 +410,7 @@ pub fn blocked_account(
     base_block_ms: f64,
     error: &Value,
     model: Option<&str>,
-) -> AccountSlot {
+) -> BlockUpdate {
     let mut blocked = account.clone();
     if classification.kind == SdkErrorKind::AuthError {
         // An auth block lasts until its re-probe time, not until re-login (senpi#3264).
@@ -332,14 +431,21 @@ pub fn blocked_account(
                 at: now,
             });
         }
-        return blocked;
+        return BlockUpdate {
+            blocked,
+            model_block: None,
+        };
     }
     let fallback = (base_block_ms * 2_f64.powi(attempt)).min(MAX_RATE_LIMIT_BLOCK_MS);
     let text = error_text(error);
     if classification.kind == SdkErrorKind::RateLimit
-        && let (Some(family), Some(model)) = (crate::errors::sdk_error_model_family(error), model)
+        && let Some(family) = crate::errors::sdk_error_model_family(error)
     {
-        // A model-scoped limit lasts until its own reset ("resets 8pm"); the account keeps serving other models.
+        // A named family is model-scoped even when the caller omitted the concrete id; its own
+        // reset bounds the block, and the account keeps serving other models (senpi#9060, senpi#9074).
+        let key = model
+            .map(|model| model_block_key(&family, model))
+            .unwrap_or(family);
         let reset = retry_after_ms(error).or_else(|| {
             maho_core::credential_pool::reset_time::usage_limit_reset_ms(&text, now as i64)
                 .map(|ms| ms as f64)
@@ -348,13 +454,20 @@ pub fn blocked_account(
             .filter(|ms| *ms > 0.0)
             .unwrap_or(fallback)
             .min(MAX_RATE_LIMIT_BLOCK_MS);
+        let blocked_until = now + duration;
+        blocked.blocked_until = None;
+        blocked.block_reason = None;
+        blocked.blocked_at = None;
         blocked.model_blocks = Some(with_model_block(
             account.model_blocks.as_ref(),
-            &model_block_key(&family, model),
-            now + duration,
+            &key,
+            blocked_until,
             now,
         ));
-        return blocked;
+        return BlockUpdate {
+            blocked,
+            model_block: Some((key, blocked_until)),
+        };
     }
     // A spent account is out until its limit resets, capped at the limit's own window (senpi#3462).
     let hinted = retry_after_ms(error).or_else(|| {
@@ -364,42 +477,10 @@ pub fn blocked_account(
     blocked.blocked_until = Some(now + hinted.unwrap_or(fallback).min(MAX_RATE_LIMIT_BLOCK_MS));
     blocked.block_reason = Some(kind_name(classification.kind).into());
     blocked.blocked_at = Some(now);
-    blocked
-}
-
-fn block_state(
-    account: &AccountSlot,
-    stored: Option<&Value>,
-    now: f64,
-) -> anyhow::Result<Map<String, Value>> {
-    let mut state = Map::new();
-    if let Some(until) = account.blocked_until {
-        state.insert("blockedUntil".into(), json!(until));
+    BlockUpdate {
+        blocked,
+        model_block: None,
     }
-    if let Some(reason) = &account.block_reason {
-        state.insert("blockReason".into(), json!(reason));
-    }
-    if let Some(at) = account.blocked_at {
-        state.insert("blockedAt".into(), json!(at));
-    }
-    if account.is_claude_cli() {
-        if let Some(reason) = account.sign_in_required {
-            state.insert("signInRequired".into(), serde_json::to_value(reason)?);
-        }
-        // Only this write's own auth verdict stays with the block (senpi#5623).
-        if let Some(verdict) = &account.auth_verdict {
-            state.insert("authVerdict".into(), serde_json::to_value(verdict)?);
-        }
-    }
-    // Union with what a concurrent request stored meanwhile, later expiry winning.
-    let existing: Option<ModelBlocks> = stored
-        .and_then(|stored| stored.get("modelBlocks"))
-        .and_then(|blocks| serde_json::from_value(blocks.clone()).ok());
-    if let Some(merged) = merge_model_blocks(existing.as_ref(), account.model_blocks.as_ref(), now)
-    {
-        state.insert("modelBlocks".into(), serde_json::to_value(merged)?);
-    }
-    Ok(state)
 }
 
 #[derive(Default)]
@@ -414,11 +495,17 @@ enum BlockWrite {
 async fn persist_block(
     store: &dyn CredentialStore,
     provider: &str,
-    account: AccountSlot,
+    update: BlockUpdate,
     now: f64,
 ) -> anyhow::Result<BlockWrite> {
     let result = Arc::new(Mutex::new(BlockWrite::Unchanged));
     let written = result.clone();
+    let target_name = update.blocked.name.clone();
+    let target_source = update.blocked.source;
+    let target_is_claude_cli = update.blocked.is_claude_cli();
+    let target_dir_id = update.blocked.dir_id.clone();
+    let target_access = update.blocked.access.clone();
+    let target_refresh = update.blocked.refresh.clone();
     store
         .modify(
             provider,
@@ -427,13 +514,19 @@ async fn persist_block(
                     let Some(Credential::OAuth(mut credential)) = current else {
                         return Ok(current);
                     };
-                    if account.source == AccountSource::Env {
+                    if target_source == AccountSource::Env {
                         let states = credential
                             .extra
                             .entry("slotState")
                             .or_insert_with(|| json!({}));
-                        let state = block_state(&account, states.get(&account.name), now)?;
-                        states[&account.name] = Value::Object(state);
+                        let states = states
+                            .as_object_mut()
+                            .ok_or_else(|| anyhow::anyhow!("slotState must be object"))?;
+                        let current_fields = block_fields_from_value(states.get(&target_name));
+                        let fields = updated_fields(Some(&current_fields), &update, now);
+                        let mut slot = Map::new();
+                        apply_block_fields(&mut slot, &fields)?;
+                        states.insert(target_name.clone(), Value::Object(slot));
                         *written.lock().unwrap_or_else(PoisonError::into_inner) = BlockWrite::Saved;
                         return Ok(Some(Credential::OAuth(credential)));
                     }
@@ -444,27 +537,38 @@ async fn persist_block(
                         .and_then(|accounts| {
                             accounts
                                 .iter()
-                                .find(|existing| existing["name"] == account.name)
+                                .find(|existing| existing["name"] == target_name.as_str())
                         })
                         .cloned();
-                    // An auth_error is a verdict on the sign-in that failed: the token a token slot sent, or the account dir
-                    // a claude CLI slot ran in. When a re-login replaced it meanwhile, nothing is written.
+                    // A refusal is about the sign-in that failed: the token a token slot sent, or the account dir a
+                    // claude CLI slot ran in. When a re-login replaced it meanwhile, nothing is written (senpi#9074).
                     let superseded_material = |stored: &Value| {
-                        if account.is_claude_cli() {
-                            stored.get("dirId").and_then(Value::as_str) != account.dir_id.as_deref()
-                        } else {
-                            stored["access"] != account.access
-                                || stored["refresh"] != account.refresh
+                        let dir_id = stored.get("dirId").and_then(Value::as_str);
+                        if target_is_claude_cli {
+                            return dir_id != target_dir_id.as_deref();
                         }
+                        // A slot is stored without its empty token fields.
+                        let token = |field: &str| {
+                            stored
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                        };
+                        dir_id.is_some()
+                            || token("access") != target_access
+                            || token("refresh") != target_refresh
                     };
-                    if account.block_reason.as_deref() == Some("auth_error")
+                    let auth_error = update.blocked.block_reason.as_deref() == Some("auth_error");
+                    if (auth_error || update.model_block.is_some())
                         && let Some(stored) = &stored
                         && superseded_material(stored)
                     {
-                        *written.lock().unwrap_or_else(PoisonError::into_inner) =
-                            BlockWrite::Superseded(Box::new(serde_json::from_value(
-                                stored.clone(),
-                            )?));
+                        if auth_error {
+                            *written.lock().unwrap_or_else(PoisonError::into_inner) =
+                                BlockWrite::Superseded(Box::new(serde_json::from_value(
+                                    stored.clone(),
+                                )?));
+                        }
                         return Ok(Some(Credential::OAuth(credential)));
                     }
                     if let Some(accounts) = credential
@@ -473,23 +577,36 @@ async fn persist_block(
                         .and_then(Value::as_array_mut)
                     {
                         for existing in accounts {
-                            if existing["name"] != account.name {
+                            if existing["name"] != target_name.as_str() {
                                 continue;
                             }
-                            let state = block_state(&account, Some(&*existing), now)?;
+                            let current_fields = block_fields_from_value(Some(&*existing));
+                            let fields = updated_fields(Some(&current_fields), &update, now);
+                            let existing_is_claude_cli =
+                                existing.get("store").and_then(Value::as_str) == Some("claude-cli");
                             let object = existing
                                 .as_object_mut()
                                 .ok_or_else(|| anyhow::anyhow!("account must be object"))?;
-                            for key in [
-                                "blockedUntil",
-                                "blockReason",
-                                "blockedAt",
-                                "modelBlocks",
-                                "authVerdict",
-                            ] {
-                                object.remove(key);
+                            apply_block_fields(object, &fields)?;
+                            if update.model_block.is_none() {
+                                object.remove("authVerdict");
+                                if target_is_claude_cli
+                                    && let Some(reason) = &update.blocked.sign_in_required
+                                {
+                                    object.insert(
+                                        "signInRequired".into(),
+                                        serde_json::to_value(reason)?,
+                                    );
+                                }
+                                if existing_is_claude_cli
+                                    && let Some(verdict) = &update.blocked.auth_verdict
+                                {
+                                    object.insert(
+                                        "authVerdict".into(),
+                                        serde_json::to_value(verdict)?,
+                                    );
+                                }
                             }
-                            object.extend(state);
                             *written.lock().unwrap_or_else(PoisonError::into_inner) =
                                 BlockWrite::Saved;
                         }
@@ -1001,7 +1118,7 @@ impl<'a> FailoverTurn<'a> {
                 });
             }
         }
-        let blocked = blocked_account(
+        let update = blocked_account(
             account,
             classification,
             now,
@@ -1010,14 +1127,15 @@ impl<'a> FailoverTurn<'a> {
             &failure,
             self.model,
         );
+        let blocked = update.blocked.clone();
         // With no session to hold it, a block is shared as before.
         let shared = is_shared_verdict(classification, &failure) || self.session_key.is_none();
         let write = if !self.persist_blocks {
             BlockWrite::Unchanged
         } else if shared {
-            persist_block(self.store, self.provider, blocked.clone(), now).await?
+            persist_block(self.store, self.provider, update, now).await?
         } else {
-            remember_session_block(self.session_key, &blocked);
+            remember_session_block(self.session_key, &update, now);
             BlockWrite::Saved
         };
         if let BlockWrite::Superseded(superseded) = &write
@@ -1057,14 +1175,22 @@ impl<'a> FailoverTurn<'a> {
     }
     /// A finished turn: the account's session block is dropped and a stale stored limit block cleared. Clearing is
     /// best-effort hygiene, so a store failure is logged and never fails the turn.
-    pub async fn on_success(&self, name: &str, started_at: f64) {
+    pub async fn on_success(&self, name: &str, started_at: f64, now: f64) {
         if let Some(session_key) = self.session_key {
             crate::cold_seat_budget::forget_cold_seat(Some(session_key));
         }
         if !self.persist_blocks {
             return;
         }
-        forget_session_block(self.session_key, name);
+        forget_session_block(
+            self.session_key,
+            name,
+            Some(ServedTurn {
+                model: self.model,
+                started_at,
+                now,
+            }),
+        );
         if let Err(error) =
             clear_block_after_success(self.store, self.provider, name, started_at).await
         {
@@ -1137,7 +1263,8 @@ pub async fn run_failover(
             Ok(mut messages) => loop {
                 match messages.next().await {
                     Ok(None) => {
-                        turn.on_success(&account.name, started_at).await;
+                        turn.on_success(&account.name, started_at, (options.now)())
+                            .await;
                         return Ok(());
                     }
                     Err(error) => break error,
@@ -1444,7 +1571,8 @@ mod tests {
             1_000.0,
             &serde_json::json!({"retryAfterMs": 10.0 * 48.0 * 3_600.0 * 1_000.0}),
             None,
-        );
+        )
+        .blocked;
         assert_eq!(blocked.blocked_until, Some(10.0 + MAX_RATE_LIMIT_BLOCK_MS));
         let cleared = crate::affinity::clear_expired_blocks(
             std::slice::from_ref(&blocked),
@@ -1565,6 +1693,7 @@ mod tests {
                 &serde_json::json!({"retryAfterMs":1e12}),
                 None
             )
+            .blocked
             .blocked_until,
             Some(10.0 + MAX_RATE_LIMIT_BLOCK_MS)
         );
@@ -1581,6 +1710,7 @@ mod tests {
                 &Value::Null,
                 None
             )
+            .blocked
             .blocked_until,
             Some(
                 10.0 + maho_core::subscription_limits::usage_accounts::AUTH_BLOCK_REPROBE_MS as f64
@@ -1611,9 +1741,17 @@ mod tests {
             block_reason: Some("rate_limit".into()),
             ..Default::default()
         };
-        persist_block(&store, "provider", account, 0.0)
-            .await
-            .expect("block");
+        persist_block(
+            &store,
+            "provider",
+            BlockUpdate {
+                blocked: account,
+                model_block: None,
+            },
+            0.0,
+        )
+        .await
+        .expect("block");
         let credential = store
             .read("provider", None)
             .await
@@ -1800,6 +1938,448 @@ mod tests {
         assert!(
             stored(&store).await["accounts"][0]["modelBlocks"]["opus"]["blockedUntil"].is_number()
         );
+    }
+    fn t_ms(iso: &str) -> f64 {
+        chrono::DateTime::parse_from_rfc3339(iso)
+            .expect("instant")
+            .timestamp_millis() as f64
+    }
+    fn model_blocks(entries: &[(&str, f64)]) -> ModelBlocks {
+        entries
+            .iter()
+            .map(|(key, until)| {
+                (
+                    (*key).to_owned(),
+                    crate::model_blocks::ModelBlock {
+                        blocked_until: *until,
+                    },
+                )
+            })
+            .collect()
+    }
+    fn turn_at<'a>(
+        accounts: &'a [AccountSlot],
+        store: &'a maho_ai::auth::credential_store::InMemoryCredentialStore,
+        session_key: Option<&'a str>,
+        model: Option<&'a str>,
+        now: f64,
+    ) -> FailoverTurn<'a> {
+        FailoverTurn::new(
+            accounts,
+            FailoverTurnOptions {
+                store,
+                provider: "provider",
+                model,
+                session_key,
+                warm_account: None,
+                turn_key: None,
+                account_fallback: None,
+                base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
+                now,
+                persist_blocks: true,
+                agent_dir: None,
+                rechecked_accounts: None,
+            },
+        )
+    }
+
+    /// senpi#9060: a stale account block in a live selection snapshot is discarded when the
+    /// family-scoped refusal is persisted, and a family without a concrete model id stays family-scoped.
+    #[tokio::test]
+    async fn a_family_verdict_discards_a_stale_account_block_and_stays_family_scoped() {
+        let start = t_ms("2026-10-02T10:00:00Z");
+        let hour = 3_600_000.0;
+        let failure = serde_json::json!("You've hit your Fable limit · resets 1pm (UTC)");
+        for model in [Some("claude-fable-5-1"), None] {
+            let clean = slot("solo");
+            let store = seeded(std::slice::from_ref(&clean)).await;
+            let mut stale = clean;
+            stale.blocked_until = Some(start + 7.0 * 24.0 * hour);
+            stale.block_reason = Some("rate_limit".into());
+            stale.blocked_at = Some(start - 1.0);
+            let accounts = [stale];
+            let mut turn = turn_at(&accounts, &store, None, model, start);
+            turn.on_failure(
+                &accounts[0],
+                failure.clone(),
+                classify(&failure),
+                false,
+                start,
+            )
+            .await
+            .expect("rotate");
+            let persisted = stored(&store).await["accounts"][0].clone();
+            assert!(persisted.get("blockedUntil").is_none(), "{persisted}");
+            assert!(persisted.get("blockReason").is_none(), "{persisted}");
+            assert!(persisted.get("blockedAt").is_none(), "{persisted}");
+            assert_eq!(
+                persisted["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
+                Some(start + 3.0 * hour),
+                "{persisted}"
+            );
+            let persisted_slot: AccountSlot = serde_json::from_value(persisted).expect("slot");
+            let opus = crate::affinity::select_account(
+                &[persisted_slot],
+                &crate::affinity::AffinityOptions {
+                    model: Some("claude-opus-5-5"),
+                    ..Default::default()
+                },
+                start + 100.0,
+            )
+            .expect("opus is not limited by the Fable block");
+            assert_eq!(opus.name, "solo");
+        }
+    }
+
+    /// senpi#9074: a concurrent account hold and a sibling model block survive a family refusal.
+    #[tokio::test]
+    async fn a_concurrent_hold_and_sibling_model_survive_a_family_verdict() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let hour = 3_600_000.0;
+        let failure = serde_json::json!(
+            "You've hit your Fable limit · resets Dec 25, 3pm (America/Los_Angeles). Switch to another model"
+        );
+        for env in [false, true] {
+            let store = if env {
+                let store = maho_ai::auth::credential_store::InMemoryCredentialStore::new();
+                let concurrent = serde_json::json!({
+                    "blockedAt": start + 1.0,
+                    "blockedUntil": start + hour,
+                    "blockReason": "rate_limit",
+                    "modelBlocks": { "sonnet": { "blockedUntil": start + 2.0 * hour } }
+                });
+                let credential = crate::accounts::empty_credential()
+                    .with_extra("slotState", serde_json::json!({ "env": concurrent }));
+                store
+                    .modify(
+                        "provider",
+                        Box::new(move |_| {
+                            Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })
+                        }),
+                        None,
+                    )
+                    .await
+                    .expect("seed");
+                store
+            } else {
+                let mut current = slot("login");
+                current.blocked_at = Some(start + 1.0);
+                current.blocked_until = Some(start + hour);
+                current.block_reason = Some("rate_limit".into());
+                current.model_blocks = Some(model_blocks(&[("sonnet", start + 2.0 * hour)]));
+                seeded(&[current]).await
+            };
+            let mut selected = if env {
+                AccountSlot {
+                    name: "env".into(),
+                    source: AccountSource::Env,
+                    ..Default::default()
+                }
+            } else {
+                slot("login")
+            };
+            selected.model_blocks = Some(model_blocks(&[("opus", start + hour)]));
+            let accounts = [selected];
+            let now = start + 2.0;
+            let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), now);
+            turn.on_failure(
+                &accounts[0],
+                failure.clone(),
+                classify(&failure),
+                false,
+                now,
+            )
+            .await
+            .expect("rotate");
+            let state = if env {
+                let stored = store
+                    .read("provider", None)
+                    .await
+                    .expect("read")
+                    .expect("credential")
+                    .into_oauth()
+                    .expect("oauth");
+                stored.extra["slotState"]["env"].clone()
+            } else {
+                stored(&store).await["accounts"][0].clone()
+            };
+            assert!(state["modelBlocks"].get("opus").is_none(), "{state}");
+            assert_eq!(
+                state["blockedAt"],
+                serde_json::json!(start + 1.0),
+                "{state}"
+            );
+            assert_eq!(
+                state["blockedUntil"],
+                serde_json::json!(start + hour),
+                "{state}"
+            );
+            assert_eq!(state["blockReason"], "rate_limit", "{state}");
+            assert_eq!(
+                state["modelBlocks"]["sonnet"]["blockedUntil"].as_f64(),
+                Some(start + 2.0 * hour),
+                "{state}"
+            );
+            assert_eq!(
+                state["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
+                Some(now + MAX_RATE_LIMIT_BLOCK_MS),
+                "{state}"
+            );
+        }
+    }
+
+    /// senpi#9074: a family refusal never overwrites a replacement login, and keeps a concurrent
+    /// auth verdict on the same sign-in.
+    #[tokio::test]
+    async fn a_family_verdict_respects_a_concurrent_login_verdict() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
+        let selected = cli_slot_dir("login", CLI_DIR_OLD);
+        let replaced = cli_slot_dir("login", CLI_DIR_NEW);
+        let store = seeded(std::slice::from_ref(&replaced)).await;
+        let accounts = [selected.clone()];
+        let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+        turn.on_failure(
+            &accounts[0],
+            failure.clone(),
+            classify(&failure),
+            false,
+            start,
+        )
+        .await
+        .expect("rotate");
+        assert_eq!(
+            stored(&store).await["accounts"][0],
+            serde_json::to_value(&replaced).expect("slot")
+        );
+
+        let mut current = selected;
+        current.blocked_at = Some(start + 1.0);
+        current.blocked_until = Some(start + 3_600_000.0);
+        current.block_reason = Some("auth_error".into());
+        let store = seeded(&[current.clone()]).await;
+        let accounts = [cli_slot_dir("login", CLI_DIR_OLD)];
+        let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+        turn.on_failure(
+            &accounts[0],
+            failure.clone(),
+            classify(&failure),
+            false,
+            start,
+        )
+        .await
+        .expect("rotate");
+        let persisted = stored(&store).await["accounts"][0].clone();
+        assert_eq!(persisted["blockedAt"], serde_json::json!(start + 1.0));
+        assert_eq!(persisted["blockReason"], "auth_error");
+        assert_eq!(
+            persisted["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
+            Some(start + MAX_RATE_LIMIT_BLOCK_MS),
+            "{persisted}"
+        );
+    }
+
+    /// senpi#9074: on a token slot the sign-in is the token it sent, so a family refusal of the old one is not written
+    /// onto the login that replaced it.
+    #[tokio::test]
+    async fn a_family_verdict_on_a_replaced_token_leaves_the_new_login_alone() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
+        let mut relogin = slot("login");
+        relogin.access = "fresh".into();
+        relogin.refresh = "fresh-refresh".into();
+        for replacement in [relogin, cli_slot_dir("login", CLI_DIR_NEW)] {
+            let store = seeded(std::slice::from_ref(&replacement)).await;
+            let accounts = [slot("login")];
+            let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+            turn.on_failure(
+                &accounts[0],
+                failure.clone(),
+                classify(&failure),
+                false,
+                start,
+            )
+            .await
+            .expect("stop");
+            assert_eq!(
+                stored(&store).await["accounts"][0],
+                serde_json::to_value(&replacement).expect("slot")
+            );
+        }
+    }
+
+    /// A slot is stored without an empty refresh token; the absent field is not a replaced login.
+    #[tokio::test]
+    async fn a_family_verdict_is_kept_on_a_token_slot_without_a_refresh_token() {
+        let start = t_ms("2026-12-20T04:04:07Z");
+        let failure = serde_json::json!("You've hit your Fable limit · resets Dec 25, 3pm (UTC)");
+        let mut access_only = slot("login");
+        access_only.refresh.clear();
+        let accounts = [access_only];
+        let store = seeded(&accounts).await;
+        let mut turn = turn_at(&accounts, &store, None, Some("claude-fable-5-2"), start);
+        turn.on_failure(
+            &accounts[0],
+            failure.clone(),
+            classify(&failure),
+            false,
+            start,
+        )
+        .await
+        .expect("stop");
+        let persisted = stored(&store).await["accounts"][0].clone();
+        assert_eq!(
+            persisted["modelBlocks"]["fable"]["blockedUntil"].as_f64(),
+            Some(start + MAX_RATE_LIMIT_BLOCK_MS),
+            "{persisted}"
+        );
+    }
+
+    /// senpi#9074: a later shared account limit must not publish a session's Fable hold.
+    #[tokio::test]
+    async fn a_later_shared_account_limit_does_not_publish_the_sessions_fable_hold() {
+        let start = t_ms("2026-10-02T10:00:00Z");
+        let hour = 3_600_000.0;
+        let accounts = [slot("a"), slot("b")];
+        let store = seeded(&accounts).await;
+        let session = "session-9074-later-shared";
+        let fable = serde_json::json!("You've hit your Fable limit · resets 1pm (UTC)");
+        let mut first = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-fable-5-1"),
+            start,
+        );
+        first
+            .on_failure(&accounts[0], fable.clone(), classify(&fable), false, start)
+            .await
+            .expect("rotate");
+        assert!(
+            stored(&store).await["accounts"][0]
+                .get("modelBlocks")
+                .is_none()
+        );
+        let later = start + 1.0;
+        let account_limit = serde_json::json!({
+            "message": "You've hit your session limit",
+            "retryAfterMs": 600_000.0
+        });
+        let mut second = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-opus-5-5"),
+            later,
+        );
+        second
+            .on_failure(
+                &accounts[0],
+                account_limit.clone(),
+                classify(&account_limit),
+                false,
+                later,
+            )
+            .await
+            .expect("rotate");
+        let persisted = stored(&store).await["accounts"][0].clone();
+        assert_eq!(
+            persisted["blockedUntil"].as_f64(),
+            Some(later + 600_000.0),
+            "{persisted}"
+        );
+        assert!(persisted.get("modelBlocks").is_none(), "{persisted}");
+        let after = later + 600_002.0;
+        let sibling = turn_at(
+            &accounts,
+            &store,
+            Some("session-9074-sibling"),
+            Some("claude-opus-5-5"),
+            after,
+        );
+        assert!(!crate::affinity::is_blocked_for(
+            &sibling.account("a").expect("a"),
+            after,
+            Some("claude-opus-5-5")
+        ));
+        let same = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-fable-5-1"),
+            after,
+        );
+        assert!(crate::affinity::is_blocked_for(
+            &same.account("a").expect("a"),
+            after,
+            Some("claude-fable-5-1")
+        ));
+        assert!(
+            start + 3.0 * hour > after,
+            "the Fable hold is still live at the assertion instant"
+        );
+    }
+
+    /// senpi#9074: an Opus success in the same session does not clear a live Fable hold.
+    #[tokio::test]
+    async fn an_opus_success_in_the_same_session_does_not_clear_a_live_fable_hold() {
+        let start = t_ms("2026-10-02T10:00:00Z");
+        let accounts = [slot("home"), slot("spare")];
+        let store = seeded(&accounts).await;
+        let session = "session-9074-opus-success";
+        let fable = serde_json::json!("You've hit your Fable limit · resets 1pm (UTC)");
+        let mut first = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-fable-5-1"),
+            start,
+        );
+        first
+            .on_failure(&accounts[0], fable.clone(), classify(&fable), false, start)
+            .await
+            .expect("rotate");
+        let success = start + 1.0;
+        let second = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-opus-5-5"),
+            success,
+        );
+        second.on_success("home", success, success).await;
+        let later = start + 2.0;
+        let same = turn_at(
+            &accounts,
+            &store,
+            Some(session),
+            Some("claude-fable-5-1"),
+            later,
+        );
+        assert!(crate::affinity::is_blocked_for(
+            &same.account("home").expect("home"),
+            later,
+            Some("claude-fable-5-1")
+        ));
+        let requested = crate::affinity::AffinityOptions {
+            model: Some("claude-fable-5-1"),
+            ..Default::default()
+        };
+        let picked = crate::affinity::select_account(&same.accounts, &requested, later)
+            .expect("spare serves fable");
+        assert_eq!(picked.name, "spare");
+        let other = turn_at(
+            &accounts,
+            &store,
+            Some("session-9074-other"),
+            Some("claude-fable-5-1"),
+            later,
+        );
+        assert!(!crate::affinity::is_blocked_for(
+            &other.account("home").expect("home"),
+            later,
+            Some("claude-fable-5-1")
+        ));
     }
     #[tokio::test]
     async fn an_auth_error_on_replaced_material_retries_the_stored_token_once() {
@@ -2077,7 +2657,7 @@ mod tests {
                 .expect("probe verdict"),
             FailureStep::Stop { .. }
         ));
-        probe.on_success(&accounts[1].name, 2.0).await;
+        probe.on_success(&accounts[1].name, 2.0, 2.0).await;
         let stored = stored(&store).await;
         assert!(stored["accounts"][0].get("blockReason").is_none());
         assert_eq!(stored["accounts"][1]["blockedUntil"], 100.0);

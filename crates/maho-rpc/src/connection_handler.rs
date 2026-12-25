@@ -2404,20 +2404,29 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::GetAuthProviders=>{
             let registry=session.model_registry();
-            let providers=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
+            let infos=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
                 let api_keys=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::ApiKey))?;
-                Ok(oauth.into_iter().chain(api_keys).map(|info|{
-                let status=registry.get_provider_auth_status(&info.id);
-                let auth_type=match info.auth_type{maho_core::auth_storage::CredentialKind::Oauth=>"oauth",maho_core::auth_storage::CredentialKind::ApiKey=>"api_key"};
-                let mut provider=serde_json::json!({"id":info.id,"name":info.name,"authType":auth_type,"status":{"configured":status.configured,"source":status.source,"label":status.label}});
-                // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
-                if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
-                if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
-                // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
-                if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
-                provider
-                }).collect::<Vec<_>>())
+                Ok(oauth.into_iter().chain(api_keys).collect::<Vec<_>>())
             }).map_err(|error|error.to_string());
+            let providers=match infos{
+                Err(error)=>Err(error),
+                Ok(infos)=>Ok(futures::future::join_all(infos.into_iter().map(|info|async move{
+                    let status=registry.get_provider_auth_status(&info.id);
+                    let is_api_key=matches!(info.auth_type,maho_core::auth_storage::CredentialKind::ApiKey);
+                    let auth_type=match info.auth_type{maho_core::auth_storage::CredentialKind::Oauth=>"oauth",maho_core::auth_storage::CredentialKind::ApiKey=>"api_key"};
+                    // senpi#9465: an API-key row names why the reference holding its key is not usable.
+                    let config_reference_reason=if is_api_key{registry.api_key_reference_refusal(&info.id).await}else{None};
+                    let mut status_value=serde_json::json!({"configured":status.configured,"source":status.source,"label":status.label});
+                    if let Some(reason)=config_reference_reason{status_value["configReferenceReason"]=serde_json::Value::String(reason.as_str().to_owned());}
+                    let mut provider=serde_json::json!({"id":info.id,"name":info.name,"authType":auth_type,"status":status_value});
+                    // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
+                    if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
+                    if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
+                    // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
+                    if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
+                    provider
+                })).await),
+            };
             ("get_auth_providers",providers.map(|providers|Some(serde_json::json!({"providers":providers}))))
         },
         RpcCommandBody::LoginStart{provider}=>{
@@ -4531,6 +4540,12 @@ mod new_session_tests {
             },
         )
         .expect("model runtime");
+        session_with_manager_runtime(session_manager, runtime)
+    }
+    fn session_with_manager_runtime(
+        session_manager: maho_core::session_manager::SessionManager,
+        runtime: maho_core::model_runtime::ModelRuntime,
+    ) -> AgentSession {
         AgentSession::new(maho_core::agent_session::AgentSessionConfig {
             agent: maho_agent::Agent::new(maho_agent::AgentOptions {
                 stream_fn: Some(Arc::new(|_, _, _| {
@@ -5974,6 +5989,92 @@ mod new_session_tests {
         assert_eq!(response["success"], true);
         assert!(response["data"]["providers"].is_array());
     }
+    fn referenced_fixture_session(
+        dir: &std::path::Path,
+        provider: serde_json::Value,
+        auth: serde_json::Value,
+    ) -> AgentSession {
+        let models_path = dir.join("models.json");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({ "providers": { "fixture": provider } }).to_string(),
+        )
+        .expect("models.json");
+        std::fs::write(&auth_path, auth.to_string()).expect("auth.json");
+        let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                models_path: Some(models_path),
+                auth_path: Some(auth_path),
+                providers: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        session_with_manager_runtime(
+            maho_core::session_manager::SessionManager::in_memory("/tmp", None, None),
+            runtime,
+        )
+    }
+
+    fn fixture_provider(api_key: Option<serde_json::Value>) -> serde_json::Value {
+        let mut provider = serde_json::json!({
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "api": "openai-completions",
+            "models": [{ "id": "fixture-model" }]
+        });
+        if let Some(api_key) = api_key {
+            provider["apiKey"] = api_key;
+        }
+        provider
+    }
+
+    #[tokio::test]
+    async fn get_auth_providers_names_a_refused_key_reference_without_leaking_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = referenced_fixture_session(
+            dir.path(),
+            fixture_provider(Some(serde_json::json!({ "$file": "missing.txt" }))),
+            serde_json::json!({
+                "fixture": { "type": "api_key", "key": "$MAHO_RPC_9465_UNSET" }
+            }),
+        );
+        let response = send(
+            &session,
+            serde_json::json!({"id":"auth-models","type":"get_auth_providers"}),
+        )
+        .await;
+        assert_eq!(response["success"], true, "{response}");
+        let rows = response["data"]["providers"].as_array().expect("providers");
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "fixture")
+            .unwrap_or_else(|| panic!("fixture row missing: {response}"));
+        assert_eq!(row["status"]["configReferenceReason"], "missing", "{row}");
+        assert!(!response.to_string().contains("missing.txt"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = referenced_fixture_session(
+            dir.path(),
+            fixture_provider(None),
+            serde_json::json!({
+                "fixture": { "type": "api_key", "key": { "$file": "missing.txt" } }
+            }),
+        );
+        let response = send(
+            &session,
+            serde_json::json!({"id":"auth-stored","type":"get_auth_providers"}),
+        )
+        .await;
+        let rows = response["data"]["providers"].as_array().expect("providers");
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "fixture")
+            .unwrap_or_else(|| panic!("fixture row missing: {response}"));
+        assert_eq!(row["status"]["configReferenceReason"], "missing", "{row}");
+        assert!(!response.to_string().contains("missing.txt"));
+    }
+
     #[tokio::test]
     async fn login_api_key_persists_api_key_credential() {
         let session = session();

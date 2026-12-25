@@ -465,6 +465,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_setup_config_reference_error_reaches_the_error_cause() {
+        let reason = crate::utils::config_reference_error::ConfigReferenceReason::Missing;
+        let stream = lazy_stream_typed(&model(), async move {
+            Err(StreamError::new("p.key: configuration reference missing")
+                .with_config_reference_reason(Some(reason)))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), stream.result())
+            .await
+            .expect("bounded result")
+            .expect("result");
+        assert_eq!(
+            result.error_cause,
+            Some(crate::types::AssistantErrorCause::ConfigReference { reason })
+        );
+    }
+
+    #[tokio::test]
     async fn setup_success_forwards_every_event_and_the_result() {
         let stream = lazy_stream(&model(), async {
             let inner = create_assistant_message_event_stream();

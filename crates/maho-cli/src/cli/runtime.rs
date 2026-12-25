@@ -127,6 +127,14 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
                 .map_or(0, |elapsed| elapsed.as_millis() as i64)
         }),
         agent_dir: Some(std::path::PathBuf::from(agent_dir)),
+        read_claude_cli_keychain: Some(Arc::new(|dir, now| {
+            Box::pin(async move {
+                maho_core::subscription_limits::usage_accounts::read_claude_cli_keychain_default(
+                    &dir, now,
+                )
+                .await
+            })
+        })),
     };
     let _ = start_subscription_usage_polling(UsagePollingOptions {
         agent_dir: std::path::PathBuf::from(agent_dir),

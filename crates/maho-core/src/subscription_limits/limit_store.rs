@@ -16,6 +16,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::limit_windows::LimitWindow;
 
+/// The `error` of an account whose claude CLI access token is past its expiry: no newer reading, not a wrong one.
+pub const TOKEN_EXPIRED: &str = "access token expired; renews on this account's next turn";
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountLimits {
@@ -27,6 +30,9 @@ pub struct AccountLimits {
     /// The plan the provider's usage endpoint names (`pro`, `max`, ...), when it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Only the usage poll can attest to plan capacity; a turn header must not refresh it (senpi#9180).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_plan_allowed: bool,
     /// Why the last usage poll for this account failed (`sign-in needed`, `rate limited`, ...). The
     /// windows beside it are the last ones reported; the next successful report clears it (senpi#3684).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +65,9 @@ pub type MirrorListener = Arc<dyn Fn(&MirroredLimits) + Send + Sync>;
 #[derive(Default)]
 struct StoreState {
     accounts: Vec<((String, String), MirroredLimits)>,
+    /// When each held window was last reported, as far as this store knows; a turn names only some of them.
+    window_times:
+        std::collections::HashMap<(String, String), std::collections::HashMap<String, String>>,
     listeners: Vec<(u64, LimitListener)>,
     mirror_listeners: Vec<(u64, MirrorListener)>,
     next_listener: u64,
@@ -122,16 +131,42 @@ impl SubscriptionLimitStore {
                 None => merged.push(window.clone()),
             }
         }
+        // Mirror the delta at its own time without making a cached account reading fresh (senpi#9060).
+        let changed_at = iso(now);
+        let model_only = !windows.iter().any(super::limit_windows::is_account_window);
+        let had_account_window = previous.as_ref().is_some_and(|p| {
+            p.limits
+                .windows
+                .iter()
+                .any(super::limit_windows::is_account_window)
+        });
+        let reported_at = if model_only && had_account_window {
+            previous
+                .as_ref()
+                .map(|p| p.limits.reported_at.clone())
+                .unwrap_or_else(|| changed_at.clone())
+        } else {
+            changed_at.clone()
+        };
         let plan = previous.as_ref().and_then(|p| p.limits.plan.clone());
+        let error = if model_only {
+            previous.as_ref().and_then(|p| p.limits.error.clone())
+        } else {
+            None
+        };
+        {
+            let mut state = self.lock();
+            note_times(&mut state, &key, windows, &changed_at);
+        }
         let limits = AccountLimits {
             provider: provider.to_owned(),
             account: account.to_owned(),
             windows: merged,
-            reported_at: iso(now),
+            reported_at,
             plan,
-            error: None,
+            codex_plan_allowed: false,
+            error,
         };
-        let changed_at = limits.reported_at.clone();
         self.write(key, previous.as_ref(), limits, changed_at);
     }
 
@@ -151,10 +186,21 @@ impl SubscriptionLimitStore {
             PollReport::Windows { reported_at_ms, .. }
             | PollReport::Error { reported_at_ms, .. } => iso_ms(*reported_at_ms),
         };
-        if previous
-            .as_ref()
-            .is_some_and(|p| reported_at.as_str() < changed_at_of(p))
+        if let Some(previous) = previous.as_ref()
+            && reported_at.as_str() < changed_at_of(previous)
         {
+            if let PollReport::Windows {
+                windows,
+                reported_at_ms,
+                ..
+            } = &report
+            {
+                let at = iso_ms(*reported_at_ms);
+                if let Some(updated) = self.take_newer_model_windows(&key, previous, windows, &at) {
+                    let changed_at = updated.reported_at.clone();
+                    self.write(key.clone(), Some(previous), updated, changed_at);
+                }
+            }
             return;
         }
         match report {
@@ -172,14 +218,25 @@ impl SubscriptionLimitStore {
                         windows: Vec::new(),
                         reported_at: reported_at.clone(),
                         plan: None,
+                        codex_plan_allowed: false,
                         error: None,
                     });
                 next.error = Some(error);
                 self.write(key, previous.as_ref(), next, reported_at);
             }
-            PollReport::Windows { windows, plan, .. } => {
+            PollReport::Windows {
+                windows,
+                plan,
+                codex_plan_allowed,
+                ..
+            } => {
                 if windows.is_empty() && previous.is_none() {
                     return;
+                }
+                {
+                    let mut state = self.lock();
+                    state.window_times.remove(&key);
+                    note_times(&mut state, &key, &windows, &reported_at);
                 }
                 let limits = AccountLimits {
                     provider: provider.to_owned(),
@@ -187,11 +244,64 @@ impl SubscriptionLimitStore {
                     windows,
                     reported_at: reported_at.clone(),
                     plan,
+                    codex_plan_allowed,
                     error: None,
                 };
                 self.write(key, previous.as_ref(), limits, reported_at);
             }
         }
+    }
+
+    /// A poll that a later turn overtook is still the newest word on the account's model limits, which a turn does not
+    /// name. Its account windows stay out: under the turn's `reportedAt` they would pass for newer than they are, and
+    /// could lift a limit hold (senpi#9459).
+    fn take_newer_model_windows(
+        &self,
+        key: &(String, String),
+        previous: &MirroredLimits,
+        windows: &[LimitWindow],
+        at: &str,
+    ) -> Option<AccountLimits> {
+        let mut state = self.lock();
+        let times = state.window_times.get(key).cloned().unwrap_or_default();
+        let held: std::collections::HashMap<&str, &LimitWindow> = previous
+            .limits
+            .windows
+            .iter()
+            .map(|window| (window.id.as_str(), window))
+            .collect();
+        let newer: Vec<LimitWindow> = windows
+            .iter()
+            .filter(|window| {
+                if super::limit_windows::is_account_window(window) {
+                    return false;
+                }
+                let time = times
+                    .get(&window.id)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        if held.contains_key(window.id.as_str()) {
+                            changed_at_of(previous)
+                        } else {
+                            ""
+                        }
+                    });
+                time < at
+            })
+            .cloned()
+            .collect();
+        if newer.is_empty() {
+            return None;
+        }
+        let mut merged = previous.limits.clone();
+        for window in &newer {
+            match merged.windows.iter_mut().find(|held| held.id == window.id) {
+                Some(held) => *held = window.clone(),
+                None => merged.windows.push(window.clone()),
+            }
+        }
+        note_times(&mut state, key, &newer, at);
+        Some(merged)
     }
 
     /// Takes another isolate's record as it stands (senpi#3695: the host and its session workers each hold a
@@ -251,6 +361,9 @@ impl SubscriptionLimitStore {
                 .map(|index| state.accounts[index].1.clone())
         };
         let Some(previous) = previous else {
+            let mut state = self.lock();
+            note_changes(&mut state, &key, &[], &limits);
+            drop(state);
             self.publish(key, limits);
             return;
         };
@@ -264,13 +377,21 @@ impl SubscriptionLimitStore {
             && limits.revision.unwrap_or(0) == previous.revision.unwrap_or(0)
         {
             let combined = combine_concurrent(&previous, &limits);
-            if canonical(&combined) != canonical(&previous) {
-                self.publish(key, combined);
+            if canonical(&combined) == canonical(&previous) {
+                return;
             }
+            let mut state = self.lock();
+            note_changes(&mut state, &key, &previous.limits.windows, &combined);
+            drop(state);
+            self.publish(key, combined);
             return;
         }
         if compare_records(&limits, &previous) != std::cmp::Ordering::Greater {
             return;
+        }
+        {
+            let mut state = self.lock();
+            note_changes(&mut state, &key, &previous.limits.windows, &limits);
         }
         self.publish(key, limits);
     }
@@ -359,6 +480,52 @@ impl SubscriptionLimitStore {
     }
 }
 
+fn note_times(state: &mut StoreState, key: &(String, String), windows: &[LimitWindow], at: &str) {
+    let times = state.window_times.entry(key.clone()).or_default();
+    for window in windows {
+        times.insert(window.id.clone(), at.to_owned());
+    }
+}
+
+/// A mirrored record does not say which windows its writer reported: those that differ from the held ones.
+fn note_changes(
+    state: &mut StoreState,
+    key: &(String, String),
+    held: &[LimitWindow],
+    next: &MirroredLimits,
+) {
+    let before: std::collections::HashMap<&str, String> = held
+        .iter()
+        .map(|window| (window.id.as_str(), canonical(window)))
+        .collect();
+    let changed: Vec<LimitWindow> = next
+        .limits
+        .windows
+        .iter()
+        .filter(|window| {
+            before.get(window.id.as_str()).map(String::as_str) != Some(canonical(window).as_str())
+        })
+        .cloned()
+        .collect();
+    let kept: std::collections::HashSet<&str> = next
+        .limits
+        .windows
+        .iter()
+        .map(|window| window.id.as_str())
+        .collect();
+    if let Some(times) = state.window_times.get_mut(key) {
+        let removed: Vec<String> = before
+            .keys()
+            .filter(|id| !kept.contains(**id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        for id in removed {
+            times.remove(&id);
+        }
+    }
+    note_times(state, key, &changed, changed_at_of(next));
+}
+
 /// When the record last really changed: never bumped, so a poll compares against a real time.
 fn changed_at_of(limits: &MirroredLimits) -> &str {
     limits
@@ -396,6 +563,7 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
             newer.limits.plan.clone(),
             error,
             newer.limits.reported_at.clone(),
+            newer.limits.codex_plan_allowed,
         );
     }
     let mut windows: Vec<LimitWindow> = a.limits.windows.clone();
@@ -410,7 +578,14 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
         }
     }
     let plan = later(a.limits.plan.as_ref(), b.limits.plan.as_ref()).cloned();
-    concurrent_record(a, windows, plan, error, a.limits.reported_at.clone())
+    concurrent_record(
+        a,
+        windows,
+        plan,
+        error,
+        a.limits.reported_at.clone(),
+        a.limits.codex_plan_allowed && b.limits.codex_plan_allowed,
+    )
 }
 
 /// `later(x, y)`: the present one, or the one whose canonical rendering sorts later (ties keep `x`).
@@ -429,6 +604,7 @@ fn concurrent_record(
     plan: Option<String>,
     error: Option<String>,
     reported_at: String,
+    codex_plan_allowed: bool,
 ) -> MirroredLimits {
     let updated_at = changed_at_of(a).to_owned();
     windows.sort_by(|x, y| x.id.cmp(&y.id));
@@ -441,6 +617,7 @@ fn concurrent_record(
             windows,
             reported_at,
             plan,
+            codex_plan_allowed,
             error,
         },
     }
@@ -558,6 +735,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 1.0), window("y", 2.0)],
                 plan: Some("max".into()),
+                codex_plan_allowed: false,
                 reported_at_ms: at(100),
             },
         );
@@ -567,6 +745,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 5.0)],
                 plan: Some("max".into()),
+                codex_plan_allowed: false,
                 reported_at_ms: at(200),
             },
         );
@@ -591,6 +770,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(100),
             },
         );
@@ -601,6 +781,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 9.0)],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(200),
             },
         );
@@ -610,6 +791,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 1.0)],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(100),
             },
         );
@@ -630,6 +812,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 9.0)],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(100),
             },
         );
@@ -663,6 +846,7 @@ mod tests {
                 windows,
                 reported_at: reported_at.into(),
                 plan: None,
+                codex_plan_allowed: false,
                 error: error.map(str::to_owned),
             },
             updated_at: None,
@@ -747,6 +931,7 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 9.0)],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(100),
             },
         );
@@ -768,10 +953,239 @@ mod tests {
             PollReport::Windows {
                 windows: vec![window("x", 1.0)],
                 plan: None,
+                codex_plan_allowed: false,
                 reported_at_ms: at(150),
             },
         );
         assert_eq!(store.snapshot()[0].windows[0].used_percent, 9.0);
+    }
+
+    #[test]
+    fn a_model_only_update_keeps_the_account_time_and_poll_error_through_the_mirror() {
+        let store = SubscriptionLimitStore::new();
+        let mirror = Arc::new(SubscriptionLimitStore::new());
+        let sink = Arc::clone(&mirror);
+        store.subscribe_mirror(Arc::new(move |reading| sink.adopt(reading.clone())));
+        let old = at(100);
+        let shared = [window("claude:5h", 100.0)];
+        let scoped = [window("claude:7d_fable", 100.0)];
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: shared.to_vec(),
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: old,
+            },
+        );
+        store.report(
+            "p",
+            "a",
+            PollReport::Error {
+                error: "unavailable".into(),
+                reported_at_ms: at(180),
+            },
+        );
+        store.record(
+            "p",
+            "a",
+            &scoped,
+            DateTime::from_timestamp_millis(at(200)).expect("now"),
+        );
+        assert_eq!(mirror.snapshot(), store.snapshot());
+        let held = &mirror.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(old));
+        assert_eq!(held.error.as_deref(), Some("unavailable"));
+        assert_eq!(held.windows, [shared[0].clone(), scoped[0].clone()]);
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: shared.to_vec(),
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(201),
+            },
+        );
+        assert_eq!(mirror.snapshot()[0].error, None);
+    }
+
+    #[test]
+    fn an_overtaken_poll_keeps_its_newer_model_windows_and_leaves_the_account_reading_alone() {
+        let store = SubscriptionLimitStore::new();
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 30.0), window("claude:7d_haiku", 20.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(100),
+            },
+        );
+        store.record(
+            "p",
+            "a",
+            &[window("claude:7d_fable", 90.0)],
+            DateTime::from_timestamp_millis(at(250)).expect("now"),
+        );
+        // A poll that was overtaken still carries newer model windows, but its account windows stay out.
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 80.0), window("claude:7d_haiku", 50.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(200),
+            },
+        );
+        let held = &store.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(at(100)));
+        assert_eq!(
+            held.windows
+                .iter()
+                .map(|window| (window.id.as_str(), window.used_percent))
+                .collect::<Vec<_>>(),
+            [
+                ("claude:5h", 30.0),
+                ("claude:7d_haiku", 50.0),
+                ("claude:7d_fable", 90.0),
+            ]
+        );
+    }
+
+    fn overtaken_poll_store() -> (SubscriptionLimitStore, Arc<SubscriptionLimitStore>) {
+        let store = SubscriptionLimitStore::new();
+        let mirror = Arc::new(SubscriptionLimitStore::new());
+        let sink = Arc::clone(&mirror);
+        store.subscribe_mirror(Arc::new(move |reading| sink.adopt(reading.clone())));
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 30.0), window("claude:7d_haiku", 20.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(100),
+            },
+        );
+        store.record(
+            "p",
+            "a",
+            &[window("claude:7d_fable", 90.0)],
+            DateTime::from_timestamp_millis(at(250)).expect("now"),
+        );
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![window("claude:5h", 80.0), window("claude:7d_haiku", 50.0)],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(200),
+            },
+        );
+        (store, mirror)
+    }
+
+    /// The write of an overtaken poll keeps the turn's change time and counts the revision up, so a mirror that
+    /// already holds the turn's record takes it.
+    #[test]
+    fn an_overtaken_poll_keeps_the_change_time_and_reaches_a_mirror_that_holds_the_turn() {
+        let (store, mirror) = overtaken_poll_store();
+        let held = store.mirror_snapshot().remove(0);
+        assert_eq!(held.limits.reported_at, iso_ms(at(100)));
+        assert_eq!(held.updated_at, Some(iso_ms(at(250))));
+        assert_eq!(held.revision, Some(1));
+        assert_eq!(mirror.mirror_snapshot(), [held]);
+    }
+
+    #[test]
+    fn a_poll_older_than_the_turn_changes_nothing_after_an_overtaken_poll() {
+        let (store, mirror) = overtaken_poll_store();
+        let held = store.mirror_snapshot();
+        store.report(
+            "p",
+            "a",
+            PollReport::Windows {
+                windows: vec![
+                    window("claude:5h", 1.0),
+                    window("claude:7d_haiku", 2.0),
+                    window("claude:7d_fable", 3.0),
+                ],
+                plan: None,
+                codex_plan_allowed: false,
+                reported_at_ms: at(150),
+            },
+        );
+        store.report(
+            "p",
+            "a",
+            PollReport::Error {
+                error: "rate limited".into(),
+                reported_at_ms: at(150),
+            },
+        );
+        assert_eq!(store.mirror_snapshot(), held);
+        assert_eq!(mirror.mirror_snapshot(), held);
+    }
+
+    /// senpi#9180: only a poll attests to plan capacity, so a turn's headers take it back until the next poll.
+    #[test]
+    fn a_turn_takes_back_the_plan_capacity_a_poll_attested() {
+        let store = SubscriptionLimitStore::new();
+        let poll = |seconds| PollReport::Windows {
+            windows: vec![window("codex:primary", 100.0)],
+            plan: Some("pro".into()),
+            codex_plan_allowed: true,
+            reported_at_ms: at(seconds),
+        };
+        store.report("chatgpt-subscription", "a", poll(100));
+        assert!(store.snapshot()[0].codex_plan_allowed);
+        store.record(
+            "chatgpt-subscription",
+            "a",
+            &[window("codex:primary", 100.0)],
+            DateTime::from_timestamp_millis(at(200)).expect("now"),
+        );
+        let turned = store.snapshot().remove(0);
+        assert!(!turned.codex_plan_allowed);
+        assert_eq!(turned.plan.as_deref(), Some("pro"));
+        store.report("chatgpt-subscription", "a", poll(300));
+        assert!(store.snapshot()[0].codex_plan_allowed);
+    }
+
+    /// senpi#9180: records combined at one stamp keep the plan verdict of the side whose windows are kept, and at
+    /// equal report times only a verdict both sides carry.
+    #[test]
+    fn concurrent_records_keep_only_the_plan_verdict_their_windows_came_with() {
+        let earlier = "2026-01-01T00:00:00.000Z";
+        let stamp = "2026-01-01T00:00:01.000Z";
+        let side = |reported_at: &str, used: f64, codex_plan_allowed: bool| {
+            let mut record = limits(reported_at, vec![window("codex:primary", used)], None);
+            record.limits.codex_plan_allowed = codex_plan_allowed;
+            record.updated_at = (reported_at != stamp).then(|| stamp.to_owned());
+            record
+        };
+        for (a, b, allowed) in [
+            (side(stamp, 1.0, true), side(stamp, 2.0, true), true),
+            (side(stamp, 1.0, true), side(stamp, 2.0, false), false),
+            (side(stamp, 1.0, true), side(earlier, 2.0, false), true),
+            (side(stamp, 1.0, false), side(earlier, 2.0, true), false),
+        ] {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let store = SubscriptionLimitStore::new();
+                store.adopt(first.clone());
+                store.adopt(second.clone());
+                assert_eq!(
+                    store.snapshot()[0].codex_plan_allowed,
+                    allowed,
+                    "{first:?} then {second:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -422,6 +422,10 @@ impl SessionRegistry {
                 // senpi `reattachRecoveringCheckpoint`: a fork point Claude Code reports missing from its transcript
                 // forks at the next earlier verified boundary instead of re-sending the whole conversation.
                 let mut lineage = lineage_source.clone().unwrap_or_default();
+                // The marker describes what the source lineage holds, so the lineage this request starts does not
+                // inherit it (senpi#9533).
+                lineage.sent_prefix_hash = None;
+                lineage.unanswered_turn_digest = None;
                 lineage.sdk_session_id = sdk_id.clone();
                 lineage.sent_count = from;
                 lineage.sent_hashes = hashes[..from.min(hashes.len())].to_vec();
