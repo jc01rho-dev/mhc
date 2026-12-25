@@ -1902,6 +1902,9 @@ pub struct AgentSessionInner {
     human_input_listeners: Arc<Mutex<Vec<(u64, HumanInputListener)>>>,
     session_logger: SessionLogger,
     fallback_now: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// Times provider attempts, in milliseconds. Monotonic, as senpi's `_fallbackNow` is: `fallback_now`
+    /// is the wall clock here, and a clock change must not count as attempt time (senpi#9420).
+    attempt_now: Arc<dyn Fn() -> f64 + Send + Sync>,
     retry_random: Arc<dyn Fn() -> f64 + Send + Sync>,
     fallback_validation_warnings: Vec<String>,
     agent_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
@@ -6216,6 +6219,10 @@ impl AgentSession {
                 next_listener_id: Arc::new(AtomicU64::new(0)),
                 human_input_listeners: Arc::new(Mutex::new(Vec::new())),
                 session_logger,
+                attempt_now: config.fallback_now.clone().unwrap_or_else(|| {
+                    let origin = std::time::Instant::now();
+                    Arc::new(move || origin.elapsed().as_secs_f64() * 1_000.0)
+                }),
                 fallback_now: config
                     .fallback_now
                     .unwrap_or_else(|| Arc::new(|| maho_ai::utils::diagnostics::now_ms() as f64)),
@@ -13896,7 +13903,7 @@ impl AgentSession {
     /// starts a fresh sequence.
     fn note_model_request_started(&self, model: &Model, thinking_level: ModelThinkingLevel) {
         let selector = crate::retry_fallback::chains::format_selector(model, Some(thinking_level));
-        let now = self.fallback_now();
+        let now = (self.attempt_now)();
         let goes_to_the_current_model = models_are_equal(Some(model), Some(&self.model()));
         let mut state = self.state();
         if goes_to_the_current_model {
@@ -13915,7 +13922,7 @@ impl AgentSession {
     /// sleeps are not attempt time: the wait budget measures provider attempts, not the bounded
     /// retry delays between them.
     fn note_model_attempt_ended(&self, message: &maho_ai::types::AssistantMessage) {
-        let now = self.fallback_now();
+        let now = (self.attempt_now)();
         let mut state = self.state();
         let Some(started_at) = state.same_model_attempt_started_at.take() else {
             return;
@@ -14379,7 +14386,6 @@ impl AgentSession {
         })
     }
 
-    /// `_terminalFailureText`: user-facing text for a turn that is really over.
     /// The ceiling on one agent-level wait: an explicitly configured `retry.maxAgentDelayMs` wins,
     /// then a profile's own override-mode turn ceiling (`None` is explicitly uncapped, as
     /// kimi-code declares), then the settings default, raised to `server_wait_ms` when the caller
@@ -14407,19 +14413,24 @@ impl AgentSession {
     /// The final error of a turn that will not sleep through the wait a server named: how long,
     /// and until when (senpi#9495).
     fn refused_wait_text(&self, wait_ms: f64, provider_error: Option<&str>) -> String {
-        let until_ms = self.fallback_now() as i64 + wait_ms as i64;
-        let until = chrono::DateTime::from_timestamp_millis(until_ms)
-            .unwrap_or_default()
-            .with_timezone(&chrono::Local)
-            .format("%b %-d, %Y, %-I:%M %p %Z")
-            .to_string();
+        // The provider may name any number, so an instant past the calendar is left out, not made up.
+        let until = chrono::DateTime::from_timestamp_millis(
+            (self.fallback_now() as i64).saturating_add(wait_ms as i64),
+        )
+        .map_or_else(String::new, |until| {
+            until
+                .with_timezone(&chrono::Local)
+                .format(" (until %b %-d, %Y, %-I:%M %p %Z)")
+                .to_string()
+        });
         format!(
-            "The provider asked to wait {}s (until {until}) before the next request, and no fallback model can take the turn. Wait until then, or choose another model. Provider error: {}",
+            "The provider asked to wait {}s{until} before the next request, and no fallback model can take the turn. Wait until then, or choose another model. Provider error: {}",
             (wait_ms / 1000.0).ceil() as u64,
             provider_error.unwrap_or("none")
         )
     }
 
+    /// `_terminalFailureText`: user-facing text for a turn that is really over.
     async fn terminal_failure_text(
         &self,
         message: &maho_ai::types::AssistantMessage,

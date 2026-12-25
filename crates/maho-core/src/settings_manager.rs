@@ -2152,10 +2152,12 @@ impl SettingsManager {
     }
 
     /// senpi `isRetryMaxAgentDelayMsConfigured`: whether the user set `retry.maxAgentDelayMs`
-    /// themselves; the default must not shorten a wait the server named (senpi#9495).
+    /// themselves; the default must not shorten a wait the server named (senpi#9495). A null or
+    /// unusable value sets no cap, so the default stays the default.
     pub fn is_retry_max_agent_delay_ms_configured(&self) -> bool {
         self.get_value("retry")
             .and_then(|retry| retry.get("maxAgentDelayMs"))
+            .and_then(Value::as_u64)
             .is_some()
     }
 
@@ -4703,17 +4705,17 @@ mod tests {
         assert_eq!(configured.get_same_model_retry_budget_ms(), 120_000.0);
         assert!(configured.is_retry_max_agent_delay_ms_configured());
 
-        // senpi checks `!== undefined`, so an explicit null still counts as configured.
-        let null_delay =
-            SettingsManager::in_memory(settings(r#"{"retry":{"maxAgentDelayMs":null}}"#), false);
-        assert!(null_delay.is_retry_max_agent_delay_ms_configured());
-
         for invalid in [r#"-1"#, r#""60000""#, r#"null"#, r#"true"#] {
             let manager = SettingsManager::in_memory(
                 settings(&format!(
-                    r#"{{"retry":{{"maxSameModelWaitMs":{invalid}}}}}"#
+                    r#"{{"retry":{{"maxSameModelWaitMs":{invalid},"maxAgentDelayMs":{invalid}}}}}"#
                 )),
                 false,
+            );
+            // senpi checks `!== undefined`, which turns its default into a cap nobody set.
+            assert!(
+                !manager.is_retry_max_agent_delay_ms_configured(),
+                "invalid maxAgentDelayMs {invalid} sets no cap"
             );
             assert_eq!(
                 manager.get_same_model_retry_budget_ms(),

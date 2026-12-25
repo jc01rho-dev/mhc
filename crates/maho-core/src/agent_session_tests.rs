@@ -20924,6 +20924,23 @@ async fn provider_delay_above_the_fixed_wait_limit_fails_with_the_refused_wait_t
 }
 
 #[tokio::test]
+async fn a_named_wait_past_the_calendar_is_refused_without_a_made_up_date() {
+    let (attempt, final_error) = terminal_retry_error(
+        &retry_session(Vec::new(), 2),
+        "overloaded_error (retry-after-ms: 18446744073709551615)",
+    )
+    .await;
+    assert_eq!(attempt, 1);
+    let final_error = final_error.expect("final error");
+    assert!(
+        final_error.starts_with(
+            "The provider asked to wait 18446744073709552s before the next request, and no fallback model can take the turn."
+        ),
+        "{final_error}"
+    );
+}
+
+#[tokio::test]
 async fn a_named_wait_within_the_fixed_limit_is_slept_through_without_fallback() {
     let session = retry_session(
         vec![maho_ai::providers::faux::faux_assistant_message(
@@ -30146,6 +30163,23 @@ mod model_switch_marker {
         session.dispose().await;
     }
 
+    /// An attempt is timed on a clock that starts with the session, not on the wall clock: a clock change
+    /// during a request must neither spend the wait budget nor refund it.
+    #[tokio::test]
+    async fn attempts_are_not_timed_on_the_wall_clock() {
+        let session = retry_session(Vec::new(), 0);
+        session
+            .note_model_request_started(&session.model(), maho_ai::types::ModelThinkingLevel::Off);
+        let started_at = session
+            .state()
+            .same_model_attempt_started_at
+            .expect("attempt start");
+        let hour_ms = 3_600_000.0;
+        assert!(started_at < hour_ms, "{started_at}");
+        assert!(session.fallback_now() > hour_ms);
+        session.dispose().await;
+    }
+
     #[tokio::test]
     async fn tool_time_is_not_counted_as_same_model_attempt_time() {
         let now = Arc::new(Mutex::new(0.0_f64));
@@ -30226,6 +30260,29 @@ mod model_switch_marker {
         let (starts, _ends, _subscription) = observed_retry_delays(&session);
         prompt(&session, "clamp the named delay").await;
         assert_eq!(*lock(&starts), vec![5_000]);
+    }
+
+    /// The default cap never shortens a wait the server named, so a value that sets no cap must not turn
+    /// the default into one.
+    #[tokio::test]
+    async fn an_unusable_max_agent_delay_does_not_clamp_a_named_wait() {
+        for unusable in [json!(null), json!("5000"), json!(-1)] {
+            let (session, _calls, core) = fallback_session(
+                retry_settings(json!({
+                    "maxRetries": 3,
+                    "maxAgentDelayMs": unusable,
+                    "fallbackChains": {}
+                })),
+                None,
+                BTreeMap::new(),
+            );
+            core.set_responses(vec![errored(
+                "503 overloaded_error (retry-after-ms: 120000)",
+            )]);
+            let (starts, _ends, _subscription) = observed_retry_delays(&session);
+            prompt(&session, "serve the named delay").await;
+            assert_eq!(*lock(&starts), vec![120_000], "{unusable}");
+        }
     }
 
     #[tokio::test]
