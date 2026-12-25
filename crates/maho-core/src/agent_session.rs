@@ -3668,9 +3668,14 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                         .compact_from_extension(options.custom_instructions.as_deref())
                         .await
                 };
-                // senpi `_settleCompactedRun`: a person's end while the compaction ran leaves nothing to continue.
+                // senpi `_settleCompactedRun`: a person's end while the compaction ran leaves nothing to continue. A run
+                // this host cut is the next host's to continue; a resume sent here too would run it twice.
                 let result = match result {
-                    Ok(_) if continues_run && session.lifecycle_ended_by_person() => {
+                    Ok(_)
+                        if continues_run
+                            && (session.lifecycle_ended_by_person()
+                                || session.is_cut_by_this_host()) =>
+                    {
                         Err("Compaction cancelled".to_owned())
                     }
                     other => other,
@@ -12658,24 +12663,30 @@ impl AgentSession {
         closing: bool,
     ) {
         let system = cause.is_some();
-        // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
-        // between turns emit session_abort. senpi `abortForHostShutdown`: the next host reads the cut
-        // run as interrupted, exactly as a kill leaves it, so the record is written before the abort
-        // and again after it settles (senpi#9537).
-        if system && self.is_streaming() {
+        let streaming = self.is_streaming();
+        // senpi `isStreaming` is the whole run, the pauses between its responses included: a retry's backoff, the
+        // compaction before the next request.
+        let running = streaming || self.agent_run_active.load(Ordering::SeqCst);
+        let compacting = lock(&self.lifecycle).compacting;
+        // senpi `abortForHostShutdown`: the next host reads a cut run as interrupted, exactly as a kill leaves it, and
+        // so one that stopped to compact and waits for its continuation. The record is written before the abort and
+        // again after it settles (senpi#9537).
+        let cut = system && (running || compacting.is_some());
+        if cut {
             self.cut_by_host_shutdown();
+        }
+        // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
+        // between turns emit session_abort.
+        if system && streaming {
+            if compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused) {
+                // It waits for this run to end, and the next host compacts for itself.
+                self.abort_compaction();
+            }
             self.abort_for_deadline().await;
             self.cut_by_host_shutdown();
             return;
         }
-        // A run that stopped to compact and waits for its continuation is cut, not aborted: nothing here
-        // may clear the compacting marker the next host resumes from (senpi#9537).
-        let compacting = lock(&self.lifecycle).compacting.is_some();
-        if system && compacting {
-            self.cut_by_host_shutdown();
-            return;
-        }
-        let ended = !system && (!closing || self.is_streaming());
+        let ended = !system && (!closing || running);
         if let Some(pending) = self.begin_abort_ending(false, system, ended) {
             self.finish_abort(pending, cause).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
@@ -12938,7 +12949,16 @@ impl AgentSession {
                 abort_cause,
             });
         }
-        self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
+        // The sender of a queued cross-session delivery was told it is kept, so a host shutdown leaves its custody for
+        // the next host to replay (senpi#7513).
+        let released: Vec<String> = self
+            .agent
+            .peek_queued_messages(true)
+            .iter()
+            .filter(|message| cause.is_none() || queued_delivery_id(message).is_none())
+            .filter_map(message_ticket)
+            .collect();
+        self.release_queued_deliveries(&released, "aborted");
         self.note_stopped_run_ended();
     }
 

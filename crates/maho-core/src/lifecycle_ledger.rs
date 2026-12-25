@@ -171,12 +171,15 @@ impl LifecycleLedger {
         self.compacting == Some(kind)
     }
     /// Nothing continues the compacted run any more.
+    ///
+    /// DIVERGENCE: senpi drops the marker of a run this host cut as well, once its compaction or its idle settles. The
+    /// next host continues that run, and without the marker it reads an answer the output limit cut as final.
     pub fn drop_compacting(
         &mut self,
         kind: CompactingKind,
         append: impl FnOnce(&Value) -> Result<(), String>,
     ) -> bool {
-        if self.compacting != Some(kind) {
+        if self.compacting != Some(kind) || self.cut_here {
             return false;
         }
         self.compacting = None;
