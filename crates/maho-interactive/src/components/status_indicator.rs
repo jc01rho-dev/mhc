@@ -149,45 +149,19 @@ impl StatusIndicator {
     pub fn with_retry_wall_now(mut self, wall_now_ms: i64) -> Self {
         if let Some(state) = &mut self.retry {
             state.waiting = waiting_until_text(state.delay_ms, wall_now_ms);
+            let started = state.deadline.saturating_sub(state.delay_ms);
+            self.refresh_retry(started);
         }
         self
     }
     pub fn with_retry_reason(mut self, reason: Option<String>, now: u64) -> Self {
         if let Some(state) = &mut self.retry {
             state.reason = reason;
-            let seconds = state.deadline.saturating_sub(now).div_ceil(1000);
-            let msg = retry_message(
-                state.attempt,
-                state.max,
-                seconds,
-                state.trouble,
-                &state.key,
-                state.reason.as_deref(),
-                state.waiting.as_deref(),
-            );
-            self.loader.set_message(msg, now);
-            if state.trouble {
-                let suffix = state
-                    .reason
-                    .as_deref()
-                    .map_or_else(String::new, |r| format!(": {r}"));
-                self.compact_label = format!(
-                    "{} {}/{} {} ({} cancel){suffix}",
-                    state.waiting.as_deref().unwrap_or("Retrying"),
-                    state.attempt,
-                    state.max,
-                    if seconds > 0 {
-                        format!("in {seconds}s")
-                    } else {
-                        "now".into()
-                    },
-                    state.key
-                );
-            }
+            self.refresh_retry(now);
         }
         self
     }
-    pub fn tick(&mut self, now: u64) -> bool {
+    fn refresh_retry(&mut self, now: u64) {
         if let Some(state) = &self.retry {
             let seconds = state.deadline.saturating_sub(now).div_ceil(1000);
             self.loader.set_message(
@@ -221,6 +195,9 @@ impl StatusIndicator {
                 );
             }
         }
+    }
+    pub fn tick(&mut self, now: u64) -> bool {
+        self.refresh_retry(now);
         self.loader.tick(now)
     }
     pub fn set_progress_text(&mut self, text: &str, now: u64) {
