@@ -11,6 +11,8 @@ pub static LOCK_OWNER_INSTANCE_ID: LazyLock<String> =
     LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 static HELD_LOCK_RECORDS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+const MIN_UNPARSEABLE_LOCK_AGE_MS: i64 = 5_000;
+
 #[derive(Debug, Clone)]
 pub struct ObservedLockRecord {
     pub content: String,
@@ -95,7 +97,8 @@ pub fn read_lock_record(lock_path: &Path) -> Option<ObservedLockRecord> {
 
 pub fn is_lock_record_stale(record: &ObservedLockRecord, stale_after_ms: i64) -> bool {
     let Some(owner) = parse_lock_owner(&record.content) else {
-        return now_ms() - record.modified_at_epoch_ms > stale_after_ms;
+        let minimum_age = stale_after_ms.max(MIN_UNPARSEABLE_LOCK_AGE_MS);
+        return now_ms() - record.modified_at_epoch_ms > minimum_age;
     };
     if let Some(instance_id) = owner.instance_id
         && owner.owner_pid == i64::from(std::process::id())
@@ -129,6 +132,15 @@ mod tests {
         assert!(!is_lock_record_stale(&record, 0));
         mark_lock_record_released(&record.content);
         assert!(is_lock_record_stale(&record, i64::MAX));
+    }
+
+    #[test]
+    fn a_newly_torn_record_keeps_the_minimum_grace_window() {
+        let record = ObservedLockRecord {
+            content: String::new(),
+            modified_at_epoch_ms: now_ms() - 1,
+        };
+        assert!(!is_lock_record_stale(&record, 0));
     }
 
     #[test]

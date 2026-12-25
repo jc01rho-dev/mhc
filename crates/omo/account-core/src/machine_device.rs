@@ -5,7 +5,10 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::protocol::SignInError;
+use crate::machine_sign_in_decision::{
+    BlockedReason, CredentialReadState, MachineSignInDecision, decide_machine_sign_in,
+};
+use crate::protocol::{DeviceRef, SignInError};
 use crate::session::{
     AccessSnapshot, DeviceServiceHandoff, MachineDeviceState, REFRESH_RECOVERY_EXPIRED,
     SessionError,
@@ -123,6 +126,9 @@ enum Damage {
 
 const START_OVER: &str = "To start over, remove this computer's device on the Devices page if it is still listed, then run omo account forget, then sign in again. omo account forget ends this computer's local sign-in and has its device service forget the device, without signing the device out on the OmO service.";
 
+/// Only static text reaches a machine-readable refusal, never a service-supplied name or error.
+pub const HELD_RECOVERY: &str = "Restore access to the existing sign-in or share it from the signed-in OmO desktop app. To start over instead, remove this device on the Devices page, run omo account forget, then sign in again. This signs out the local service and desktop app and creates a new device; its relay address may change.";
+
 const UNCERTAIN_REFRESH: &str = "This computer's OmO sign-in has a refresh whose outcome is unknown. omo kept its credential and keys and did not register another device.";
 
 /// What the start-over steps also end when the device service holds the device: forget has it
@@ -136,13 +142,21 @@ fn held_cost(name: &str) -> String {
 
 /// The refusal for an unreadable stored sign-in (#13265 design gate, A2 corrected). It states
 /// the reason in its own words: the store's own sentence orders a different recovery, so
-/// printing it would give two disagreeing orders. A device service that holds the device adds
-/// what the steps cost, because forgetting also ends that device here.
-fn unreadable_refusal(held_device_name: Option<&str>) -> MachineCredentialUnreadable {
-    let cost = held_device_name.map(held_cost).unwrap_or_default();
+/// printing it would give two disagreeing orders.
+fn unreadable_refusal() -> MachineCredentialUnreadable {
     MachineCredentialUnreadable {
         message: format!(
-            "omo could not read this computer's stored OmO sign-in, so it did not register another device. {START_OVER}{cost}"
+            "omo could not read this computer's stored OmO sign-in, so it did not register another device. {START_OVER}"
+        ),
+    }
+}
+
+/// The service cannot bind a fresh grant to the held identity.
+fn held_refusal(device: &DeviceRef) -> MachineHeldByDeviceService {
+    MachineHeldByDeviceService {
+        message: format!(
+            "The device service holds {}, but omo has no usable sign-in. {HELD_RECOVERY}",
+            terminal_text(&device.name)
         ),
     }
 }
@@ -206,12 +220,26 @@ pub async fn refuse_second_machine_device(
         Some(service) => service.machine_device().await,
         None => MachineDeviceState::Absent,
     };
-    if damaged == Some(Damage::Unreadable) && !matches!(held, MachineDeviceState::Unknown { .. }) {
-        let name = match &held {
-            MachineDeviceState::Held { device } => Some(device.name.as_str()),
-            _ => None,
+    if damaged != Some(Damage::Uncertain) {
+        let credential = if damaged == Some(Damage::Unreadable) {
+            CredentialReadState::Unreadable
+        } else {
+            CredentialReadState::Missing
         };
-        return Err(unreadable_refusal(name).into());
+        match decide_machine_sign_in(credential, None, &held) {
+            // Refused before a code is requested.
+            MachineSignInDecision::HeldByDeviceService { device } => {
+                return Err(held_refusal(&device).into());
+            }
+            MachineSignInDecision::SignedOut => return Ok(()),
+            MachineSignInDecision::Blocked {
+                reason: BlockedReason::CredentialUnreadable,
+            } => return Err(unreadable_refusal().into()),
+            MachineSignInDecision::Blocked {
+                reason: BlockedReason::DeviceServiceUnknown,
+            }
+            | MachineSignInDecision::SignedIn { .. } => {}
+        }
     }
     // The share from the desktop app comes first: forget would also end the device the device
     // service holds. The share replaces an uncertain item of the same device only; for another
@@ -258,13 +286,6 @@ pub async fn refuse_second_machine_device(
         }
     }
     match held {
-        MachineDeviceState::Held { device } => Err(MachineAlreadySignedIn {
-            message: format!(
-                "This computer's OmO device service already holds its device, {}. omo uses that device instead of registering another one: sign in from the OmO desktop app to share it with omo, or run omo logout first to sign this computer in again.",
-                terminal_text(&device.name)
-            ),
-        }
-        .into()),
         MachineDeviceState::Unknown { reason, endpoint } => {
             let leftover = endpoint.map_or_else(String::new, |endpoint| {
                 format!(
@@ -280,6 +301,7 @@ pub async fn refuse_second_machine_device(
             }
             .into())
         }
+        MachineDeviceState::Held { device } => Err(held_refusal(&device).into()),
         MachineDeviceState::Absent => Ok(()),
     }
 }
