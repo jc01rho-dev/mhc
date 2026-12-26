@@ -2957,9 +2957,9 @@ mod tests {
             .map(|error| error.error.clone())
             .expect("a project-scope notice");
         assert!(notice.contains("shellPath"), "{notice}");
-        let named = Path::new(config_dir_name()).join("settings.json");
+        let named = Path::new(&config_dir_name()).join("settings.json");
         assert!(
-            notice.contains(&named.to_string_lossy()),
+            notice.contains(named.to_string_lossy().as_ref()),
             "the notice names the file as the project knows it: {notice}"
         );
     }

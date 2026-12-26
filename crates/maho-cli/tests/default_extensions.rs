@@ -1,4 +1,5 @@
 use maho_ext_api::Extension;
+use std::path::Path;
 
 #[cfg(windows)]
 #[tokio::test]
