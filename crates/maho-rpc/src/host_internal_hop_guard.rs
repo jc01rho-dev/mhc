@@ -222,17 +222,22 @@ mod tests {
     /// senpi rpc-internal-hop-guard.test.ts `servedHop`: a hop directory with one listener on `host.sock`.
     async fn served_hop(root: &Path) -> (String, Vec<tokio::net::UnixListener>) {
         let dir = root.join("senpi-rpc-host-internal-7452g");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).expect("create hop directory");
         let socket = dir.join("host.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind hop listener");
         (socket.to_string_lossy().into_owned(), vec![listener])
     }
 
     async fn greeting(socket: &str) -> String {
-        let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let mut client = tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("connect hop client");
         let mut text = String::new();
         use tokio::io::AsyncReadExt as _;
-        client.read_to_string(&mut text).await.unwrap();
+        client
+            .read_to_string(&mut text)
+            .await
+            .expect("read hop greeting");
         text
     }
 
@@ -250,8 +255,12 @@ mod tests {
     async fn a_vanished_hop_is_rebound_in_a_fresh_private_directory_named_by_the_supervisor() {
         let temp = short_tempdir();
         let (socket, listeners) = served_hop(temp.path()).await;
-        let dir = Path::new(&socket).parent().unwrap().to_path_buf();
-        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
+        let dir = Path::new(&socket)
+            .parent()
+            .expect("socket parent")
+            .to_path_buf();
+        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket))
+            .expect("socket identity");
         let mut guard = InternalHopGuard::new(
             socket.clone(),
             identity,
@@ -264,7 +273,7 @@ mod tests {
             .into_iter()
             .map(greeting_listener)
             .collect::<Vec<_>>();
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).expect("remove hop directory");
         let socket_for_bind = socket.clone();
         let rebound = guard
             .check(async move || {
@@ -279,12 +288,17 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(&dir)
+                    .expect("hop dir metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o700
             );
         }
         let owner: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(".owner")).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".owner")).expect("owner file"))
+                .expect("owner json");
         assert_eq!(owner["pid"], 4242);
         assert_eq!(owner["processStartTime"], "Mon Jan  1 00:00:00 2001 UTC");
         for task in held {
@@ -298,15 +312,16 @@ mod tests {
     async fn a_hop_whose_parent_is_gone_is_reported_lost() {
         let temp = short_tempdir();
         let root = temp.path().join("hop-parent");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).expect("create hop parent");
         let (socket, listeners) = served_hop(&root).await;
-        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
+        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket))
+            .expect("socket identity");
         let mut guard = InternalHopGuard::new(socket, identity, None);
         let held = listeners
             .into_iter()
             .map(greeting_listener)
             .collect::<Vec<_>>();
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root).expect("remove hop parent");
         let outcome = guard
             .check(|| async {
                 Err::<Option<SocketFileIdentity>, std::io::Error>(std::io::Error::other(
@@ -328,7 +343,8 @@ mod tests {
     async fn a_healthy_hop_is_left_alone() {
         let temp = short_tempdir();
         let (socket, listeners) = served_hop(temp.path()).await;
-        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
+        let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket))
+            .expect("socket identity");
         let mut guard = InternalHopGuard::new(socket, identity, None);
         let held = listeners
             .into_iter()
