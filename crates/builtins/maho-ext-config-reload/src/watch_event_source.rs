@@ -654,6 +654,7 @@ mod tests {
         sender.send(Command::Shutdown).unwrap();
         worker.join().unwrap();
     }
+    #[cfg(not(windows))]
     fn polling_source(interval: std::time::Duration) -> FsWatchEventSource {
         FsWatchEventSource {
             registry: Arc::new(Mutex::new(Registry {
