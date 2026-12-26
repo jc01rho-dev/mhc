@@ -374,4 +374,14 @@ mod tests {
         assert_eq!(start_ticks("41 (cut) S 1 2"), None);
         assert_eq!(start_ticks(""), None);
     }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn clock_ticks_per_second_comes_from_sysconf() {
+        // nix 0.28.0 (pinned in Cargo.toml) spells this variant `CLK_TCK`.
+        let per_second = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
+            .expect("sysconf")
+            .expect("CLK_TCK");
+        assert!(per_second > 0, "{per_second}");
+    }
 }
