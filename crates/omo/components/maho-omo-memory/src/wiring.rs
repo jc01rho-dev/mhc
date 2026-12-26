@@ -1715,6 +1715,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_reconcile_still_runs_the_settle_tail_and_returns_the_reconcile_error() {
         // Given: a bound session whose transcripts root is a file, so the journal reconcile fails.

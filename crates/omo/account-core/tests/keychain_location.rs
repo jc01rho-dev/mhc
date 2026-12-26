@@ -83,19 +83,22 @@ fn standalone_release_runtimes_follow_the_app_and_npm_copies_newest_first() {
         std::fs::create_dir(runtime_dir.join(version)).expect("runtime version dir");
     }
     let listed = machine_candidates(&home.path().to_string_lossy(), "arm64");
-    let prefix = format!("{}/.omo/binary-runtime/", home.path().display());
+    let prefix = format!("{}{}", runtime_dir.display(), std::path::MAIN_SEPARATOR);
     let standalone: Vec<&str> = listed
         .iter()
         .map(String::as_str)
         .filter(|path| path.starts_with(&prefix))
         .collect();
+    let helper = |version: &str| {
+        runtime_dir
+            .join(version)
+            .join("omo-keychain")
+            .to_string_lossy()
+            .into_owned()
+    };
     assert_eq!(
         standalone,
-        [
-            format!("{prefix}5.1.83/omo-keychain"),
-            format!("{prefix}5.1.83-beta.1/omo-keychain"),
-            format!("{prefix}5.1.80/omo-keychain"),
-        ]
+        [helper("5.1.83"), helper("5.1.83-beta.1"), helper("5.1.80"),]
     );
     // The app and npm copies still lead the list.
     assert!(listed[0].starts_with("/Applications/OmO.app/"));

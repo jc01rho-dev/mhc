@@ -61,7 +61,10 @@ pub(crate) fn validate_open_args(args: &serde_json::Value) -> Result<(), String>
             }
             match key.as_str() {
                 "cwd" => {
-                    if value.as_str().is_none_or(|s| !s.starts_with('/')) {
+                    if value
+                        .as_str()
+                        .is_none_or(|s| !std::path::Path::new(s).is_absolute())
+                    {
                         return Err("invalid_request".to_owned());
                     }
                 }

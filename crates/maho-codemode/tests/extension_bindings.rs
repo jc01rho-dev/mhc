@@ -131,7 +131,13 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
             js_runtime: EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),
-                path: Some("/usr/bin/bun".into()),
+                path: Some(
+                    std::env::temp_dir()
+                        .join("bin")
+                        .join("bun")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 isolation: None,
             },
         },

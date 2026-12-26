@@ -387,6 +387,7 @@ mod tests {
     /// Given the real layout of a reflection child (the memory root inside the writable agent
     /// home, the run paths inside the memory root), when the transform is applied, then the home is
     /// writable first, the memory root is read-only again and the run paths are writable again.
+    #[cfg(unix)]
     #[test]
     fn reflection_child_layout_keeps_the_store_read_only_but_the_run_paths_writable() {
         // The layout is compared as canonical paths, so the temporary directory is canonical
@@ -628,6 +629,7 @@ mod tests {
         assert_eq!(bind_at_last(&args.args, "--bind", &broker), None);
         assert_eq!(bind_at(&args.args, "--ro-bind", &memory), None);
     }
+    #[cfg(unix)]
     #[test]
     fn darwin_profile_orders_by_depth_and_denies_slots() {
         let root = tempfile::tempdir().unwrap();

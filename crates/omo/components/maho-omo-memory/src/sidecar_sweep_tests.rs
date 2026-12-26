@@ -367,10 +367,11 @@ fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
     let fixture = Fixture::new();
     let dir = fixture.sidecar("s-stuck", 30 * DAY_MS);
     let encoded = encode_session("s-stuck");
-    // A rename onto an existing non-directory fails with ENOTDIR: neither a lost race nor a success,
-    // so the claim must warn and change nothing.
+    // A rename onto an occupied non-empty directory fails on every platform: neither a lost race
+    // nor a success, so the claim must warn and change nothing.
     let tombstone = sidecars_dir(&fixture.recall).join(format!(".prune-{encoded}-fixed"));
-    std::fs::write(&tombstone, b"occupied").unwrap();
+    std::fs::create_dir(&tombstone).unwrap();
+    std::fs::write(tombstone.join("occupied"), b"occupied").unwrap();
     let warn = fixture.warn_fn();
     let fixed_uuid = || "fixed".to_string();
 

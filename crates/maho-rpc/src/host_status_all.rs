@@ -302,6 +302,7 @@ mod tests {
         assert!(paths.dir.exists(), "status --all must remove nothing");
     }
 
+    #[cfg(unix)]
     const GENERATION_START: &str = "2026-01-01T00:00:00.000Z";
 
     /// senpi 2680-dead-tui-endpoint-owns-session.test.ts `deadTuiEndpoint`: a `tui` endpoint directory whose terminal

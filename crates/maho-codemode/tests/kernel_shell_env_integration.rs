@@ -511,6 +511,7 @@ async fn untrusted_project_shell_path_falls_back_to_the_agent_dir_setting_in_a_l
 /// win32 with no bash configured anywhere: the frame carries `SENPI_KERNEL_BASH=""` (the
 /// 0d7528f955 contract: always set on win32, empty when there is no bash), which replaces the
 /// stale value the kernel child inherited from the host.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn win32_without_a_bash_hands_the_cell_an_empty_name_not_the_inherited_one() {
     let seen = kernel_bash_seen_under(Fixture {

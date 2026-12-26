@@ -16479,17 +16479,22 @@ mod dormant_tests {
             "the unchanged transcript is not reopened"
         );
 
-        replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
-        let rows = list(&mut scene).await;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
-        assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
-        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
-        assert_eq!(
-            header_reads(&scene.core),
-            2,
-            "the replacement is read again"
-        );
+        // Windows has no std file identity and a replacement written inside one clock tick keeps
+        // the same size and modification time, so replacement detection is asserted where inodes exist.
+        #[cfg(unix)]
+        {
+            replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
+            let rows = list(&mut scene).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+            assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
+            assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+            assert_eq!(
+                header_reads(&scene.core),
+                2,
+                "the replacement is read again"
+            );
+        }
 
         std::fs::remove_file(session.as_str()).expect("remove transcript");
         assert!(

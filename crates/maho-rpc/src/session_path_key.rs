@@ -149,6 +149,7 @@ mod tests {
         assert!(!session_directory_removed(&dir.path().join("s.jsonl")));
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_path_under_an_unmounted_automount_is_never_probed_on_the_host_thread() {
         // senpi#7557: this runs on the host thread, where a realpath into an automounter that does not answer parks

@@ -628,9 +628,7 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
         ] {
             // Synthetic NT device paths only reach the parser when Windows is simulated; on Windows
             // itself the OS rejects them before the guard can judge them.
-            if cfg!(windows)
-                && (path.starts_with("//?/GLOBALROOT/") || path.starts_with("//?/Volume{"))
-            {
+            if cfg!(windows) && path.starts_with("//?/") {
                 continue;
             }
             let reason = fixture.bash(&guard, format!("cat {path}")).await;
