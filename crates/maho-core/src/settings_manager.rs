@@ -2957,8 +2957,9 @@ mod tests {
             .map(|error| error.error.clone())
             .expect("a project-scope notice");
         assert!(notice.contains("shellPath"), "{notice}");
+        let named = Path::new(config_dir_name()).join("settings.json");
         assert!(
-            notice.contains(&format!("{}/settings.json", config_dir_name())),
+            notice.contains(&named.to_string_lossy()),
             "the notice names the file as the project knows it: {notice}"
         );
     }
@@ -4150,8 +4151,12 @@ mod tests {
         let agent = agent.to_string_lossy().into_owned();
         let manager = SettingsManager::create(&agent, &agent, &agent, true);
         let error = manager.global_settings_load_error().expect("load error");
+        let path = Path::new(&agent).join("settings.json");
         assert!(
-            error.starts_with(&format!("Failed to read settings {agent}/settings.json")),
+            error.starts_with(&format!(
+                "Failed to read settings {}",
+                path.to_string_lossy()
+            )),
             "{error}"
         );
         assert_eq!(manager.errors().len(), 1, "{:?}", manager.errors());

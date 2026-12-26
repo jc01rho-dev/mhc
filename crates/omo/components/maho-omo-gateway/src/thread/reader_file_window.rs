@@ -58,7 +58,25 @@ fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
+    use std::os::windows::fs::MetadataExt;
+    fn nanos(time: Option<std::time::SystemTime>) -> i128 {
+        time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| {
+                i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos())
+            })
+    }
+    FileSnapshot {
+        dev: u64::from(metadata.volume_serial_number().unwrap_or(0)),
+        ino: metadata.file_index().unwrap_or(0),
+        size: metadata.len(),
+        mtime_nanos: nanos(metadata.modified().ok()),
+        ctime_nanos: nanos(metadata.created().ok()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     fn nanos(time: Option<std::time::SystemTime>) -> i128 {
         time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())

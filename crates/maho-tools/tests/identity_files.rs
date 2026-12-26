@@ -210,14 +210,20 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
     })
     .await;
 
+    // `identity_root` canonicalises, which on Windows yields a `\\?\` verbatim path; the refusal
+    // reports the path the tool resolved, without that prefix.
+    let plain = |path: &Path| {
+        let text = path.display().to_string();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    };
     assert_eq!(
         file.expect_err("an identity alias is refused").to_string(),
-        format!("IDENTITY_FILE_REFUSED {}", identity.display())
+        format!("IDENTITY_FILE_REFUSED {}", plain(&identity))
     );
     assert_eq!(
         dir.expect_err("an identity directory is refused")
             .to_string(),
-        format!("IDENTITY_FILE_REFUSED {}", service.display())
+        format!("IDENTITY_FILE_REFUSED {}", plain(&service))
     );
 }
 

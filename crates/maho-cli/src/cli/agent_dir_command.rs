@@ -248,16 +248,21 @@ mod tests {
 
     #[test]
     fn omo_home_reports_home_default_rule() {
-        let env = HashMap::from([(
-            maho_core::config::OMO_HOME_ENV.to_owned(),
-            "/app/omo".to_owned(),
-        )]);
+        // OMO_HOME must be an absolute path on the platform under test: `/app/omo` is relative on Windows.
+        let omo_home = std::env::temp_dir()
+            .join("agent-dir-omo-home")
+            .to_string_lossy()
+            .into_owned();
+        let env = HashMap::from([(maho_core::config::OMO_HOME_ENV.to_owned(), omo_home.clone())]);
         let expected = if maho_core::config::config_flat_layout() {
-            "/app/omo"
+            omo_home.clone()
         } else {
-            "/app/omo/agent"
+            std::path::Path::new(&omo_home)
+                .join("agent")
+                .to_string_lossy()
+                .into_owned()
         };
-        let record = describe_selection(expected, &env, "/home/u");
+        let record = describe_selection(&expected, &env, "/home/u");
         assert_eq!(record["rule"], "home-default");
         assert_eq!(record["source"], "default");
     }

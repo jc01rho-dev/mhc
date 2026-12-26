@@ -24,7 +24,7 @@ impl Fixture {
         std::fs::create_dir_all(sidecars_dir(&recall)).unwrap();
         std::fs::create_dir_all(&locks).unwrap();
         Self {
-            root,
+            _root: root,
             recall,
             locks,
             warnings: Arc::new(Mutex::new(Vec::new())),

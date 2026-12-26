@@ -354,20 +354,30 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wP
   }
 
   function Invoke-OmoVersionCheck([string]$FilePath, [string[]]$ArgumentList, [string]$OutFile) {
+    # Windows PowerShell 5.1 reports a null ExitCode for a Start-Process -PassThru process waited on without
+    # -Wait (PowerShell #20400), even after its handle is opened. A .NET Process object started here keeps
+    # the exit code on every PowerShell version, and its stdout still lands in $OutFile.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = (@($ArgumentList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
     try {
-      $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -NoNewWindow -PassThru -RedirectStandardOutput $OutFile
+      $proc = New-Object System.Diagnostics.Process
+      $proc.StartInfo = $psi
+      $null = $proc.Start()
     } catch {
       Stop-OmoInstall "$FilePath --version failed to start: $($_.Exception.Message)"
     }
-    # Windows PowerShell 5.1 reports a null ExitCode for a -PassThru process waited on without -Wait unless its
-    # handle was opened before it exited (PowerShell #20400), so read it before the bounded wait.
-    $null = $proc.Handle
     try {
+      $reading = $proc.StandardOutput.ReadToEndAsync()
       if (-not $proc.WaitForExit(60000)) {
         try { $proc.Kill() } catch { }
         Stop-OmoInstall "$FilePath --version did not answer within 60 s (likely an antivirus scan holding a first run); wait for the scan to finish and install again"
       }
       $proc.WaitForExit()
+      [IO.File]::WriteAllText($OutFile, $reading.GetAwaiter().GetResult())
       if ($proc.ExitCode -ne 0) { Stop-OmoInstall "$FilePath --version failed (exit code $($proc.ExitCode))" }
     } finally {
       $proc.Dispose()

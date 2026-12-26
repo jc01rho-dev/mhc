@@ -189,17 +189,17 @@ async fn eval_integrity_is_off_by_default_and_enabled_when_opted_in() {
     assert!(
         !default_paths
             .iter()
-            .any(|p| p.contains("eval-integrity/SKILL.md"))
+            .any(|p| p.replace('\\', "/").contains("eval-integrity/SKILL.md"))
     );
     assert!(
         default_paths
             .iter()
-            .any(|p| p.contains("hyperplan/SKILL.md"))
+            .any(|p| p.replace('\\', "/").contains("hyperplan/SKILL.md"))
     );
     assert!(
         default_paths
             .iter()
-            .any(|p| p.contains("omo-relay/SKILL.md"))
+            .any(|p| p.replace('\\', "/").contains("omo-relay/SKILL.md"))
     );
 
     let mut opt_in_env = default_env.clone();
@@ -220,12 +220,11 @@ async fn eval_integrity_is_off_by_default_and_enabled_when_opted_in() {
         .await
         .expect("discover opt-in");
     assert_eq!(discovered_opt_in.skill_paths.len(), 30);
-    assert!(
-        discovered_opt_in
-            .skill_paths
-            .iter()
-            .any(|e| e.path.contains("eval-integrity/SKILL.md"))
-    );
+    assert!(discovered_opt_in.skill_paths.iter().any(|e| {
+        e.path
+            .replace('\\', "/")
+            .contains("eval-integrity/SKILL.md")
+    }));
 
     assert_eq!(
         resolve_contributed_skill(ResolveContributedSkillOptions {

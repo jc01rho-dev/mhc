@@ -275,7 +275,7 @@ mod tests {
             Some(socket) => assert_eq!(carrier_socket(&dir), socket),
             None => assert_eq!(
                 carrier_socket(&dir),
-                format!("{}/rpc/rpc.sock", dir.display())
+                dir.join("rpc/rpc.sock").to_string_lossy()
             ),
         }
     }

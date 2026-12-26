@@ -55,6 +55,18 @@ fn real_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// One spelling for comparing a config path the loader reports (posix form) with the one this module built:
+/// Windows canonicalize adds a `\\?\` prefix and backslashes, and its paths fold case.
+fn comparable_path(path: &str) -> String {
+    let text = path.replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(text.as_str());
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// A home folder's `.omo` is the user layer, never a project layer.
 fn is_home_folder(cwd: &Path, env: &OmoConfigEnv) -> bool {
     let folder = real_or_self(cwd);
@@ -91,14 +103,16 @@ fn read_state(
         ..Default::default()
     });
     let path_text = path.to_string_lossy().into_owned();
-    let layer = loaded
-        .layers
-        .iter()
-        .find(|layer| layer.source.scope == "project" && layer.source.path == path_text);
+    let path_key = comparable_path(&path_text);
+    let layer = loaded.layers.iter().find(|layer| {
+        layer.source.scope == "project" && comparable_path(&layer.source.path) == path_key
+    });
     let parse_error = loaded
         .diagnostics
         .iter()
-        .find(|diagnostic| diagnostic.path == path_text && diagnostic.kind == DIAGNOSTIC_PARSE)
+        .find(|diagnostic| {
+            diagnostic.kind == DIAGNOSTIC_PARSE && comparable_path(&diagnostic.path) == path_key
+        })
         .map(|diagnostic| diagnostic.message.clone());
     let value = layer
         .and_then(|layer| layer.config.get("model_profile"))

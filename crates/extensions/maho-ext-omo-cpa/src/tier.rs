@@ -519,7 +519,18 @@ pub fn clear_override(store: &OverrideStore, id: &str) -> OverrideStore {
 /// entire `~/.omo` directory rather than a list of filenames.
 pub fn is_forbidden_override_path(path: &Path) -> bool {
     let omo_root = super::management_key::omo_home_dir();
-    let canonical = |value: &Path| std::fs::canonicalize(value).unwrap_or_else(|_| absolute(value));
+    let canonical = |value: &Path| {
+        let resolved = std::fs::canonicalize(value).unwrap_or_else(|_| absolute(value));
+        // Windows canonicalize yields a verbatim `\\?\` path while a not-yet-existing target
+        // stays verbatim-free; compare both in the same spelling.
+        match resolved
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+        {
+            Some(stripped) if stripped.as_bytes().get(1) == Some(&b':') => PathBuf::from(stripped),
+            _ => resolved,
+        }
+    };
     let root = canonical(&omo_root);
     let target = canonical(path);
     target == root || target.starts_with(&root)

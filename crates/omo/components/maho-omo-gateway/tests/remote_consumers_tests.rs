@@ -1084,7 +1084,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         )
         .await;
         assert_eq!(result["kind"], "error", "{result}");
-        assert_eq!(result["error"]["code"], "device_unavailable");
+        assert_eq!(result["error"]["code"], "device_unavailable", "{result}");
         assert_eq!(result["error"]["details"]["created"], false);
         assert!(result["error"]["details"].get("worktree").is_none());
         assert_eq!(git_branch_list(&repo, "far-unrouted"), "");
@@ -1637,7 +1637,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
 
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["kind"], "error", "{first}");
-        assert_eq!(first["error"]["code"], "idempotency_uncertain");
+        assert_eq!(first["error"]["code"], "idempotency_uncertain", "{first}");
         assert_eq!(first["error"]["details"]["worktree"]["branch"], "far-lost");
 
         let retry = run_tool(&component, "thread_create", args).await;
