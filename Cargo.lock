@@ -3449,6 +3449,7 @@ dependencies = [
  "ignore",
  "maho-ai",
  "maho-chord",
+ "maho-support",
  "maho-test-support",
  "pretty_assertions",
  "reqwest 0.12.28",
@@ -4516,7 +4517,9 @@ dependencies = [
  "maho-ext-tool-search",
  "maho-interactive",
  "maho-process-env",
+ "maho-support",
  "maho-test-support",
+ "maho-tools",
  "maho-tui",
  "notify",
  "rcgen",
@@ -5198,6 +5201,7 @@ dependencies = [
 name = "maho-git-bash"
 version = "0.0.0"
 dependencies = [
+ "maho-agent",
  "maho-ext-api",
  "serde_json",
  "tempfile",
@@ -5311,6 +5315,8 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "maho-ext-api",
+ "maho-support",
+ "maho-tool-child",
  "nix 0.28.0",
  "serde",
  "serde_json",
@@ -6802,6 +6808,7 @@ version = "0.0.0"
 dependencies = [
  "h2",
  "http",
+ "libc",
  "nix 0.28.0",
  "rcgen",
  "reqwest 0.12.28",

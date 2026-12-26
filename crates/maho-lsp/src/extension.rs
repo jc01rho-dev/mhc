@@ -10,7 +10,9 @@ use maho_ext_api::{
     NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolExecutionMode,
     ToolResult, ToolResultEventResult,
 };
+use maho_support::{ProgramSearch, spawn_program};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -548,11 +550,7 @@ impl Extension for LspExtension {
                         let trusted = trusted_project(ctx);
                         for merged in merged_servers(&config, trusted.as_deref()) {
                             if !seen.contains(&merged.server.id)
-                                && crate::config::is_server_installed(
-                                    &merged.server.command,
-                                    &ctx.cwd,
-                                    trusted.as_deref(),
-                                )
+                                && crate::config::is_server_installed(&merged.server, &ctx.cwd)
                             {
                                 seen.push(merged.server.id);
                             }
@@ -600,6 +598,22 @@ impl Extension for LspExtension {
     }
 }
 
+/// `program` as a spawnable command: `npm` and `gem` are `.cmd`/`.bat` files on Windows.
+fn install_command(
+    program: &str,
+    args: &[&str],
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> tokio::process::Command {
+    let search = ProgramSearch {
+        env,
+        cwd: Path::new("."),
+        windows: cfg!(windows),
+    };
+    let mut command = tokio::process::Command::new(spawn_program(program, &search));
+    command.args(args).stdin(std::process::Stdio::null());
+    command
+}
+
 async fn run_install(id: &str, ctx: &maho_ext_api::ExtensionContext) {
     let Some((_, recipe)) = INSTALL_RECIPES.iter().find(|(key, _)| *key == id) else {
         if let Some(hint) = crate::config::install_hint(id) {
@@ -629,9 +643,7 @@ async fn run_install(id: &str, ctx: &maho_ext_api::ExtensionContext) {
     };
     ctx.ui
         .set_status(STATUS_KEY, Some(&format!("Installing {id}...")));
-    let output = tokio::process::Command::new(program)
-        .args(args.iter())
-        .stdin(std::process::Stdio::null())
+    let output = install_command(program, args, &|name| std::env::var_os(name))
         .output()
         .await;
     ctx.ui.set_status(STATUS_KEY, None);
@@ -690,5 +702,23 @@ mod tests {
             Some(ToolExecutionMode::Sequential)
         );
         assert_eq!(definitions[0].parameters["required"], json!(["filePath"]));
+    }
+
+    // M-68: npm is `npm.cmd` on Windows.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn given_npm_as_a_cmd_file_when_installing_then_it_runs_with_its_arguments() {
+        let bin = tempfile::tempdir().expect("bin");
+        crate::config::test_support::plant_program(bin.path(), "npm", "", "echo ran %1 %2");
+        let env = |name: &str| (name == "PATH").then(|| bin.path().as_os_str().to_owned());
+        let output = install_command("npm", &["install", "-g"], &env)
+            .output()
+            .await
+            .expect("npm.cmd starts");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "ran install -g"
+        );
     }
 }

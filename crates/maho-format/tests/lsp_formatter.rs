@@ -140,7 +140,17 @@ async fn only_a_trusted_projects_lsp_config_routes_a_file_to_a_server() {
     let entry = serde_json::json!({"lsp": {"zls": {"extensions": [".fmtprobe"]}}});
     std::fs::write(cwd.join(".omo/lsp-client.json"), entry.to_string()).expect("project config");
     std::fs::create_dir_all(cwd.join("node_modules/.bin")).expect("bin dir");
-    std::fs::write(cwd.join("node_modules/.bin/zls"), "").expect("planted zls");
+    let planted = cwd.join(if cfg!(windows) {
+        "node_modules/.bin/zls.cmd"
+    } else {
+        "node_modules/.bin/zls"
+    });
+    std::fs::write(&planted, "").expect("planted zls");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
     let file = cwd.join("a.fmtprobe");
     std::fs::write(&file, "abc\n").expect("file");
 
