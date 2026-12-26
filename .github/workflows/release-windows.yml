@@ -235,6 +235,15 @@ jobs:
             fi
           fi
 
+      - name: check release channel and embedded key
+        if: env.DO_PACKAGE == 'true' && env.CANDIDATE_PAIR != 'true' && env.CANDIDATE_VERSION == ''
+        run: |
+          set -e
+          report=$(dist/mhc-windows-x86_64/mhc.exe --version --verbose | tr -d '\r')
+          printf '%s\n' "$report" | grep -qx 'channel: release'
+          pub_key=$(sed -n '2p' mhc-release.pub)
+          printf '%s\n' "$report" | grep -qxF "release-key: $pub_key"
+
       - name: sign candidate archives with the fixture test key
         if: env.DO_PACKAGE == 'true' && (env.CANDIDATE_PAIR == 'true' || env.CANDIDATE_VERSION != '')
         run: |
@@ -335,13 +344,6 @@ jobs:
             test -n "$bin"
             grep -aqF "$pub_key" "$bin" || { echo "$archive does not embed the mhc-release.pub key" >&2; exit 1; }
             if grep -aqF "$test_key" "$bin"; then echo "$archive embeds the test fixture key" >&2; exit 1; fi
-            case "$archive" in
-              *linux-x86_64.tar.gz)
-                report=$("$bin" --version --verbose)
-                printf '%s\n' "$report" | grep -qx 'channel: release' || { echo "$archive reports a non-release channel" >&2; exit 1; }
-                printf '%s\n' "$report" | grep -qxF "release-key: $pub_key" || { echo "$archive embedded key differs from mhc-release.pub" >&2; exit 1; }
-                ;;
-            esac
             rm -rf "$work"
             count=$((count + 1))
           done
@@ -369,8 +371,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           ls -l dist
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* mhc-release.pub --clobber
-          else
-            gh release create "$TAG" dist/* mhc-release.pub --verify-tag --title "mhc ${TAG}" --generate-notes
-          fi
+          for _ in $(seq 1 120); do
+            gh release view "$TAG" >/dev/null 2>&1 && break
+            sleep 15
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" dist/* --clobber
