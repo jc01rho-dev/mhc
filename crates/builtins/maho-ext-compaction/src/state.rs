@@ -7,6 +7,8 @@ pub struct CompactionExtensionState {
     pub ineffective_attempts_this_turn: u64,
     pub accepted_absolute: u64,
     pub last_yield: Option<CompactionYield>,
+    /// The last response or keepalive ping that used the provider's prompt cache.
+    pub last_cache_touch: Option<tokio::time::Instant>,
     pub turn_id: Option<String>,
     pub restoration: Option<crate::restoration_tracker::RestorationTrackerState>,
 }

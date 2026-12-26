@@ -367,7 +367,11 @@ pub fn create_required_compaction_fallback(
     diagnostics: &mut DeterministicFallbackDiagnostic,
 ) -> Option<maho_ext_api::CompactionResult> {
     use maho_core::{
-        compaction::compaction::estimate_tokens,
+        compaction::{
+            chunks::{BudgetConfig, Chunk, Slots, append_chunk_log, render_log},
+            compaction::estimate_tokens,
+            settings::CompactionStrategy,
+        },
         session_manager::{build_context_entries, session_entry_to_context_messages},
     };
     use serde_json::json;
@@ -396,11 +400,43 @@ pub fn create_required_compaction_fallback(
     }
     if let Some(override_summary) = metadata.summary {
         summary = override_summary.to_owned();
-    } else if let Some(previous) = preparation
-        .previous_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+    }
+    let mut append_only_chunk_log = None;
+    if preparation.settings.strategy == Some(CompactionStrategy::AppendOnly) {
+        let previous_log = preparation.previous_chunk_log.as_ref();
+        let ratio = preparation.settings.summary_cap_ratio.unwrap_or(0.6);
+        let window = context_window.max(1) as f64;
+        let budget = BudgetConfig {
+            max_live: 8,
+            batch: 5,
+            cap: (ratio * window).floor().max(1.0) as u64,
+            low_water: (ratio * 0.75 * window).floor().max(1.0) as u64,
+        };
+        let chunk_log = append_chunk_log(
+            previous_log,
+            Slots {
+                opaque: vec![summary.clone()],
+                ..Slots::default()
+            },
+            preparation.anchor.as_deref().unwrap_or(""),
+            &budget,
+            &|chunk: &Chunk| {
+                serde_json::to_string(chunk)
+                    .map_or(0, |serialized| serialized.len() as u64)
+                    .div_ceil(4)
+            },
+            None,
+        );
+        summary = render_log(&chunk_log);
+        append_only_chunk_log = Some(chunk_log);
+    }
+    if append_only_chunk_log.is_none()
+        && metadata.summary.is_none()
+        && let Some(previous) = preparation
+            .previous_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
     {
         let prefix = format!("{summary}\n\nPrevious checkpoint:\n");
         let available = ((context_window as f64 * 0.4).floor() as usize)
@@ -453,7 +489,12 @@ pub fn create_required_compaction_fallback(
     }
     // senpi syntheticCompaction: the preview carries `omit-unsafe-v1`, so the projection itself
     // repairs every retained entry (session-manager.ts projectSession) before safety is judged.
-    let projection_preview = json!({"type":"compaction","id":"__senpi_deterministic_fallback_preview__","parentId":branch_entries.last().and_then(|entry| entry.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":branch_entries.first().and_then(|entry|entry.get("id")),"tokensBefore":preparation.tokens_before,"details":{"retainedMessagePolicy":"omit-unsafe-v1","retainedSuffix":"prepared"},"fromHook":true});
+    let mut projection_details =
+        json!({"retainedMessagePolicy":"omit-unsafe-v1","retainedSuffix":"prepared"});
+    if let Some(chunk_log) = &append_only_chunk_log {
+        projection_details["chunkLog"] = json!(chunk_log);
+    }
+    let projection_preview = json!({"type":"compaction","id":"__senpi_deterministic_fallback_preview__","parentId":branch_entries.last().and_then(|entry| entry.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":branch_entries.first().and_then(|entry|entry.get("id")),"tokensBefore":preparation.tokens_before,"details":projection_details,"fromHook":true});
     let mut projection_entries = branch_entries.to_vec();
     projection_entries.push(projection_preview);
     let context = maho_core::session_manager::build_session_context(&projection_entries, None);
@@ -550,6 +591,9 @@ pub fn create_required_compaction_fallback(
         let mut details = json!({"schema":"senpi.compaction.deterministic-fallback.v1","origin":"required-compaction-recovery","failureKind":failure_name(failure),"retainedMessagePolicy":"omit-unsafe-v1","retainedSuffix":retained_suffix});
         if let Some(intent) = intent {
             details["taskIntent"] = json!(intent);
+        }
+        if let Some(chunk_log) = &append_only_chunk_log {
+            details["chunkLog"] = json!(chunk_log);
         }
         let preview = json!({"type":"compaction","id":"__senpi_deterministic_fallback_preview__","parentId":branch_entries.last().and_then(|entry| entry.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":preparation.tokens_before,"details":details,"fromHook":true});
         let mut entries = branch_entries.to_vec();

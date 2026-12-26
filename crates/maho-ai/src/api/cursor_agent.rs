@@ -6926,6 +6926,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::Assistant(std::sync::Arc::new(AssistantMessage {
                 content: vec![
@@ -6951,6 +6952,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
         ];
 
@@ -6990,6 +6992,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::ToolResult(tool_result_message(
                 "orphan-1",
@@ -7004,6 +7007,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
         ];
         let history = build_cursor_history_for_test(&messages, None).expect("history");
@@ -7482,6 +7486,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             tools: None,
         };
@@ -7529,6 +7534,7 @@ mod tests {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             tools: None,
         };

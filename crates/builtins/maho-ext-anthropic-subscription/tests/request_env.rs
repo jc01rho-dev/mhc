@@ -66,6 +66,7 @@ async fn turn_with_request_env(
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             ..Default::default()
         },

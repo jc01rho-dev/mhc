@@ -33,6 +33,10 @@ pub fn resolved_settings(
     settings.restoration_max_total_tokens = Some(resolved.restoration_max_total_tokens);
     settings.restoration_context_ratio = Some(resolved.restoration_context_ratio);
     settings.idle_compaction_enabled = Some(resolved.idle_compaction_enabled);
+    settings.strategy = Some(resolved.strategy);
+    settings.summary_cap_ratio = Some(resolved.summary_cap_ratio);
+    settings.idle_compaction_after_ms = Some(resolved.idle_compaction_after_ms);
+    settings.idle_compaction_min_tokens = Some(resolved.idle_compaction_min_tokens);
     settings.summarization_max_duration_ms = resolved.summarization_max_duration_ms;
     settings.ideal = maho_core::compaction::ideal_settings::IdealCompactionSettings {
         grace_band_enabled: Some(resolved.grace_band_enabled),
@@ -752,7 +756,16 @@ pub async fn generate_core_route_compaction(
     let messages = convert(&event.preparation.messages_to_summarize)?;
     let prefix = convert(&event.preparation.turn_prefix_messages)?;
     let resolved = context.get_resolved_compaction_settings()?;
-    let settings = resolved_settings(&event.preparation.settings, resolved.as_ref())?;
+    let mut settings = resolved_settings(&event.preparation.settings, resolved.as_ref())?;
+    if event.reason == maho_ext_api::CompactionReason::Branch {
+        // A branch summary is written once, outside any chunk log, whatever strategy the session compacts with.
+        settings.strategy = Some(maho_ext_api::CompactionStrategy::Rewrite);
+    }
+    let previous_summary = event.preparation.previous_summary.clone();
+    let previous_chunk_log = maho_core::compaction::chunks::resolve_previous_chunk_log(
+        event.preparation.previous_chunk_log.as_ref(),
+        previous_summary.as_deref(),
+    );
     let preparation = maho_core::compaction::compaction::CompactionPreparation {
         first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
         source_messages: messages.clone(),
@@ -761,7 +774,9 @@ pub async fn generate_core_route_compaction(
         is_split_turn: !prefix.is_empty(),
         turn_prefix_messages: prefix,
         tokens_before: event.preparation.tokens_before as i64,
-        previous_summary: event.preparation.previous_summary.clone(),
+        previous_summary,
+        previous_chunk_log,
+        anchor: event.preparation.anchor.clone(),
         file_ops: Default::default(),
         settings,
     };

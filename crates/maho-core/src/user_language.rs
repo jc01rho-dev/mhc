@@ -535,6 +535,7 @@ pub fn convert_to_llm_with_reply_language<'a>(
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }));
         }
     }

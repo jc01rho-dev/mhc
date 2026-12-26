@@ -17,6 +17,7 @@ fn user(text: &str) -> AgentMessage {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }))
 }
 
@@ -85,6 +86,7 @@ fn media_bytes_sum_image_audio_and_video_payloads() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     let tool_result = AgentMessage::Llm(Message::ToolResult(
         serde_json::from_value(json!({
@@ -111,6 +113,7 @@ fn media_bytes_sum_image_audio_and_video_payloads() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     assert_eq!(estimate_messages_media_bytes(&[media]), 9);
 }

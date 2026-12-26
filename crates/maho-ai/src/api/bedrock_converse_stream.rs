@@ -2270,6 +2270,7 @@ mod tests {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }),
                 crate::types::Message::ToolResult(crate::types::ToolResultMessage {
                     nested_calls: None,

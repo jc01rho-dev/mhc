@@ -107,6 +107,7 @@ pub fn build_edited_user_message(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 

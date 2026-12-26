@@ -863,6 +863,7 @@ pub async fn generate_summary_with_request(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })];
 
     let mut completion_options = SimpleStreamOptions::default();
@@ -1328,6 +1329,7 @@ async fn generate_turn_prefix_summary(
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })];
 
     let mut completion_options = SimpleStreamOptions::default();

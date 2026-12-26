@@ -23,6 +23,10 @@ fn nondefault() -> ResolvedCompactionSettings {
         reserve_scaling_enabled: false,
         speculative_lead_tokens: Some(12000.),
         summarization_max_duration_ms: Some(888.),
+        strategy: maho_ext_api::CompactionStrategy::AppendOnly,
+        summary_cap_ratio: 0.33,
+        idle_compaction_after_ms: 1234.,
+        idle_compaction_min_tokens: 5678.,
     }
 }
 
@@ -52,6 +56,13 @@ fn supplied_policy_controls_geometry_and_automatic_consumers() {
     assert_eq!(settings.restoration_max_total_tokens, Some(22.));
     assert_eq!(settings.restoration_context_ratio, Some(0.03));
     assert_eq!(settings.idle_compaction_enabled, Some(false));
+    assert_eq!(
+        settings.strategy,
+        Some(maho_ext_api::CompactionStrategy::AppendOnly)
+    );
+    assert_eq!(settings.summary_cap_ratio, Some(0.33));
+    assert_eq!(settings.idle_compaction_after_ms, Some(1234.));
+    assert_eq!(settings.idle_compaction_min_tokens, Some(5678.));
     assert_eq!(settings.ideal.grace_band_enabled, Some(false));
     assert_eq!(settings.ideal.tool_admission_enabled, Some(false));
     assert_eq!(settings.ideal.reminder_enabled, Some(false));
@@ -73,6 +84,10 @@ fn legacy_host_does_not_fabricate_optional_policy() {
     assert_eq!(settings.keep_recent_tokens, 456);
     assert_eq!(settings.speculative_enabled, Some(false));
     assert_eq!(settings.idle_compaction_enabled, Some(false));
+    assert_eq!(
+        settings.strategy,
+        Some(maho_ext_api::CompactionStrategy::Rewrite)
+    );
     assert_eq!(settings.restoration_enabled, Some(false));
     assert_eq!(settings.ideal.reminder_enabled, Some(false));
     assert_eq!(settings.ideal.tool_admission_enabled, Some(false));

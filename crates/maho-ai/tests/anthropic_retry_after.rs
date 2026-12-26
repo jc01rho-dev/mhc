@@ -33,6 +33,7 @@ async fn error_of_503(headers: Vec<(HeaderName, HeaderValue)>) -> String {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Context::default()
     };

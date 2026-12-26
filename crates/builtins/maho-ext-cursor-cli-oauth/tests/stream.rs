@@ -316,6 +316,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             ..Default::default()
         },
@@ -425,6 +426,7 @@ signal.pause()
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Default::default()
     };

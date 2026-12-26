@@ -589,6 +589,7 @@ mod tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
     }
     fn assistant(text: &str) -> maho_ai::types::Message {

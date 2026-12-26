@@ -31,6 +31,7 @@ fn request_is_stateless_and_omits_empty_optional_fields() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         active_tool_names: None,
     };

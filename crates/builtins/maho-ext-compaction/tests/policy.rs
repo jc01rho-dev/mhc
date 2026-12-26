@@ -291,3 +291,77 @@ fn million_window_scales_keep_recent() {
         50000.0,
     );
 }
+
+#[test]
+fn append_only_trigger_prioritizes_the_hard_ceiling() {
+    close(append_only_ceiling(1_000_000.0, 40_000.0), 960_000.0);
+    let base = AppendOnlyTriggerInput {
+        tokens: Some(960_000.0),
+        pending_input_tokens: None,
+        context_window: 1_000_000.0,
+        reserve_tokens: 40_000.0,
+        cache_ttl_ms: 3_600_000.0,
+        last_cache_touch_ms: Some(1_000_000.0),
+        now_ms: 1_000_000.0,
+        idle_after_ms: None,
+        idle_min_tokens: None,
+        active_turn: false,
+        manual: false,
+    };
+    assert_eq!(
+        should_trigger_append_only(&base),
+        Some(AppendOnlyTrigger::Ceiling)
+    );
+}
+
+#[test]
+fn append_only_idle_waits_for_a_cold_cache_and_minimum_floor() {
+    let base = AppendOnlyTriggerInput {
+        tokens: Some(250_000.0),
+        pending_input_tokens: None,
+        context_window: 1_000_000.0,
+        reserve_tokens: 40_000.0,
+        cache_ttl_ms: 300_000.0,
+        last_cache_touch_ms: Some(1_000_000.0),
+        now_ms: 1_299_999.0,
+        idle_after_ms: None,
+        idle_min_tokens: None,
+        active_turn: false,
+        manual: false,
+    };
+    assert_eq!(should_trigger_append_only(&base), None);
+    let mut cold = base;
+    cold.now_ms = 1_300_000.0;
+    assert_eq!(
+        should_trigger_append_only(&cold),
+        Some(AppendOnlyTrigger::Idle)
+    );
+    let mut small = cold;
+    small.tokens = Some(100_000.0);
+    small.now_ms = 2_000_000.0;
+    assert_eq!(should_trigger_append_only(&small), None);
+}
+
+#[test]
+fn append_only_blocks_idle_during_a_turn_and_supports_manual() {
+    let base = AppendOnlyTriggerInput {
+        tokens: Some(500_000.0),
+        pending_input_tokens: None,
+        context_window: 1_000_000.0,
+        reserve_tokens: 40_000.0,
+        cache_ttl_ms: 0.0,
+        last_cache_touch_ms: Some(0.0),
+        now_ms: 1_000_000.0,
+        idle_after_ms: None,
+        idle_min_tokens: None,
+        active_turn: true,
+        manual: false,
+    };
+    assert_eq!(should_trigger_append_only(&base), None);
+    let mut manual = base;
+    manual.manual = true;
+    assert_eq!(
+        should_trigger_append_only(&manual),
+        Some(AppendOnlyTrigger::Manual)
+    );
+}

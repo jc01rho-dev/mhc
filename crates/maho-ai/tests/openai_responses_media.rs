@@ -140,6 +140,7 @@ fn video_context() -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Default::default()
     }
@@ -251,6 +252,7 @@ fn counts_video_turns_for_compaction_before_upload_without_leaking_video_bytes()
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Default::default()
     };
@@ -309,6 +311,7 @@ async fn uploads_original_video_and_sends_user_and_tool_result_media_as_native_p
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })
         } else {
             Message::ToolResult(ToolResultMessage {

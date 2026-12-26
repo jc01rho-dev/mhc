@@ -259,6 +259,7 @@ fn user(id: &str, parent: Option<String>) -> NewEntry {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })
         .into(),
     )
@@ -633,6 +634,7 @@ async fn returns_snapshot_before_plus_buffered_events_when_watch_wins_the_lane_l
                         client_message_id: None,
                         client_turn_id: None,
                         details: None,
+                        prompt_cache_breakpoint: None,
                     },
                 )),
                 &append_context,

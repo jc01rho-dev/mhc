@@ -3811,6 +3811,17 @@ pub struct CompactionPreparation {
     pub tokens_before: u64,
     pub first_kept_entry_id: String,
     pub previous_summary: Option<String>,
+    /// Structured log from the newest compaction, if valid.
+    pub previous_chunk_log: Option<JsonValue>,
+    /// Opening request anchor.
+    pub anchor: Option<String>,
+}
+/// The compaction strategy resolved from settings (senpi#9268).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompactionStrategy {
+    #[default]
+    Rewrite,
+    AppendOnly,
 }
 /// Complete preparation data for session_before_compact, exposed additively so
 /// existing event and preparation constructors remain source-compatible.
@@ -3848,6 +3859,10 @@ pub struct ResolvedCompactionSettings {
     pub restoration_max_total_tokens: f64,
     pub restoration_context_ratio: f64,
     pub idle_compaction_enabled: bool,
+    pub strategy: CompactionStrategy,
+    pub summary_cap_ratio: f64,
+    pub idle_compaction_after_ms: f64,
+    pub idle_compaction_min_tokens: f64,
     pub grace_band_enabled: bool,
     pub tool_admission_enabled: bool,
     pub reminder_enabled: bool,

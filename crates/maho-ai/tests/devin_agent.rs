@@ -71,6 +71,7 @@ fn context() -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: None,
     }
@@ -86,6 +87,7 @@ fn wire_context() -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: None,
     }
@@ -329,6 +331,7 @@ fn request_context() -> Context {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::Assistant(std::sync::Arc::new(foreign_assistant_message(vec![
                 ContentBlock::Thinking(maho_ai::types::ThinkingContent {
@@ -562,6 +565,7 @@ fn replays_a_native_devin_assistant_turn_under_its_own_response_id_and_thinking_
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::Assistant(std::sync::Arc::new(native)),
             Message::Assistant(std::sync::Arc::new(assistant_message(Vec::new()))),
@@ -598,6 +602,7 @@ fn carries_inline_images_on_user_prompts_and_tool_results() {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
             Message::ToolResult(maho_ai::types::ToolResultMessage {
                 tool_call_id: "call-1".into(),
@@ -1258,6 +1263,7 @@ async fn payload_hook_inspects_messages_and_tools_and_rewrites_transmitted_devin
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })];
     ctx.tools = Some(vec![maho_ai::types::Tool {
         name: "read".into(),

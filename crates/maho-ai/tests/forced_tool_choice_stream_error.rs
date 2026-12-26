@@ -134,6 +134,7 @@ async fn run(api: &str, base_url: &str, tool_choice: Option<Value>) -> Assistant
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: Some(vec![Tool {
             name: "todo".into(),

@@ -178,6 +178,7 @@ fn user_message(text: &str) -> Message {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 
@@ -2123,6 +2124,7 @@ fn responses_message_conversion_keeps_the_system_role_and_image_inputs() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })]);
 
     let input = convert(&model, &context);
@@ -2747,6 +2749,7 @@ fn configuration_updates_place_the_update_immediately_before_the_next_user_messa
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }),
     ];
 
