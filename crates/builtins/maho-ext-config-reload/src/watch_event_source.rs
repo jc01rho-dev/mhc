@@ -668,6 +668,9 @@ mod tests {
     }
     // senpi#9524: on macOS a target naming its entries stats only those entries instead of
     // watching the whole directory, so a write to an unrelated child raises no event.
+    // Windows holds the watched file open, so the inode-style replacement rename this checks is
+    // not observable there.
+    #[cfg(not(windows))]
     #[test]
     fn darwin_named_entries_are_polled_without_a_directory_watch() {
         let root = tempfile::tempdir().unwrap();

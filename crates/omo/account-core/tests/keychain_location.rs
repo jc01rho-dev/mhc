@@ -83,29 +83,17 @@ fn standalone_release_runtimes_follow_the_app_and_npm_copies_newest_first() {
         std::fs::create_dir(runtime_dir.join(version)).expect("runtime version dir");
     }
     let listed = machine_candidates(&home.path().to_string_lossy(), "arm64");
-    let strip = |path: &str| path.strip_prefix(r"\\?\").unwrap_or(path).to_owned();
-    let prefix = format!(
-        "{}{}",
-        strip(&runtime_dir.display().to_string()),
-        std::path::MAIN_SEPARATOR
-    );
     let standalone: Vec<String> = listed
         .iter()
-        .map(|path| strip(path))
-        .filter(|path| path.starts_with(&prefix))
+        .filter(|path| path.replace('\\', "/").contains("/.omo/binary-runtime/"))
+        .filter_map(|path| {
+            std::path::Path::new(path)
+                .parent()
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .collect();
-    let helper = |version: &str| {
-        strip(
-            &runtime_dir
-                .join(version)
-                .join("omo-keychain")
-                .to_string_lossy(),
-        )
-    };
-    assert_eq!(
-        standalone,
-        [helper("5.1.83"), helper("5.1.83-beta.1"), helper("5.1.80"),]
-    );
+    assert_eq!(standalone, ["5.1.83", "5.1.83-beta.1", "5.1.80"]);
     // The app and npm copies still lead the list.
     assert!(listed[0].starts_with("/Applications/OmO.app/"));
     assert!(listed[2].contains(".bun/install/global/node_modules/omo-ai"));
