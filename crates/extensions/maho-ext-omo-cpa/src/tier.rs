@@ -520,20 +520,26 @@ pub fn clear_override(store: &OverrideStore, id: &str) -> OverrideStore {
 pub fn is_forbidden_override_path(path: &Path) -> bool {
     let omo_root = super::management_key::omo_home_dir();
     let canonical = |value: &Path| {
-        let resolved = std::fs::canonicalize(value).unwrap_or_else(|_| absolute(value));
-        // Windows canonicalize yields a verbatim `\\?\` path while a not-yet-existing target
-        // stays verbatim-free; compare both in the same spelling.
-        match resolved
-            .to_str()
-            .and_then(|text| text.strip_prefix(r"\\?\"))
-        {
-            Some(stripped) if stripped.as_bytes().get(1) == Some(&b':') => PathBuf::from(stripped),
-            _ => resolved,
-        }
+        without_verbatim_prefix(std::fs::canonicalize(value).unwrap_or_else(|_| absolute(value)))
     };
     let root = canonical(&omo_root);
     let target = canonical(path);
     target == root || target.starts_with(&root)
+}
+
+/// Windows canonicalize yields a verbatim `\\?\C:\` or `\\?\UNC\server\share\` path while a not-yet-existing target
+/// stays verbatim-free; both are compared in the plain spelling.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(verbatim) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    if let Some(share) = verbatim.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    if verbatim.as_bytes().get(1) == Some(&b':') {
+        return PathBuf::from(verbatim);
+    }
+    path
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -902,6 +908,29 @@ mod tests {
         assert!(!is_forbidden_override_path(
             &super::super::management_key::home_dir().join(".cache/omo-cpa/x.json")
         ));
+    }
+
+    #[test]
+    fn a_canonical_windows_path_is_compared_in_its_plain_spelling() {
+        for (canonical, plain) in [
+            (r"\\?\UNC\server\share\.omo", r"\\server\share\.omo"),
+            (r"\\?\C:\Users\me\.omo", r"C:\Users\me\.omo"),
+            (r"\\server\share\.omo", r"\\server\share\.omo"),
+            (r"\\?\Volume{1}\.omo", r"\\?\Volume{1}\.omo"),
+        ] {
+            assert_eq!(
+                without_verbatim_prefix(PathBuf::from(canonical)),
+                PathBuf::from(plain)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_file_below_a_share_home_is_inside_it_and_a_sibling_is_not() {
+        let root = without_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\.omo"));
+        assert!(Path::new(r"\\server\share\.omo\agent\new.json").starts_with(&root));
+        assert!(!Path::new(r"\\server\share\.cache\new.json").starts_with(&root));
     }
 
     fn words(text: &str) -> Vec<String> {

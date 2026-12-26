@@ -101,9 +101,9 @@ fn park_header_of(header: &serde_json::Value) -> Option<ParkHeader> {
 /// The version a listing compares a session file by: a different inode, size, modification or change time is a
 /// different file, so its header is read again (senpi `listingHeader`'s dev:ino:size:mtimeNs:ctimeNs, senpi#8730).
 #[cfg(unix)]
-fn file_version(metadata: &std::fs::Metadata) -> String {
+fn file_version(_path: &str, metadata: &std::fs::Metadata) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt;
-    format!(
+    Ok(format!(
         "{}:{}:{}:{}:{}:{}:{}",
         metadata.dev(),
         metadata.ino(),
@@ -112,25 +112,25 @@ fn file_version(metadata: &std::fs::Metadata) -> String {
         metadata.mtime_nsec(),
         metadata.ctime(),
         metadata.ctime_nsec()
-    )
+    ))
 }
 
-/// Windows exposes no file index through stable `std::fs::Metadata`, so the size and its creation and write
-/// times are the version here.
+/// Stable `std::fs::Metadata` has no file index on Windows, so the volume and index come from an open handle.
 #[cfg(windows)]
-fn file_version(metadata: &std::fs::Metadata) -> String {
+fn file_version(path: &str, metadata: &std::fs::Metadata) -> std::io::Result<String> {
     use std::os::windows::fs::MetadataExt;
-    format!(
-        "{}:{}:{}",
+    let (volume, index) = maho_machine_ops::windows_file_id(&std::fs::File::open(path)?)?;
+    Ok(format!(
+        "{volume}:{index}:{}:{}:{}",
         metadata.file_size(),
         metadata.last_write_time(),
         metadata.creation_time()
-    )
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_version(metadata: &std::fs::Metadata) -> String {
-    metadata.len().to_string()
+fn file_version(_path: &str, metadata: &std::fs::Metadata) -> std::io::Result<String> {
+    Ok(metadata.len().to_string())
 }
 
 /// The header of `path` for a listing (senpi `listingHeader`, senpi#8730): a file whose version matches the
@@ -147,7 +147,7 @@ fn listing_header(
     if !metadata.is_file() {
         return Ok(None);
     }
-    let version = file_version(&metadata);
+    let version = file_version(path, &metadata)?;
     if let Some(previous) = listing
         .previous
         .get(path)

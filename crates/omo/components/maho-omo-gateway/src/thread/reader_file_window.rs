@@ -58,8 +58,7 @@ fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     }
 }
 
-// Windows has no stable std file-identity accessor, so a replacement is detected through
-// the size and the modified/created timestamps.
+// Stable std metadata carries no file identity here; on Windows `snapshot_of_open` adds it from the handle.
 #[cfg(not(unix))]
 fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     fn nanos(time: Option<std::time::SystemTime>) -> i128 {
@@ -75,6 +74,30 @@ fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
         mtime_nanos: nanos(metadata.modified().ok()),
         ctime_nanos: nanos(metadata.created().ok()),
     }
+}
+
+fn snapshot_of_open(file: &File) -> std::io::Result<FileSnapshot> {
+    let snapshot = snapshot_of(&file.metadata()?);
+    #[cfg(windows)]
+    let snapshot = {
+        let (dev, ino) = maho_machine_ops::windows_file_id(file)?;
+        FileSnapshot {
+            dev,
+            ino,
+            ..snapshot
+        }
+    };
+    Ok(snapshot)
+}
+
+#[cfg(not(windows))]
+fn snapshot_at(_path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<FileSnapshot> {
+    Ok(snapshot_of(metadata))
+}
+
+#[cfg(windows)]
+fn snapshot_at(path: &Path, _metadata: &std::fs::Metadata) -> std::io::Result<FileSnapshot> {
+    snapshot_of_open(&File::open(path)?)
 }
 
 /// A recovery walk binds positions to this file, including same-size writes between pages.
@@ -124,7 +147,10 @@ pub fn read_file_window<T>(
     if !metadata.is_file() {
         return WindowOutcome::Missing;
     }
-    let snapshot = snapshot_of(&metadata);
+    let snapshot = match snapshot_at(path, &metadata) {
+        Ok(snapshot) => snapshot,
+        Err(_) => return WindowOutcome::Missing,
+    };
     let max = THREAD_READ_MAX_BYTES as u64;
     let start = match offset {
         FileWindowOffset::Tail => snapshot.size.saturating_sub(max),
@@ -138,8 +164,8 @@ pub fn read_file_window<T>(
         Ok(file) => file,
         Err(_) => return WindowOutcome::Missing,
     };
-    let opened = match file.metadata() {
-        Ok(metadata) => snapshot_of(&metadata),
+    let opened = match snapshot_of_open(&file) {
+        Ok(opened) => opened,
         Err(_) => return WindowOutcome::Changed,
     };
     if opened.size != snapshot.size
@@ -405,7 +431,8 @@ mod tests {
         assert_eq!(line_b.len(), line_c.len());
         let content = format!("{line_a}\n{line_huge}\n{line_b}\n{line_c}\n");
         std::fs::write(&path, content.as_bytes()).expect("write recovery file");
-        let snapshot = snapshot_of(&std::fs::metadata(&path).expect("metadata"));
+        let snapshot =
+            snapshot_of_open(&File::open(&path).expect("open recovery file")).expect("snapshot");
         let revision = file_revision(&snapshot);
 
         let stale = read_recovery_page(&path, "stale-revision", 0, false, 10, 1_024);

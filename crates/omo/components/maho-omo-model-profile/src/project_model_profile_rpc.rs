@@ -56,14 +56,17 @@ fn real_or_self(path: &Path) -> PathBuf {
 }
 
 /// One spelling for comparing a config path the loader reports (posix form) with the one this module built:
-/// Windows canonicalize adds a `\\?\` prefix and backslashes, and its paths fold case.
+/// Windows canonicalize adds a `\\?\` prefix (`\\?\UNC\` for a share) and backslashes, and its paths fold case.
 fn comparable_path(path: &str) -> String {
     let text = path.replace('\\', "/");
-    let text = text.strip_prefix("//?/").unwrap_or(text.as_str());
+    let text = match text.strip_prefix("//?/UNC/") {
+        Some(share) => format!("//{share}"),
+        None => text.strip_prefix("//?/").unwrap_or(&text).to_owned(),
+    };
     if cfg!(windows) {
         text.to_ascii_lowercase()
     } else {
-        text.to_owned()
+        text
     }
 }
 
@@ -310,6 +313,22 @@ mod tests {
 
     fn config_text(cwd: &Path) -> String {
         std::fs::read_to_string(cwd.join(".omo").join("omo.jsonc")).expect("read config")
+    }
+
+    #[test]
+    fn a_canonical_windows_path_and_its_plain_spelling_share_one_key() {
+        for (canonical, plain) in [
+            (
+                r"\\?\UNC\server\share\project\.omo\omo.jsonc",
+                "//server/share/project/.omo/omo.jsonc",
+            ),
+            (
+                r"\\?\C:\project\.omo\omo.jsonc",
+                "C:/project/.omo/omo.jsonc",
+            ),
+        ] {
+            assert_eq!(comparable_path(canonical), comparable_path(plain));
+        }
     }
 
     const COMMENTED: &str =
