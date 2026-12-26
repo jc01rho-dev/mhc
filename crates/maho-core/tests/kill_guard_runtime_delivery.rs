@@ -428,6 +428,7 @@ async fn a_deleted_shim_directory_is_restored_for_the_session_dir_layer_too() {
     restored(&version_dir, settled).await;
 }
 
+#[cfg(unix)]
 #[test]
 fn kernel_layer_resolves_through_the_owning_agent_dir() {
     let _turn = registry_turn();
@@ -469,6 +470,7 @@ fn session_environment_keeps_the_base_when_no_layer_is_active() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn session_environment_layers_the_guard_over_the_base() {
     let _turn = registry_turn();
@@ -488,6 +490,7 @@ fn session_environment_layers_the_guard_over_the_base() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unknown_agent_dir_fails_closed_instead_of_another_sessions_layer() {
     let _turn = registry_turn();
