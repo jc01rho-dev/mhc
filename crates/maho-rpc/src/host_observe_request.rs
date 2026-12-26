@@ -58,20 +58,23 @@ pub fn host_occupancy_holders(line: &str) -> Option<usize> {
     }
     usize::try_from(object.get("holders")?.as_u64()?).ok()
 }
-/// The host generation this process runs in (`SENPI_RPC_HOST_INSTANCE_ID`, trimmed), or `None` outside any host.
+/// The host generation this process runs in, trimmed, or `None` outside any host. A host's own process holds
+/// `SENPI_RPC_HOST_INSTANCE_ID`; a child it started for an agent holds the origin instead (senpi#5635).
 pub fn origin_host_instance(env: &std::collections::HashMap<String, String>) -> Option<String> {
-    env.get(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
-        .map(|instance| instance.trim())
-        .filter(|instance| !instance.is_empty())
-        .map(str::to_owned)
+    origin_from(|name| env.get(name).cloned())
+}
+fn origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    [
+        crate::protocol_identity::HOST_INSTANCE_ID_ENV,
+        maho_tools::env_scrub::ORIGIN_HOST_INSTANCE_ENV,
+    ]
+    .into_iter()
+    .find_map(|name| crate::protocol_identity::present_instance_id(read(name).as_deref()))
 }
 /// `origin_host_instance` of this process's environment (senpi `originHostInstance()` with its `process.env`
 /// default): what a socket client stamps on its requests so the host can tell its own children's traffic.
 pub fn process_origin_host_instance() -> Option<String> {
-    std::env::var(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
-        .ok()
-        .map(|instance| instance.trim().to_owned())
-        .filter(|instance| !instance.is_empty())
+    origin_from(maho_ext_api::process_env::var)
 }
 /// The generation a request line says its client runs in; `None` when unmarked or not JSON.
 pub fn request_origin_host_instance(line: &str) -> Option<String> {
@@ -124,6 +127,22 @@ mod tests {
         assert_eq!(origin_host_instance(&env(" g1 ")).as_deref(), Some("g1"));
         assert_eq!(origin_host_instance(&env("  ")), None);
         assert_eq!(origin_host_instance(&Default::default()), None);
+    }
+    /// senpi#5635: a session command loses the host's instance id, so its requests are attributed by the origin.
+    #[test]
+    fn a_session_child_is_attributed_to_the_host_that_started_it() {
+        let mut child = std::collections::HashMap::from([(
+            crate::protocol_identity::HOST_INSTANCE_ID_ENV.to_owned(),
+            "g1".to_owned(),
+        )]);
+        maho_tools::env_scrub::child_environment_of(&mut child);
+        assert!(!child.contains_key(crate::protocol_identity::HOST_INSTANCE_ID_ENV));
+        assert_eq!(origin_host_instance(&child).as_deref(), Some("g1"));
+        child.insert(
+            crate::protocol_identity::HOST_INSTANCE_ID_ENV.to_owned(),
+            "own".to_owned(),
+        );
+        assert_eq!(origin_host_instance(&child).as_deref(), Some("own"));
     }
     #[test]
     fn only_marked_reads_observe_and_warm_always_does() {

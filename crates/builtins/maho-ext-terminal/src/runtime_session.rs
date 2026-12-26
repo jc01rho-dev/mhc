@@ -765,6 +765,27 @@ impl TerminalRuntimeSession {
             },
         ))
     }
+    /// After a stop: why it could not account for every program the command started (senpi#9454).
+    pub fn programs_may_remain(&self) -> Option<String> {
+        match &self.session {
+            TerminalSessionBackend::Native(session) => session.programs_may_remain(),
+            TerminalSessionBackend::PipeFallback(session) => session.programs_may_remain(),
+        }
+    }
+    /// `false` only for a pipe session no stop ever looked up; a PTY's console ends its programs itself.
+    pub(crate) fn stop_looked_up(&self) -> bool {
+        match &self.session {
+            TerminalSessionBackend::Native(_) => true,
+            TerminalSessionBackend::PipeFallback(session) => session.stop_looked_up(),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn doubt_stop_for_test(&self, reason: &str) {
+        match &self.session {
+            TerminalSessionBackend::Native(session) => session.doubt_stop_for_test(reason),
+            TerminalSessionBackend::PipeFallback(session) => session.doubt_stop_for_test(reason),
+        }
+    }
     pub fn exited(&self) -> Result<bool, RuntimeError> {
         Ok(self
             .exit

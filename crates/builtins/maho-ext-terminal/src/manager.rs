@@ -309,6 +309,16 @@ struct Entry {
     exited_at: Option<f64>,
     detached: SharedDetached,
 }
+/// A session whose stop could not account for every program its command started (senpi#9454).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramsMayRemain {
+    /// The monitor id of a watch, otherwise the session id.
+    pub id: String,
+    pub pid: Option<u32>,
+    pub command: String,
+    pub reason: String,
+}
+
 pub struct TerminalManager {
     entries: BTreeMap<String, Entry>,
     monitor_ids: BTreeMap<String, String>,
@@ -327,6 +337,8 @@ pub struct TerminalManager {
     closing: Arc<std::sync::atomic::AtomicU64>,
     /// Set by `close`: no spawn starts on this manager again (senpi#8297).
     closed: bool,
+    /// The sessions the last teardown stopped whose programs may still be running (senpi#9454).
+    torn_down_doubts: Vec<ProgramsMayRemain>,
 }
 pub struct CapacityReservation(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for CapacityReservation {
@@ -374,6 +386,7 @@ impl TerminalManager {
             }),
             closing: Default::default(),
             closed: false,
+            torn_down_doubts: Vec::new(),
         }
     }
     /// `SessionRegistryOptions.stopExitGraceMs` / `forcedExitGraceMs` / `detachedExitGraceMs`.
@@ -775,10 +788,12 @@ impl TerminalManager {
     }
     fn teardown_entries(&mut self) -> Result<(), RuntimeError> {
         let ids = self.entries.keys().cloned().collect::<Vec<_>>();
+        let running = self.running_ids();
         let mut first_error = self.stop_entries(&ids).err();
         if let Err(error) = self.force_kill_entries(&ids) {
             first_error.get_or_insert(error);
         }
+        self.note_torn_down_doubts(&running);
         for entry in std::mem::take(&mut self.entries).into_values() {
             if let Err(error) = entry.runtime.dispose() {
                 first_error.get_or_insert(error);
@@ -825,41 +840,65 @@ impl TerminalManager {
         }
         (pending, first_error)
     }
+    fn running_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.runtime.exited(), Ok(true)))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    /// stop-all.ts `programsMayRemain`: of the sessions that ran when the teardown began, the ones whose stop could
+    /// not account for every program. Read before the entries are forgotten.
+    fn note_torn_down_doubts(&mut self, running: &[String]) {
+        let doubts = running
+            .iter()
+            .filter_map(|id| {
+                let runtime = &self.entries.get(id)?.runtime;
+                Some(ProgramsMayRemain {
+                    id: self.monitor_id_of(id).unwrap_or_else(|| id.clone()),
+                    pid: runtime.pid(),
+                    command: runtime.command.clone(),
+                    reason: runtime.programs_may_remain()?,
+                })
+            })
+            .collect();
+        self.torn_down_doubts = doubts;
+    }
+    /// What the last teardown could not account for (senpi#9454).
+    pub fn take_torn_down_doubts(&mut self) -> Vec<ProgramsMayRemain> {
+        std::mem::take(&mut self.torn_down_doubts)
+    }
     /// registry.ts `stopEntry`: the detached children are cleaned up first, then the session is
-    /// stopped.
+    /// stopped. A failed step never skips the ones after it (senpi#9322).
     fn stop_entries(&mut self, ids: &[String]) -> Result<(), RuntimeError> {
         let mut first_error = self.cleanup_detached_children(ids).err();
         let (pending, error) = self.signal_stop_entries(ids);
         if let Some(error) = error {
             first_error.get_or_insert(error);
         }
-        match self.wait_entries_exit(
+        let (survivors, wait_error) = self.wait_entries_exit(
             pending.into_iter().map(|(id, _)| id).collect(),
             self.graces.stop,
-        ) {
-            Ok(survivors) => {
-                if let Err(error) = self.force_kill_entries(&survivors) {
-                    first_error.get_or_insert(error);
-                }
-            }
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
+        );
+        if let Some(error) = wait_error {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.force_kill_entries(&survivors) {
+            first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
     }
     /// registry.ts `forceKillEntry`: SIGKILL once and wait the forced grace; a survivor stays `stopping`.
     fn force_kill_entries(&mut self, ids: &[String]) -> Result<(), RuntimeError> {
         let (pending, mut first_error) = self.signal_force_kill_entries(ids);
-        match self.wait_entries_exit(
+        let (survivors, wait_error) = self.wait_entries_exit(
             pending.into_iter().map(|(id, _)| id).collect(),
             self.graces.forced,
-        ) {
-            Ok(survivors) => self.mark_stopping(&survivors),
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
+        );
+        if let Some(error) = wait_error {
+            first_error.get_or_insert(error);
         }
+        self.mark_stopping(&survivors);
         first_error.map_or(Ok(()), Err)
     }
     /// registry.ts `forceKillEntry` tail: a session that survived the forced signal stays `stopping`.
@@ -906,25 +945,32 @@ impl TerminalManager {
         (pending, first_error)
     }
     /// Wait for every id against one shared deadline (upstream awaits the stops concurrently).
+    /// One id's wait error never skips the exit wait of the ids after it (senpi#9322).
     fn wait_entries_exit(
         &self,
         ids: Vec<String>,
         grace: Duration,
-    ) -> Result<Vec<String>, RuntimeError> {
+    ) -> (Vec<String>, Option<RuntimeError>) {
         let deadline = std::time::Instant::now() + grace;
         let mut survivors = Vec::new();
+        let mut first_error = None;
         for id in ids {
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
-            if !wait_for_terminal_session_exit(
+            match wait_for_terminal_session_exit(
                 &entry.runtime,
                 deadline.saturating_duration_since(std::time::Instant::now()),
-            )? {
-                survivors.push(id);
+            ) {
+                Ok(true) => {}
+                Ok(false) => survivors.push(id),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    survivors.push(id);
+                }
             }
         }
-        Ok(survivors)
+        (survivors, first_error)
     }
 }
 /// Await every exit watch against one shared deadline (upstream races each stop against its grace
@@ -942,7 +988,7 @@ async fn wait_exit_watches(pending: Vec<(String, ExitWatch)>, grace: Duration) -
     }
     survivors
 }
-fn lock_manager(
+pub(crate) fn lock_manager(
     manager: &Arc<Mutex<TerminalManager>>,
 ) -> std::sync::MutexGuard<'_, TerminalManager> {
     manager
@@ -1039,6 +1085,7 @@ async fn teardown_shared_entries(
         .keys()
         .cloned()
         .collect::<Vec<_>>();
+    let running = lock_manager(manager).running_ids();
     let mut first_error = cleanup_detached_children_shared(manager, &ids).await.err();
     let pending = lock_manager(manager).signal_stop_entries(&ids);
     if let Err(error) = settle_signalled_shared(manager, pending).await {
@@ -1053,6 +1100,7 @@ async fn teardown_shared_entries(
     let mut manager = manager
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    manager.note_torn_down_doubts(&running);
     for entry in std::mem::take(&mut manager.entries).into_values() {
         if let Err(error) = entry.runtime.dispose() {
             first_error.get_or_insert(error);
@@ -1128,6 +1176,76 @@ pub(crate) mod tests {
         manager.teardown()?;
         Ok(())
     }
+    /// senpi#9307: a reserved capacity slot refuses a concurrent create before its PTY starts.
+    #[test]
+    fn a_reserved_slot_refuses_a_concurrent_create_before_a_pty_starts() -> Result<(), ManagerError>
+    {
+        let mut manager = TerminalManager::new(1);
+        let reservation = manager.reserve()?.expect("capacity");
+        let refused = manager
+            .create("read", crate::shared::test_sh_options("read value"))
+            .unwrap_err();
+        assert!(matches!(refused, ManagerError::Capacity(1)));
+        assert_eq!(manager.size(), 0);
+        drop(reservation);
+        let options = crate::shared::test_sh_options("read value");
+        let first_id = format!("{}_1", session_id_prefix(&options.command));
+        let id = manager.create("read", options)?;
+        assert_eq!(manager.active_size()?, 1);
+        manager.teardown()?;
+        assert_eq!(id, first_id, "the refused create must not consume an id");
+        Ok(())
+    }
+    /// senpi#9322: one detached-child cleanup failure never skips cleaning up the next child.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_cleans_up_every_detached_child_even_when_one_cleanup_fails()
+    -> Result<(), ManagerError> {
+        let killed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = Arc::clone(&killed);
+        let mut manager = TerminalManager::new(2)
+            .with_stop_graces(immediate_graces())
+            .with_kill_process(Arc::new(move |target: i32, signal: DetachedSignal| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("{target}:{}", signal.as_str()));
+                if target == -501 && signal == DetachedSignal::Term {
+                    return Err(std::io::Error::other("first child cleanup failed"));
+                }
+                Ok(())
+            }));
+        let first = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        let second = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        manager.track_detached_child(
+            &first,
+            TrackedDetachedChild {
+                process_group_id: Some(501),
+                ..TrackedDetachedChild::default()
+            },
+        );
+        manager.track_detached_child(
+            &second,
+            TrackedDetachedChild {
+                process_group_id: Some(502),
+                ..TrackedDetachedChild::default()
+            },
+        );
+        let error = manager.teardown().unwrap_err();
+        assert!(error.to_string().contains("first child cleanup failed"));
+        let signals = killed.lock().unwrap().clone();
+        assert!(
+            signals.iter().any(|line| line == "-501:SIGTERM"),
+            "{signals:?}"
+        );
+        assert!(
+            signals.iter().any(|line| line == "-502:SIGTERM"),
+            "{signals:?}"
+        );
+        assert_eq!(manager.size(), 0);
+        Ok(())
+    }
+
     #[test]
     fn reservation_counts_until_release() -> Result<(), RuntimeError> {
         let mut manager = TerminalManager::new(1);

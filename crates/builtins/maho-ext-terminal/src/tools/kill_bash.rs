@@ -1,5 +1,106 @@
 use super::context::{TerminalToolResult, error_result, resolve_terminal_id, text_result};
-use crate::manager::TerminalManager;
+use crate::manager::{ProgramsMayRemain, TerminalManager, lock_manager};
+
+fn pid_text(pid: Option<u32>) -> String {
+    pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+}
+
+/// kill-bash.ts `programsMayRemainText`: what the model needs to look for the programs itself; which ones they are is
+/// not known (senpi#9454).
+fn programs_may_remain_text(doubt: &ProgramsMayRemain, shell: &str) -> String {
+    format!(
+        "Programs it started may still be running: its shell (process id {}) {shell}, but senpi could not look for the programs that shell started, or could not end them ({}). The command was: {}",
+        pid_text(doubt.pid),
+        doubt.reason,
+        doubt.command
+    )
+}
+
+/// The answer to `all:true`: the count, then each state dir left behind, then each session with a doubt.
+fn killed_all_text(
+    count: usize,
+    leftovers: Vec<String>,
+    doubts: &[ProgramsMayRemain],
+) -> TerminalToolResult {
+    let mut lines = vec![format!("Killed {count} session(s).")];
+    lines.extend(leftovers);
+    lines.extend(doubts.iter().map(|doubt| {
+        format!(
+            "- {}: {}",
+            doubt.id,
+            programs_may_remain_text(doubt, "was ended")
+        )
+    }));
+    text_result(lines.join("\n"))
+}
+
+/// Adds the line for a monitor state dir that could not be removed (senpi#2883).
+fn with_leftover(killed: String, monitor_id: Option<&str>, leftover: Option<String>) -> String {
+    match (monitor_id, leftover) {
+        (Some(monitor_id), Some(reason)) => format!("{killed}\n- {monitor_id}: {reason}"),
+        _ => killed,
+    }
+}
+
+const SHELL_ENDED_BEFORE: &str = "had already ended";
+
+/// How the answer names the shell, read before the stop.
+fn shell_before_stop(manager: &mut TerminalManager, session_id: &str) -> &'static str {
+    let ended = manager
+        .get(session_id)
+        .is_some_and(|runtime| matches!(runtime.exited(), Ok(true)));
+    if ended {
+        SHELL_ENDED_BEFORE
+    } else {
+        "was ended"
+    }
+}
+
+/// The answer for one stopped session: `Err` when its shell never reported an exit (senpi#9454).
+fn stopped_text(
+    manager: &mut TerminalManager,
+    session_id: &str,
+    id: &str,
+    shell: &str,
+) -> Result<String, String> {
+    let killed = format!("Killed {id}.");
+    // A teardown that ran meanwhile forgets the session only after stopping it.
+    let Some(runtime) = manager.get(session_id) else {
+        return Ok(killed);
+    };
+    let pid = runtime.pid();
+    if !matches!(runtime.exited(), Ok(true)) {
+        return Err(format!(
+            "Could not confirm that {id} ended: its shell (process id {}) did not report an exit after a forced stop.",
+            pid_text(pid)
+        ));
+    }
+    // A Windows pipe has no console whose end would have taken the programs along. Asked after the stop, so a shell
+    // that ended between `shell_before_stop` and the stop counts too.
+    let nothing_looked_up = cfg!(windows) && !runtime.stop_looked_up();
+    let shell = if nothing_looked_up {
+        SHELL_ENDED_BEFORE
+    } else {
+        shell
+    };
+    let reason = runtime.programs_may_remain().or_else(|| {
+        nothing_looked_up
+            .then(|| "the shell ended before the stop, so nothing was looked up".to_owned())
+    });
+    let Some(reason) = reason else {
+        return Ok(killed);
+    };
+    let doubt = ProgramsMayRemain {
+        id: id.to_owned(),
+        pid,
+        command: runtime.command.clone(),
+        reason,
+    };
+    Ok(format!(
+        "{killed} {}",
+        programs_may_remain_text(&doubt, shell)
+    ))
+}
 pub fn kill_bash_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{"bash_id":{"type":"string","description":"Session id to tree-kill."},"all":{"type":"boolean","description":"Tree-kill every live background session."}},"required":[]})
 }
@@ -11,7 +112,7 @@ pub fn execute_kill_bash(
     if all {
         let count = manager.size();
         return match manager.teardown() {
-            Ok(()) => text_result(format!("Killed {count} session(s).")),
+            Ok(()) => killed_all_text(count, Vec::new(), &manager.take_torn_down_doubts()),
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -19,8 +120,11 @@ pub fn execute_kill_bash(
         return error_result("Provide `bash_id` or set `all:true`.");
     };
     let resolved = resolve_terminal_id(manager, id);
+    let shell = shell_before_stop(manager, &resolved);
     match manager.stop(&resolved) {
-        Ok(true) => text_result(format!("Killed {id}.")),
+        Ok(true) => {
+            stopped_text(manager, &resolved, id, shell).map_or_else(error_result, text_result)
+        }
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -38,7 +142,10 @@ pub async fn execute_kill_bash_shared(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .size();
         return match crate::manager::teardown_shared(manager).await {
-            Ok(()) => text_result(format!("Killed {count} session(s).")),
+            Ok(()) => {
+                let doubts = lock_manager(manager).take_torn_down_doubts();
+                killed_all_text(count, Vec::new(), &doubts)
+            }
             Err(error) => error_result(error.to_string()),
         };
     }
@@ -51,8 +158,10 @@ pub async fn execute_kill_bash_shared(
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         id,
     );
+    let shell = shell_before_stop(&mut lock_manager(manager), &resolved);
     match crate::manager::stop_shared(manager, &resolved).await {
-        Ok(true) => text_result(format!("Killed {id}.")),
+        Ok(true) => stopped_text(&mut lock_manager(manager), &resolved, id, shell)
+            .map_or_else(error_result, text_result),
         Ok(false) => error_result(format!("No terminal session found with id: {id}")),
         Err(error) => error_result(error.to_string()),
     }
@@ -68,15 +177,11 @@ pub async fn execute_kill_bash_with_monitors(
     id: Option<&str>,
     all: bool,
 ) -> TerminalToolResult {
-    let drop_state_dir = |monitor_id: Option<&str>| {
-        if let (Some(dir), Some(monitor_id)) = (terminal_dir, monitor_id)
-            && let Err(error) =
-                crate::monitor_state_dir::remove_monitor_state_dir_sync(dir, monitor_id)
-        {
-            maho_ext_api::diagnostic(&format!(
-                "Could not remove the state dir of {monitor_id}: {error}"
-            ));
-        }
+    let drop_state_dir = |monitor_id: Option<&str>| -> Option<String> {
+        let (Some(dir), Some(monitor_id)) = (terminal_dir, monitor_id) else {
+            return None;
+        };
+        crate::monitor_state_dir::drop_stopped_monitor_state_dir(dir, monitor_id)
     };
     if all {
         let terminal_count = manager
@@ -105,15 +210,16 @@ pub async fn execute_kill_bash_with_monitors(
         if let Err(error) = crate::manager::teardown_shared(manager).await {
             return error_result(error.to_string());
         }
-        for monitor_id in &monitor_ids {
-            drop_state_dir(Some(monitor_id));
-        }
+        let doubts = lock_manager(manager).take_torn_down_doubts();
+        let leftovers = monitor_ids
+            .iter()
+            .filter_map(|monitor_id| {
+                drop_state_dir(Some(monitor_id)).map(|reason| format!("- {monitor_id}: {reason}"))
+            })
+            .collect();
         // kill-bash.ts counts `terminalCount + fileCount + rpcCount`: a command watch is one of the
         // terminal sessions already counted above, never a second session of its own.
-        return text_result(format!(
-            "Killed {} session(s).",
-            terminal_count + file_count + rpc_count
-        ));
+        return killed_all_text(terminal_count + file_count + rpc_count, leftovers, &doubts);
     }
     let Some(id) = id.filter(|id| !id.is_empty()) else {
         return error_result("Provide `bash_id` or set `all:true`.");
@@ -137,15 +243,26 @@ pub async fn execute_kill_bash_with_monitors(
         monitors.stop_file(&resolved) || monitors.stop_rpc(&resolved)
     };
     if stopped {
-        drop_state_dir(monitor_id.as_deref());
-        return text_result(format!("Killed {id}."));
+        let leftover = drop_state_dir(monitor_id.as_deref());
+        return text_result(with_leftover(
+            format!("Killed {id}."),
+            monitor_id.as_deref(),
+            leftover,
+        ));
     }
     // kill-bash.ts stops the file/rpc watch first and then the runtime; a command watch IS that
     // runtime, so releasing its record must never stand in for killing the process.
+    let shell = shell_before_stop(&mut lock_manager(manager), &resolved);
     match crate::manager::stop_shared(manager, &resolved).await {
         Ok(true) => {
-            drop_state_dir(monitor_id.as_deref());
-            text_result(format!("Killed {id}."))
+            let stopped = stopped_text(&mut lock_manager(manager), &resolved, id, shell);
+            match stopped {
+                Ok(killed) => {
+                    let leftover = drop_state_dir(monitor_id.as_deref());
+                    text_result(with_leftover(killed, monitor_id.as_deref(), leftover))
+                }
+                Err(unconfirmed) => error_result(unconfirmed),
+            }
         }
         Ok(false) => {
             // No live runtime: only a command watch whose process is already dead or evicted still
@@ -157,8 +274,12 @@ pub async fn execute_kill_bash_with_monitors(
                 monitors.stop_command(id) || monitors.stop_command(&resolved)
             };
             if settled {
-                drop_state_dir(monitor_id.as_deref());
-                return text_result(format!("Killed {id}."));
+                let leftover = drop_state_dir(monitor_id.as_deref());
+                return text_result(with_leftover(
+                    format!("Killed {id}."),
+                    monitor_id.as_deref(),
+                    leftover,
+                ));
             }
             error_result(format!("No terminal session found with id: {id}"))
         }
@@ -270,6 +391,24 @@ mod tests {
             .expect("the failure is reported")
             .expect("report stays open until it is sent");
         assert!(line.ends_with("teardown stuck"), "{line}");
+    }
+    /// senpi#9454: a session whose shell never reported an exit is not answered as killed.
+    #[tokio::test]
+    async fn a_session_without_a_reported_exit_is_not_answered_as_killed() {
+        let mut manager =
+            TerminalManager::new(1).with_stop_graces(crate::manager::tests::immediate_graces());
+        let id = manager
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        let pid = pid_text(manager.get(&id).unwrap().pid());
+        let answer = stopped_text(&mut manager, &id, &id, "was ended");
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.contains(&id) && error.contains(&pid)),
+            "{answer:?}"
+        );
+        manager.teardown().unwrap();
     }
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
     fn shared_fixture() -> (
@@ -737,5 +876,99 @@ mod tests {
         assert_eq!(all.content[0].text, "Killed 1 session(s).");
         assert_eq!(manager.lock().unwrap().size(), 0);
         assert!(monitors.lock().unwrap().snapshot().is_empty());
+    }
+    /// senpi#2883: a monitor whose state dir cannot be removed is still killed, and the result
+    /// says so instead of reporting a bare "Killed".
+    #[tokio::test]
+    async fn a_monitor_state_dir_that_cannot_be_removed_is_reported_after_the_kill() {
+        let (manager, monitors, terminal) = shared_fixture();
+        let monitor_id = "mon_LEFTOVERSTATE01";
+        let entry = crate::monitor_registry::MonitorSnapshotEntry {
+            id: "bash_dead_leftover".into(),
+            monitor_id: Some(monitor_id.to_owned()),
+            description: "dead watch".into(),
+            ..Default::default()
+        };
+        let record = crate::monitor_registry::CommandMonitor::new(entry, None);
+        monitors
+            .lock()
+            .unwrap()
+            .seed_command_for_test("bash_dead_leftover", record);
+        let state_dir = crate::monitor_state_dir::monitor_state_dir(terminal.path(), monitor_id);
+        std::fs::create_dir_all(state_dir.parent().unwrap()).unwrap();
+        // A plain file where the directory belongs makes the removal fail every time.
+        std::fs::write(&state_dir, b"not a directory").unwrap();
+
+        let killed = execute_kill_bash_with_monitors(
+            &manager,
+            &monitors,
+            Some(terminal.path()),
+            Some(monitor_id),
+            false,
+        )
+        .await;
+        let text = &killed.content[0].text;
+        assert!(text.starts_with(&format!("Killed {monitor_id}.\n- {monitor_id}: stopped, but its state dir could not be removed: ")), "{text}");
+        assert!(text.contains(&state_dir.display().to_string()), "{text}");
+        assert_eq!(killed.is_error, None);
+        assert!(monitors.lock().unwrap().snapshot().is_empty());
+    }
+    /// senpi#9454: a stop that could not account for every program names the shell pid and command,
+    /// and the result still reports the session as killed.
+    #[tokio::test]
+    async fn a_stop_that_may_leave_programs_reports_the_pid_and_command() {
+        let (manager, monitors, terminal) = shared_fixture();
+        let id = manager
+            .lock()
+            .unwrap()
+            .create("may-leave", crate::shared::test_sh_options("read value"))
+            .unwrap();
+        let (pid, command) = {
+            let mut manager = manager.lock().unwrap();
+            let runtime = manager.get(&id).unwrap();
+            runtime.doubt_stop_for_test("listing the running programs failed");
+            (runtime.pid(), runtime.command.clone())
+        };
+        let killed = execute_kill_bash_with_monitors(
+            &manager,
+            &monitors,
+            Some(terminal.path()),
+            Some(&id),
+            false,
+        )
+        .await;
+        assert_eq!(killed.is_error, None);
+        let expected = format!(
+            "Killed {id}. Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+            pid.unwrap()
+        );
+        assert_eq!(killed.content[0].text, expected);
+    }
+    /// senpi#9454: `all` reports every torn-down session whose programs may remain, each named.
+    #[tokio::test]
+    async fn an_all_kill_reports_programs_that_may_remain() {
+        let (manager, monitors, terminal) = shared_fixture();
+        let id = manager
+            .lock()
+            .unwrap()
+            .create("may-leave", crate::shared::test_sh_options("read value"))
+            .unwrap();
+        let (pid, command) = {
+            let mut manager = manager.lock().unwrap();
+            let runtime = manager.get(&id).unwrap();
+            runtime.doubt_stop_for_test("listing the running programs failed");
+            (runtime.pid(), runtime.command.clone())
+        };
+        let all =
+            execute_kill_bash_with_monitors(&manager, &monitors, Some(terminal.path()), None, true)
+                .await;
+        assert_eq!(all.is_error, None);
+        assert_eq!(
+            all.content[0].text,
+            format!(
+                "Killed 1 session(s).\n- {id}: Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            )
+        );
     }
 }

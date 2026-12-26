@@ -1,12 +1,12 @@
 use crate::host_protocol_info::{RpcLaunchProfile, RpcLaunchProfileCore};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::OnceLock};
-pub const HOST_GENERATION_ENV: &str = "SENPI_RPC_HOST_GENERATION";
-pub const HOST_INSTANCE_ID_ENV: &str = "SENPI_RPC_HOST_INSTANCE_ID";
+pub const HOST_GENERATION_ENV: &str = maho_tools::env_scrub::HOST_GENERATION_ENV;
+pub const HOST_INSTANCE_ID_ENV: &str = maho_tools::env_scrub::HOST_INSTANCE_ID_ENV;
 
 /// Absolute daemon directory handed to a spawned host (senpi `HOST_DAEMON_DIR_ENV`). Owned here so the import-time
 /// bootstrap can tell a supervised host child without loading the daemon-path graph (senpi#8515).
-pub const HOST_DAEMON_DIR_ENV: &str = "SENPI_RPC_HOST_DAEMON_DIR";
+pub const HOST_DAEMON_DIR_ENV: &str = maho_tools::env_scrub::HOST_DAEMON_DIR_ENV;
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 pub fn resolve_instance_id(value: Option<&str>) -> String {
     value
@@ -26,6 +26,15 @@ pub fn present_instance_id(value: Option<&str>) -> Option<String> {
 pub fn host_instance_id() -> &'static str {
     INSTANCE_ID
         .get_or_init(|| resolve_instance_id(std::env::var(HOST_INSTANCE_ID_ENV).ok().as_deref()))
+}
+/// senpi `publishHostInstanceId`: a socket host nobody handed an identity (a bare `--listen` host names itself)
+/// publishes the one it uses, so its in-process clients and its children's origin agree with the id its occupancy
+/// compares against (senpi#5635). Recorded in the process-environment overlay every child environment is built from.
+pub fn publish_host_instance_id(instance_id: &str) {
+    let current = maho_ext_api::process_env::var(HOST_INSTANCE_ID_ENV);
+    if present_instance_id(current.as_deref()).is_none() {
+        maho_ext_api::process_env::set(HOST_INSTANCE_ID_ENV, instance_id);
+    }
 }
 pub fn host_generation(env: &HashMap<String, String>) -> f64 {
     env.get(HOST_GENERATION_ENV)

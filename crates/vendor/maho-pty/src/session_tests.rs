@@ -304,6 +304,7 @@ fn windows_pty_session_kill_terminates_the_grandchild() {
     started_rx.recv_timeout(Duration::from_secs(60)).unwrap();
     let cmd = session.pid().unwrap();
     let ping = crate::process_tree_windows::process_table()
+        .expect("the process table is readable")
         .into_iter()
         .find_map(|(pid, parent)| (parent == cmd).then_some(pid))
         .expect("ping runs as a child of cmd.exe");

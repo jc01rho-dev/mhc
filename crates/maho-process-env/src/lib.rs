@@ -24,3 +24,4 @@ pub fn apply(current: &HashMap<String, String>, next: &HashMap<String, String>) 
 }
 
 pub mod env_scrub;
+pub mod host_identity_env;

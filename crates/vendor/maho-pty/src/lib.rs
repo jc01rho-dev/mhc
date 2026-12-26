@@ -6,6 +6,8 @@ mod session_input;
 mod session_threads;
 mod signals;
 
+#[cfg(windows)]
+pub use process_tree_windows::terminate_process_tree;
 pub use session::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
 pub use session_threads::TimeoutKillHook;
 #[cfg(windows)]

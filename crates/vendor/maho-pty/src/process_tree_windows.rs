@@ -13,6 +13,11 @@ type Handle = *mut c_void;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0;
+/// How long a process whose termination was refused may take to end before it counts as still running: a process
+/// that is already ending refuses it too.
+const ENDING_WAIT_MS: u32 = 500;
 /// Passes over the process table; each pass adopts children spawned since the previous one. The
 /// cap only bounds a tree that keeps spawning faster than it is terminated.
 const MAX_PASSES: usize = 16;
@@ -51,6 +56,7 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
+    fn WaitForSingleObject(object: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(object: Handle) -> i32;
 }
 
@@ -62,24 +68,43 @@ struct Process {
 }
 
 impl Process {
-    fn open(pid: u32) -> Option<Self> {
+    /// Opens `pid` and reads its start time; the error names the step that failed.
+    fn open(pid: u32) -> Result<Self, String> {
+        let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
         // SAFETY: OpenProcess takes plain integers; a null handle is checked before any use.
-        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let handle = unsafe { OpenProcess(access, 0, pid) };
         if handle.is_null() {
-            return None;
+            let error = std::io::Error::last_os_error();
+            return Err(format!("opening process {pid} failed: {error}"));
         }
+        let mut process = Self {
+            pid,
+            handle,
+            created: 0,
+        };
         let mut times = [FileTime::default(); 4];
         let [creation, exit, kernel, user] = &mut times;
         // SAFETY: `handle` is a live process handle and every out-pointer outlives the call.
-        let queried = unsafe { GetProcessTimes(handle, creation, exit, kernel, user) };
-        let created = (u64::from(times[0].high) << 32) | u64::from(times[0].low);
-        let process = Self { pid, handle, created };
-        (queried != 0).then_some(process)
+        if unsafe { GetProcessTimes(handle, creation, exit, kernel, user) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("reading the start time of process {pid} failed: {error}"));
+        }
+        process.created = (u64::from(times[0].high) << 32) | u64::from(times[0].low);
+        Ok(process)
     }
 
-    fn terminate(&self) -> bool {
+    /// Ends the process; the reason when it may still be running.
+    fn terminate(&self) -> Result<(), String> {
         // SAFETY: `handle` is a live process handle opened with PROCESS_TERMINATE.
-        unsafe { TerminateProcess(self.handle, 1) != 0 }
+        if unsafe { TerminateProcess(self.handle, 1) } != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // SAFETY: `handle` is a live process handle opened with SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(self.handle, ENDING_WAIT_MS) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        Err(format!("ending process {} failed: {error}", self.pid))
     }
 }
 
@@ -91,12 +116,13 @@ impl Drop for Process {
 }
 
 /// `(pid, parent pid)` for every process in the system.
-pub(crate) fn process_table() -> Vec<(u32, u32)> {
+pub(crate) fn process_table() -> Result<Vec<(u32, u32)>, String> {
     // SAFETY: CreateToolhelp32Snapshot takes plain integers; the result is checked before use.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     // INVALID_HANDLE_VALUE is -1.
     if snapshot.is_null() || snapshot as isize == -1 {
-        return Vec::new();
+        let error = std::io::Error::last_os_error();
+        return Err(format!("listing the running programs failed: {error}"));
     }
     let mut table = Vec::new();
     // SAFETY: ProcessEntry32W is plain data; all-zero is a valid value before dw_size is set.
@@ -111,12 +137,17 @@ pub(crate) fn process_table() -> Vec<(u32, u32)> {
     }
     // SAFETY: `snapshot` came from CreateToolhelp32Snapshot and is closed exactly once.
     unsafe { CloseHandle(snapshot) };
-    table
+    if table.is_empty() {
+        return Err("Windows listed no processes".to_owned());
+    }
+    Ok(table)
 }
 
-/// `taskkill /T /F` without the subprocess: terminate `root`, then every descendant. Returns
-/// whether `root` itself was terminated; descendants are terminated even when `root` had already
-/// exited, since they may still hold the console open.
+/// `taskkill /T /F` without the subprocess: terminate `root`, then every descendant. Descendants
+/// are terminated even when `root` had already exited, since they may still hold the console open.
+///
+/// `None` when every process found in the tree was ended; otherwise the first step that failed and
+/// why, because programs the root started may then still be running (senpi#9454, senpi#9474).
 ///
 /// A forced stop signals the owned child before any CIM query: the identity lookup and the process
 /// listing can take seconds, and a caller's forced grace may expire with the child never signalled.
@@ -125,35 +156,43 @@ pub(crate) fn process_table() -> Vec<(u32, u32)> {
 ///
 /// A process counts as a child only if it was created no earlier than its parent, so a stale
 /// parent pid that now names a reused process never pulls an unrelated process into the tree.
-pub(crate) fn terminate_process_tree(root: u32) -> bool {
-    let Some(root) = Process::open(root) else {
-        return false;
+pub fn terminate_process_tree(root: u32) -> Option<String> {
+    let root = match Process::open(root) {
+        Ok(root) => root,
+        Err(reason) => return Some(reason),
     };
-    let root_terminated = root.terminate();
+    let mut doubt = root.terminate().err();
     let mut tree = vec![root];
     for _ in 0..MAX_PASSES {
-        let mut adopted = Vec::new();
-        for (pid, parent) in process_table() {
-            if tree
-                .iter()
-                .chain(&adopted)
-                .any(|known: &Process| known.pid == pid)
-            {
+        let table = match process_table() {
+            Ok(table) => table,
+            Err(reason) => return doubt.or(Some(reason)),
+        };
+        let mut adopted: Vec<Process> = Vec::new();
+        for (pid, parent) in table {
+            if tree.iter().chain(&adopted).any(|known| known.pid == pid) {
                 continue;
             }
             let Some(parent) = tree.iter().chain(&adopted).find(|known| known.pid == parent) else {
                 continue;
             };
             let parent_created = parent.created;
-            if let Some(child) = Process::open(pid).filter(|child| child.created >= parent_created) {
-                child.terminate();
-                adopted.push(child);
-            }
+            let failure = match Process::open(pid) {
+                Ok(child) if child.created >= parent_created => {
+                    let failure = child.terminate().err();
+                    adopted.push(child);
+                    failure
+                }
+                Ok(_) => None,
+                // One that ended since the listing cannot be opened either, and leaves no doubt.
+                Err(reason) => crate::signals::process_alive(pid).then_some(reason),
+            };
+            doubt = doubt.or(failure);
         }
         if adopted.is_empty() {
-            break;
+            return doubt;
         }
         tree.extend(adopted);
     }
-    root_terminated
+    doubt.or_else(|| Some("programs kept starting faster than they were ended".to_owned()))
 }

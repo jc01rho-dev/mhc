@@ -4042,7 +4042,7 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     let generation = session.user_abort_generation.load(Ordering::SeqCst);
     let delivered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None, None),
     )
     .await
     .expect("bounded turn")
@@ -4057,7 +4057,7 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     session.state().held_input_resume_guard = None;
     let delivered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None, None),
     )
     .await
     .expect("bounded turn")
@@ -8344,7 +8344,8 @@ async fn a_delivery_waiting_for_the_running_prompt_times_the_existing_work() {
         ]);
         keep_custom_messages(&session);
         let busy = session.prompt_admission.lock().await;
-        let turn = session.trigger_custom_message_turn(queued_delivery_carrier("d1"), None, 0);
+        let turn =
+            session.trigger_custom_message_turn(queued_delivery_carrier("d1"), None, 0, None);
         tokio::pin!(turn);
         assert!(futures::poll!(&mut turn).is_pending());
         drop(busy);
@@ -18970,6 +18971,7 @@ async fn custom_turn_before_agent_start_preserves_validated_delivery_source() {
                 message,
                 None,
                 session.user_abort_generation.load(Ordering::SeqCst),
+                None,
             ),
         )
         .await
@@ -24955,6 +24957,7 @@ async fn custom_message_turn_that_fails_after_run_started_still_settles() {
             message,
             None,
             session.user_abort_generation.load(Ordering::SeqCst),
+            None,
         ),
     )
     .await
@@ -28274,6 +28277,7 @@ async fn a_refused_custom_turn_does_not_claim_its_released_wake() {
             None,
             generation,
             Some(admit),
+            None,
         ),
     )
     .await
@@ -38571,6 +38575,707 @@ async fn a_deferred_continuation_does_not_start_after_the_person_ended_the_run()
         before,
         "no turn started for a taken-back continuation"
     );
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// senpi#9274: a plain prompt accepted while a triggerTurn wake is still starting or streaming
+// acknowledges `queued` immediately instead of waiting on the wake's session-work barrier.
+
+fn first_call_gated_before_agent_start(
+    session: &AgentSession,
+    entered: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+) -> maho_ext_api::LoadedExtension {
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:9274-wake-gate>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_event, _| {
+            let entered = entered.clone();
+            let gate = gate.clone();
+            let first = first.clone();
+            Box::pin(async move {
+                if first.swap(false, Ordering::SeqCst) {
+                    entered.notify_one();
+                    gate.notified().await;
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    extension
+}
+
+fn wake_custom_message(text: &str) -> maho_ext_api::CustomMessage {
+    maho_ext_api::CustomMessage {
+        custom_type: "monitor".into(),
+        content: vec![maho_ext_api::ToolContent::text(text)],
+        display: false,
+        details: None,
+    }
+}
+
+fn wake_harness_message(text: &str) -> maho_agent::harness::messages::CustomMessage {
+    maho_agent::harness::messages::CustomMessage {
+        role: "custom".to_owned(),
+        custom_type: "monitor".to_owned(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text(text.to_owned()),
+        display: false,
+        details: None,
+        timestamp: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_plain_prompt_during_wake_startup_is_queued_immediately() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message(
+                "wake startup reply",
+                Default::default(),
+            ),
+            maho_ai::providers::faux::faux_assistant_message(
+                "plain prompt reply",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![first_call_gated_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .send_custom_message(
+            wake_custom_message("wake during startup"),
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("wake accepted");
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("wake entered before_agent_start");
+
+    let dispositions = Arc::new(Mutex::new(Vec::new()));
+    let observed = dispositions.clone();
+    let prompt_session = session.clone();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "plain prompt during wake startup",
+                PromptOptions {
+                    prompt_admitted: Some(Arc::new(move |disposition| {
+                        lock(&observed).push(disposition)
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("plain prompt acknowledged while wake startup is blocked")
+        .expect("join");
+    assert_eq!(result, Ok(PromptDisposition::Queued));
+    assert_eq!(*lock(&dispositions), vec![PromptDisposition::Queued]);
+
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("wake turn settles");
+    let answers = assistant_texts(&session);
+    assert!(
+        answers.iter().any(|answer| answer == "wake startup reply"),
+        "{answers:?}"
+    );
+    assert!(
+        answers.iter().any(|answer| answer == "plain prompt reply"),
+        "{answers:?}"
+    );
+    assert!(
+        format!("{:?}", session.messages()).contains("plain prompt during wake startup"),
+        "the joined plain prompt reached the transcript"
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_plain_prompt_during_wake_streaming_is_queued_immediately() {
+    let streaming = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let wake_response = {
+        let streaming = streaming.clone();
+        let finish = finish.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                let streaming = streaming.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    streaming.notify_one();
+                    finish.notified().await;
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "wake streaming reply",
+                        Default::default(),
+                    )
+                })
+            },
+        ))
+    };
+    let (session, _provider) = ledger_session(vec![
+        wake_response,
+        maho_ai::providers::faux::faux_assistant_message(
+            "queued during streaming reply",
+            Default::default(),
+        )
+        .into(),
+    ]);
+    session
+        .send_custom_message(
+            wake_custom_message("wake streaming"),
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("wake accepted");
+    tokio::time::timeout(std::time::Duration::from_secs(5), streaming.notified())
+        .await
+        .expect("wake stream started");
+
+    let thinking = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(
+            "thinking change on queued prompt",
+            PromptOptions {
+                thinking_level: Some(maho_ai::types::ThinkingLevel::High),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("thinkingLevel is refused immediately while wake is active")
+    .expect_err("thinkingLevel cannot ride a queued prompt");
+    assert_eq!(
+        thinking,
+        "Cannot set thinkingLevel on a queued prompt; set it after the current turn completes."
+    );
+
+    let prompt_session = session.clone();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "plain prompt during wake streaming",
+                PromptOptions::default(),
+            )
+            .await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("plain prompt acknowledged while wake streams")
+        .expect("join");
+    assert_eq!(result, Ok(PromptDisposition::Queued));
+
+    finish.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("wake turn settles");
+    let answers = assistant_texts(&session);
+    assert!(
+        answers
+            .iter()
+            .any(|answer| answer == "wake streaming reply"),
+        "{answers:?}"
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|answer| answer == "queued during streaming reply"),
+        "{answers:?}"
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_prompt_joined_to_a_failed_wake_drains_after_pre_admission_exit() {
+    let (session, provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "joined prompt answered",
+            Default::default(),
+        )
+        .into(),
+    ]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![first_call_gated_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let wake_session = session.clone();
+    let wake_task = tokio::spawn(async move {
+        wake_session
+            .trigger_custom_message_turn_with(
+                wake_harness_message("refused wake"),
+                None,
+                generation,
+                Some(Box::new(|| false)),
+                None,
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("wake entered before_agent_start");
+
+    let prompt_session = session.clone();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "joined before failed wake admission",
+                PromptOptions::default(),
+            )
+            .await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("prompt acknowledged during wake startup")
+        .expect("join");
+    assert_eq!(result, Ok(PromptDisposition::Queued));
+
+    gate.notify_one();
+    let wake_result = tokio::time::timeout(std::time::Duration::from_secs(5), wake_task)
+        .await
+        .expect("failed wake exits")
+        .expect("join");
+    assert_eq!(wake_result, Ok(false));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("joined prompt drains after the failed wake");
+    assert_eq!(assistant_texts(&session), vec!["joined prompt answered"]);
+    assert_eq!(provider.get_pending_response_count(), 0);
+    assert!(
+        format!("{:?}", session.messages()).contains("joined before failed wake admission"),
+        "the joined prompt reached the transcript"
+    );
+    session.dispose().await;
+}
+
+/// senpi#9274: one wake holds one claim from its send to its run, so input that joins it before or during its
+/// admission has one owner to drain it.
+#[tokio::test]
+async fn one_wake_keeps_one_claim_from_send_to_admission() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("wake reply", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("first joined", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("second joined", Default::default())
+            .into(),
+    ]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![first_call_gated_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let bound = std::time::Duration::from_secs(5);
+    session
+        .send_custom_message(
+            wake_custom_message("wake"),
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("wake accepted");
+    let claimed_at_send = session.state().active_wake_turn_claim.clone();
+    let claimed_at_send = claimed_at_send.expect("the wake is claimed at send");
+    let joined_after_send = tokio::time::timeout(
+        bound,
+        session.prompt("joined after send", PromptOptions::default()),
+    )
+    .await
+    .expect("prompt acknowledged after send");
+    assert_eq!(joined_after_send, Ok(PromptDisposition::Queued));
+
+    tokio::time::timeout(bound, entered.notified())
+        .await
+        .expect("wake entered before_agent_start");
+    let admitting = session.state().active_wake_turn_claim.clone();
+    let admitting = admitting.expect("the wake is still claimed while it is admitted");
+    assert!(
+        Arc::ptr_eq(&claimed_at_send, &admitting),
+        "admission claimed the same wake a second time"
+    );
+    let joined_in_admission = tokio::time::timeout(
+        bound,
+        session.prompt("joined during admission", PromptOptions::default()),
+    )
+    .await
+    .expect("prompt acknowledged during admission");
+    assert_eq!(joined_in_admission, Ok(PromptDisposition::Queued));
+
+    gate.notify_one();
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("wake turn settles");
+    let transcript = format!("{:?}", session.messages());
+    assert!(transcript.contains("joined after send"), "{transcript}");
+    assert!(
+        transcript.contains("joined during admission"),
+        "{transcript}"
+    );
+    assert!(session.state().active_wake_turn_claim.is_none());
+    session.dispose().await;
+}
+
+/// senpi#9274: input that arrived during a person's turn and queued after an engine wake had started is that wake's to
+/// drain, so it still gets a turn when the wake is refused.
+#[tokio::test]
+async fn a_prompt_queued_after_a_later_wake_started_drains_when_that_wake_is_refused() {
+    let streaming = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let person_response = {
+        let streaming = streaming.clone();
+        let finish = finish.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                let streaming = streaming.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    streaming.notify_one();
+                    finish.notified().await;
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "person turn complete",
+                        Default::default(),
+                    )
+                })
+            },
+        ))
+    };
+    let (session, _provider) = ledger_session(vec![
+        person_response,
+        maho_ai::providers::faux::faux_assistant_message("late complete", Default::default())
+            .into(),
+    ]);
+    let input_entered = Arc::new(tokio::sync::Notify::new());
+    let release_input = Arc::new(tokio::sync::Notify::new());
+    let wake_entered = Arc::new(tokio::sync::Notify::new());
+    let release_wake = Arc::new(tokio::sync::Notify::new());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:9274-late-wake>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    {
+        let input_entered = input_entered.clone();
+        let release_input = release_input.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::Input,
+            vec![Arc::new(move |event, _| {
+                let is_late = matches!(
+                    event,
+                    maho_ext_api::ExtensionEvent::Input(input) if input.text == "late joiner"
+                );
+                let input_entered = input_entered.clone();
+                let release_input = release_input.clone();
+                Box::pin(async move {
+                    if is_late {
+                        input_entered.notify_one();
+                        release_input.notified().await;
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+    }
+    {
+        let wake_entered = wake_entered.clone();
+        let release_wake = release_wake.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::BeforeAgentStart,
+            vec![Arc::new(move |event, _| {
+                let is_wake = matches!(
+                    event,
+                    maho_ext_api::ExtensionEvent::BeforeAgentStart(start) if start.prompt == "refused wake"
+                );
+                let wake_entered = wake_entered.clone();
+                let release_wake = release_wake.clone();
+                Box::pin(async move {
+                    if is_wake {
+                        wake_entered.notify_one();
+                        release_wake.notified().await;
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+    }
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let bound = std::time::Duration::from_secs(5);
+    let person_session = session.clone();
+    let person = tokio::spawn(async move {
+        person_session
+            .prompt("person turn", PromptOptions::default())
+            .await
+    });
+    tokio::time::timeout(bound, streaming.notified())
+        .await
+        .expect("the person's turn started streaming");
+    let late_session = session.clone();
+    let late = tokio::spawn(async move {
+        late_session
+            .prompt(
+                "late joiner",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(bound, input_entered.notified())
+        .await
+        .expect("the late prompt entered its input handler");
+    finish.notify_one();
+    tokio::time::timeout(bound, person)
+        .await
+        .expect("the person's turn returns")
+        .expect("join")
+        .expect("the person's turn succeeds");
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("the person's turn settles");
+
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let wake_session = session.clone();
+    let wake = tokio::spawn(async move {
+        wake_session
+            .trigger_custom_message_turn_with(
+                wake_harness_message("refused wake"),
+                None,
+                generation,
+                Some(Box::new(|| false)),
+                None,
+            )
+            .await
+    });
+    tokio::time::timeout(bound, wake_entered.notified())
+        .await
+        .expect("the wake entered before_agent_start");
+    release_input.notify_one();
+    let disposition = tokio::time::timeout(bound, late)
+        .await
+        .expect("late prompt acknowledged")
+        .expect("join");
+    assert_eq!(disposition, Ok(PromptDisposition::Queued));
+
+    release_wake.notify_one();
+    let wake_result = tokio::time::timeout(bound, wake)
+        .await
+        .expect("the refused wake exits")
+        .expect("join");
+    assert_eq!(wake_result, Ok(false));
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("late prompt drained");
+    assert_eq!(
+        assistant_texts(&session),
+        ["person turn complete", "late complete"]
+    );
+    session.dispose().await;
+}
+
+/// senpi#9274: a wake can claim the session after a queued input was found undrained and before that input starts
+/// its turn. The input joins it, so a wake that never runs still leaves the input to be answered.
+#[tokio::test]
+async fn an_undrained_input_joins_a_wake_that_claims_the_session_meanwhile() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("queued answered", Default::default())
+            .into(),
+    ]);
+    session
+        .agent
+        .follow_up(make_user_message("queued input", None, None, None));
+    assert!(session.queued_input_is_undrained(None));
+    let wake = session.claim_wake_turn("monitor").expect("an engine wake");
+    session.start_undrained_input(StreamingBehavior::FollowUp);
+    assert!(
+        assistant_texts(&session).is_empty(),
+        "the wake owns the queue"
+    );
+    // The wake ends without running.
+    drop(wake);
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("the queued input settles");
+    assert_eq!(assistant_texts(&session), vec!["queued answered"]);
+    session.dispose().await;
+}
+
+/// senpi `9274-wake-turn-admission-seam.test.ts`: input that joined a wake which ended while an `input` handler still
+/// held it starts its own turn.
+#[tokio::test]
+async fn a_prompt_that_queues_after_its_wake_ended_starts_its_own_turn() {
+    let streaming = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let wake_response = {
+        let streaming = streaming.clone();
+        let finish = finish.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                let streaming = streaming.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    streaming.notify_one();
+                    finish.notified().await;
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "wake complete",
+                        Default::default(),
+                    )
+                })
+            },
+        ))
+    };
+    let (session, _provider) = ledger_session(vec![
+        wake_response,
+        maho_ai::providers::faux::faux_assistant_message("late complete", Default::default())
+            .into(),
+    ]);
+    let input_entered = Arc::new(tokio::sync::Notify::new());
+    let release_input = Arc::new(tokio::sync::Notify::new());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:9274-input-gate>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    {
+        let input_entered = input_entered.clone();
+        let release_input = release_input.clone();
+        extension.handlers.insert(
+            maho_ext_api::EventKind::Input,
+            vec![Arc::new(move |_event, _| {
+                let input_entered = input_entered.clone();
+                let release_input = release_input.clone();
+                Box::pin(async move {
+                    input_entered.notify_one();
+                    release_input.notified().await;
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            })],
+        );
+    }
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .send_custom_message(
+            wake_custom_message("wake"),
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .await
+        .expect("wake accepted");
+    let bound = std::time::Duration::from_secs(5);
+    tokio::time::timeout(bound, streaming.notified())
+        .await
+        .expect("wake stream started");
+    let late_session = session.clone();
+    let late = tokio::spawn(async move {
+        late_session
+            .prompt("late joiner", PromptOptions::default())
+            .await
+    });
+    tokio::time::timeout(bound, input_entered.notified())
+        .await
+        .expect("the late prompt entered its input handler");
+
+    finish.notify_one();
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("wake turn settles");
+    assert_eq!(assistant_texts(&session), ["wake complete"]);
+
+    release_input.notify_one();
+    let disposition = tokio::time::timeout(bound, late)
+        .await
+        .expect("late prompt acknowledged")
+        .expect("join");
+    assert_eq!(disposition, Ok(PromptDisposition::Queued));
+    tokio::time::timeout(bound, session.wait_for_idle())
+        .await
+        .expect("late prompt drained");
+    assert_eq!(
+        assistant_texts(&session),
+        ["wake complete", "late complete"]
+    );
+    session.dispose().await;
+}
+
+/// senpi#9274: only an engine wake is joined; a person's own custom turn and a TTSR correction are waited for.
+#[tokio::test]
+async fn only_an_engine_wake_claims_its_turn() {
+    let session = retry_session(Vec::new(), 0);
+    for custom_type in [
+        crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE,
+        "ttsr-injection",
+    ] {
+        assert!(session.claim_wake_turn(custom_type).is_none());
+        assert!(session.state().active_wake_turn_claim.is_none());
+    }
+    let wake = session.claim_wake_turn("monitor").expect("an engine wake");
+    assert!(session.state().active_wake_turn_claim.is_some());
+    drop(wake);
+    assert!(session.state().active_wake_turn_claim.is_none());
     session.dispose().await;
 }
 

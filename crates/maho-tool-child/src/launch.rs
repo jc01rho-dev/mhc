@@ -56,6 +56,9 @@ fn spawn_tool_child_withholding(
     engine_only: &[String],
 ) -> std::io::Result<Child> {
     let mut env = options.env;
+    // senpi#5635: whatever the env's source, the host's hand-off never reaches the tool child, whose
+    // jobs inherit its view; they get the origin instead (senpi `tool-child/client.ts`).
+    maho_process_env::host_identity_env::child_environment_of(&mut env);
     env.extend(options.channel_env);
     env.insert(TOOL_CHILD_ROLE_ENV.to_string(), "tool-child".to_string());
     env.insert(
@@ -168,6 +171,50 @@ mod tests {
                 .expect("exit in time")
                 .expect("output");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|keep");
+    }
+
+    /// senpi#5635 (`modes/rpc/tool-child/client.ts`): the tool child gets the origin attribution instead of the
+    /// host's hand-off names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_replaces_the_host_handoff_with_the_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = ToolChildCommand {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s|%s|%s' \"${SENPI_RPC_HOST_INSTANCE_ID:-unset}\" \"${SENPI_RPC_HOST_DAEMON_DIR:-unset}\" \"${SENPI_RPC_ORIGIN_HOST_INSTANCE:-unset}\"".into(),
+            ],
+        };
+        let child = spawn_tool_child(SpawnToolChildOptions {
+            generation: 1,
+            channel_env: HashMap::new(),
+            env: HashMap::from([
+                (
+                    "SENPI_RPC_HOST_INSTANCE_ID".to_string(),
+                    "host-1".to_string(),
+                ),
+                (
+                    "SENPI_RPC_HOST_DAEMON_DIR".to_string(),
+                    "/daemon".to_string(),
+                ),
+            ]),
+            command,
+            cwd: dir.path().to_path_buf(),
+            refs_root: "/refs".into(),
+            ledger_path: "/ledger".into(),
+            job_name: None,
+        })
+        .expect("spawn");
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("exit in time")
+                .expect("output");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "unset|unset|host-1"
+        );
     }
 
     #[cfg(unix)]

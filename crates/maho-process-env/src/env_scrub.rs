@@ -120,6 +120,10 @@ pub fn withhold_registered<M: EnvMap>(env: &mut M) {
 pub trait EnvMap {
     /// Every name the map holds.
     fn env_names(&self) -> Vec<String>;
+    /// Reads `name`, or `None` when absent.
+    fn env_get(&self, name: &str) -> Option<String>;
+    /// Sets `name` to `value`.
+    fn env_set(&mut self, name: &str, value: String);
     /// Removes `name`; a name it does not hold is a no-op.
     fn env_remove(&mut self, name: &str);
 }
@@ -127,6 +131,12 @@ pub trait EnvMap {
 impl EnvMap for BTreeMap<String, String> {
     fn env_names(&self) -> Vec<String> {
         self.keys().cloned().collect()
+    }
+    fn env_get(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+    fn env_set(&mut self, name: &str, value: String) {
+        self.insert(name.to_owned(), value);
     }
     fn env_remove(&mut self, name: &str) {
         self.remove(name);
@@ -136,6 +146,12 @@ impl EnvMap for BTreeMap<String, String> {
 impl EnvMap for std::collections::HashMap<String, String> {
     fn env_names(&self) -> Vec<String> {
         self.keys().cloned().collect()
+    }
+    fn env_get(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+    fn env_set(&mut self, name: &str, value: String) {
+        self.insert(name.to_owned(), value);
     }
     fn env_remove(&mut self, name: &str) {
         self.remove(name);

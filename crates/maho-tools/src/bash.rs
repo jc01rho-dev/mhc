@@ -323,6 +323,9 @@ fn scrub_bash_env(
     passthrough: Option<&[String]>,
     engine_only: &[String],
 ) {
+    // senpi#5635: the last gate before the child keeps every host hand-off name out, including
+    // names an explicit environment or a spawn hook added after the shell environment was built.
+    crate::env_scrub::child_environment_of(env);
     if let Some(passthrough) = passthrough {
         crate::env_scrub::scrub_secrets(env, passthrough);
     }
@@ -887,6 +890,48 @@ pub fn create_bash_tool_definition(cwd: PathBuf, options: BashToolOptions) -> To
 #[cfg(test)]
 mod browser_env_tests {
     use super::*;
+    #[test]
+    fn host_handoff_names_are_removed_from_inherited_shell_environment() {
+        let shell_env: ShellEnvProvider = Arc::new(|| {
+            BTreeMap::from([
+                ("SENPI_RPC_HOST_GENERATION".into(), "7".into()),
+                ("SENPI_RPC_HOST_INSTANCE_ID".into(), "host-1".into()),
+                ("SENPI_RPC_INTERNAL_KEY_EXTRA".into(), "9".into()),
+                ("MAHO_RPC_HOST_DAEMON_DIR".into(), "/daemon".into()),
+                ("KEEP_ME".into(), "visible".into()),
+            ])
+        });
+        let mut resolved = resolve_spawn_context(
+            "true".into(),
+            PathBuf::from("."),
+            None,
+            false,
+            None,
+            Some(&shell_env),
+        )
+        .expect("resolve shell context");
+        scrub_bash_env(&mut resolved.env, None, &[]);
+        for removed in [
+            "SENPI_RPC_HOST_GENERATION",
+            "SENPI_RPC_HOST_INSTANCE_ID",
+            "SENPI_RPC_INTERNAL_KEY_EXTRA",
+            "MAHO_RPC_HOST_DAEMON_DIR",
+        ] {
+            assert!(!resolved.env.contains_key(removed), "{removed}");
+        }
+        assert_eq!(
+            resolved
+                .env
+                .get("SENPI_RPC_ORIGIN_HOST_INSTANCE")
+                .map(String::as_str),
+            Some("host-1")
+        );
+        assert_eq!(
+            resolved.env.get("KEEP_ME").map(String::as_str),
+            Some("visible")
+        );
+    }
+
     #[test]
     fn browser_engine_is_removed_from_inherited_shell_environment() {
         let shell_env: ShellEnvProvider =

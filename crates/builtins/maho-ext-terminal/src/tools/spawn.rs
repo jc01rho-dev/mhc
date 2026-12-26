@@ -117,6 +117,9 @@ fn launch_for(
     engine_only: &[String],
 ) -> std::io::Result<ShellLaunch> {
     refuse_unloaded(policy)?;
+    // senpi#5635: whichever map the caller built, the child keeps the name of the host that started it and none of
+    // the host's own.
+    maho_tools::env_scrub::child_environment_of(&mut env);
     // senpi 8b1f6709a9: the PTY shell runs the same text the bash tool would, so Git Bash on this Windows host
     // gets `nul` redirects as `/dev/null` instead of creating a literal `nul` file.
     let mapped =
@@ -476,6 +479,21 @@ mod tests {
         assert!(path.split(delimiter).any(|entry| entry == bin));
         Ok(())
     }
+    /// senpi#5635: a map that never went through the shell environment still names the host that started the child.
+    #[test]
+    fn a_launch_keeps_the_origin_of_a_map_that_holds_the_host_instance() -> std::io::Result<()> {
+        let env = BTreeMap::from([("SENPI_RPC_HOST_INSTANCE_ID".to_owned(), "host-1".to_owned())]);
+        let options = command_options_with_env("true", None, &ShellPolicy::default(), env)?.options;
+        assert_eq!(
+            options.env,
+            [(
+                "SENPI_RPC_ORIGIN_HOST_INSTANCE".to_owned(),
+                "host-1".to_owned()
+            )]
+        );
+        Ok(())
+    }
+
     /// senpi#7901: the options name a withheld variable for removal as well as dropping it, so a backend that
     /// merges them over the host environment still unsets it.
     #[test]

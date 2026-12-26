@@ -15,7 +15,7 @@ use crate::host_supervisor_log::write_stderr_line;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const INTERNAL_KEY_FD_ENV: &str = "SENPI_RPC_INTERNAL_KEY_FD";
+pub const INTERNAL_KEY_FD_ENV: &str = maho_tools::env_scrub::INTERNAL_KEY_FD_ENV;
 pub const INTERNAL_KEY_DEADLINE_MS: u64 = 2000;
 /// Lowest descriptor allowed for the inherited internal key pipe: strictly above stdio (`0..=2`),
 /// `HOST_CHILD_WATCH_FD` (`3`), and `MCP_PRESENTER_BOOTSTRAP_FD` (`4`, which the presenter

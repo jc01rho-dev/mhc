@@ -1109,6 +1109,9 @@ struct AgentSessionState {
     /// senpi `_triggerTurnAdmissionAbortGeneration`: the user-abort generation an idle
     /// `triggerTurn` custom message is being admitted under.
     trigger_turn_admission_abort_generation: Option<u64>,
+    /// senpi `_activeWakeTurnClaim` (senpi#9274): the engine wake that is starting or streaming now, whose
+    /// follow-up queue a plain prompt joins instead of waiting for the wake's session work.
+    active_wake_turn_claim: Option<Arc<WakeTurnClaim>>,
     /// The holds the current run started under (`EngineTurnHold::own_hold_keys`).
     run_start_holds: BTreeSet<String>,
     /// The stream-rule interruption whose continuation has not been sent yet.
@@ -6020,6 +6023,59 @@ fn upgrade_session_cell(cell: &SessionCell) -> Option<AgentSession> {
 /// Claims a released wake once its turn is admitted; `false` leaves the wake in custody.
 type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// senpi `_activeWakeTurnClaim` (senpi#9274): one engine wake's turn, from its admission until it ends, shared
+/// with the plain prompts that join its follow-up queue meanwhile.
+#[derive(Default)]
+struct WakeTurnClaim {
+    ended: AtomicBool,
+    joined: AtomicBool,
+    /// Set once the wake's own run starts.
+    started: AtomicBool,
+    /// The follow-ups already queued when the wake was claimed: only they go ahead of its run. Input that joined
+    /// the wake gets its turn after it.
+    follow_ups_ahead: Vec<AgentMessage>,
+}
+
+impl WakeTurnClaim {
+    /// Marks input queued behind this wake; `true` when the wake ended before that, so the caller drains it.
+    fn join(&self) -> bool {
+        self.joined.store(true, Ordering::SeqCst);
+        self.ended.load(Ordering::SeqCst) && self.joined.swap(false, Ordering::SeqCst)
+    }
+
+    /// Ends the claim; `true` when joined input is left for the caller to drain. Of a racing `join` and `end`
+    /// exactly one answers `true`.
+    fn end(&self) -> bool {
+        self.ended.store(true, Ordering::SeqCst);
+        self.joined.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Ends a wake's claim however its delivery exits, and starts the input that joined it when the wake's own run
+/// did not take that input.
+struct WakeTurnGuard {
+    session: AgentSession,
+    claim: Arc<WakeTurnClaim>,
+}
+
+impl Drop for WakeTurnGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.session.state();
+            if state
+                .active_wake_turn_claim
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.claim))
+            {
+                state.active_wake_turn_claim = None;
+            }
+        }
+        if self.claim.end() {
+            self.session.drain_joined_input();
+        }
+    }
+}
+
 /// A peer's guarded resume (senpi#7104), asked again wherever its turn is finally admitted: `true` while no newer Stop,
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -6402,6 +6458,7 @@ impl AgentSession {
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
             trigger_turn_admission_abort_generation: None,
+            active_wake_turn_claim: None,
             run_start_holds: BTreeSet::new(),
             stream_rule_interruption: None,
             required_compaction_turn_error: None,
@@ -9535,7 +9592,7 @@ impl AgentSession {
                     .consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
-            .trigger_custom_message_turn_with(custom, None, generation, Some(admit))
+            .trigger_custom_message_turn_with(custom, None, generation, Some(admit), None)
             .await?
         {
             return Ok(false);
@@ -11010,6 +11067,67 @@ impl AgentSession {
         });
     }
 
+    /// senpi `_drainJoinedInput` (senpi#9274): starts input that joined a wake whose own run did not take it. A
+    /// prompt start or another wake that is pending takes the queue itself when it runs.
+    fn drain_joined_input(&self) {
+        if self.is_streaming() || self.is_compacting() {
+            return;
+        }
+        self.flush_post_compaction_deferred_messages();
+        let (starting, next_wake) = {
+            let state = self.state();
+            (
+                state.prompt_start_pending,
+                state.active_wake_turn_claim.clone(),
+            )
+        };
+        let taken_over = starting || next_wake.is_some_and(|wake| !wake.join());
+        if !taken_over && self.can_run_kept_queue() {
+            self.run_kept_queue();
+        }
+    }
+
+    /// senpi#8002: whether the run a queued input was meant for settled while it was being admitted (an `input`
+    /// handler outlived it) and no continuation holds the queue, so nothing else would ever drain it. Input that
+    /// joined a wake is drained by that wake's end unless the end came first; a wake that started while the input
+    /// was being admitted takes it the same way (senpi#9274).
+    fn queued_input_is_undrained(&self, wake_claim: Option<Arc<WakeTurnClaim>>) -> bool {
+        // One lock for both reads: a wake sets its claim before it begins its work, so one that starts between two
+        // separate reads would look like ordinary work that drains the queue by itself.
+        let (claim, busy) = {
+            let state = self.state();
+            (
+                wake_claim.or_else(|| state.active_wake_turn_claim.clone()),
+                self.work_barrier.has_active_work(),
+            )
+        };
+        claim.map_or(!busy, |claim| claim.join())
+    }
+
+    /// Starts the turn undrained input needs. A pending prompt start takes the queue itself when it runs, and so
+    /// does a wake that claimed the session since `queued_input_is_undrained` answered.
+    fn start_undrained_input(&self, mode: StreamingBehavior) {
+        // The inputs a compaction deferred stay with the session until that prompt's first response is checked.
+        if self.state().prompt_start_pending {
+            return;
+        }
+        if self.state().active_wake_turn_claim.is_none() && self.can_run_kept_queue() {
+            self.session_logger.warn(
+                "queued_input_on_idle_session",
+                Some(&serde_json::Map::from_iter([(
+                    "mode".to_owned(),
+                    Value::String(match mode {
+                        StreamingBehavior::Steer => "steer".to_owned(),
+                        StreamingBehavior::FollowUp => "followUp".to_owned(),
+                    }),
+                )])),
+            );
+            self.run_kept_queue();
+        } else {
+            self.drain_joined_input();
+        }
+    }
+
     async fn continue_kept_queue(&self) {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         if let Err(error) = heap_future(|| self.continue_session_internal(Some(generation))).await {
@@ -11141,17 +11259,34 @@ impl AgentSession {
             pending_compaction.is_some() || compaction_generation.is_some();
         let streaming = self.is_streaming();
         let compacting = self.is_compacting();
-        let (had_prompt_start_pending, mut _prompt_start) = {
+        // senpi#9274: a plain prompt arriving while an engine wake is starting or streaming joins that wake's
+        // follow-up queue and is acknowledged at once. During a person's turn, or while the wake compacts, it waits
+        // as before. The wake claim and the start this prompt takes are read and set under one lock, so a wake sent
+        // meanwhile cannot claim between them.
+        let (wake_claim, had_prompt_start_pending, mut _prompt_start) = {
             let mut state = self.state();
+            let wake_claim = if compacting {
+                None
+            } else {
+                state.active_wake_turn_claim.clone()
+            };
             let already_pending = state.prompt_start_pending;
-            let guard =
-                if !waits_for_manual_compaction && !streaming && !compacting && !already_pending {
-                    Some(self.claim_prompt_start(&mut state))
-                } else {
-                    None
-                };
-            (already_pending, guard)
+            let guard = if !waits_for_manual_compaction
+                && !streaming
+                && !compacting
+                && !already_pending
+                && wake_claim.is_none()
+            {
+                Some(self.claim_prompt_start(&mut state))
+            } else {
+                None
+            };
+            (wake_claim, already_pending, guard)
         };
+        let wake_turn_active = wake_claim.is_some();
+        let queue_behavior = options
+            .streaming_behavior
+            .or(wake_turn_active.then_some(StreamingBehavior::FollowUp));
         let prompt_start_id = _prompt_start.as_ref().map(|guard| guard.id);
         if let Some(preflight) = &preflight {
             lock(&preflight.abort).prompt_start = prompt_start_id;
@@ -11161,6 +11296,7 @@ impl AgentSession {
         // task that already holds a work guard, so they keep the queue route below.
         if !waits_for_manual_compaction
             && options.streaming_behavior.is_none()
+            && !wake_turn_active
             && options.source != Some(InputSource::Extension)
             && (self.is_streaming() || self.is_compacting() || self.work_barrier.has_active_work())
         {
@@ -11189,15 +11325,16 @@ impl AgentSession {
             }
         }
         let queues_behind_pending_prompt = (had_prompt_start_pending
-            || self.agent_run_active.load(Ordering::SeqCst))
-            && options.streaming_behavior.is_some();
+            || self.agent_run_active.load(Ordering::SeqCst)
+            || wake_turn_active)
+            && queue_behavior.is_some();
         if !waits_for_manual_compaction
             && (self.is_streaming() || self.is_compacting() || queues_behind_pending_prompt)
         {
             if options.thinking_level.is_some() {
                 return Err("Cannot set thinkingLevel on a queued prompt; set it after the current turn completes.".to_owned());
             }
-            let mode = options.streaming_behavior.ok_or_else(||
+            let mode = queue_behavior.ok_or_else(||
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned())?;
             let queued_disposition = heap_future(|| {
                 self.queue_user_input(
@@ -11234,24 +11371,8 @@ impl AgentSession {
             if options.prompt_admitted.is_some() {
                 *disposition_reported = true;
             }
-            // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
-            // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
-            // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
-            if !self.work_barrier.has_active_work()
-                && !self.state().prompt_start_pending
-                && self.can_run_kept_queue()
-            {
-                self.session_logger.warn(
-                    "queued_input_on_idle_session",
-                    Some(&serde_json::Map::from_iter([(
-                        "mode".to_owned(),
-                        Value::String(match mode {
-                            StreamingBehavior::Steer => "steer".to_owned(),
-                            StreamingBehavior::FollowUp => "followUp".to_owned(),
-                        }),
-                    )])),
-                );
-                self.run_kept_queue();
+            if self.queued_input_is_undrained(wake_claim) {
+                self.start_undrained_input(mode);
             }
             return Ok(PromptDisposition::Queued);
         }
@@ -28266,6 +28387,21 @@ impl AgentSession {
                     "custom message turn dropped before settlement",
                 )
             });
+            // senpi#9274: on an idle session the wake is claimed before its task runs, so a plain prompt accepted
+            // right after this message joins it. Behind other session work the turn claims once it is admitted, and
+            // a held session's next prompt must release the hold, not queue behind a wake the hold keeps back.
+            let held = self.engine_turn_hold.lock().held();
+            // The idle check and the claim share one lock with `prompt()`'s start, so only one of the two wins.
+            let wake_turn = if held {
+                None
+            } else {
+                let mut state = self.state();
+                if self.work_barrier.has_active_work() || state.prompt_start_pending {
+                    None
+                } else {
+                    self.claim_wake_turn_in(&mut state, &message.custom_type)
+                }
+            };
             let guard =
                 self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::CustomMessage);
             let generation = self.user_abort_generation.load(Ordering::SeqCst);
@@ -28291,7 +28427,7 @@ impl AgentSession {
                     return;
                 }
                 let result = session
-                    .trigger_custom_message_turn(message.clone(), deliver_as, generation)
+                    .trigger_custom_message_turn(message.clone(), deliver_as, generation, wake_turn)
                     .await;
                 if let Some(guard) = &mut delivery_guard {
                     guard.disarm();
@@ -28423,20 +28559,73 @@ impl AgentSession {
         message: maho_agent::harness::messages::CustomMessage,
         deliver_as: Option<maho_ext_api::DeliverAs>,
         user_abort_generation: u64,
+        wake_turn: Option<WakeTurnGuard>,
     ) -> Result<(), String> {
-        self.trigger_custom_message_turn_with(message, deliver_as, user_abort_generation, None)
-            .await
-            .map(|_| ())
+        self.trigger_custom_message_turn_with(
+            message,
+            deliver_as,
+            user_abort_generation,
+            None,
+            wake_turn,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Claims the turn an engine wake is about to start (senpi#9274). A person's own custom turn and a TTSR
+    /// correction claim nothing: a plain prompt waits for those.
+    fn claim_wake_turn(&self, custom_type: &str) -> Option<WakeTurnGuard> {
+        let mut state = self.state();
+        self.claim_wake_turn_in(&mut state, custom_type)
+    }
+
+    /// `claim_wake_turn` under the caller's state lock, so what the caller read to decide the claim still holds
+    /// when the claim is set.
+    fn claim_wake_turn_in(
+        &self,
+        state: &mut AgentSessionState,
+        custom_type: &str,
+    ) -> Option<WakeTurnGuard> {
+        // A held session's next prompt must release the hold, not queue behind a wake the hold keeps back.
+        if self.engine_turn_hold.lock().held() {
+            return None;
+        }
+        if crate::input_origin::custom_turn_origin(custom_type) != InputOrigin::Engine
+            || custom_type == "ttsr-injection"
+        {
+            return None;
+        }
+        // A later wake replaces the claim, as upstream assigns it unconditionally. Until the replaced wake's run
+        // starts, its cut of the follow-ups ahead of it holds.
+        let active = state.active_wake_turn_claim.clone();
+        let follow_ups_ahead = match active.filter(|claim| !claim.started.load(Ordering::SeqCst)) {
+            Some(claim) => claim.follow_ups_ahead.clone(),
+            None => self
+                .agent
+                .queued_messages(maho_agent::types::PendingQueue::FollowUp),
+        };
+        let claim = Arc::new(WakeTurnClaim {
+            follow_ups_ahead,
+            ..Default::default()
+        });
+        state.active_wake_turn_claim = Some(claim.clone());
+        Some(WakeTurnGuard {
+            session: self.clone(),
+            claim,
+        })
     }
 
     /// `released`: set when the turn delivers a held wake; it claims the wake once the turn is admitted and
-    /// the wake never rides a native queue. `Ok(true)` means the run started and settled.
+    /// the wake never rides a native queue. `wake_turn`: the claim `send_custom_message` already made for this
+    /// wake, kept here so one claim owns the wake from send to end; without one the turn claims on admission.
+    /// `Ok(true)` means the run started and settled.
     async fn trigger_custom_message_turn_with(
         &self,
         message: maho_agent::harness::messages::CustomMessage,
         deliver_as: Option<maho_ext_api::DeliverAs>,
         user_abort_generation: u64,
         released: Option<ReleasedWakeAdmit>,
+        wake_turn: Option<WakeTurnGuard>,
     ) -> Result<bool, String> {
         use crate::delivery_timing::{
             DeliveryGate, DeliveryPhase, begin_delivery_phase, delivery_gate,
@@ -28494,6 +28683,14 @@ impl AgentSession {
             }
             return Ok(false);
         }
+        // A wake claimed at send keeps that claim: it is made the active one again, not claimed a second time.
+        let wake_turn = match wake_turn {
+            Some(wake) => {
+                self.state().active_wake_turn_claim = Some(wake.claim.clone());
+                Some(wake)
+            }
+            None => self.claim_wake_turn(&message.custom_type),
+        };
         {
             let mut state = self.state();
             state.user_aborted = false;
@@ -28646,11 +28843,20 @@ impl AgentSession {
         }
         // Boxed: the agent run and its retry/compaction recovery futures are large enough that
         // holding them inline in this frame overflows a 2 MiB runtime thread stack.
-        Box::pin(
-            self.agent
-                .prompt(maho_agent::agent::AgentPromptInput::Messages(messages)),
-        )
-        .await;
+        let input = maho_agent::agent::AgentPromptInput::Messages(messages);
+        match &wake_turn {
+            Some(wake) => {
+                wake.claim.started.store(true, Ordering::SeqCst);
+                Box::pin(
+                    self.agent.prompt_ahead_of_later_follow_ups(
+                        input,
+                        wake.claim.follow_ups_ahead.clone(),
+                    ),
+                )
+                .await;
+            }
+            None => Box::pin(self.agent.prompt(input)).await,
+        }
         let finish_error = Box::pin(self.finish_provider_turn()).await.err();
         if finish_error.is_none() {
             self.flush_pending_bash_messages();

@@ -1,12 +1,12 @@
 use std::{collections::HashMap, path::PathBuf};
-pub const HOST_WATCH_FD_ENV: &str = "SENPI_RPC_HOST_WATCH_FD";
-pub const HOST_SCRATCH_DIR_ENV: &str = "SENPI_RPC_HOST_SCRATCH_DIR";
-pub const HOST_PUBLIC_SOCKET_ENV: &str = "SENPI_RPC_HOST_PUBLIC_SOCKET";
-pub const HOST_WATCH_PPID_ENV: &str = "SENPI_RPC_HOST_WATCH_PPID";
+pub const HOST_WATCH_FD_ENV: &str = maho_tools::env_scrub::HOST_WATCH_FD_ENV;
+pub const HOST_SCRATCH_DIR_ENV: &str = maho_tools::env_scrub::HOST_SCRATCH_DIR_ENV;
+pub const HOST_PUBLIC_SOCKET_ENV: &str = maho_tools::env_scrub::HOST_PUBLIC_SOCKET_ENV;
+pub const HOST_WATCH_PPID_ENV: &str = maho_tools::env_scrub::HOST_WATCH_PPID_ENV;
 /// The supervisor's recorded start time (off Linux), compared rarely by the poll.
-pub const HOST_WATCH_PSTART_ENV: &str = "SENPI_RPC_HOST_WATCH_PSTART";
+pub const HOST_WATCH_PSTART_ENV: &str = maho_tools::env_scrub::HOST_WATCH_PSTART_ENV;
 /// Linux: the supervisor's `/proc` start ticks, compared on the boot clock (senpi#3816 review).
-pub const HOST_WATCH_PSTART_TICKS_ENV: &str = "SENPI_RPC_HOST_WATCH_PSTART_TICKS";
+pub const HOST_WATCH_PSTART_TICKS_ENV: &str = maho_tools::env_scrub::HOST_WATCH_PSTART_TICKS_ENV;
 pub use crate::host_lifetime_binding::HOST_WATCH_LIFETIME_FIFO_ENV;
 pub use crate::host_supervisor_poll::{
     HOST_WATCH_BACKSTOP_INTERVAL_MS, HOST_WATCH_IDENTITY_INTERVAL_MS,
@@ -21,7 +21,7 @@ pub const fn ppid_interval_ms(pipe_armed: bool) -> u64 {
         HOST_WATCH_PPID_INTERVAL_MS
     }
 }
-pub const HOST_CLEANUP_PATHS_ENV: &str = "SENPI_RPC_HOST_CLEANUP_PATHS";
+pub const HOST_CLEANUP_PATHS_ENV: &str = maho_tools::env_scrub::HOST_CLEANUP_PATHS_ENV;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostWatchdogConfig {
     pub fd: Option<u64>,
@@ -114,23 +114,16 @@ pub fn read_host_watchdog_config_from_brand_env(
     }
     read_host_watchdog_config(&canonical)
 }
-/// Every binding suffix a supervisor sets; scrubbed once the binding is consumed (senpi `WATCH_ENV_SUFFIXES`).
-pub const WATCH_ENV_SUFFIXES: [&str; 8] = [
-    "RPC_HOST_WATCH_FD",
-    "RPC_HOST_WATCH_PPID",
-    "RPC_HOST_WATCH_PSTART",
-    "RPC_HOST_WATCH_PSTART_TICKS",
-    "RPC_HOST_LIFETIME_FIFO",
-    "RPC_HOST_SCRATCH_DIR",
-    "RPC_HOST_PUBLIC_SOCKET",
-    "RPC_HOST_CLEANUP_PATHS",
-];
 /// Every variable name `scrub_host_watchdog_env` removes: the canonical `SENPI_` name and each branded alias.
+/// The binding names themselves come from the single owner in `maho-process-env` (senpi#5635).
 pub fn host_watchdog_env_names() -> Vec<String> {
     let profile = maho_core::brand::brand_profile();
     let mut names = Vec::new();
-    for suffix in WATCH_ENV_SUFFIXES {
-        names.push(format!("SENPI_{suffix}"));
+    for canonical in maho_tools::env_scrub::HOST_WATCH_ENV_NAMES {
+        names.push(canonical.to_owned());
+        let Some(suffix) = canonical.strip_prefix("SENPI_") else {
+            continue;
+        };
         for name in maho_core::brand::brand_env_names(suffix, Some(&profile)) {
             if !names.contains(&name) {
                 names.push(name);
