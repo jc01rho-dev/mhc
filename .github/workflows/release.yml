@@ -1,6 +1,7 @@
 name: release
 
-# Windows is built separately in release-windows.yml so a Windows-only failure cannot block this release.
+# Windows is built separately in release-windows.yml so a Windows-only failure cannot block this release;
+# a manual run that needs Windows files dispatches that workflow too.
 # Pushing a `v<version>` tag builds release mhc binaries and publishes them as a GitHub Release.
 # The tag without its leading `v` becomes MHC_BUILD_VERSION (what `mhc --version` prints).
 # Cache warm-up: dispatching on main with no tag only builds, saving the release build cache on main.
@@ -78,7 +79,7 @@ jobs:
           - target: macos-x86_64
             runner: macos-15-intel
             protoc: osx-x86_64
-            timeout: 120
+            timeout: 300
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 90 }}
     defaults:

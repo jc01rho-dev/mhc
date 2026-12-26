@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Merge upstream (origin = Indosaram/mhc) main into our main (fork = jc01rho/mhc) and push.
 # After a merge, start ci.yml on main (a GITHUB_TOKEN push does not trigger it).
-# Then tag our main with the newest upstream release tag as <tag>-omomeow1 (once) and start release.yml for it.
+# Then tag our main with the newest upstream release tag as <tag>-omomeow1 (once) and start the release workflows for it.
 # Fork-owned CI surface (FORK_OWNED) is never taken from upstream: our workflows, our
 # GitHub-Actions verify/install scripts and the agent docs that describe them stay ours,
 # and a conflict inside that surface is expected rather than a reason to stop.
@@ -86,8 +86,9 @@ if [ -n "$newest" ]; then
     else
       git tag "$ours" fork/main
       git push -q fork "refs/tags/$ours"
-      # A tag pushed with GITHUB_TOKEN does not start release.yml, so dispatch it explicitly.
+      # A tag pushed with GITHUB_TOKEN does not start the release workflows, so dispatch them explicitly.
       gh workflow run release.yml -f "tag=$ours"
+      gh workflow run release-windows.yml -f "tag=$ours"
       echo "tagged $ours and started release"
     fi
   else

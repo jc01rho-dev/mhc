@@ -475,7 +475,7 @@ pub async fn latest_from_endpoint_with_token(
 
     let asset = found_asset.ok_or_else(|| {
         format!(
-            "release '{tag}' is missing asset for target '{current_target}': {expected_asset_name}"
+            "release '{tag}' is missing asset for target '{current_target}': {expected_asset_name}; it may still be building, try again later"
         )
     })?;
     let checksum = found_checksum.ok_or_else(|| {

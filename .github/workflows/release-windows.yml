@@ -1,7 +1,7 @@
 name: release-windows
 
 # Windows leg of the release; runs independently of release.yml so it cannot block macOS/Linux.
-# Pushing a `v<version>` tag builds release mhc binaries and publishes them as a GitHub Release.
+# Pushing a `v<version>` tag builds the Windows package and adds it to the GitHub Release that release.yml creates.
 # The tag without its leading `v` becomes MHC_BUILD_VERSION (what `mhc --version` prints).
 # Cache warm-up: dispatching on main with no tag only builds, saving the release build cache on main.
 # A tag run can restore caches from main but not from another tag, so tag runs do not save.
@@ -69,6 +69,7 @@ jobs:
             runner: windows-2025
             protoc: win64
             exe: .exe
+            timeout: 180
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 90 }}
     defaults:
@@ -80,12 +81,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG != '' && format('refs/tags/{0}', env.TAG) || github.sha }}
-
-      - name: free disk
-        if: runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
 
       - name: rust toolchain
         run: |
@@ -110,37 +105,8 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: zig + cargo-zigbuild (glibc 2.28 floor)
-        if: matrix.target == 'linux-x86_64' || matrix.target == 'linux-aarch64'
-        run: |
-          pip3 install --break-system-packages ziglang cargo-zigbuild
-          if [ "${{ matrix.target }}" = linux-aarch64 ]; then
-            rustup target add aarch64-unknown-linux-gnu
-          else
-            rustup target add x86_64-unknown-linux-gnu
-          fi
-          python3 -m ziglang version
-
       - name: build release binaries
         run: |
-          # Linux builds with a glibc 2.28 floor via cargo-zigbuild, then lands in target/release.
-          build_release() {
-            if [ "${{ matrix.target }}" = linux-x86_64 ]; then
-              cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 "$@"
-              mkdir -p target/release
-              for bin in mhc mhc-launcher ast-grep-mcp lsp-daemon omo-git-bash senpi-desktop-engine; do
-                if [ -f "target/x86_64-unknown-linux-gnu/release/$bin" ]; then cp "target/x86_64-unknown-linux-gnu/release/$bin" target/release/; fi
-              done
-            elif [ "${{ matrix.target }}" = linux-aarch64 ]; then
-              cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.28 "$@"
-              mkdir -p target/release
-              for bin in mhc mhc-launcher ast-grep-mcp lsp-daemon omo-git-bash senpi-desktop-engine; do
-                if [ -f "target/aarch64-unknown-linux-gnu/release/$bin" ]; then cp "target/aarch64-unknown-linux-gnu/release/$bin" target/release/; fi
-              done
-            else
-              cargo build --release --locked "$@"
-            fi
-          }
           # One candidate trust configuration: candidate packages embed the fixture test key and report
           # channel candidate; tag/cache builds keep the production key (mhc-release.pub). No runtime override exists.
           if [ "$CANDIDATE_PAIR" = "true" ] || [ -n "$CANDIDATE_VERSION" ]; then
@@ -154,21 +120,21 @@ jobs:
             fi
             echo "Building candidate pair: A=$VER_A and B=$VER_B"
             export MHC_BUILD_VERSION="${VER_A#v}"
-            build_release -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
+            cargo build --release --locked -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
             test "$(./target/release/mhc$EXE --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
             test -f "target/release/mhc-launcher$EXE"
             mkdir -p target/release-A target/release-B
             cp target/release/mhc$EXE target/release-A/
             export MHC_BUILD_VERSION="${VER_B#v}"
             touch crates/maho-cli/src/main.rs
-            build_release -p maho-cli --bins
+            cargo build --release --locked -p maho-cli --bins
             test "$(./target/release/mhc$EXE --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
             cp target/release/mhc$EXE target/release-B/
           else
             export MHC_BUILD_VERSION="${CANDIDATE_VERSION:+${CANDIDATE_VERSION#v}}"
             export MHC_BUILD_VERSION="${MHC_BUILD_VERSION:-${TAG:+${TAG#v}}}"
             export MHC_BUILD_VERSION="${MHC_BUILD_VERSION:-0.0.0-cache}"
-            build_release -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
+            cargo build --release --locked -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
             test "$(./target/release/mhc$EXE --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
             test -f "target/release/mhc-launcher$EXE"
           fi
@@ -236,7 +202,7 @@ jobs:
           fi
 
       - name: check release channel and embedded key
-        if: env.DO_PACKAGE == 'true' && env.CANDIDATE_PAIR != 'true' && env.CANDIDATE_VERSION == ''
+        if: env.TAG != '' && env.CANDIDATE_PAIR != 'true' && env.CANDIDATE_VERSION == ''
         run: |
           set -e
           report=$(dist/mhc-windows-x86_64/mhc.exe --version --verbose | tr -d '\r')
@@ -371,9 +337,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           ls -l dist
-          for _ in $(seq 1 120); do
+          # release.yml creates the release after its slowest build, whose limit is 300 minutes.
+          for _ in $(seq 1 660); do
             gh release view "$TAG" >/dev/null 2>&1 && break
-            sleep 15
+            sleep 30
           done
           gh release view "$TAG" >/dev/null
           gh release upload "$TAG" dist/* --clobber
