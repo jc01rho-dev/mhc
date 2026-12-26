@@ -22,6 +22,9 @@ use maho_ai::compat::extension_oauth_types::{
 };
 use maho_ai::utils::abort::{AbortController, AbortSignal};
 
+use maho_support::read_text;
+
+use crate::auth_store_load_error::AuthStoreLoadError;
 use crate::config::get_agent_dir;
 use crate::lockfile_policy::{
     CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS, FILE_STORAGE_SYNC_LOCK_BUDGET_MS,
@@ -266,37 +269,42 @@ fn repair_managed_sentinel_slots(provider_id: &str, credential: &Value) -> Optio
 }
 
 /// A write stages a fresh 0o600 file and renames it over the store, so the credential file is never
-/// briefly world-readable and never half-written. On Windows the staging file is created with a
+/// briefly world-readable and never half-written; a wider mode of an existing file is kept, and a
+/// symlink stays a link to the replaced file. On Windows the staging file is created with a
 /// protected owner-only DACL, so there is no exposure window either.
 // SAFETY-DIVERGENCE(senpi packages/coding-agent/src/core/auth-storage.ts): upstream chmods 0o600 and
 // has no Windows ACL handling; mhc creates auth.json with a protected owner-only DACL on Windows.
+#[cfg(not(windows))]
 pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
-    let temporary = format!("{path}.{}.tmp", std::process::id());
-    #[cfg(windows)]
-    let staged = owner_acl::create_owner_only_file(&temporary, content.as_bytes());
-    #[cfg(not(windows))]
-    let staged = std::fs::write(&temporary, content).map_err(|error| error.to_string());
-    if let Err(error) = staged {
+    maho_support::replace_private_file(Path::new(path), content.as_bytes())
+        .map_err(|error| rename_failure_message(&error, false))
+}
+
+#[cfg(windows)]
+pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
+    let target =
+        maho_support::resolve_replace_target(Path::new(path)).map_err(|error| error.to_string())?;
+    let temporary = maho_support::unique_temp_path(&target);
+    let written =
+        owner_acl::create_owner_only_file(&temporary.to_string_lossy(), content.as_bytes())
+            .and_then(|()| {
+                maho_support::rename_over(&temporary, &target)
+                    .map_err(|error| rename_failure_message(&error, true))
+            });
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error);
     }
-    if let Err(error) = set_mode(&temporary, AUTH_FILE_MODE) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
+    written
+}
+
+/// The document at `path`, or `None` when there is no file. Every other failure is an error: a store
+/// taken for a missing one would be replaced by the next write, with every credential in it.
+fn read_auth_file(path: &str) -> Result<Option<String>, String> {
+    match read_text(Path::new(path)) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AuthStoreLoadError::unreadable(error).message()),
     }
-    #[cfg(unix)]
-    if Path::new(path).exists()
-        && let Ok(metadata) = std::fs::metadata(path)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o777;
-        let _ = set_mode(&temporary, mode);
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(rename_failure_message(&error, cfg!(windows)));
-    }
-    Ok(())
 }
 
 /// On Windows a rename onto a file another process holds open fails with access denied or a
@@ -501,7 +509,9 @@ mod owner_acl {
         }
         // SAFETY: `handle` is a freshly created, valid, exclusively owned file handle.
         let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
-        file.write_all(content).map_err(|error| error.to_string())
+        file.write_all(content)
+            .and_then(|()| maho_support::atomic::tolerate_refusal(file.sync_all()))
+            .map_err(|error| error.to_string())
     }
 
     /// Replaces the DACL of `path` with the protected owner-only one.
@@ -620,12 +630,16 @@ impl FileAuthStorageBackend {
         Ok(())
     }
 
+    /// Only under the lock: the empty store must not land on one that another process just wrote.
     fn ensure_file_exists(&self) -> Result<(), String> {
         // A linked store, even a dangling link, is the owner's: nothing is created in its place.
         if crate::linked_sign_in::is_linked_sign_in_store(&self.auth_path) {
             return Ok(());
         }
-        if !Path::new(&self.auth_path).exists() {
+        let exists = Path::new(&self.auth_path)
+            .try_exists()
+            .map_err(|error| AuthStoreLoadError::unreadable(error).message())?;
+        if !exists {
             write_auth_file(&self.auth_path, "{}")?;
         } else {
             // An auth.json that predates owner-only handling (or was loosened) is tightened on open.
@@ -640,10 +654,10 @@ impl FileAuthStorageBackend {
         action: impl FnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
     ) -> Result<T, String> {
         self.ensure_parent_dir()?;
-        self.ensure_file_exists()?;
         let mut guard = acquire_lock_sync(&self.auth_path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
             .map_err(|error: CredentialStoreBusyError| error.message())?;
-        let current = std::fs::read_to_string(&self.auth_path).ok();
+        self.ensure_file_exists()?;
+        let current = read_auth_file(&self.auth_path)?;
         let (result, next) = action(current.as_deref())?;
         guard.assert_held()?;
         if next.is_some() {
@@ -662,11 +676,11 @@ impl FileAuthStorageBackend {
         action: impl AsyncFnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
     ) -> Result<T, String> {
         self.ensure_parent_dir()?;
-        self.ensure_file_exists()?;
         let mut guard = acquire_lock_async(&self.auth_path, FILE_STORAGE_LOCK_RETRY_BUDGET_MS)
             .await
             .map_err(|error: CredentialStoreBusyError| error.message())?;
-        let current = std::fs::read_to_string(&self.auth_path).ok();
+        self.ensure_file_exists()?;
+        let current = read_auth_file(&self.auth_path)?;
         let (result, next) = action(current.as_deref()).await?;
         guard.assert_held()?;
         if let Some(next) = next {
@@ -710,11 +724,11 @@ impl InMemoryAuthStorageBackend {
 
 /// One-off synchronous read of a stored credential, without resolving configured key values.
 pub fn read_stored_credential(provider_id: &str, auth_path: &str) -> Option<Value> {
-    let content = std::fs::read_to_string(normalize_path(
+    let content = read_auth_file(&normalize_path(
         auth_path,
         &crate::paths::PathInputOptions::default(),
     ))
-    .ok()?;
+    .ok()??;
     let data = crate::auth_store_load_error::parse_auth_document(&content).ok()?;
     read_by_provider_id(&data, provider_id)
 }
@@ -1019,7 +1033,7 @@ pub struct ReadOnlyAuthStorage {
 impl ReadOnlyAuthStorage {
     pub fn new(auth_path: &str) -> Result<Self, String> {
         let auth_path = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
-        let content = std::fs::read_to_string(&auth_path)
+        let content = read_text(Path::new(&auth_path))
             .map_err(|error| format!("Failed to read auth.json: {error}"))?;
         let data = parse_auth_json(&content)?;
         let (data, _) = repair_poisoned_pool_slots(&data);
@@ -2143,8 +2157,7 @@ pub fn backup_auth_file(auth_path: Option<&str>, content: Option<&str>) -> Optio
         backup_path = format!("{auth_path}.backup-{stamp}-{attempt}");
         attempt += 1;
     }
-    std::fs::write(&backup_path, content).ok()?;
-    set_mode(&backup_path, AUTH_FILE_MODE).ok()?;
+    write_auth_file(&backup_path, content).ok()?;
     Some(backup_path)
 }
 
@@ -2779,6 +2792,93 @@ mod tests {
         assert!(storage.get("anthropic").is_none());
         assert_eq!(storage.errors().len(), 1);
         assert!(storage.errors()[0].contains("it is not valid JSON"));
+    }
+
+    #[tokio::test]
+    async fn a_store_that_is_not_text_is_never_replaced_by_a_login() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let damaged = b"{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-old\xff\"}}";
+        std::fs::write(&path, damaged).expect("write");
+        let storage = AuthStorage::create(&path);
+        assert_eq!(storage.errors().len(), 1);
+        let error = storage
+            .set("anthropic", Some(api_key("new")))
+            .expect_err("refused");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(!error.contains("sk-old"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+
+        let error = FileAuthStorageBackend::new(&path)
+            .with_lock_async(async |_current| Ok(((), Some("{}".to_owned()))))
+            .await
+            .expect_err("refused");
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_opened_is_an_error_not_a_missing_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        // Reading a folder fails on every platform with something other than NotFound.
+        std::fs::create_dir(&path).expect("folder");
+        let error = read_auth_file(&path.to_string_lossy()).expect_err("unreadable");
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(
+            read_auth_file(&tmp.path().join("missing").to_string_lossy()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_malformed_store_keeps_its_bytes_after_a_login() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let malformed = b"{\"openai\":{\"type\":\"api_key\",\"key\":";
+        std::fs::write(&path, malformed).expect("write");
+        AuthStorage::create(&path)
+            .set("anthropic", Some(api_key("new")))
+            .expect_err("refused");
+        assert_eq!(std::fs::read(&path).expect("read"), malformed);
+    }
+
+    #[test]
+    fn a_marked_store_keeps_its_credentials_when_another_is_added() {
+        let text = "\u{feff}{\"openai\":{\"type\":\"api_key\",\"key\":\"old\"}}";
+        for bytes in [
+            text.as_bytes().to_vec(),
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+            std::fs::write(&path, bytes).expect("write");
+            let storage = AuthStorage::create(&path);
+            assert_eq!(storage.get("openai"), Some(api_key("old")));
+            storage.set("anthropic", Some(api_key("new"))).expect("set");
+            let saved = std::fs::read_to_string(&path).expect("UTF-8");
+            assert_eq!(
+                serde_json::from_str::<Value>(&saved).expect("json"),
+                json!({"openai": api_key("old"), "anthropic": api_key("new")})
+            );
+        }
+    }
+
+    // The store itself refuses writes through a link (senpi#7815); the file writer keeps one.
+    #[cfg(unix)]
+    #[test]
+    fn writing_an_auth_file_through_a_link_keeps_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("dotfiles.json");
+        let link = tmp.path().join("auth.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        write_auth_file(&link.to_string_lossy(), "{}").expect("write");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "{}");
+        let mode = std::fs::metadata(&target).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
     }
 
     // senpi `parseStorageContent` reads with `parseAuthDocument`: an entry the read-only validator would refuse

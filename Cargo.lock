@@ -5571,6 +5571,7 @@ name = "maho-omo-agent-home"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "maho-support",
  "serde_json",
  "sha2",
  "tempfile",
@@ -6134,6 +6135,7 @@ dependencies = [
  "maho-memory-core",
  "maho-omo-bundled-skills",
  "maho-omo-start-work-continuation",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "rusqlite",
@@ -7014,6 +7016,7 @@ dependencies = [
  "maho-grep",
  "maho-machine-ops",
  "maho-process-env",
+ "maho-support",
  "nix 0.28.0",
  "percent-encoding",
  "regex",

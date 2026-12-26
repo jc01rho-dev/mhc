@@ -22,14 +22,18 @@ pub struct ModelsTarget {
 // The engine strips comments before parsing models.json, so a commented file is read the same way.
 // `providers` must be an object; a file where it is not is left alone.
 fn read_models_target(path: &Path) -> ModelsTarget {
-    let Ok(bytes) = std::fs::read_to_string(path) else {
-        let mut document = Map::new();
-        document.insert("providers".into(), Value::Object(Map::new()));
-        return ModelsTarget {
-            document,
-            bytes: None,
-            malformed: false,
-        };
+    let bytes = match maho_support::read_text(path) {
+        Ok(bytes) => bytes,
+        // Only a missing file is an empty one; anything else must not be replaced.
+        Err(error) => {
+            let mut document = Map::new();
+            document.insert("providers".into(), Value::Object(Map::new()));
+            return ModelsTarget {
+                document,
+                bytes: None,
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+            };
+        }
     };
     match parse_jsonc(&bytes) {
         Ok(Value::Object(mut document)) => {
@@ -204,14 +208,9 @@ fn write_models(
     }
     next.insert("providers".into(), Value::Object(providers));
     // A models.json symlinked from a dotfiles checkout is written through the link.
-    let destination = if target.bytes.is_some() {
-        std::fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
-    };
     // Provider headers can carry tokens, so this file gets the same 0600 the auth store does.
     let text = serde_json::to_string_pretty(&Value::Object(next)).map_err(std::io::Error::other)?;
-    super::write_private(&destination, format!("{text}\n").as_bytes())
+    super::write_private(path, format!("{text}\n").as_bytes())
 }
 
 /// `source` is `planOpencodeProviders`' result, classified against the engine's files. Read-only.
@@ -355,6 +354,49 @@ mod tests {
                 .expect("json");
         assert_eq!(auth["haskey"]["key"], json!("old"));
         assert_eq!(auth["myco"], json!({"type": "api_key", "key": "k1"}));
+    }
+
+    #[test]
+    fn a_marked_models_json_is_read_and_an_unreadable_one_is_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("models.json");
+        assert!(!read_models_target(&path).malformed);
+        let text = r#"{"providers":{"kept":{}}}"#;
+        let marked = format!("\u{feff}{text}");
+        let utf16: Vec<u8> = marked.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [marked.into_bytes(), utf16] {
+            std::fs::write(&path, bytes).expect("write");
+            let target = read_models_target(&path);
+            assert!(!target.malformed);
+            assert_eq!(target.bytes.as_deref(), Some(text));
+            assert_eq!(target.document["providers"]["kept"], json!({}));
+        }
+        std::fs::write(&path, b"{\"a\":\"\xff\"}").expect("write");
+        assert!(read_models_target(&path).malformed);
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("a directory cannot be read as a file");
+        assert!(read_models_target(&path).malformed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_models_json_is_written_through_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let dotfile = dir.path().join("models.json");
+        std::fs::write(&dotfile, r#"{"providers":{}}"#).expect("write");
+        let link = agent.join("models.json");
+        std::os::unix::fs::symlink(&dotfile, &link).expect("symlink");
+        let source = OpencodeProviders {
+            providers: vec![provider("myco", None)],
+            ..OpencodeProviders::default()
+        };
+        apply_providers(&plan_providers(&source, &agent), None).expect("apply");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), dotfile);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dotfile).expect("read")).expect("json");
+        assert!(written["providers"].get("myco").is_some());
     }
 
     #[test]

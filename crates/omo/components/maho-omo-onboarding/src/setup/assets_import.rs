@@ -32,8 +32,15 @@ pub struct McpTarget {
 }
 
 fn read_mcp_target(path: &Path) -> McpTarget {
-    let Ok(bytes) = std::fs::read_to_string(path) else {
-        return McpTarget::default();
+    let bytes = match maho_support::read_text(path) {
+        Ok(bytes) => bytes,
+        // Only a missing file is an empty one; anything else must not be replaced.
+        Err(error) => {
+            return McpTarget {
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+                ..McpTarget::default()
+            };
+        }
     };
     match serde_json::from_str::<Value>(&bytes) {
         // A non-object `mcpServers` is a file the engine already rejects; it is left alone.
@@ -345,6 +352,50 @@ mod tests {
         );
         assert!(agent_dir.join("skills/new-skill/extra/notes.md").exists());
         assert!(!agent_dir.join("skills/bundled").exists());
+    }
+
+    #[test]
+    fn a_marked_mcp_json_is_read_and_an_unreadable_one_is_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        assert_eq!(read_mcp_target(&path), McpTarget::default());
+        let text = r#"{"mcpServers":{}}"#;
+        let marked = format!("\u{feff}{text}");
+        let utf16: Vec<u8> = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [marked.into_bytes(), utf16] {
+            std::fs::write(&path, bytes).expect("write");
+            let target = read_mcp_target(&path);
+            assert!(!target.malformed);
+            assert_eq!(target.bytes.as_deref(), Some(text));
+            assert!(target.document.contains_key("mcpServers"));
+        }
+        std::fs::write(&path, b"{\"a\":\"\xff\"}").expect("write");
+        assert!(read_mcp_target(&path).malformed);
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("a directory cannot be read as a file");
+        assert!(read_mcp_target(&path).malformed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_mcp_json_is_written_through_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        write(
+            &root.join("home/.config/opencode/opencode.json"),
+            r#"{"mcp":{"ctx":{"type":"local","command":["npx"]}}}"#,
+        );
+        let dotfile = root.join("dotfiles/mcp.json");
+        write(&dotfile, r#"{"mcpServers":{}}"#);
+        let link = root.join("agent/mcp.json");
+        std::fs::create_dir_all(root.join("agent")).expect("mkdir");
+        std::os::unix::fs::symlink(&dotfile, &link).expect("symlink");
+        let plan = plan_assets(&runtime(root), &root.join("agent"));
+        apply_assets(&plan).expect("apply");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), dotfile);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dotfile).expect("read")).expect("json");
+        assert!(written["mcpServers"].get("ctx").is_some());
     }
 
     #[test]

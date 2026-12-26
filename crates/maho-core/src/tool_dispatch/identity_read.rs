@@ -1,17 +1,11 @@
 //! Pre-dispatch identity path check for `read` and `grep` tool calls
 //! (senpi `core/tool-dispatch/identity-read.ts`, senpi#7528).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use maho_machine_ops::check_identity_access;
+use maho_support::home_dir;
 use serde_json::Value;
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
-}
 
 fn expand_home_prefix(raw: &str) -> String {
     for prefix in ["~", "$HOME", "${HOME}"] {

@@ -7,6 +7,7 @@ license = "LicenseRef-SUL-1.0"
 description = "Native installer support for the maho agent plugin"
 
 [dependencies]
+maho-support = { path = "../../../maho-support" }
 sha2.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
