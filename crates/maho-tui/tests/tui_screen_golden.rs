@@ -212,7 +212,9 @@ fn assert_case(name: &str) {
 }
 
 /// A shrink must leave no stale cells: the frame rendered after a 100 -> 60 column resize has to
-/// be identical to a frame rendered from scratch at 60 columns.
+/// be identical to a frame rendered from scratch at 60 columns. Windows takes the viewport
+/// repaint path on resize (senpi#9402), which assumes the pane re-wrapped the screen itself.
+#[cfg(not(windows))]
 #[test]
 fn main_screen_resize_shrink_leaves_no_stale_cells() {
     let long_line = "abcdefghij klmnopqrst uvwxyz0123 ABCDEFGHIJ KLMNOPQRST UVWXYZ4567 89";
@@ -434,11 +436,12 @@ mod sgr_row_clear {
         let (mut screen, mut terminal, content) = screen(72, 6, expandable_transcript(true));
         render(&mut screen, &mut terminal);
         terminal.out.clear();
+        let replays = screen.base.scrollback_replays();
 
         *content.borrow_mut() = expandable_transcript(false);
         screen.base.do_render(&mut terminal);
         assert!(
-            terminal.out.contains("\x1b[3J"),
+            screen.base.scrollback_replays() > replays,
             "scenario should use scrollback replay"
         );
         assert_every_row_clear_resets(&terminal.out, "scrollback replay");

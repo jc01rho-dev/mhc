@@ -131,33 +131,40 @@ mod tests {
     #[test]
     fn explicit_then_discovered_then_default() {
         let home = tempfile::tempdir().unwrap();
+        let platform = Platform::current();
         let none = |_: &str| None;
-        assert_eq!(
-            device_service_state_dir_with(Platform::Posix, &none, home.path()),
-            home.path().join(".omo/device-service")
+        // The default directory of this platform, and the discovery file beside it.
+        let default = device_service_state_dir_with(platform, &none, home.path());
+        assert!(
+            default.starts_with(home.path()),
+            "default must sit under the home: {default:?}"
         );
         let elsewhere = home.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::create_dir_all(home.path().join(".omo")).unwrap();
+        let location = default.parent().unwrap().join(LOCATION_FILE);
+        std::fs::create_dir_all(location.parent().unwrap()).unwrap();
         std::fs::write(
-            home.path().join(".omo").join(LOCATION_FILE),
+            &location,
             serde_json::json!({"v": 1, "state_dir": elsewhere}).to_string(),
         )
         .unwrap();
         assert_eq!(
-            device_service_state_dir_with(Platform::Posix, &none, home.path()),
+            device_service_state_dir_with(platform, &none, home.path()),
             elsewhere
         );
-        let explicit =
-            |key: &str| (key == DEVICE_SERVICE_STATE_DIR_ENV).then(|| "/explicit".to_owned());
+        let explicit_dir = home.path().join("explicit");
+        let explicit = |key: &str| {
+            (key == DEVICE_SERVICE_STATE_DIR_ENV)
+                .then(|| explicit_dir.to_string_lossy().into_owned())
+        };
         assert_eq!(
-            device_service_state_dir_with(Platform::Posix, &explicit, home.path()),
-            PathBuf::from("/explicit")
+            device_service_state_dir_with(platform, &explicit, home.path()),
+            explicit_dir
         );
         let relative =
             |key: &str| (key == DEVICE_SERVICE_STATE_DIR_ENV).then(|| "relative".to_owned());
         assert_eq!(
-            device_service_state_dir_with(Platform::Posix, &relative, home.path()),
+            device_service_state_dir_with(platform, &relative, home.path()),
             elsewhere
         );
     }

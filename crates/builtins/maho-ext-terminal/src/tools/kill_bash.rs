@@ -395,8 +395,7 @@ mod tests {
     /// senpi#9454: a session whose shell never reported an exit is not answered as killed.
     #[tokio::test]
     async fn a_session_without_a_reported_exit_is_not_answered_as_killed() {
-        let mut manager =
-            TerminalManager::new(1).with_stop_graces(crate::manager::tests::immediate_graces());
+        let mut manager = TerminalManager::new(1).with_stop_graces(test_graces());
         let id = manager
             .create("sleeper", crate::shared::test_sh_options("read line"))
             .unwrap();
@@ -410,6 +409,19 @@ mod tests {
         );
         manager.teardown().unwrap();
     }
+    /// Real shells get no SIGTERM/SIGKILL windows where the platform supports them; the Windows
+    /// manager only has the default graces.
+    fn test_graces() -> crate::manager::StopGraces {
+        #[cfg(unix)]
+        {
+            crate::manager::tests::immediate_graces()
+        }
+        #[cfg(not(unix))]
+        {
+            crate::manager::StopGraces::default()
+        }
+    }
+
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
     fn shared_fixture() -> (
         Shared<TerminalManager>,
@@ -419,7 +431,7 @@ mod tests {
         (
             std::sync::Arc::new(std::sync::Mutex::new(
                 TerminalManager::new(crate::shared::DEFAULT_MAX_SESSIONS)
-                    .with_stop_graces(crate::manager::tests::immediate_graces()),
+                    .with_stop_graces(test_graces()),
             )),
             std::sync::Arc::new(std::sync::Mutex::new(
                 crate::monitor_registry::MonitorRegistry::new(|_| {}),

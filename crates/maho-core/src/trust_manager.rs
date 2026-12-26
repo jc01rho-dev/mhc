@@ -834,8 +834,11 @@ mod tests {
             ".senpi/permissions-approved.jsonl",
         ] {
             let found = gated_with(relative);
+            let expected = std::path::Path::new(relative);
             assert!(
-                found.iter().any(|path| path.ends_with(relative)),
+                found
+                    .iter()
+                    .any(|path| std::path::Path::new(path).ends_with(expected)),
                 "{relative}: {found:?}"
             );
         }
@@ -846,10 +849,11 @@ mod tests {
             ".senpi/themes/",
         ] {
             let found = gated_with(relative);
+            let expected = std::path::Path::new(relative.trim_end_matches('/'));
             assert!(
                 found
                     .iter()
-                    .any(|path| path.ends_with(relative.trim_end_matches('/'))),
+                    .any(|path| std::path::Path::new(path).ends_with(expected)),
                 "{relative}: {found:?}"
             );
         }

@@ -46,22 +46,22 @@ mod tests {
 
     #[test]
     fn omo_home_uses_env_when_set_and_falls_back_to_dot_omo() {
-        let home = Path::new("/home/alice");
+        let home = std::env::temp_dir().join("home-alice");
+        assert_eq!(omo_home_path_with(&home, |_| None), home.join(".omo"));
         assert_eq!(
-            omo_home_path_with(home, |_| None),
-            PathBuf::from("/home/alice/.omo")
+            omo_home_path_with(&home, |_| Some("   ".to_owned())),
+            home.join(".omo")
         );
+        let explicit = std::env::temp_dir().join("app-omo");
         assert_eq!(
-            omo_home_path_with(home, |_| Some("   ".to_owned())),
-            PathBuf::from("/home/alice/.omo")
-        );
-        assert_eq!(
-            omo_home_path_with(home, |k| (k == OMO_HOME_ENV).then(|| "/app/omo".to_owned())),
-            PathBuf::from("/app/omo")
+            omo_home_path_with(&home, |k| {
+                (k == OMO_HOME_ENV).then(|| explicit.to_string_lossy().into_owned())
+            }),
+            explicit
         );
         let cwd = std::env::current_dir().expect("cwd");
         assert_eq!(
-            omo_home_path_with(home, |k| (k == OMO_HOME_ENV).then(|| "rel-omo".to_owned())),
+            omo_home_path_with(&home, |k| (k == OMO_HOME_ENV).then(|| "rel-omo".to_owned())),
             cwd.join("rel-omo")
         );
     }

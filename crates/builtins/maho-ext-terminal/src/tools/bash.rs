@@ -828,7 +828,9 @@ mod tests {
         assert_eq!(text_of(&result.unwrap()), "present");
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
+    #[cfg(unix)]
     struct RefusingBarrier(Arc<Mutex<Option<u32>>>);
+    #[cfg(unix)]
     impl super::super::context::TerminalLaunchBarrier for RefusingBarrier {
         fn admit(
             &self,

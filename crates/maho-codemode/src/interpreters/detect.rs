@@ -68,6 +68,13 @@ impl InterpreterDetector {
         detector
     }
 
+    /// A detector that reports `detection` without resolving or probing anything.
+    pub fn fixed(detection: InterpreterDetection) -> Self {
+        let mut detector = Self::new(String::new(), cfg!(windows));
+        detector.detected = Some(detection);
+        detector
+    }
+
     /// A detector with its own probe and its own cache (upstream: a custom `execFile` never shares
     /// the host-process cache).
     pub fn with_probe(probe: InterpreterProbe) -> Self {

@@ -161,17 +161,13 @@ mod tests {
 
     struct TestTerminal {
         vt: VirtualTerminal,
-        scrollback_clears: usize,
     }
 
     impl TestTerminal {
         fn new(columns: u16, rows: u16) -> Self {
             let mut vt = VirtualTerminal::new(columns, rows);
             vt.start();
-            Self {
-                vt,
-                scrollback_clears: 0,
-            }
+            Self { vt }
         }
     }
 
@@ -182,7 +178,6 @@ mod tests {
         }
         fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
         fn write(&mut self, data: &str) {
-            self.scrollback_clears += data.matches("\x1b[3J").count();
             self.vt.write(data);
         }
         fn columns(&self) -> u16 {
@@ -440,11 +435,11 @@ mod tests {
             }
             base.handle_terminal_input("x", false);
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 0, "tail budget {tail_budget}");
+            assert_eq!(base.scrollback_replays(), 0, "tail budget {tail_budget}");
             base.set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
             base.handle_terminal_input("x", false);
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 1, "catch-up at turn end");
+            assert_eq!(base.scrollback_replays(), 1, "catch-up at turn end");
         }
     }
 
@@ -458,10 +453,10 @@ mod tests {
                 .settled
                 .insert(3, "settled 2 detail".to_owned());
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 0, "held before input");
+            assert_eq!(base.scrollback_replays(), 0, "held before input");
             base.handle_terminal_input("x", false);
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 1, "tail budget {tail_budget}");
+            assert_eq!(base.scrollback_replays(), 1, "tail budget {tail_budget}");
         }
     }
 
@@ -472,10 +467,10 @@ mod tests {
                 published_transcript_fixture(tail_budget, Some(30));
             source.borrow_mut().streamed = 21;
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 0, "held before input");
+            assert_eq!(base.scrollback_replays(), 0, "held before input");
             base.handle_terminal_input("x", false);
             base.do_render(&mut terminal);
-            assert_eq!(terminal.scrollback_clears, 1, "tail budget {tail_budget}");
+            assert_eq!(base.scrollback_replays(), 1, "tail budget {tail_budget}");
         }
     }
 

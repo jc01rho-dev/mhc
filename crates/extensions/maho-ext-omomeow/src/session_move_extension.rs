@@ -482,7 +482,9 @@ mod tests {
         assert_eq!(
             restored.attachments[0].path,
             target_state
-                .join("attachments/task-1/a.txt")
+                .join("attachments")
+                .join("task-1")
+                .join("a.txt")
                 .to_string_lossy()
         );
         assert!(

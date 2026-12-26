@@ -121,7 +121,8 @@ async fn first_decided_extension_wins_and_failures_become_warnings() {
     assert!(warning.contains("failing"), "{warning}");
     assert!(warning.contains("boom"), "{warning}");
     assert!(warning.contains("debug.log"), "{warning}");
-    assert!(!warning.contains('\\'), "{warning}");
+    // The home directory is abbreviated to `~` on every platform (`~/.omo` or `~\.omo`).
+    assert!(warning.contains('~'), "{warning}");
     assert!(!warning.contains("/home/"), "{warning}");
 }
 

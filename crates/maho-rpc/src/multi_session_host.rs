@@ -13408,6 +13408,7 @@ async fn run_socket_host(
     let rebound_listeners: std::sync::Arc<
         std::sync::Mutex<std::collections::VecDeque<HostListener>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    #[cfg(unix)]
     let drain_tx_captured = drain_tx.clone();
     #[cfg(unix)]
     let hop_guard = transport
@@ -16442,6 +16443,7 @@ mod dormant_tests {
         let mut scene = scene();
         let id = "87300000-0000-4000-8000-000000000001";
         let before = "2026-11-02T00:00:00.000Z";
+        #[cfg_attr(windows, allow(unused_variables))]
         let after = "2026-11-03T00:00:00.000Z";
         let updated_at = "2026-11-04T00:00:00.000Z";
         // `new Date("2026-11-04T00:00:00.000Z")` as whole seconds since the epoch, the mtime both writes keep.
@@ -16478,17 +16480,22 @@ mod dormant_tests {
             "the unchanged transcript is not reopened"
         );
 
-        replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
-        let rows = list(&mut scene).await;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
-        assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
-        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
-        assert_eq!(
-            header_reads(&scene.core),
-            2,
-            "the replacement is read again"
-        );
+        // Windows has no std file identity and a replacement written inside one clock tick keeps
+        // the same size and modification time, so replacement detection is asserted where inodes exist.
+        #[cfg(unix)]
+        {
+            replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
+            let rows = list(&mut scene).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+            assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
+            assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+            assert_eq!(
+                header_reads(&scene.core),
+                2,
+                "the replacement is read again"
+            );
+        }
 
         std::fs::remove_file(session.as_str()).expect("remove transcript");
         assert!(

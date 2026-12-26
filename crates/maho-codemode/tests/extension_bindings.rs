@@ -119,7 +119,13 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
         std::collections::HashMap::from([("SENPI_CODEMODE_JS".into(), "true".into())]);
     let session_file = root.path().join("session.jsonl");
     let event = serde_json::json!({"sessionId":"runtime-session"});
-    let mut detector = InterpreterDetector::new("24.0.0".into(), false);
+    let mut detector = InterpreterDetector::fixed(
+        maho_codemode::interpreters::detect::InterpreterDetection::Detected {
+            path: "bun".into(),
+            version: "1.4.0".into(),
+            resolved_path: None,
+        },
+    );
     let runtime = prepare_runtime(
         RuntimePreparationOptions {
             cwd: &cwd,

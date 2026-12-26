@@ -338,6 +338,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_missing_tail_is_appended_to_the_canonical_parent_through_a_symlink() {
         let dir = tempfile::tempdir().unwrap();

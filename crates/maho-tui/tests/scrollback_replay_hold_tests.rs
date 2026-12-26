@@ -203,7 +203,7 @@ fn streams_relaying_out_table_without_scrollback_replay() {
     for rows in 1..=30 {
         fixture.stream(rows, &mut terminal);
     }
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
     assert!(viewport_text(&terminal).contains("v29"));
 }
 
@@ -221,18 +221,23 @@ fn corrects_stale_rows_exactly_once_at_next_key_press() {
         .base
         .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 0, "no replay at turn end");
+    assert_eq!(
+        fixture.base.scrollback_replays(),
+        0,
+        "no replay at turn end"
+    );
 
     fixture.base.handle_terminal_input("a", false);
     fixture.base.do_render(&mut terminal);
     assert_eq!(
-        terminal.scrollback_clears, 1,
+        fixture.base.scrollback_replays(),
+        1,
         "one catch-up replay on the key press"
     );
 
     fixture.base.handle_terminal_input("b", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1, "no second replay");
+    assert_eq!(fixture.base.scrollback_replays(), 1, "no second replay");
 }
 
 #[test]
@@ -242,7 +247,7 @@ fn still_replays_immediately_when_idle() {
     for rows in 1..=30 {
         fixture.stream(rows, &mut terminal);
     }
-    assert!(terminal.scrollback_clears > 0);
+    assert!(fixture.base.scrollback_replays() > 0);
 }
 
 #[test]
@@ -258,7 +263,7 @@ fn leaves_multiplexer_path_unchanged() {
         for rows in 1..=30 {
             fixture.stream(rows, &mut terminal);
         }
-        assert_eq!(terminal.scrollback_clears, 0);
+        assert_eq!(fixture.base.scrollback_replays(), 0);
     }
 }
 
@@ -285,7 +290,7 @@ fn does_not_catch_up_on_terminal_reports() {
         fixture.base.handle_terminal_input(report, false);
         fixture.base.do_render(&mut terminal);
     }
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
 }
 
 #[test]
@@ -302,16 +307,24 @@ fn releases_hold_after_turn_so_later_updates_replay_again() {
         .base
         .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     fixture.stream(21, &mut terminal);
-    assert_eq!(terminal.scrollback_clears, 0, "still held before any key");
+    assert_eq!(
+        fixture.base.scrollback_replays(),
+        0,
+        "still held before any key"
+    );
 
     fixture.base.handle_terminal_input("a", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1, "the key catches up once");
+    assert_eq!(
+        fixture.base.scrollback_replays(),
+        1,
+        "the key catches up once"
+    );
     for rows in 22..=30 {
         fixture.stream(rows, &mut terminal);
     }
     assert!(
-        terminal.scrollback_clears > 1,
+        fixture.base.scrollback_replays() > 1,
         "released: idle updates replay again"
     );
 }
@@ -331,11 +344,11 @@ fn keeps_hold_across_reset_for_stop_handover() {
     fixture.base.after_terminal_start(&mut terminal);
     fixture.base.reset_forced_render_state();
     fixture.base.do_render(&mut terminal);
-    let clears = terminal.scrollback_clears;
+    let clears = fixture.base.scrollback_replays();
     for rows in 16..=30 {
         fixture.stream(rows, &mut terminal);
     }
-    assert_eq!(terminal.scrollback_clears, clears);
+    assert_eq!(fixture.base.scrollback_replays(), clears);
 }
 
 #[test]
@@ -354,7 +367,7 @@ fn counts_legacy_alt_bracket_keys_as_keys() {
             .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
         fixture.base.handle_terminal_input(key, false);
         fixture.base.do_render(&mut terminal);
-        assert_eq!(terminal.scrollback_clears, 1, "catch-up on {key:?}");
+        assert_eq!(fixture.base.scrollback_replays(), 1, "catch-up on {key:?}");
     }
 }
 
@@ -373,7 +386,7 @@ fn live_rows_do_not_replay_on_keys_until_hold_is_released() {
             fixture.base.do_render(&mut terminal);
         }
     }
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
     assert!(
         !buffer_rows(&terminal)
             .iter()
@@ -385,21 +398,25 @@ fn live_rows_do_not_replay_on_keys_until_hold_is_released() {
         .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     fixture.base.handle_terminal_input("a", false);
     fixture.base.do_render(&mut terminal);
-    let rows = buffer_rows(&terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
-    assert_eq!(
-        rows.iter().filter(|row| *row == "patch: 30 lines").count(),
-        1
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.starts_with("settled "))
-            .count(),
-        20
-    );
+    assert_eq!(fixture.base.scrollback_replays(), 1);
+    // Windows suppresses ESC[3J by design, so the scrollback keeps the earlier copy there.
+    #[cfg(not(windows))]
+    {
+        let rows = buffer_rows(&terminal);
+        assert_eq!(
+            rows.iter().filter(|row| *row == "patch: 30 lines").count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with("settled "))
+                .count(),
+            20
+        );
+    }
     fixture.base.handle_terminal_input("b", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
 #[test]
@@ -417,11 +434,11 @@ fn settled_change_stays_stale_after_a_later_live_change() {
         .insert(3, "settled 2 detail".to_owned());
     fixture.base.do_render(&mut terminal);
     fixture.stream(26, &mut terminal);
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
 
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
     assert!(
         buffer_rows(&terminal)
             .iter()
@@ -442,11 +459,11 @@ fn expanding_settled_rows_replays_on_the_next_key() {
         .settled
         .insert(3, "settled 2 detail".to_owned());
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
 
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
     assert!(
         buffer_rows(&terminal)
             .iter()
@@ -475,14 +492,14 @@ fn missing_discarded_empty_and_invalid_publications_do_not_leak_between_instance
         }
         fixture.base.handle_terminal_input("x", false);
         fixture.base.do_render(&mut terminal);
-        assert_eq!(terminal.scrollback_clears, 1);
+        assert_eq!(fixture.base.scrollback_replays(), 1);
         fixture.base.begin_stop(&mut terminal);
         fixture.base.reset_for_stop();
     }
 
     first.base.handle_terminal_input("x", false);
     first.base.do_render(&mut first_terminal);
-    assert_eq!(first_terminal.scrollback_clears, 0);
+    assert_eq!(first.base.scrollback_replays(), 0);
 }
 
 #[test]
@@ -496,7 +513,7 @@ fn publication_from_an_earlier_frame_is_not_reused() {
     fixture.stream(31, &mut terminal);
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
 #[test]
@@ -524,7 +541,7 @@ fn another_components_publication_cannot_classify_unpublished_rows_as_live() {
     }
     base.handle_terminal_input("x", false);
     base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(base.scrollback_replays(), 1);
 }
 
 #[test]
@@ -538,13 +555,16 @@ fn explicit_catch_up_replays_live_rows_once_without_releasing_hold() {
     fixture.base.do_render(&mut terminal);
     fixture.base.catch_up_scrollback();
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
     fixture.stream(31, &mut terminal);
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
+// Windows resizes preserve the scrollback by repainting the viewport (senpi#9402), so the
+// resize-replay path this test covers is the non-Windows one.
+#[cfg(not(windows))]
 #[test]
 fn resize_replays_stale_rows_then_keeps_new_live_changes_held() {
     let mut terminal = CountingTerminal::new(60, 12);
@@ -554,19 +574,20 @@ fn resize_replays_stale_rows_then_keeps_new_live_changes_held() {
     }
     terminal.columns = 61;
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
     fixture.stream(31, &mut terminal);
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
     fixture
         .base
         .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     fixture.base.handle_terminal_input("a", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 2);
+    assert_eq!(fixture.base.scrollback_replays(), 2);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn resize_with_a_pending_catch_up_replays_only_once() {
     let mut terminal = CountingTerminal::new(60, 12);
@@ -582,7 +603,7 @@ fn resize_with_a_pending_catch_up_replays_only_once() {
     fixture.base.do_render(&mut terminal);
     fixture.base.handle_terminal_input("b", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
 #[test]
@@ -600,12 +621,12 @@ fn stopping_and_restarting_discards_stale_frame_metadata() {
     fixture.base.do_render(&mut terminal);
     fixture.base.handle_terminal_input("x", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 0);
+    assert_eq!(fixture.base.scrollback_replays(), 0);
 
     fixture.stream(31, &mut terminal);
     fixture.base.handle_terminal_input("y", false);
     fixture.base.do_render(&mut terminal);
-    assert_eq!(terminal.scrollback_clears, 1);
+    assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
 /// Non-hold grow/shrink, upstream's observable: growing replays the scrollback
@@ -631,7 +652,7 @@ fn non_hold_grow_then_shrink_matches_upstream_screen() {
         "grow replays (earlier rows cleared), shrink clears the tail differentially"
     );
     assert!(
-        terminal.scrollback_clears > 0,
+        fixture.base.scrollback_replays() > 0,
         "grow replayed the scrollback at least once"
     );
 }

@@ -267,6 +267,8 @@ mod row153_tests {
 
     /// Row 153: a path whose identity cannot be resolved (here ENOTDIR: a regular file used as a
     /// directory) fails closed - excluded even under an allow-all rule, instead of matching by spelling.
+    /// Unix-only premise: Windows reports a path through a file as NotFound, which is the missing case.
+    #[cfg(unix)]
     #[test]
     fn an_unresolvable_identity_fails_closed() {
         let dir = tempfile::tempdir().expect("dir");
@@ -313,7 +315,7 @@ mod row153_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fail_closed_tests {
     use super::*;
 
@@ -327,7 +329,8 @@ mod fail_closed_tests {
             crate::events::PermissionEventEmitter::default(),
         );
         // A path under a directory that is not a directory: canonicalize fails with NotADirectory, which is
-        // not NotFound, so the answer is a deny regardless of the rules.
+        // not NotFound, so the answer is a deny regardless of the rules. Windows reports NotFound instead,
+        // which is the missing-path case, so this premise is Unix-only.
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("plain.txt");
         std::fs::write(&file, "x").expect("write");

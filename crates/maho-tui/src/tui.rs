@@ -1086,6 +1086,7 @@ pub struct TuiBaseState {
     pub previous_viewport_top: usize,
     full_redraw_count: u64,
     mux_viewport_repaint_count: u64,
+    scrollback_replay_count: u64,
     reset_render_state_pending: bool,
     over_wide_crash_dump_written: bool,
     pub stopped: bool,
@@ -1466,6 +1467,7 @@ impl Default for TuiBaseState {
             previous_viewport_top: 0,
             full_redraw_count: 0,
             mux_viewport_repaint_count: 0,
+            scrollback_replay_count: 0,
             reset_render_state_pending: false,
             over_wide_crash_dump_written: false,
             stopped: false,
@@ -3386,6 +3388,10 @@ impl TuiBase {
         self.state.borrow().mux_viewport_repaint_count
     }
 
+    pub fn scrollback_replays(&self) -> u64 {
+        self.state.borrow().scrollback_replay_count
+    }
+
     /// Takes the pending renderer `resetRenderState()` request left by
     /// [`TuiBase::reset_forced_render_state`].
     pub fn take_reset_render_state_pending(&mut self) -> bool {
@@ -5164,7 +5170,11 @@ impl TuiBase {
         prev_viewport_top: usize,
         hardware_cursor_row: usize,
     ) {
-        self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
+        {
+            let mut state = self.state.borrow_mut();
+            state.scrollback_stale = ScrollbackStale::None;
+            state.scrollback_replay_count += 1;
+        }
         let mut buffer = FRAME_BEGIN.to_string();
         let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
         let kitty_replay = self
@@ -6092,7 +6102,9 @@ impl TuiBase {
         if clear {
             if clear_scrollback {
                 // A full clear rewrites the scrollback, so no held rows are left stale (#2836).
-                self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
+                let mut state = self.state.borrow_mut();
+                state.scrollback_stale = ScrollbackStale::None;
+                state.scrollback_replay_count += 1;
             }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
             {

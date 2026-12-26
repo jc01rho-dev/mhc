@@ -58,6 +58,8 @@ fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     }
 }
 
+// Windows has no stable std file-identity accessor, so a replacement is detected through
+// the size and the modified/created timestamps.
 #[cfg(not(unix))]
 fn snapshot_of(metadata: &std::fs::Metadata) -> FileSnapshot {
     fn nanos(time: Option<std::time::SystemTime>) -> i128 {

@@ -1,4 +1,5 @@
 use maho_ext_api::Extension;
+use std::path::Path;
 
 #[cfg(windows)]
 #[tokio::test]
@@ -398,7 +399,12 @@ async fn ast_grep_provision_runtime_dir_matches_the_resolver_candidate() {
         omo_utils::runtime::node_arch(),
     );
     assert!(
-        dir.ends_with(&format!("/.omo/runtime/ast-grep/{slug}")),
+        Path::new(&dir).ends_with(
+            Path::new(".omo")
+                .join("runtime")
+                .join("ast-grep")
+                .join(&slug)
+        ),
         "provisioning target must be the resolver's OmoRuntime candidate, got {dir}"
     );
 }

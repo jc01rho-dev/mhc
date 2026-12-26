@@ -596,7 +596,7 @@ impl IdentitySnapshot {
         Self::load_with_mountinfo_signal(true, mountinfo.as_deref(), signal, deadline_ms).await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn load_with_mountinfo(
         include_rotations: bool,
         mountinfo: Option<&str>,
@@ -777,7 +777,7 @@ impl IdentitySnapshot {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn check_path(&self, path: &Path) -> Result<(), MachineOpError> {
         self.check_path_with_identity_signal(path, None, None, FILESYSTEM_ANSWER_DEADLINE_MS)
             .await

@@ -581,7 +581,10 @@ pub async fn run(
         };
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    #[cfg(unix)]
     let mut signal_exit = false;
+    #[cfg(not(unix))]
+    let signal_exit = false;
     #[cfg(unix)]
     let mut exit_code = 0_i32;
     // Shared with the stop path below, which stamps the last deferred frame with the same clock.

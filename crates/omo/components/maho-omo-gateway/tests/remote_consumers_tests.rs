@@ -802,11 +802,17 @@ async fn run_tool(component: &GatewayThreadComponent, name: &str, args: Value) -
         .await
 }
 
+/// The path as the gateway spells it: a canonical path without the Windows verbatim prefix.
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
 fn init_git_repo(dir: &Path) -> String {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     let canonical = std::fs::canonicalize(&repo).unwrap_or(repo);
-    let repo_str = canonical.to_string_lossy().into_owned();
+    let repo_str = plain_path(&canonical);
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -1026,10 +1032,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         let repo = init_git_repo(dir.path());
         let far_root = dir.path().join("far-wt");
         std::fs::create_dir_all(&far_root).expect("mkdir far-wt");
-        let far_root_str = std::fs::canonicalize(&far_root)
-            .unwrap_or(far_root)
-            .to_string_lossy()
-            .into_owned();
+        let far_root_str = plain_path(&std::fs::canonicalize(&far_root).unwrap_or(far_root));
         let daemon = FakeAgentd::start(move |op, cmd_args| match op {
             "mhc.sessions.list" => Some(Reply::Data(json!({ "sessions": [] }))),
             "mhc.session.open" => Some(Reply::Data(json!({
@@ -1084,7 +1087,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         )
         .await;
         assert_eq!(result["kind"], "error", "{result}");
-        assert_eq!(result["error"]["code"], "device_unavailable");
+        assert_eq!(result["error"]["code"], "device_unavailable", "{result}");
         assert_eq!(result["error"]["details"]["created"], false);
         assert!(result["error"]["details"].get("worktree").is_none());
         assert_eq!(git_branch_list(&repo, "far-unrouted"), "");
@@ -1103,10 +1106,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         let repo = init_git_repo(dir.path());
         let far_root = dir.path().join("far-wt");
         std::fs::create_dir_all(&far_root).expect("mkdir far-wt");
-        let far_root_str = std::fs::canonicalize(&far_root)
-            .unwrap_or(far_root)
-            .to_string_lossy()
-            .into_owned();
+        let far_root_str = plain_path(&std::fs::canonicalize(&far_root).unwrap_or(far_root));
         let branch = format!("far-kept-{idx}");
         let daemon = FakeAgentd::start(move |op, cmd_args| match op {
             "mhc.sessions.list" => Some(Reply::Data(json!({ "sessions": [] }))),
@@ -1185,10 +1185,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         let repo = init_git_repo(dir.path());
         let far_root = dir.path().join("far-wt");
         std::fs::create_dir_all(&far_root).expect("mkdir far-wt");
-        let far_root_str = std::fs::canonicalize(&far_root)
-            .unwrap_or(far_root)
-            .to_string_lossy()
-            .into_owned();
+        let far_root_str = plain_path(&std::fs::canonicalize(&far_root).unwrap_or(far_root));
         let daemon = FakeAgentd::start(move |op, cmd_args| match op {
             "mhc.sessions.list" => Some(Reply::Data(json!({ "sessions": [] }))),
             "mhc.session.open" => Some(Reply::Data(json!({
@@ -1551,10 +1548,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         let expected_id_open = expected_id.clone();
         let far_root = dir.path().join("far-wt");
         std::fs::create_dir_all(&far_root).expect("mkdir far-wt");
-        let far_root_str = std::fs::canonicalize(&far_root)
-            .unwrap_or(far_root)
-            .to_string_lossy()
-            .into_owned();
+        let far_root_str = plain_path(&std::fs::canonicalize(&far_root).unwrap_or(far_root));
         let opened_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let opened_id_ans = Arc::clone(&opened_id);
         let fail_next_list = Arc::new(AtomicBool::new(false));
@@ -1637,7 +1631,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
 
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["kind"], "error", "{first}");
-        assert_eq!(first["error"]["code"], "idempotency_uncertain");
+        assert_eq!(first["error"]["code"], "idempotency_uncertain", "{first}");
         assert_eq!(first["error"]["details"]["worktree"]["branch"], "far-lost");
 
         let retry = run_tool(&component, "thread_create", args).await;
