@@ -28110,22 +28110,34 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     assert!(!session.requires_human_continuation());
 }
 
-/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that ended on a provider error is
-/// held with that reason when the drain planned the change over, and with no reason when nothing planned it (a crash).
+/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that an earlier restart continued
+/// without progress is held with that reason when the drain planned the change over, and with no reason when nothing
+/// planned it (a crash). A run that ended on a provider error names that either way (senpi#9537).
 #[tokio::test]
 async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
-    for (planned, expected) in [
-        (true, Some(json!({ "reason": "ended_on_provider_error" }))),
-        (false, None),
+    for (provider_error, planned, expected) in [
+        (false, true, Some("repeated_restart_no_progress")),
+        (false, false, None),
+        (true, true, Some("ended_on_provider_error")),
+        (true, false, Some("ended_on_provider_error")),
     ] {
         let mut manager = SessionManager::in_memory("/tmp", None, None);
         manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 0 }));
-        manager.append_message(json!({
-            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
-            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
-                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
-            "stopReason": "error", "timestamp": 1
-        }));
+        if provider_error {
+            manager.append_message(json!({
+                "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+                "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+                "stopReason": "error", "timestamp": 1
+            }));
+        } else {
+            manager.append_custom_message(
+                crate::stop_resume_directive::STOP_RESUME_CUSTOM_TYPE,
+                json!("resume"),
+                false,
+                Some(json!({ "resumeCause": "interrupted" })),
+            );
+        }
         let session = test_session_with_manager(manager);
         session.set_continued_start(true);
         if planned {
@@ -28137,7 +28149,11 @@ async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
             .into_iter()
             .find(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
             .expect("interrupted-run hold");
-        assert_eq!(hold.data, expected, "planned={planned}");
+        assert_eq!(
+            hold.data,
+            expected.map(|reason| json!({ "reason": reason })),
+            "provider_error={provider_error} planned={planned}"
+        );
     }
 }
 
@@ -35298,6 +35314,46 @@ async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() 
     session.dispose().await;
 }
 
+/// senpi#3549: a person's TUI input stays queued and visible under a usage hold; only client-waited input is
+/// refused with the typed hold error.
+#[tokio::test]
+async fn a_usage_hold_keeps_tui_queued_input_visible() {
+    let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
+    let tui_id = format!(
+        "{}tui-session:1",
+        crate::pending_input_session::TUI_INPUT_ID_PREFIX
+    );
+    session
+        .follow_up(
+            "typed in the tui",
+            None,
+            QueuedInputOptions {
+                client_message_id: Some(tui_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tui follow up");
+    session
+        .follow_up("held behind the limit", None, QueuedInputOptions::default())
+        .await
+        .expect("waited follow up");
+    let refusal = session
+        .queued_usage_hold()
+        .await
+        .expect("the spent account holds the queued turn");
+    session.reject_queued_inputs_for_usage_hold(&refusal).await;
+    let queued = session.get_queued_inputs();
+    assert_eq!(queued.len(), 1, "only the TUI input stays queued");
+    assert_eq!(
+        queued[0].client_message_id.as_deref(),
+        Some(tui_id.as_str())
+    );
+    assert_eq!(queued[0].text, "typed in the tui");
+    assert!(session.agent.has_queued_messages());
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
     let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
@@ -37566,6 +37622,960 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
         session.state().run_limit,
         crate::retry_fallback::run_limit::RunLimit::default()
     );
+}
+
+fn last_lifecycle_record(session: &AgentSession) -> Value {
+    session.with_session_manager(|manager| {
+        manager
+            .entries()
+            .into_iter()
+            .rfind(|entry| entry["customType"] == "session-lifecycle")
+            .and_then(|entry| entry.get("data").cloned())
+            .unwrap_or(Value::Null)
+    })
+}
+
+/// senpi#9537: a host cut writes the run interrupted; the person's end writes it over, so a restart neither
+/// continues it nor leaves it cut.
+#[tokio::test]
+async fn a_host_cut_is_written_and_a_person_end_clears_it() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.cut_by_host_shutdown();
+    assert!(session.is_cut_by_this_host());
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["runActive"], true);
+    assert_eq!(cut["interrupted"], true);
+    session.end_run_by_person();
+    // The host is still stopping; only a new run clears that. The end record itself is not cut again.
+    assert!(session.is_cut_by_this_host());
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert_eq!(ended["interrupted"], false);
+    session.cut_by_host_shutdown();
+    assert_eq!(last_lifecycle_record(&session), ended);
+    session.dispose().await;
+}
+
+/// senpi#9537: the engine marks a compacting retry in the record before the abort it explains; the person's
+/// end drops the marker and leaves nothing to continue.
+#[tokio::test]
+async fn a_compacting_retry_is_marked_and_a_person_end_drops_it() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Retry);
+    let marked = last_lifecycle_record(&session);
+    assert_eq!(marked["compacting"], true);
+    assert_eq!(marked["interrupted"], true);
+    session.end_run_by_person();
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert_eq!(ended["interrupted"], false);
+    assert!(ended.get("compacting").is_none());
+    session.dispose().await;
+}
+
+/// senpi#9537: a host shutdown between a paused compaction and its continuation cuts the run and keeps the
+/// compacting marker, so the next host resumes the compaction once.
+#[tokio::test]
+async fn a_host_shutdown_keeps_a_paused_compaction_cut() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
+    session
+        .abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown))
+        .await;
+    assert!(session.is_cut_by_this_host());
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["runActive"], true);
+    assert_eq!(cut["interrupted"], true);
+    assert_eq!(cut["compacting"], true);
+    session.dispose().await;
+}
+
+/// senpi#9537: a person's end takes back a queued continuation delivery so no reopened host delivers it.
+#[tokio::test]
+async fn a_person_end_retires_a_queued_continuation_delivery() {
+    let session = test_session();
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+            "content": "resume the run",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("continuation", payload))
+        .expect("queued continuation custody");
+    let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: crate::host_restart_continuation::REDUCTION_RESUME_TYPE.into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text(
+                "resume the run".into(),
+            ),
+            display: false,
+            details: Some(json!({"ticketId": ticket})),
+            timestamp: 0,
+        },
+    ));
+    session.agent.follow_up(message.clone());
+    assert!(session.agent.contains_queued_message(&message));
+    session.end_run_by_person();
+    assert!(!session.agent.contains_queued_message(&message));
+    assert!(session.taken_back(Some(&ticket)));
+    session.dispose().await;
+}
+
+/// senpi#9257: the message a ticket consumes enters the transcript only after every message end already owed is
+/// written, so their order in the file is the order they happened in.
+#[tokio::test]
+async fn a_ticket_message_start_flushes_pending_message_ends_first() {
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": "note",
+            "content": "carry",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("carry", payload))
+        .expect("ticket custody");
+    let assistant =
+        maho_ai::providers::faux::faux_assistant_message("held end", Default::default());
+    let assistant_message =
+        AgentMessage::from(maho_ai::types::Message::Assistant(Arc::new(assistant)));
+    session.state().messages_awaiting_persistence.push((
+        uuid::Uuid::new_v4(),
+        assistant_message,
+        None,
+    ));
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count(),
+        0
+    );
+    let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: "note".into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text("carry".into()),
+            display: false,
+            details: Some(json!({"ticketId": ticket})),
+            timestamp: 0,
+        },
+    ));
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageStart {
+                message,
+                streaming: None,
+            },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    assert!(session.state().messages_awaiting_persistence.is_empty());
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count(),
+        1,
+        "the owed message end was written when the ticket's message started"
+    );
+    session.dispose().await;
+}
+
+/// A manager whose session file exists: it holds `first` and an answer to it. Only then does the resident store
+/// have a folder for its blobs.
+fn saved_session_manager(dir: &str, first: &str) -> SessionManager {
+    let mut manager = SessionManager::create("/workspace", Some(dir), None);
+    manager.append_message(
+        session_message_to_value(&make_user_message(first, None, None, None)).expect("message"),
+    );
+    // A session reaches its file with its first assistant message.
+    manager.append_message(json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "ok"}],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    assert!(
+        manager
+            .session_file()
+            .is_some_and(|file| std::path::Path::new(file).exists()),
+        "the session file holds the message"
+    );
+    manager
+}
+
+/// A persisted session whose live transcript is parked with its token.
+fn spilled_parked_session(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(saved_session_manager(dir, large));
+    session.agent.set_model(test_model());
+    session.agent.set_messages(vec![
+        make_user_message(large, None, None, None),
+        make_user_message("second", None, None, None),
+    ]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session.release_idle_runtime_messages();
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+    session
+}
+
+/// A session whose persisted file holds no message and whose live transcript is parked with its token.
+fn parked_session_without_file(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_messages(vec![make_user_message(large, None, None, None)]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session.release_idle_runtime_messages();
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+    session
+}
+
+fn remove_blobs(session: &AgentSession) {
+    let blobs = session
+        .with_session_manager(|manager| manager.resident_store().resolved_blobs_dir())
+        .expect("blobs dir");
+    std::fs::remove_dir_all(&blobs).expect("remove blobs");
+}
+
+async fn install_request_gate(session: &AgentSession) {
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+}
+
+/// A request hydrates its own copy, from the session file when the blob is gone, and never replaces the live transcript
+/// with it (senpi#1631).
+#[tokio::test]
+async fn a_request_over_a_subset_restores_its_string_without_replacing_the_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "R".repeat(40 * 1024);
+    let session = spilled_parked_session(&dir, &large);
+    remove_blobs(&session);
+    install_request_gate(&session).await;
+    let token = raw_first_user_text(&session);
+    assert!(token.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX));
+    let transform = session
+        .agent
+        .transform_context()
+        .expect("the request gate is installed with the extension runner");
+    let out = transform(vec![make_user_message(&token, None, None, None)], None).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(user_message_text(&out[0]), large);
+    assert_eq!(
+        raw_user_texts(&session),
+        vec![token, "second".to_owned()],
+        "the request's subset never replaces the live transcript"
+    );
+    session.dispose().await;
+}
+
+/// The request itself is checked, so a token reaches no provider when the transcript is no longer marked; the
+/// transcript keeps its token and the file is not read again for the string (senpi#1631).
+#[tokio::test]
+async fn a_lost_image_is_replaced_in_the_request_even_with_the_flag_clear() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "A".repeat(40 * 1024);
+    let image = session_message_from_value(json!({
+        "role": "user",
+        "content": [{"type": "image", "data": large, "mimeType": "image/png"}],
+        "timestamp": 1
+    }))
+    .expect("image message");
+    let session = test_session_with_manager(saved_session_manager(&dir, "before the image"));
+    session.agent.set_model(test_model());
+    session.agent.set_messages(vec![image]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session.release_idle_runtime_messages();
+    remove_blobs(&session);
+    let live = session.agent.with_messages(|messages| messages[0].clone());
+    let token = session_message_to_value(&live).expect("value")["content"][0]["data"]
+        .as_str()
+        .expect("image data")
+        .to_owned();
+    assert!(token.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX));
+    session
+        .runtime_messages_tokenized
+        .store(false, Ordering::SeqCst);
+    install_request_gate(&session).await;
+    let transform = session.agent.transform_context().expect("gate");
+    let out = transform(vec![live.clone()], None).await;
+    let value = session_message_to_value(&out[0]).expect("value");
+    assert_eq!(
+        value["content"],
+        json!([{"type": "text", "text": crate::session_resident_tokens::LOST_IMAGE_TEXT}]),
+        "the provider reads a note, not the token"
+    );
+    let still = session.agent.with_messages(|messages| messages[0].clone());
+    assert_eq!(
+        session_message_to_value(&still).expect("value")["content"][0]["data"].as_str(),
+        Some(token.as_str()),
+        "the transcript keeps its token"
+    );
+    let id = token
+        .trim_start_matches(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        .to_owned();
+    assert!(
+        lock(&session.unrestorable_strings).contains(&id),
+        "the id it could not restore is remembered"
+    );
+    let second = transform(vec![live], None).await;
+    let value = session_message_to_value(&second[0]).expect("value");
+    assert_eq!(
+        value["content"],
+        json!([{"type": "text", "text": crate::session_resident_tokens::LOST_IMAGE_TEXT}])
+    );
+    session.dispose().await;
+}
+
+/// A session file that could not be read says nothing about what it holds: its strings are not remembered as lost, and
+/// the next request reads it again.
+#[tokio::test]
+async fn a_session_file_read_error_is_not_remembered_as_a_lost_string() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "F".repeat(40 * 1024);
+    let session = spilled_parked_session(&dir, &large);
+    install_request_gate(&session).await;
+    remove_blobs(&session);
+    let token = raw_first_user_text(&session);
+    let transform = session.agent.transform_context().expect("gate");
+    let path = session
+        .with_session_manager(|manager| manager.session_file().map(str::to_owned))
+        .expect("session file");
+    // A directory in its place cannot be read as a file on any platform.
+    let aside = format!("{path}.aside");
+    std::fs::rename(&path, &aside).expect("move the session file aside");
+    std::fs::create_dir(&path).expect("directory in its place");
+    let first = transform(vec![make_user_message(&token, None, None, None)], None).await;
+    assert_eq!(
+        user_message_text(&first[0]),
+        crate::session_resident_tokens::LOST_TEXT
+    );
+    std::fs::remove_dir(&path).expect("remove the directory");
+    std::fs::rename(&aside, &path).expect("put the session file back");
+    let second = transform(vec![make_user_message(&token, None, None, None)], None).await;
+    assert_eq!(user_message_text(&second[0]), large);
+    session.dispose().await;
+}
+
+/// While the parked transcript hydrates on the blocking pool, and after a prompt that was cancelled there, it stays
+/// marked, so a request reads no token; a message appended meanwhile is kept.
+#[test]
+fn a_transcript_stays_marked_while_it_hydrates_and_keeps_a_message_appended_meanwhile() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+        let large = "C".repeat(40 * 1024);
+        let session = spilled_parked_session(&dir, &large);
+        install_request_gate(&session).await;
+        // The only blocking thread is held, so no hydration runs before the release.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        {
+            let mut cancelled = Box::pin(session.hydrate_runtime_messages_for_run_offloaded());
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        let mut hydration = Box::pin(session.hydrate_runtime_messages_for_run_offloaded());
+        assert!(
+            futures::poll!(&mut hydration).is_pending(),
+            "a cancelled hydration leaves the transcript to the next prompt"
+        );
+        let transform = session.agent.transform_context().expect("gate");
+        let request = session.agent.with_messages(<[AgentMessage]>::to_vec);
+        let out = transform(request, None).await;
+        assert_eq!(user_message_text(&out[0]), large);
+        release.send(()).expect("blocker waits");
+        blocker.await.expect("blocker").expect("released");
+        // Queued behind both hydrations on the one thread: once it ran, their copies are read.
+        tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("blocking pool");
+        session
+            .agent
+            .append_messages(vec![make_user_message("appended", None, None, None)]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), hydration)
+            .await
+            .expect("bounded hydration");
+        assert_eq!(
+            raw_user_texts(&session),
+            vec![large, "second".to_owned(), "appended".to_owned()]
+        );
+        assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+        session.dispose().await;
+    });
+}
+
+/// A string that is gone everywhere leaves the parked transcript, its revision and its mark alone, also when a running
+/// turn reads it, while a request gets a note instead of the token (senpi#1631).
+#[tokio::test]
+async fn an_unrestorable_token_rewrites_no_transcript_and_reaches_no_request() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = parked_session_without_file(&dir, &"U".repeat(40 * 1024));
+    install_request_gate(&session).await;
+    remove_blobs(&session);
+    let revision = || {
+        session
+            .agent
+            .with_messages_at_revision(|_, revision| revision)
+    };
+    let before = revision();
+    session.hydrate_runtime_messages_for_run_offloaded().await;
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let read = session.messages();
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    assert_eq!(revision(), before);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let transform = session.agent.transform_context().expect("gate");
+    let out = transform(read, None).await;
+    assert_eq!(
+        user_message_text(&out[0]),
+        crate::session_resident_tokens::LOST_TEXT
+    );
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    session.dispose().await;
+}
+
+/// A lost token does not force the full footer estimate during a run.
+#[test]
+fn a_lost_token_does_not_force_the_full_footer_estimate_during_a_run() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "E".repeat(40 * 1024);
+    let session = spilled_parked_session(&dir, &large);
+    remove_blobs(&session);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    assert!(
+        session.runtime_context_estimate_in_place(true).is_some(),
+        "the in-place estimate answers for a tokenized transcript whose string is lost"
+    );
+}
+
+/// A compaction held in its session_before_compact hook: the hook reports it started, then waits for a permit.
+async fn held_compaction_session() -> (
+    AgentSession,
+    maho_ai::providers::faux::FauxProviderHandle,
+    Arc<tokio::sync::Semaphore>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (session, provider) = faux_compaction_session().await;
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let started_in_hook = started.clone();
+    let gate_in_hook = gate.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let first_kept_entry_id = event.preparation.first_kept_entry_id.clone();
+            let tokens_before = event.preparation.tokens_before;
+            let started = started_in_hook.clone();
+            let gate = gate_in_hook.clone();
+            Box::pin(async move {
+                started.add_permits(1);
+                let _ = gate.acquire().await;
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "digest".into(),
+                            first_kept_entry_id,
+                            tokens_before,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    (session, provider, started, gate)
+}
+
+/// A continuing `ctx.compact` and what it reports: `Ok` from `on_complete`, the message from `on_error`.
+fn continuing_compaction() -> (
+    maho_ext_api::CompactOptions,
+    tokio::sync::mpsc::UnboundedReceiver<Result<(), String>>,
+) {
+    let (error_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let complete_tx = error_tx.clone();
+    let options = maho_ext_api::CompactOptions {
+        custom_instructions: None,
+        continues_run: true,
+        on_complete: Some(Arc::new(move |_| {
+            let _ = complete_tx.send(Ok(()));
+        })),
+        on_error: Some(Arc::new(move |failure| {
+            let _ = error_tx.send(Err(failure.message));
+        })),
+    };
+    (options, rx)
+}
+
+/// A host shutdown during a continuing compaction cancels it, reports no completion and leaves the compacting marker for
+/// the next host, which continues the run once (senpi#9537).
+#[tokio::test]
+async fn a_host_shutdown_during_a_continuing_compaction_cancels_it_and_keeps_its_marker() {
+    use maho_ext_api::ExtensionContextActions;
+    let (session, _provider, started, gate) = held_compaction_session().await;
+    let (options, mut rx) = continuing_compaction();
+    SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+        .await
+        .expect("the compaction reached its hook")
+        .expect("hook permit");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown)),
+    )
+    .await
+    .expect("the host shutdown is bounded");
+    gate.add_permits(1);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the compaction reported")
+        .expect("callback");
+    assert!(
+        outcome.is_err(),
+        "a compaction the host cut reports no completion: {outcome:?}"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["compacting"], true, "the next host continues the run");
+    assert_eq!(cut["interrupted"], true);
+    assert!(session.is_cut_by_this_host());
+    session.dispose().await;
+}
+
+/// senpi#9537: a person's end while a continuing compaction runs leaves nothing to continue: it reports a cancel.
+#[tokio::test]
+async fn a_person_end_during_a_continuing_compaction_cancels_it() {
+    use maho_ext_api::ExtensionContextActions;
+    let (session, _provider, started, gate) = held_compaction_session().await;
+    let (options, mut rx) = continuing_compaction();
+    SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+        .await
+        .expect("the compaction reached its hook")
+        .expect("hook permit");
+    session.end_run_by_person();
+    gate.add_permits(1);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the compaction reported")
+        .expect("callback");
+    assert_eq!(outcome, Err("Compaction cancelled".to_owned()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert!(ended.get("compacting").is_none());
+    session.dispose().await;
+}
+
+/// Settling a run this host cut keeps its compacting marker.
+#[tokio::test]
+async fn a_cut_run_keeps_its_compacting_marker_when_it_settles() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
+    session.cut_by_host_shutdown();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    let cut = last_lifecycle_record(&session);
+    assert_eq!(cut["compacting"], true);
+    assert_eq!(cut["interrupted"], true);
+    assert_eq!(cut["runActive"], true);
+    session.dispose().await;
+}
+
+/// senpi#9537: an uninterrupted continuing compaction reports its completion, and with nothing left to go on its settle
+/// drops the paused marker.
+#[tokio::test]
+async fn a_completed_continuing_compaction_drops_its_marker_when_nothing_goes_on() {
+    use maho_ext_api::ExtensionContextActions;
+    let (session, _provider, started, gate) = held_compaction_session().await;
+    let (options, mut rx) = continuing_compaction();
+    SessionExtensionActions(Arc::downgrade(&session.inner)).compact(options);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+        .await
+        .expect("the compaction reached its hook")
+        .expect("hook permit");
+    assert_eq!(last_lifecycle_record(&session)["compacting"], true);
+    gate.add_permits(1);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the compaction reported")
+        .expect("callback");
+    assert_eq!(outcome, Ok(()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    let settled = last_lifecycle_record(&session);
+    assert!(settled.get("compacting").is_none(), "{settled}");
+    assert_eq!(settled["interrupted"], false);
+    session.dispose().await;
+}
+
+/// senpi#9537: closing a session stops the run that is on, the pauses between its responses included, but is no person's
+/// stop of a run that only waits to go on.
+#[tokio::test]
+async fn a_closing_abort_ends_only_a_run_that_is_on() {
+    for running in [true, false] {
+        let session = test_session();
+        session
+            .process_agent_event(
+                maho_agent::types::AgentEvent::AgentStart,
+                maho_ai::utils::abort::AbortController::new().signal(),
+            )
+            .await;
+        session.agent_run_active.store(running, Ordering::SeqCst);
+        assert!(!session.is_streaming());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.abort_closing(None),
+        )
+        .await
+        .expect("bounded closing abort");
+        assert_eq!(session.lifecycle_ended_by_person(), running);
+        assert_eq!(last_lifecycle_record(&session)["runActive"], !running);
+        session.dispose().await;
+    }
+}
+
+/// senpi#9467: a run this host cut is continued by the next host, not by its kept queue.
+#[test]
+fn a_cut_host_turn_does_not_run_the_kept_queue() {
+    let session = test_session();
+    session
+        .agent
+        .follow_up(make_user_message("kept", None, None, None));
+    assert!(session.can_run_kept_queue());
+    session.cut_by_host_shutdown();
+    session.continue_after_restart();
+    assert!(
+        !session.can_run_kept_queue(),
+        "the next host continues the cut run before kept input runs"
+    );
+}
+
+/// senpi `_releaseQueuedDeliveries(.., "aborted")`: a host shutdown leaves queued custody to the next host, which replays
+/// the cross-session delivery its sender was told is kept (senpi#7513). Only an engine delivery closes: it waits for a
+/// person's turn, so its ticket turns passive.
+#[tokio::test]
+async fn a_host_shutdown_leaves_queued_custody_to_the_next_host() {
+    for compacting in [false, true] {
+        let session = test_session();
+        session
+            .process_agent_event(
+                maho_agent::types::AgentEvent::AgentStart,
+                maho_ai::utils::abort::AbortController::new().signal(),
+            )
+            .await;
+        if compacting {
+            session.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
+        } else {
+            session.agent_run_active.store(true, Ordering::SeqCst);
+        }
+        let queue = |ticket: &str, mut message: maho_agent::harness::messages::CustomMessage| {
+            message.details.get_or_insert_with(|| json!({}))["ticketId"] = json!(ticket);
+            session.agent.follow_up(AgentMessage::Custom(
+                maho_agent::types::CustomAgentMessage::Custom(message),
+            ));
+        };
+        let external = session
+            .retain_external_delivery(&crate::external_admission::delivery_message(
+                &json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            ))
+            .expect("external custody");
+        queue(&external, queued_delivery_carrier("d1"));
+        let [engine, other] = ["delivery:wake:w1", "note:n1"].map(|key| {
+            let payload = crate::work_custody_record::CustodyPayload {
+                message: json!({"role": "custom", "customType": "note", "content": "carry"}),
+                deliver_as: None,
+                item_ids: None,
+            };
+            let ticket = session
+                .with_work_obligations(|registry| registry.admit_external(key, payload))
+                .expect("custody");
+            queue(
+                &ticket,
+                maho_agent::harness::messages::CustomMessage {
+                    role: "custom".into(),
+                    custom_type: "note".into(),
+                    content: maho_agent::harness::messages::CustomMessageContent::Text(
+                        "carry".into(),
+                    ),
+                    display: false,
+                    details: None,
+                    timestamp: 0,
+                },
+            );
+            ticket
+        });
+        session
+            .abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown))
+            .await;
+        assert_eq!(
+            [&external, &other, &engine].map(|ticket| custody_state(&session, ticket)),
+            ["queued", "queued", "passive"].map(|state| Some(state.to_owned())),
+            "compacting={compacting}"
+        );
+        session.dispose().await;
+    }
+}
+
+/// senpi#9528: the run a held resume starts carries that resume in its own record, so the held notice is
+/// consumed when its continuation message starts.
+#[tokio::test]
+async fn a_continuation_start_consumes_the_held_resume_notice() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+            "content": "resume the run",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("continuation", payload))
+        .expect("queued continuation custody");
+    {
+        let mut hold = session.engine_turn_hold.lock();
+        hold.add_hold(
+            crate::engine_turn_hold::HoldKind::SessionHold,
+            Some("drain"),
+            None,
+        );
+        hold.note(
+            crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+            Some(json!({"ticketId": ticket})),
+        );
+        assert!(
+            hold.sources()
+                .contains_key(crate::host_restart_continuation::REDUCTION_RESUME_TYPE)
+        );
+    }
+    let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: crate::host_restart_continuation::REDUCTION_RESUME_TYPE.into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text(
+                "resume the run".into(),
+            ),
+            display: false,
+            details: Some(json!({"ticketId": ticket})),
+            timestamp: 0,
+        },
+    ));
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageStart {
+                message,
+                streaming: None,
+            },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    {
+        let hold = session.engine_turn_hold.lock();
+        assert!(
+            !hold
+                .sources()
+                .contains_key(crate::host_restart_continuation::REDUCTION_RESUME_TYPE),
+            "the continuation's own start consumes the resume a drain held"
+        );
+        assert_eq!(hold.notice_count(), 0);
+    }
+    session.dispose().await;
+}
+
+/// A continuation a person took back while its turn was deferred never starts one.
+#[tokio::test]
+async fn a_deferred_continuation_does_not_start_after_the_person_ended_the_run() {
+    let session = test_session();
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
+    let payload = crate::work_custody_record::CustodyPayload {
+        message: json!({
+            "role": "custom",
+            "customType": crate::host_restart_continuation::REDUCTION_RESUME_TYPE,
+            "content": "resume the run",
+            "details": {}
+        }),
+        deliver_as: None,
+        item_ids: None,
+    };
+    let ticket = session
+        .with_work_obligations(|registry| registry.admit_external("continuation", payload))
+        .expect("queued continuation custody");
+    let receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+    let message = maho_agent::harness::messages::CustomMessage {
+        role: "custom".into(),
+        custom_type: crate::host_restart_continuation::REDUCTION_RESUME_TYPE.into(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text("resume the run".into()),
+        display: false,
+        details: Some(json!({"ticketId": ticket})),
+        timestamp: 0,
+    };
+    session
+        .send_custom_message_content_with_receipt(
+            message,
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+            Some(receipt.clone()),
+            None,
+        )
+        .expect("deferred");
+    assert!(receipt.outcome().is_none());
+    let before = session.messages();
+    session.end_run_by_person();
+    let batch = lock(&session.settled_delivery)
+        .finish(session.user_abort_generation.load(Ordering::SeqCst));
+    assert_eq!(batch.turn_claims.len(), 1);
+    for action in batch.actions {
+        action();
+    }
+    let disposition = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        batch.turn_claims[0].disposition(),
+    )
+    .await
+    .expect("bounded disposition");
+    assert_eq!(
+        disposition,
+        Some(crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart)
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(matches!(receipt.outcome(), Some(Err(_))));
+    assert_eq!(
+        session.messages(),
+        before,
+        "no turn started for a taken-back continuation"
+    );
+    session.dispose().await;
 }
 
 // ---------------------------------------------------------------------------

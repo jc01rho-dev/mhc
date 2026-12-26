@@ -134,6 +134,7 @@ impl ReductionHandoff {
         };
         let result = context.compact(CompactOptions {
             custom_instructions: Some(self.custom_instructions.clone()),
+            continues_run: true,
             on_complete: Some(on_complete),
             on_error: Some(on_error),
         });

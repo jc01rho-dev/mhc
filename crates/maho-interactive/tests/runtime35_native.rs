@@ -6447,6 +6447,15 @@ struct GatedMode {
 }
 
 fn gated_native_mode() -> GatedMode {
+    gated_native_mode_with(|cwd| {
+        maho_core::session_manager::SessionManager::in_memory(cwd, None, None)
+    })
+}
+
+/// `gated_native_mode` over the session `session_manager` opens.
+fn gated_native_mode_with(
+    session_manager: impl FnOnce(&str) -> maho_core::session_manager::SessionManager,
+) -> GatedMode {
     use maho_ai::providers::faux::{
         FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,
         faux_provider, faux_streams,
@@ -6522,9 +6531,7 @@ fn gated_native_mode() -> GatedMode {
                 stream_fn: Some(stream_fn),
                 ..Default::default()
             }),
-            session_manager: maho_core::session_manager::SessionManager::in_memory(
-                &cwd, None, None,
-            ),
+            session_manager: session_manager(&cwd),
             settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
                 Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
                 false,
@@ -7226,6 +7233,241 @@ async fn alt_enter_while_streaming_queues_a_follow_up() {
     assert_eq!(gated.session.get_follow_up_messages(), ["later"]);
     let _ = gated.gate.send(true);
     pump_until(&mut gated, |gated| !gated.mode.has_pending_turn()).await;
+}
+
+/// senpi#3549: input typed while a turn runs names the session it was typed into, under an id of its own.
+#[tokio::test]
+async fn typed_inputs_carry_an_id_of_the_session_they_were_typed_into() {
+    use maho_tui::tui::Component;
+    let mut gated = gated_native_mode();
+    gated.mode.handle_input("hi");
+    gated.mode.handle_input("\r");
+    pump_until(&mut gated, |gated| {
+        gated.entered.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    gated.mode.handle_input("steer");
+    gated.mode.handle_input("\r");
+    pump_until(&mut gated, |gated| {
+        gated.session.get_queued_inputs().len() == 1
+    })
+    .await;
+    gated.mode.handle_input("later");
+    gated
+        .mode
+        .handle_runtime_input(if cfg!(windows) { "\x11" } else { "\x1b\r" }, 0)
+        .await
+        .expect("follow-up key");
+    pump_until(&mut gated, |gated| {
+        gated.session.get_queued_inputs().len() == 2
+    })
+    .await;
+    let prefix = format!(
+        "{}{}:",
+        maho_core::pending_input_session::TUI_INPUT_ID_PREFIX,
+        gated.session.session_id()
+    );
+    let ids: Vec<String> = gated
+        .session
+        .get_queued_inputs()
+        .into_iter()
+        .map(|input| input.client_message_id.expect("a typed input has an id"))
+        .collect();
+    assert!(ids.iter().all(|id| id.starts_with(&prefix)), "{ids:?}");
+    assert_ne!(ids[0], ids[1]);
+}
+
+/// The transition a closed session's journal holds for a typed input: refused, or queued with an attachment, of which
+/// the journal keeps only a fingerprint, so a reopen fails it.
+fn typed_input_transition(
+    cursor: u64,
+    client_message_id: &str,
+    text: &str,
+    mode: maho_core::pending_input_types::PendingInputMode,
+    refused: bool,
+) -> serde_json::Value {
+    use maho_core::pending_input_types::{
+        DeliveryCertainty, PendingInput, PendingInputFailure, PendingInputHandle, PendingInputPhase,
+    };
+    serde_json::to_value(maho_core::pending_input_store::PendingInputJournalRecord {
+        kind: maho_core::pending_input_store::PENDING_INPUT_TRANSITION.into(),
+        cursor,
+        input: PendingInput {
+            client_message_id: client_message_id.into(),
+            fingerprint: client_message_id.into(),
+            handle: PendingInputHandle {
+                lifetime_id: "closed".into(),
+                queued_id: format!("q_{cursor}"),
+            },
+            revision: 1,
+            has_edits: false,
+            text: text.into(),
+            attachments: if refused {
+                Vec::new()
+            } else {
+                vec!["image".into()]
+            },
+            requested_mode: mode,
+            phase: if refused {
+                PendingInputPhase::Failed
+            } else {
+                PendingInputPhase::Queued
+            },
+            failure: refused.then(|| PendingInputFailure {
+                delivery: DeliveryCertainty::NotDelivered,
+                reason: "refused".into(),
+                code: None,
+                attempt: None,
+            }),
+            removed_by: None,
+            delivered_by: None,
+            attempt: None,
+            attempt_count: 0,
+            superseded: Vec::new(),
+            operations: Default::default(),
+        },
+        result: None,
+        batch: None,
+    })
+    .expect("transition")
+}
+
+/// The session `reopened` over the journal `transitions`.
+fn reopened_session(
+    cwd: &str,
+    transitions: Vec<serde_json::Value>,
+) -> maho_core::session_manager::SessionManager {
+    let mut manager = maho_core::session_manager::SessionManager::in_memory(
+        cwd,
+        Some(maho_core::session_manager::NewSessionOptions {
+            id: Some("reopened".into()),
+            ..Default::default()
+        }),
+        None,
+    );
+    for transition in transitions {
+        manager.append_custom(
+            maho_core::pending_input_store::PENDING_INPUT_TRANSITION,
+            Some(transition),
+        );
+    }
+    manager
+}
+
+/// The recorded inputs of `session` once its journal is open.
+async fn recorded_inputs(
+    session: &maho_core::agent_session::AgentSession,
+) -> Vec<maho_core::pending_input_projection::PendingInputProjection> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.get_pending_inputs(&[]),
+    )
+    .await
+    .expect("the journal opens before the bounded timeout")
+    .expect("the journal opens")
+    .inputs
+}
+
+/// The waiting-message lines of `frame`, statuses included, up to the dequeue hint.
+fn pending_lines(frame: &[String]) -> Vec<String> {
+    maho_tui::utils::strip_terminal_sequences(&frame.join("\n"))
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .skip_while(|line| !line.starts_with("Steering: ") && !line.starts_with("Follow-up: "))
+        .take_while(|line| !line.starts_with('↳'))
+        .collect()
+}
+
+/// senpi#3549: a reopened session lists the typed inputs it cannot send again with the engine's own text and status,
+/// steering first; neighbours with one status share its line, and another session's input is not listed.
+#[tokio::test]
+async fn a_reopened_session_lists_its_failed_inputs_with_their_status() {
+    use maho_core::pending_input_types::PendingInputMode::{FollowUp, Steer};
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| {
+            reopened_session(
+                cwd,
+                vec![
+                    typed_input_transition(1, "tui:reopened:a", "first", FollowUp, false),
+                    typed_input_transition(2, "tui:reopened:b", "second", FollowUp, false),
+                    typed_input_transition(3, "tui:reopened:c", "third", Steer, true),
+                    typed_input_transition(4, "tui:original:d", "fourth", FollowUp, true),
+                ],
+            )
+        },
+        "faux",
+        "faux-1",
+        false,
+    );
+    let recorded = recorded_inputs(&session).await;
+    let status_of = |text: &str| {
+        recorded
+            .iter()
+            .find(|input| input.text == text)
+            .map(|input| input.status_text.clone())
+            .expect("recorded input")
+    };
+    assert_ne!(status_of("third"), status_of("second"));
+    assert_eq!(
+        pending_lines(&mode.render(80)),
+        [
+            "Steering: third".to_owned(),
+            status_of("third"),
+            "Follow-up: first".to_owned(),
+            "Follow-up: second".to_owned(),
+            status_of("second"),
+        ]
+    );
+}
+
+/// senpi#3549: an input the engine records that also waits in the queue is one row, with the recorded text and status.
+#[tokio::test]
+async fn a_recorded_input_that_is_queued_is_listed_once() {
+    use maho_core::pending_input_types::PendingInputMode::FollowUp;
+    use maho_tui::tui::Component;
+    let mut gated = gated_native_mode_with(|cwd| {
+        reopened_session(
+            cwd,
+            vec![typed_input_transition(
+                1,
+                "tui:reopened:a",
+                "recorded",
+                FollowUp,
+                true,
+            )],
+        )
+    });
+    let recorded = recorded_inputs(&gated.session).await;
+    gated.mode.handle_input("hi");
+    gated.mode.handle_input("\r");
+    pump_until(&mut gated, |gated| {
+        gated.entered.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        gated.session.prompt(
+            "queued",
+            maho_core::agent_session::PromptOptions {
+                streaming_behavior: Some(maho_ext_api::StreamingBehavior::FollowUp),
+                client_message_id: Some("tui:reopened:a".into()),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("queueing does not wait for the running turn")
+    .expect("queued");
+    assert_eq!(gated.session.get_queued_inputs().len(), 1);
+    assert_eq!(
+        pending_lines(&gated.mode.render(80)),
+        [
+            "Follow-up: recorded".to_owned(),
+            recorded[0].status_text.clone(),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -439,6 +439,8 @@ struct CompactionQueueTransfer {
     tasks: tokio::task::JoinSet<()>,
     events: tokio::sync::mpsc::UnboundedSender<maho_ext_api::AgentSessionEvent>,
     failure: Option<String>,
+    /// The session the queued inputs were typed into: the host's when one is attached.
+    session_id: String,
 }
 
 /// The refusal `error` is, when it is one: the session's own catalog message when this process can
@@ -541,11 +543,13 @@ impl crate::compaction_queue_transfer::TransferDependencies for CompactionQueueT
     ) -> Result<PromptDisposition, String> {
         let behavior = message.mode;
         let unknown_command_as_text = message.unknown_command_as_text;
+        let client_message_id = maho_core::pending_input_session::tui_input_id(&self.session_id);
         let delivered = if let Some(host) = self.host.clone() {
             host.prompt(
                 message.text.clone(),
                 PromptOptions {
                     streaming_behavior: Some(behavior),
+                    client_message_id: Some(client_message_id),
                     unknown_command_as_text,
                     ..Default::default()
                 },
@@ -568,6 +572,7 @@ impl crate::compaction_queue_transfer::TransferDependencies for CompactionQueueT
                             &text,
                             PromptOptions {
                                 streaming_behavior: Some(behavior),
+                                client_message_id: Some(client_message_id),
                                 unknown_command_as_text,
                                 prompt_admitted: Some(admitted),
                                 ..Default::default()
@@ -1004,6 +1009,13 @@ pub type LocalMcpPresenterFactory = Arc<
         + Send
         + Sync,
 >;
+
+/// One line of the pending region; `status` is the engine's, for input it records (senpi#3549).
+struct PendingMessageRow {
+    text: String,
+    mode: maho_ext_api::StreamingBehavior,
+    status: Option<String>,
+}
 
 pub struct InteractiveMode {
     session: Arc<AgentSession>,
@@ -3629,7 +3641,7 @@ impl InteractiveMode {
                 account_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             })),
         );
-        Self {
+        let mode = Self {
             side_column_widget_bounds: None,
             side_column: None,
             detach_mcp_grant_presentation: None,
@@ -3884,7 +3896,37 @@ impl InteractiveMode {
             footer_subscription_cache: RefCell::new(None),
             keybindings_cache: RefCell::new(None),
             assistant_segment_seen: BTreeMap::new(),
-        }
+        };
+        mode.show_restored_pending_inputs();
+        mode
+    }
+
+    /// senpi `showRestoredPendingInputs`: the input record opens on its own time, and what it queues
+    /// again or fails then may precede the subscription.
+    fn show_restored_pending_inputs(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = self.session.clone();
+        let sender = self.events_sender.clone();
+        handle.spawn(async move {
+            match session.get_pending_inputs(&[]).await {
+                Ok(snapshot) => {
+                    if !snapshot.inputs.is_empty() {
+                        let _ = sender.send(maho_ext_api::AgentSessionEvent::QueueUpdate {
+                            steering: Vec::new(),
+                            follow_up: Vec::new(),
+                            ordered: Vec::new(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send(maho_ext_api::AgentSessionEvent::ContinuationError {
+                        error_message: error,
+                    });
+                }
+            }
+        });
     }
 
     /// Mount the shared-host runtime as this mode's session host. With a host set, the replacement
@@ -4059,6 +4101,11 @@ impl InteractiveMode {
         self.with_remote_state(|state| state.session_id.clone())
             .flatten()
             .unwrap_or_else(|| self.session.session_id())
+    }
+
+    /// senpi `tuiInputId(session.sessionId)`: names the input for the engine and the session it was typed into.
+    fn new_tui_input_id(&self) -> String {
+        maho_core::pending_input_session::tui_input_id(&self.host_session_id())
     }
 
     fn host_model(&self) -> maho_ai::model::Model {
@@ -6658,6 +6705,12 @@ impl InteractiveMode {
             images,
             media,
             streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
+            // senpi#3549: typed input carries a client message id, so the engine records it while it waits.
+            client_message_id: (!internal
+                && !is_builtin_command_submission(typed.trim())
+                && !self.is_extension_command(typed)
+                && !typed.trim_start().starts_with('!'))
+            .then(|| self.new_tui_input_id()),
             // senpi `confirmsRefusedUnknownCommand`: the second submit of a refused text sends it
             // as a message instead of being refused again.
             unknown_command_as_text: self.confirms_refused_unknown_command(typed),
@@ -7180,6 +7233,7 @@ impl InteractiveMode {
                 PromptOptions {
                     images: (!images.is_empty()).then_some(images),
                     streaming_behavior: Some(maho_ext_api::StreamingBehavior::FollowUp),
+                    client_message_id: Some(self.new_tui_input_id()),
                     unknown_command_as_text: self.confirms_refused_unknown_command(&text),
                     ..Default::default()
                 }
@@ -7716,6 +7770,7 @@ impl InteractiveMode {
             tasks: tokio::task::JoinSet::new(),
             events: self.events_sender.clone(),
             failure: None,
+            session_id: self.host_session_id(),
         };
         self.pending_compaction_flush = Some(Box::pin(async move {
             let mut dependencies = dependencies;
@@ -17564,51 +17619,123 @@ impl InteractiveMode {
         lines
     }
 
-    /// senpi `getAllQueuedMessages`: the native steering/follow-up queues (the mirrored remote
-    /// queues while a host is mounted), then the in-flight and held compaction messages.
-    fn get_all_queued_messages(&self) -> (Vec<String>, Vec<String>) {
-        let (mut steering, mut follow_up) = match self
-            .with_remote_state(|state| (state.steering.clone(), state.follow_up.clone()))
+    /// The waiting messages in delivery order, steering first. Input the engine records shows the
+    /// engine's own text and status (senpi#3549); input without an id and the TUI's own compaction
+    /// buffer have only their text. A recorded input still marked queued after it left the queue is
+    /// being cleared, so it is not listed.
+    fn get_pending_message_rows(&self) -> Vec<PendingMessageRow> {
+        let mut rows: Vec<PendingMessageRow> = Vec::new();
+        if let Some((steering, follow_up)) =
+            self.with_remote_state(|state| (state.steering.clone(), state.follow_up.clone()))
         {
-            Some(queues) => queues,
-            None => (
-                self.session.get_steering_messages(),
-                self.session.get_follow_up_messages(),
-            ),
-        };
-        let compaction = self.compaction_queue.borrow();
-        for message in compaction.in_flight.iter().chain(compaction.queued.iter()) {
-            match message.mode {
-                maho_ext_api::StreamingBehavior::Steer => steering.push(message.text.clone()),
-                maho_ext_api::StreamingBehavior::FollowUp => follow_up.push(message.text.clone()),
-            }
+            rows.extend(steering.into_iter().map(|text| PendingMessageRow {
+                text,
+                mode: maho_ext_api::StreamingBehavior::Steer,
+                status: None,
+            }));
+            rows.extend(follow_up.into_iter().map(|text| PendingMessageRow {
+                text,
+                mode: maho_ext_api::StreamingBehavior::FollowUp,
+                status: None,
+            }));
+        } else {
+            let recorded = self.session.read_pending_inputs();
+            let by_id: std::collections::HashMap<
+                &str,
+                &maho_core::pending_input_projection::PendingInputProjection,
+            > = recorded
+                .iter()
+                .map(|input| (input.client_message_id.as_str(), input))
+                .collect();
+            let queued = self.session.get_queued_inputs();
+            let queued_ids: std::collections::HashSet<&str> = queued
+                .iter()
+                .filter_map(|input| input.client_message_id.as_deref())
+                .collect();
+            let mode_of = |mode: maho_core::pending_input_types::PendingInputMode| match mode {
+                maho_core::pending_input_types::PendingInputMode::Steer => {
+                    maho_ext_api::StreamingBehavior::Steer
+                }
+                maho_core::pending_input_types::PendingInputMode::FollowUp => {
+                    maho_ext_api::StreamingBehavior::FollowUp
+                }
+            };
+            rows.extend(
+                recorded
+                    .iter()
+                    .filter(|input| {
+                        matches!(
+                            input.state,
+                            maho_core::pending_input_projection::PendingInputState::Sending
+                                | maho_core::pending_input_projection::PendingInputState::Failed
+                        ) && !queued_ids.contains(input.client_message_id.as_str())
+                    })
+                    .map(|input| PendingMessageRow {
+                        text: input.text.clone(),
+                        mode: mode_of(input.requested_mode),
+                        status: Some(input.status_text.clone()),
+                    }),
+            );
+            rows.extend(queued.into_iter().map(|input| {
+                let recorded = input
+                    .client_message_id
+                    .as_deref()
+                    .and_then(|id| by_id.get(id).copied());
+                PendingMessageRow {
+                    text: recorded
+                        .map_or_else(|| input.text.clone(), |recorded| recorded.text.clone()),
+                    mode: input.mode,
+                    status: recorded.map(|recorded| recorded.status_text.clone()),
+                }
+            }));
         }
-        (steering, follow_up)
+        let compaction = self.compaction_queue.borrow();
+        rows.extend(
+            compaction
+                .in_flight
+                .iter()
+                .chain(compaction.queued.iter())
+                .map(|message| PendingMessageRow {
+                    text: message.text.clone(),
+                    mode: message.mode,
+                    status: None,
+                }),
+        );
+        rows.sort_by_key(|row| match row.mode {
+            maho_ext_api::StreamingBehavior::Steer => 0,
+            maho_ext_api::StreamingBehavior::FollowUp => 1,
+        });
+        rows
     }
 
     /// senpi `updatePendingMessagesDisplay`: the `pendingMessagesContainer` rows, derived each frame
     /// from the queues so every enqueue, dequeue, submit and abort is reflected.
     fn render_pending_messages(&self, width: usize) -> Vec<String> {
         use maho_tui::components::truncated_text::TruncatedText;
-        let (steering, follow_up) = self.get_all_queued_messages();
-        let has_session_queued = !steering.is_empty() || !follow_up.is_empty();
-        if !has_session_queued && self.pending_user_inputs.is_empty() {
+        let rows = self.get_pending_message_rows();
+        if rows.is_empty() && self.pending_user_inputs.is_empty() {
             return Vec::new();
         }
         let mut lines = maho_tui::components::spacer::Spacer::new(1).render(width);
         let dim = |text: String| self.theme.fg(crate::theme::ThemeColor::Dim, &text);
-        if has_session_queued {
-            for message in steering {
+        if !rows.is_empty() {
+            for (index, row) in rows.iter().enumerate() {
+                let label = match row.mode {
+                    maho_ext_api::StreamingBehavior::Steer => "Steering",
+                    maho_ext_api::StreamingBehavior::FollowUp => "Follow-up",
+                };
                 lines.extend(
-                    TruncatedText::with_padding(dim(format!("Steering: {message}")), 1, 0)
+                    TruncatedText::with_padding(dim(format!("{label}: {}", row.text)), 1, 0)
                         .render(width),
                 );
-            }
-            for message in follow_up {
-                lines.extend(
-                    TruncatedText::with_padding(dim(format!("Follow-up: {message}")), 1, 0)
-                        .render(width),
-                );
+                // Neighbours with one status share its line, which is its own so a long message never cuts it off.
+                if let Some(status) = row.status.as_deref()
+                    && rows.get(index + 1).and_then(|next| next.status.as_deref()) != Some(status)
+                {
+                    lines.extend(
+                        TruncatedText::with_padding(dim(status.to_owned()), 3, 0).render(width),
+                    );
+                }
             }
             let dequeue_hint =
                 crate::components::keybinding_hints::key_display_text("app.message.dequeue");

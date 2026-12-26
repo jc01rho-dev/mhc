@@ -104,6 +104,7 @@ pub trait JournalSession: Send + Sync {
                 && entry.get("customType").and_then(Value::as_str) == Some(custom_type)
         })
     }
+    fn session_id(&self) -> String;
     fn session_file(&self) -> Option<String>;
     fn is_persisted(&self) -> bool;
     fn is_transcript_flushed(&self) -> bool;
@@ -492,6 +493,10 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        fn session_id(&self) -> String {
+            "s".to_owned()
+        }
+
         fn session_file(&self) -> Option<String> {
             self.file.clone()
         }
@@ -677,6 +682,9 @@ mod tests {
             }
             fn entries(&self) -> Vec<Value> {
                 Vec::new()
+            }
+            fn session_id(&self) -> String {
+                "s".into()
             }
             fn session_file(&self) -> Option<String> {
                 Some("/tmp/never-written.jsonl".into())

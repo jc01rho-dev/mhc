@@ -72,25 +72,34 @@ pub(crate) const SESSION_ENTRY_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// totalling at most `page_bytes` bytes (a longer line is a page of its own), handed to `visit` in file order, header
 /// included, so a read of a long session never holds every parsed entry at once. `visit` returns `Break` to stop
 /// reading. Accepts what `load_entries_from_file` accepts: a file whose first parsed line is not a session header
-/// yields no page, and a line that does not parse (a torn final line) is skipped. Returns whether the file is a session.
+/// yields no page, and a line that does not parse (a torn final line) is skipped. Returns whether the file is a session;
+/// a missing file is none. A read that fails is an error once the entries read before it were visited, so a caller can
+/// tell a file it could not read from one that lacks what it looks for.
 pub(crate) fn visit_session_entry_pages(
     file_path: &str,
     page_bytes: usize,
     visit: &mut dyn FnMut(Vec<Value>) -> ControlFlow<()>,
-) -> bool {
+) -> std::io::Result<bool> {
     let resolved = normalize_path(file_path, &PathInputOptions::default());
-    let Ok(file) = File::open(&resolved) else {
-        return false;
+    let file = match File::open(&resolved) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
     let mut page: Vec<Value> = Vec::new();
     let mut page_len = 0usize;
     let mut is_session = false;
+    let mut failure = None;
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         buffer.clear();
         match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
             Ok(_) => {
                 let line = String::from_utf8_lossy(&buffer);
                 let Some(entry) = crate::session_manager::parse_session_entry_line(
@@ -100,14 +109,14 @@ pub(crate) fn visit_session_entry_pages(
                 };
                 if !is_session {
                     if !is_header(&entry) {
-                        return false;
+                        return Ok(false);
                     }
                     is_session = true;
                 }
                 if !page.is_empty() && page_len + buffer.len() > page_bytes {
                     page_len = 0;
                     if visit(std::mem::take(&mut page)).is_break() {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 page_len += buffer.len();
@@ -118,7 +127,10 @@ pub(crate) fn visit_session_entry_pages(
     if !page.is_empty() {
         let _ = visit(page);
     }
-    is_session
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(is_session),
+    }
 }
 
 fn read_raw_entries_from_file(file_path: &str) -> Vec<Value> {
@@ -484,7 +496,8 @@ mod tests {
             let is_session = visit_session_entry_pages(&path, page_bytes, &mut |page| {
                 pages.push(page);
                 ControlFlow::Continue(())
-            });
+            })
+            .expect("readable session");
             assert!(is_session);
             let mut line = 0;
             for page in &pages {
@@ -504,7 +517,8 @@ mod tests {
         visit_session_entry_pages(&path, longest, &mut |_| {
             single += 1;
             ControlFlow::Continue(())
-        });
+        })
+        .expect("readable session");
         assert!(single > 1, "a long session spans several pages");
     }
 
@@ -520,7 +534,8 @@ mod tests {
             } else {
                 ControlFlow::Continue(())
             }
-        });
+        })
+        .expect("readable session");
         assert_eq!(ids(&seen), vec!["s", "e0", "e1"]);
     }
 
@@ -533,14 +548,13 @@ mod tests {
             "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"message\",\"id\":\"a\"}\n{\"type\":\"mess",
         );
         let mut seen: Vec<Value> = Vec::new();
-        assert!(visit_session_entry_pages(
-            &torn.to_string_lossy(),
-            1,
-            &mut |page| {
+        assert!(
+            visit_session_entry_pages(&torn.to_string_lossy(), 1, &mut |page| {
                 seen.extend(page);
                 ControlFlow::Continue(())
-            }
-        ));
+            })
+            .expect("readable session")
+        );
         assert_eq!(ids(&seen), vec!["s", "a"]);
 
         let headerless = write(
@@ -553,16 +567,23 @@ mod tests {
             pages += 1;
             ControlFlow::Continue(())
         };
-        assert!(!visit_session_entry_pages(
-            &headerless.to_string_lossy(),
-            usize::MAX,
-            &mut count
-        ));
-        assert!(!visit_session_entry_pages(
-            &dir.path().join("missing.jsonl").to_string_lossy(),
-            usize::MAX,
-            &mut count
-        ));
+        assert!(
+            !visit_session_entry_pages(&headerless.to_string_lossy(), usize::MAX, &mut count)
+                .expect("readable file")
+        );
+        assert!(
+            !visit_session_entry_pages(
+                &dir.path().join("missing.jsonl").to_string_lossy(),
+                usize::MAX,
+                &mut count
+            )
+            .expect("a missing file is no session")
+        );
+        // A path that exists but cannot be read is a failure, not a session without entries.
+        assert!(
+            visit_session_entry_pages(&dir.path().to_string_lossy(), usize::MAX, &mut count)
+                .is_err()
+        );
         assert_eq!(pages, 0);
     }
 
