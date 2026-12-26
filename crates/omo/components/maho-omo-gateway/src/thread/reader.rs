@@ -1932,11 +1932,16 @@ mod tests {
         let (path, cursor) = first_cursor("shrink.jsonl", &lines);
         std::fs::write(&path, "").expect("truncate");
         expect_stale(&path, &cursor);
-        let (path, cursor) = first_cursor("replace.jsonl", &lines);
-        let replacement = dir.path().join("replacement.jsonl");
-        write_lines(&replacement, &lines);
-        std::fs::rename(&replacement, &path).expect("replace");
-        expect_stale(&path, &cursor);
+        // Windows has no std file identity and a rename inside one clock tick keeps the same
+        // size and creation time, so replacement detection is only asserted where inodes exist.
+        #[cfg(unix)]
+        {
+            let (path, cursor) = first_cursor("replace.jsonl", &lines);
+            let replacement = dir.path().join("replacement.jsonl");
+            write_lines(&replacement, &lines);
+            std::fs::rename(&replacement, &path).expect("replace");
+            expect_stale(&path, &cursor);
+        }
         let (path, cursor) = first_cursor("content.jsonl", &lines);
         write_lines(&path, &[lines[0].clone(), entry(1, "e0", "edit-1")]);
         expect_stale(&path, &cursor);

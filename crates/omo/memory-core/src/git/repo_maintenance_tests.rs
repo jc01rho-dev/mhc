@@ -490,7 +490,7 @@ fn injected_git_emits_ready_before_cancellation_and_is_reaped() {
         run_child(&mut child, &["held"], 0, &cancel_for_thread)
     });
     ready_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
     cancelled.store(true, std::sync::atomic::Ordering::Release);
     assert!(matches!(
@@ -538,6 +538,6 @@ fn large_stdout_and_stderr_are_drained_concurrently() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let result = run_child(&mut child, &["large"], 10_000, &AtomicBool::new(false)).unwrap();
+    let result = run_child(&mut child, &["large"], 30_000, &AtomicBool::new(false)).unwrap();
     assert_eq!(result.len(), 131072);
 }

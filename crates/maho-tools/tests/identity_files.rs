@@ -216,13 +216,19 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
         let text = path.display().to_string();
         text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
     };
+    let reported = |error: Box<dyn std::error::Error>| {
+        let text = error.to_string();
+        text.strip_prefix(r"IDENTITY_FILE_REFUSED \\?\")
+            .map_or(text.clone(), |rest| {
+                format!("IDENTITY_FILE_REFUSED {}", rest)
+            })
+    };
     assert_eq!(
-        file.expect_err("an identity alias is refused").to_string(),
+        reported(file.expect_err("an identity alias is refused")),
         format!("IDENTITY_FILE_REFUSED {}", plain(&identity))
     );
     assert_eq!(
-        dir.expect_err("an identity directory is refused")
-            .to_string(),
+        reported(dir.expect_err("an identity directory is refused")),
         format!("IDENTITY_FILE_REFUSED {}", plain(&service))
     );
 }

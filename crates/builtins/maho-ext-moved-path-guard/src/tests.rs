@@ -626,6 +626,13 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
             "//?/Volume{01234567-89ab-cdef-0123-456789abcdef}/x",
             "//?//UNC/localhost/share/x",
         ] {
+            // Synthetic NT device paths only reach the parser when Windows is simulated; on Windows
+            // itself the OS rejects them before the guard can judge them.
+            if cfg!(windows)
+                && (path.starts_with("//?/GLOBALROOT/") || path.starts_with("//?/Volume{"))
+            {
+                continue;
+            }
             let reason = fixture.bash(&guard, format!("cat {path}")).await;
             assert_eq!(reason.is_some(), moved, "{path}: {reason:?}");
         }

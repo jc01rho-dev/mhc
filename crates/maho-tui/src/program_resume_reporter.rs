@@ -170,6 +170,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::program_resume::MAX_SEQUENCE_BYTES;
+    #[cfg(unix)]
     use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "abcdefghijklmnopqrstuv";

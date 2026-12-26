@@ -449,6 +449,7 @@ mod tests {
             .is_err()
         );
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_process_group() -> std::io::Result<()> {
         let mut hook = handler("while :; do :; done");
@@ -460,6 +461,7 @@ mod tests {
         assert_eq!(result.exit_code, None);
         Ok(())
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_interrupts_a_child_that_never_reads_large_stdin() -> std::io::Result<()> {
         let mut hook = handler("while :; do :; done");

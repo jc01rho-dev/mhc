@@ -279,7 +279,6 @@ impl SpareHop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A stepped engine: answers `get_protocol_info` on one turn per connection, then stays silent. Every answer

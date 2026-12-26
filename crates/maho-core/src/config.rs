@@ -697,20 +697,24 @@ mod tests {
         // The paths are absolute on the platform under test: `/app/omo` is relative on Windows.
         let (home, omo_home, explicit) = (
             std::env::temp_dir()
-                .join("omo-home-test/home-u")
+                .join("omo-home-test")
+                .join("home-u")
                 .to_string_lossy()
                 .into_owned(),
             std::env::temp_dir()
-                .join("omo-home-test/app-omo")
+                .join("omo-home-test")
+                .join("app-omo")
                 .to_string_lossy()
                 .into_owned(),
             std::env::temp_dir()
-                .join("omo-home-test/explicit")
+                .join("omo-home-test")
+                .join("explicit")
                 .to_string_lossy()
                 .into_owned(),
         );
         let work = std::env::temp_dir()
-            .join("omo-home-test/work")
+            .join("omo-home-test")
+            .join("work")
             .to_string_lossy()
             .into_owned();
         let env = HashMap::from([

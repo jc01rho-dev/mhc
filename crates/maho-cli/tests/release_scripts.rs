@@ -51,8 +51,9 @@ fn release_configuration_does_not_expose_private_addresses_or_user_directories()
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
 fn windows_builds_link_the_c_runtime_statically() {
+    let crt_static = cfg!(target_feature = "crt-static");
     assert!(
-        cfg!(target_feature = "crt-static"),
+        crt_static,
         ".cargo/config.toml must set +crt-static for Windows MSVC targets"
     );
 }

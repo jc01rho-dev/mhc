@@ -12,11 +12,14 @@ use maho_tools::definition::ToolCall;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 const BOUND: Duration = Duration::from_secs(30);
 
 /// A secret-looking name the bash launch leaves out of its environment map.
+#[cfg(unix)]
 const PROBE: &str = "MAHO_FAKE_INHERITED_TOKEN";
 
 struct Admitting;
