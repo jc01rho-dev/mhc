@@ -77,7 +77,7 @@ jobs:
           - target: macos-x86_64
             runner: macos-15-intel
             protoc: osx-x86_64
-            timeout: 120
+            timeout: 300
           - target: windows-x86_64
             runner: windows-2025
             protoc: win64
