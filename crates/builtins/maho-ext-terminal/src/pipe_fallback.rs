@@ -60,6 +60,15 @@ fn stop_child_tree(pid: u32, _signal: &str) -> PtyResult<Option<String>> {
     Ok(maho_pty::terminate_process_tree(pid))
 }
 
+/// No signal reaches another process here, so a stop fails the way the upstream `taskkill.exe`
+/// fallback did when it could not be spawned.
+#[cfg(not(any(unix, windows)))]
+fn stop_child_tree(_pid: u32, _signal: &str) -> PtyResult<Option<String>> {
+    Err(PtyError::from(std::io::Error::other(
+        "process signals are unsupported on this platform",
+    )))
+}
+
 /// The first doubt stays: a later signal is no proof that what an earlier one missed has ended.
 fn note_stop_doubt(slot: &Mutex<Option<String>>, reason: String) {
     slot.lock()
