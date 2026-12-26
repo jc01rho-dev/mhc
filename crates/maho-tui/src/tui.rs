@@ -6102,7 +6102,9 @@ impl TuiBase {
         if clear {
             if clear_scrollback {
                 // A full clear rewrites the scrollback, so no held rows are left stale (#2836).
-                self.state.borrow_mut().scrollback_stale = ScrollbackStale::None;
+                let mut state = self.state.borrow_mut();
+                state.scrollback_stale = ScrollbackStale::None;
+                state.scrollback_replay_count += 1;
             }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
             {

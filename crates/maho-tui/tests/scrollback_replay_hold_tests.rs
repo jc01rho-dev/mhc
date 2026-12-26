@@ -398,18 +398,22 @@ fn live_rows_do_not_replay_on_keys_until_hold_is_released() {
         .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
     fixture.base.handle_terminal_input("a", false);
     fixture.base.do_render(&mut terminal);
-    let rows = buffer_rows(&terminal);
     assert_eq!(fixture.base.scrollback_replays(), 1);
-    assert_eq!(
-        rows.iter().filter(|row| *row == "patch: 30 lines").count(),
-        1
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.starts_with("settled "))
-            .count(),
-        20
-    );
+    // Windows suppresses ESC[3J by design, so the scrollback keeps the earlier copy there.
+    #[cfg(not(windows))]
+    {
+        let rows = buffer_rows(&terminal);
+        assert_eq!(
+            rows.iter().filter(|row| *row == "patch: 30 lines").count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with("settled "))
+                .count(),
+            20
+        );
+    }
     fixture.base.handle_terminal_input("b", false);
     fixture.base.do_render(&mut terminal);
     assert_eq!(fixture.base.scrollback_replays(), 1);
@@ -558,6 +562,9 @@ fn explicit_catch_up_replays_live_rows_once_without_releasing_hold() {
     assert_eq!(fixture.base.scrollback_replays(), 1);
 }
 
+// Windows resizes preserve the scrollback by repainting the viewport (senpi#9402), so the
+// resize-replay path this test covers is the non-Windows one.
+#[cfg(not(windows))]
 #[test]
 fn resize_replays_stale_rows_then_keeps_new_live_changes_held() {
     let mut terminal = CountingTerminal::new(60, 12);
@@ -580,6 +587,7 @@ fn resize_replays_stale_rows_then_keeps_new_live_changes_held() {
     assert_eq!(fixture.base.scrollback_replays(), 2);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn resize_with_a_pending_catch_up_replays_only_once() {
     let mut terminal = CountingTerminal::new(60, 12);

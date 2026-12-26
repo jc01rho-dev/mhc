@@ -212,7 +212,9 @@ fn assert_case(name: &str) {
 }
 
 /// A shrink must leave no stale cells: the frame rendered after a 100 -> 60 column resize has to
-/// be identical to a frame rendered from scratch at 60 columns.
+/// be identical to a frame rendered from scratch at 60 columns. Windows takes the viewport
+/// repaint path on resize (senpi#9402), which assumes the pane re-wrapped the screen itself.
+#[cfg(not(windows))]
 #[test]
 fn main_screen_resize_shrink_leaves_no_stale_cells() {
     let long_line = "abcdefghij klmnopqrst uvwxyz0123 ABCDEFGHIJ KLMNOPQRST UVWXYZ4567 89";

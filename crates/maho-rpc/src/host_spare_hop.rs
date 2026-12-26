@@ -279,12 +279,14 @@ impl SpareHop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A stepped engine: answers `get_protocol_info` on one turn per connection, then stays silent. Every answer
     /// names the connection it came on (`"connection": 1` for the first one accepted), so a test can tell which
     /// engine connection a client's hop is. `accepted` counts the connections it took; `answered` counts the
     /// probes it answered.
+    #[cfg(unix)]
     fn stepped_engine(
         listener: tokio::net::UnixListener,
     ) -> (

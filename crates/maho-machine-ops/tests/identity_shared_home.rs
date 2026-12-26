@@ -155,6 +155,7 @@ async fn check(home: &Path) {
 
     // And: named directly they are still refused, as is the whole service directory
     let files = LocalFileOps::default();
+    #[allow(clippy::unused_enumerate_index)]
     for (_index, identity) in identities.iter().enumerate() {
         #[cfg(unix)]
         let named = vec![

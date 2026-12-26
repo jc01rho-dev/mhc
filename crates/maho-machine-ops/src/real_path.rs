@@ -150,6 +150,7 @@ mod tests {
         let real = spawn_path_in(&root, Path::new("work/./sub/../x"), true)
             .await
             .unwrap();
-        assert_eq!(real, root.join("work/x"));
+        let expected_root = canonicalize_path(&root).await.unwrap();
+        assert_eq!(real, expected_root.join("work").join("x"));
     }
 }

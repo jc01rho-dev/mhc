@@ -315,13 +315,12 @@ mod row153_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fail_closed_tests {
     use super::*;
 
     /// senpi#7796 (ledger row 153) review: an entry whose identity cannot be resolved is left out even when
     /// no rule would match its spelling, so a link into a denied directory is refused rather than walked.
-    #[cfg(unix)]
     #[test]
     fn an_unresolvable_entry_is_excluded_before_any_rule_is_consulted() {
         let service = PermissionService::new(

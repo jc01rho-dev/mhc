@@ -86,7 +86,7 @@ async fn keeps_pointer_bytes_stable_across_install_roots_and_selects_the_bundled
     .await;
     let messages = harness.actions.messages.lock().expect("messages lock");
     let content = message_text(&messages[0]);
-    let bundled_path = root
+    let bundled_path = std::path::Path::new(&format!("{}/", root.display()))
         .join("ulw-plan")
         .join("SKILL.md")
         .to_string_lossy()
@@ -171,7 +171,7 @@ async fn given_a_disabled_skill_when_dispatched_then_the_pointer_names_the_bundl
     .await;
     let messages = harness.actions.messages.lock().expect("messages lock");
     let content = message_text(&messages[0]);
-    let bundled = skills
+    let bundled = std::path::Path::new(&format!("{}/", skills.display()))
         .join("ulw-plan")
         .join("SKILL.md")
         .to_string_lossy()

@@ -467,6 +467,7 @@ pub fn write_seed_transcript(
         serialized.push_str(&entry.to_value().to_string());
         serialized.push('\n');
     }
+    #[allow(clippy::redundant_closure_call)]
     let write = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {

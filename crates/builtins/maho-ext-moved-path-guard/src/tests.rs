@@ -22,6 +22,13 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().expect("root");
         let home = fs::canonicalize(root.path()).expect("real home");
+        // A verbatim `\\?\` home keeps the runner's short name (`RUNNER~1`), which Windows refuses to
+        // open under that prefix; the guard receives the home as spelled, without it.
+        #[cfg(windows)]
+        let home = match home.to_string_lossy().strip_prefix(r"\\?\") {
+            Some(spelled) => PathBuf::from(spelled),
+            None => home,
+        };
         Self { _root: root, home }
     }
 

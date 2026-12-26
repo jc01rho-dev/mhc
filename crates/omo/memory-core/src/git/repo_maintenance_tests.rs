@@ -226,6 +226,14 @@ fn given_an_abandoned_commit_with_an_old_reflog_entry_when_maintenance_runs_then
             .join("objects")
             .join(&oid[..2])
             .join(&oid[2..]);
+        #[cfg(windows)]
+        {
+            // Git marks objects read-only on Windows, and setting the time on one is denied.
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
         filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old_time)).unwrap();
     }
     let mut fresh = Command::new("git")

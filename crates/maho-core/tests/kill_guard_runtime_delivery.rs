@@ -2,11 +2,14 @@
 //! Covers holder reference stack, Windows no-op, user vs project settings, `!cmd` user bash vs agent
 //! bash tool environment, and `maho-tools` overlay registration.
 
+#[cfg(unix)]
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
-    kill_guard_protected_pids, kill_guard_session_environment_for, read_kill_guard_setting,
+    ActivateKillGuardRuntimeOptions, KillGuardHolder, activate_kill_guard_runtime,
+    active_kill_guard_environment, active_kill_guard_environment_for, kill_guard_protected_pids,
     release_kill_guard_runtime,
+};
+use maho_core::kill_guard::{
+    KillGuardSetting, kill_guard_session_environment_for, read_kill_guard_setting,
 };
 #[cfg(unix)]
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
@@ -23,11 +26,13 @@ use maho_tools::definition::{AbortSignal, ToolCall, ToolFuture};
 #[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::Mutex;
 
 /// The runtime registry is process-wide: tests that hold runtimes take turns.
@@ -37,8 +42,10 @@ fn registry_turn() -> tokio::sync::MutexGuard<'static, ()> {
     REGISTRY_TURN.blocking_lock()
 }
 
+#[cfg(unix)]
 struct HolderGuard(KillGuardHolder);
 
+#[cfg(unix)]
 impl HolderGuard {
     fn new(agent_dir: &Path) -> Self {
         let holder = KillGuardHolder::new();
@@ -53,12 +60,14 @@ impl HolderGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HolderGuard {
     fn drop(&mut self) {
         release_kill_guard_runtime(self.0);
     }
 }
 
+#[cfg(unix)]
 fn shim_root(agent_dir: &Path) -> String {
     agent_dir.join("kill-guard").to_string_lossy().into_owned()
 }

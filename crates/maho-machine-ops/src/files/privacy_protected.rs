@@ -146,11 +146,8 @@ pub fn walk_guard(search_path: &Path, dirs: &ProtectedDirs) -> WalkGuard {
 mod tests {
     use super::*;
 
-    fn paths(dirs: &ProtectedDirs) -> Vec<String> {
-        dirs.paths
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect()
+    fn paths(dirs: &ProtectedDirs) -> Vec<PathBuf> {
+        dirs.paths.clone()
     }
 
     #[test]
@@ -163,16 +160,16 @@ mod tests {
         assert_eq!(
             paths(&privacy_protected_dirs("darwin", home)),
             [
-                "/Users/someone/Desktop",
-                "/Users/someone/Documents",
-                "/Users/someone/Downloads",
-                "/Users/someone/Library",
-                "/Users/someone/Movies",
-                "/Users/someone/Music",
-                "/Users/someone/Pictures",
-                "/Network",
-                "/System/Volumes",
-                "/Volumes",
+                home.join("Desktop"),
+                home.join("Documents"),
+                home.join("Downloads"),
+                home.join("Library"),
+                home.join("Movies"),
+                home.join("Music"),
+                home.join("Pictures"),
+                PathBuf::from("/Network"),
+                PathBuf::from("/System/Volumes"),
+                PathBuf::from("/Volumes"),
             ]
         );
         // Rust's own spelling of the platform protects the same folders, so the process-wide lookup is never empty

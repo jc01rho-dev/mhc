@@ -7,7 +7,7 @@
 //! and also strip `OSC7577_TOKEN` from any child-command environment you construct explicitly.
 
 use std::path::Path;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::PathBuf;
 
 use crate::program_resume::{ProgramResumeReport, encode_program_resume};
@@ -168,11 +168,13 @@ impl ProgramResumeReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::program_resume::MAX_SEQUENCE_BYTES;
     use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "abcdefghijklmnopqrstuv";
 
+    #[cfg(unix)]
     fn reporter() -> (ProgramResumeReporter, Arc<Mutex<Vec<String>>>) {
         let written = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&written);
@@ -189,6 +191,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn target(session: &str) -> ProgramResumeTarget {
         ProgramResumeTarget {
             argv: vec![
