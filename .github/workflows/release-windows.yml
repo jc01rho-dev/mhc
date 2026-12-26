@@ -57,10 +57,11 @@ env:
   VER_A: ${{ github.event.inputs.candidate_version_a || '' }}
   VER_B: ${{ github.event.inputs.candidate_version_b || '' }}
   DO_PACKAGE: ${{ github.event.inputs.package == 'true' || github.event.inputs.candidate_pair == 'true' || github.event.inputs.candidate_version != '' || (github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name)) != '' }}
-  DO_PUBLISH: ${{ (github.event.inputs.publish != 'false') && (github.event.inputs.tag != '' || github.ref_type == 'tag') && github.event.inputs.candidate_pair != 'true' && github.event.inputs.candidate_version == '' }}
 
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +95,7 @@ jobs:
 
       - name: protoc
         run: |
-          curl -sSLo "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc }}.zip"
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc }}.zip"
           if command -v unzip >/dev/null 2>&1; then
             unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
           else
@@ -236,8 +237,9 @@ jobs:
         run: |
           set -e
           if [ -z "$MINISIGN_SECRET_KEY" ] || [ -z "$MINISIGN_PASSWORD" ]; then
-            echo "no MINISIGN_SECRET_KEY/MINISIGN_PASSWORD secrets: publishing SHA256 checksums only" >&2
-            exit 0
+            if [ -z "$TAG" ]; then echo "no signing secrets: unsigned QA package" >&2; exit 0; fi
+            echo "a release package needs the MINISIGN_SECRET_KEY and MINISIGN_PASSWORD secrets: install.ps1 refuses an unsigned one" >&2
+            exit 1
           fi
           test -s mhc-release.pub || { echo "mhc-release.pub is missing from the repository root" >&2; exit 1; }
           case "$RUNNER_OS" in
@@ -300,7 +302,7 @@ jobs:
           count=0
           for archive in dist/*.tar.gz dist/*.zip; do
             [ -f "$archive" ] || continue
-            if [ -f "$archive.minisig" ]; then minisign -V -p mhc-release.pub -m "$archive" > /dev/null; fi
+            minisign -V -p mhc-release.pub -m "$archive" > /dev/null
             work=$(mktemp -d)
             case "$archive" in
               *.zip) unzip -q "$archive" -d "$work" ;;
