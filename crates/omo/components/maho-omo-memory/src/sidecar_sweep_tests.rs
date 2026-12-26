@@ -370,12 +370,7 @@ fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
     // change nothing. The failure is injected so the test does not depend on platform rename rules.
     let warn = fixture.warn_fn();
     let fixed_uuid = || "fixed".to_string();
-    let occupied = |_from: &Path, _to: &Path| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "occupied path",
-        ))
-    };
+    let occupied = |_from: &Path, _to: &Path| Err(std::io::Error::other("occupied path"));
 
     let mut options = SweepOptions::new(
         &fixture.recall,
