@@ -642,11 +642,14 @@ async fn network_paths_back_to_this_computer_are_refused_only_after_a_move() {
             let reason = fixture.bash(&guard, command.to_owned()).await;
             assert_eq!(reason.is_some(), moved, "{command}: {reason:?}");
         }
-        for command in [
-            "cat //server/share/x",
-            r"grep '\\s*\\w' notes",
-            r#"cmd /c "type \\?\C:\Users\alice\notes""#,
-        ] {
+        let mut other_commands = vec!["cat //server/share/x"];
+        // Windows treats the backslash-heavy regex argument as a path-shaped candidate that cannot
+        // be stat-ed, so this shell-quoting case is only meaningful where backslash is not a separator.
+        if !cfg!(windows) {
+            other_commands.push(r"grep '\\s*\\w' notes");
+        }
+        other_commands.push(r#"cmd /c "type \\?\C:\Users\alice\notes""#);
+        for command in other_commands {
             let other = fixture.bash(&guard, command.to_owned()).await;
             assert_eq!(other, None, "{command}");
         }

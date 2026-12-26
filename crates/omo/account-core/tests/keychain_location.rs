@@ -83,18 +83,24 @@ fn standalone_release_runtimes_follow_the_app_and_npm_copies_newest_first() {
         std::fs::create_dir(runtime_dir.join(version)).expect("runtime version dir");
     }
     let listed = machine_candidates(&home.path().to_string_lossy(), "arm64");
-    let prefix = format!("{}{}", runtime_dir.display(), std::path::MAIN_SEPARATOR);
-    let standalone: Vec<&str> = listed
+    let strip = |path: &str| path.strip_prefix(r"\\?\").unwrap_or(path).to_owned();
+    let prefix = format!(
+        "{}{}",
+        strip(&runtime_dir.display().to_string()),
+        std::path::MAIN_SEPARATOR
+    );
+    let standalone: Vec<String> = listed
         .iter()
-        .map(String::as_str)
+        .map(|path| strip(path))
         .filter(|path| path.starts_with(&prefix))
         .collect();
     let helper = |version: &str| {
-        runtime_dir
-            .join(version)
-            .join("omo-keychain")
-            .to_string_lossy()
-            .into_owned()
+        strip(
+            &runtime_dir
+                .join(version)
+                .join("omo-keychain")
+                .to_string_lossy(),
+        )
     };
     assert_eq!(
         standalone,

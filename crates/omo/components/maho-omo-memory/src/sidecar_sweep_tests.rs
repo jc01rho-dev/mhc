@@ -366,14 +366,16 @@ fn a_live_owner_lock_makes_the_claim_silent_and_keeps_the_dir() {
 fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
     let fixture = Fixture::new();
     let dir = fixture.sidecar("s-stuck", 30 * DAY_MS);
-    let encoded = encode_session("s-stuck");
-    // A rename onto an occupied non-empty directory fails on every platform: neither a lost race
-    // nor a success, so the claim must warn and change nothing.
-    let tombstone = sidecars_dir(&fixture.recall).join(format!(".prune-{encoded}-fixed"));
-    std::fs::create_dir(&tombstone).unwrap();
-    std::fs::write(tombstone.join("occupied"), b"occupied").unwrap();
+    // A rename that fails for a reason other than a lost race (NotFound): the claim must warn and
+    // change nothing. The failure is injected so the test does not depend on platform rename rules.
     let warn = fixture.warn_fn();
     let fixed_uuid = || "fixed".to_string();
+    let occupied = |_from: &Path, _to: &Path| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "occupied path",
+        ))
+    };
 
     let mut options = SweepOptions::new(
         &fixture.recall,
@@ -383,6 +385,7 @@ fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
         warn.as_ref(),
     );
     options.uuid = &fixed_uuid;
+    options.rename = &occupied;
     let report = sweep_recall_sidecars(options);
 
     assert!(
