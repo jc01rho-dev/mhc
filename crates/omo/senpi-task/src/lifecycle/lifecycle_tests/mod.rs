@@ -363,6 +363,7 @@ impl ResidentHandle for ManagedResident {
 }
 
 /// Exercise a real managed handle through the lifecycle's resident teardown port.
+#[cfg(unix)]
 pub(crate) fn evict_managed_handle(
     handle: Arc<dyn crate::manager::ManagedChildHandle>,
 ) -> Result<(), super::LifecycleError> {

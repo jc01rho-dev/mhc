@@ -10,7 +10,9 @@ use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
 use maho_tools::edit_diff::{self, Edit};
 use maho_tools::find::{FindOperations, FindToolOptions, create_find_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
-use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, native_engine, rg_engine};
+#[cfg(unix)]
+use maho_tools::grep::rg_engine;
+use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, native_engine};
 use maho_tools::ls::{LsToolOptions, create_ls_tool_definition};
 use maho_tools::read::{ReadToolOptions, create_read_tool_definition};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
@@ -308,7 +310,7 @@ async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_grep_skips_a_hard_link_to_a_non_utf8_identity_rotation() {
     use std::os::unix::ffi::OsStringExt;

@@ -155,10 +155,14 @@ async fn check(home: &Path) {
 
     // And: named directly they are still refused, as is the whole service directory
     let files = LocalFileOps::default();
-    for (index, identity) in identities.iter().enumerate() {
-        let mut named = vec![identity.clone()];
+    for (_index, identity) in identities.iter().enumerate() {
         #[cfg(unix)]
-        named.push(worktree.join(format!("alias{index}.txt")));
+        let named = vec![
+            identity.clone(),
+            worktree.join(format!("alias{_index}.txt")),
+        ];
+        #[cfg(not(unix))]
+        let named = vec![identity.clone()];
         for path in named {
             assert_refused(
                 files

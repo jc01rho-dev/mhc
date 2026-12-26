@@ -10,7 +10,7 @@ const NOW: i64 = 1_800_000_000_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 struct Fixture {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     recall: PathBuf,
     locks: PathBuf,
     warnings: Arc<Mutex<Vec<String>>>,
@@ -184,7 +184,7 @@ fn a_name_outside_the_encoded_alphabet_is_kept_in_neither_list() {
 #[cfg(unix)]
 fn a_symlink_entry_is_kept() {
     let fixture = Fixture::new();
-    let target = fixture.root.path().join("outside-target");
+    let target = fixture._root.path().join("outside-target");
     std::fs::create_dir_all(&target).unwrap();
     set_age(&target, 30 * DAY_MS);
     let link = sidecars_dir(&fixture.recall).join(encode_session("s-link"));

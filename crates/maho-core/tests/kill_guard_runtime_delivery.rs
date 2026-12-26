@@ -8,17 +8,27 @@ use maho_core::kill_guard::{
     kill_guard_protected_pids, kill_guard_session_environment_for, read_kill_guard_setting,
     release_kill_guard_runtime,
 };
+#[cfg(unix)]
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
+#[cfg(unix)]
 use maho_core::session_manager::SessionManager;
+#[cfg(unix)]
 use maho_core::utils::shell::{get_shell_env, get_user_shell_env};
+#[cfg(unix)]
 use maho_tools::bash::{
     BashExecOptions, BashExit, BashOperations, BashToolOptions, create_bash_tool_definition,
 };
+#[cfg(unix)]
 use maho_tools::definition::{AbortSignal, ToolCall, ToolFuture};
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// The runtime registry is process-wide: tests that hold runtimes take turns.
 static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -53,16 +63,19 @@ fn shim_root(agent_dir: &Path) -> String {
     agent_dir.join("kill-guard").to_string_lossy().into_owned()
 }
 
+#[cfg(unix)]
 fn first_path_entry(env: &BTreeMap<String, String>) -> &str {
     env.get("PATH")
         .and_then(|value| value.split(if cfg!(windows) { ';' } else { ':' }).next())
         .unwrap_or("")
 }
 
+#[cfg(unix)]
 struct RecordingOps {
     seen_envs: Mutex<Vec<Option<BTreeMap<String, String>>>>,
 }
 
+#[cfg(unix)]
 impl RecordingOps {
     fn new() -> Self {
         Self {
@@ -71,6 +84,7 @@ impl RecordingOps {
     }
 }
 
+#[cfg(unix)]
 impl BashOperations for RecordingOps {
     fn exec<'a>(
         &'a self,

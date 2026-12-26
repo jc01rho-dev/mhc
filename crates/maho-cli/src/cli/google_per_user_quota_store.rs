@@ -12,6 +12,7 @@ use base64::Engine;
 use maho_ai::auth::secret_store::SecretStore;
 use sha2::{Digest, Sha256};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SERVICE: &str = "maho-google-per-user-quota";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 

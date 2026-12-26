@@ -1,6 +1,7 @@
 //! senpi `packages/tui/src/clipboard.ts` (`writeClipboardOsc52`): OSC 52 delivery that reaches the
 //! controlling terminal even when stdout is redirected, with tmux DCS passthrough.
 
+#[cfg(unix)]
 use std::io::Write;
 
 use crate::terminal_image::{encode_base64, wrap_tmux_passthrough};

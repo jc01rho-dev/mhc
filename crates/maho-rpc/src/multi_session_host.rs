@@ -13408,6 +13408,7 @@ async fn run_socket_host(
     let rebound_listeners: std::sync::Arc<
         std::sync::Mutex<std::collections::VecDeque<HostListener>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    #[cfg(unix)]
     let drain_tx_captured = drain_tx.clone();
     #[cfg(unix)]
     let hop_guard = transport
