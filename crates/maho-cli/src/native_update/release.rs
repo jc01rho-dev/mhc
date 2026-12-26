@@ -330,7 +330,8 @@ fn validate_release_asset_url(
 #[derive(Debug, Clone)]
 pub enum LatestRelease {
     Available(Release),
-    /// The release is out but carries no archive for `target`: Windows is published after the other platforms.
+    /// The release is out but its Windows package is not: that one is published after the other platforms.
+    /// The others are published together, so a missing one is a broken release and stays an error.
     NotBuilt {
         version: String,
         target: String,
@@ -499,11 +500,19 @@ pub async fn lookup_latest(
         }
     }
 
-    let Some(asset) = found_asset else {
-        return Ok(LatestRelease::NotBuilt {
-            version: clean_version,
-            target: current_target.to_owned(),
-        });
+    let asset = match found_asset {
+        Some(asset) => asset,
+        None if current_target == "windows-x86_64" => {
+            return Ok(LatestRelease::NotBuilt {
+                version: clean_version,
+                target: current_target.to_owned(),
+            });
+        }
+        None => {
+            return Err(format!(
+                "release '{tag}' is missing asset for target '{current_target}': {expected_asset_name}"
+            ));
+        }
     };
     let checksum = found_checksum.ok_or_else(|| {
         format!("release '{tag}' is missing checksum asset for target '{current_target}': {expected_checksum_name}")

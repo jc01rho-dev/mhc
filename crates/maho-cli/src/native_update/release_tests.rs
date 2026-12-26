@@ -447,6 +447,11 @@ async fn latest_rejects_missing_target_asset() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("missing asset for target"));
 
+    let (url, server) = start_mock_release_server(release_json.clone(), "200 OK").await;
+    let refused = lookup_latest(Some(&url), Some("linux-x86_64"), None).await;
+    server.await.expect("server join");
+    assert!(refused.is_err(), "{refused:?}");
+
     let (url, server) = start_mock_release_server(release_json, "200 OK").await;
     let found = lookup_latest(Some(&url), Some("windows-x86_64"), None).await;
     server.await.expect("server join");

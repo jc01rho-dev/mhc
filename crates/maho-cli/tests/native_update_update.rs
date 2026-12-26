@@ -160,7 +160,7 @@ async fn bad_checksum_refused() {
 async fn invalid_archive_refused() {
     let fx = fixture();
     install_real(&fx);
-    let garbage = fx.dir.path().join("garbage.bin");
+    let garbage = fx.dir.path().join(asset_name());
     let bytes = b"this is not an mhc archive";
     std::fs::write(&garbage, bytes).expect("write garbage archive");
     let digest = format!("{:x}", Sha256::digest(bytes));
